@@ -67,6 +67,19 @@ fn one_page_read() -> ReadbackResult {
     }
 }
 
+/// bn-283t: the label `ctx:oob` gets from the fake.
+fn oob_result() -> OobResult {
+    OobResult {
+        label: "abcdefghijklmnopqrstuvwxyz".to_owned(),
+        http: Some("http://203.0.113.5/abcdefghijklmnopqrstuvwxyz/".to_owned()),
+        host: None,
+        https: None,
+        dns: Some("abcdefghijklmnopqrstuvwxyz.oob.test".to_owned()),
+        refused: None,
+        message: None,
+    }
+}
+
 impl OpRunner for Fake {
     fn start(&self, _job: JobId, _op: OpId, request: OpRequest, done: CompletionFn) {
         let OpRequest::Check(op) = request else {
@@ -139,6 +152,12 @@ impl OpRunner for Fake {
                 done(Ok(OpValue::Check(CheckValue::Readback(Box::new(
                     one_page_read(),
                 )))));
+                return;
+            }
+            // bn-283t: a label with an HTTP URL and a DNS name.
+            CheckOp::Oob => {
+                self.seen.lock().expect("lock").push(op);
+                done(Ok(OpValue::Check(CheckValue::Oob(Box::new(oob_result())))));
                 return;
             }
             // bn-bgg0: a confirmation with one control and one delay as
@@ -266,6 +285,15 @@ t.check.active{
   end,
 }
 t.check.active{
+  id = "probe.oob", title = "Oob", severity = "high", oob = true,
+  run = function(ctx)
+    local cb = ctx:oob()
+    local ok, e = pcall(ctx.oob, ctx, "x")
+    return { label = cb.label, http = cb.http, host = cb.host, dns = cb.dns,
+             refused = cb.refused, bad = ok and "ok" or e.reason }
+  end,
+}
+t.check.active{
   id = "probe.ended", title = "Ended", severity = "low",
   run = function(ctx)
     local ok, e = pcall(ctx.send, ctx, ctx.point:with("end"))
@@ -389,6 +417,25 @@ fn run_with(check: &str, given: bool) -> (serde_json::Value, Vec<CheckOp>) {
     let value = result.expect("run returned");
     let seen = std::mem::take(&mut *fake.seen.lock().expect("lock"));
     (value, seen)
+}
+
+/// bn-283t: `ctx:oob()` yields one op and gives the label and the callback
+/// names; an argument is refused before anything yields.
+#[test]
+fn ctx_oob_reaches_the_runner_and_returns_the_label_and_its_names() {
+    let (out, seen) = run("probe.oob");
+    assert_eq!(out["label"], "abcdefghijklmnopqrstuvwxyz", "{out}");
+    assert_eq!(
+        out["http"],
+        "http://203.0.113.5/abcdefghijklmnopqrstuvwxyz/"
+    );
+    assert_eq!(out["dns"], "abcdefghijklmnopqrstuvwxyz.oob.test");
+    assert!(
+        out.get("host").is_none() && out.get("refused").is_none(),
+        "{out}"
+    );
+    assert_eq!(out["bad"], "bad-argument");
+    assert_eq!(seen, [CheckOp::Oob], "the bad call never yields");
 }
 
 #[test]

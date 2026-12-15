@@ -271,6 +271,47 @@ pub struct ScanStartArgs {
     /// Print the plan and the estimate beside the units left; send nothing.
     #[serde(default)]
     pub dry_run: bool,
+    /// Seconds the scan waits at its end for out-of-band callbacks before it
+    /// collects them (default 10, at most 300; 0 collects at once). A
+    /// callback that comes later becomes a late finding at the next
+    /// `teapot oob poll`.
+    #[serde(default)]
+    pub oob_wait: Option<u64>,
+}
+
+/// bn-283t: the seconds a scan with blind checks waits for callbacks at its
+/// end when `--oob-wait` is not given.
+pub const OOB_WAIT_DEFAULT: u64 = 10;
+
+/// bn-283t: the most seconds `--oob-wait` takes.
+pub const OOB_WAIT_MAX: u64 = 300;
+
+/// The blind checks of a scan (`oob = true` in `t.check.active`:
+/// `ssrf.oob`, `xxe.oob`, `cmdi.oob`, `ssti.oob`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScanOob {
+    /// `ready` (the project names an `[oob]` server), `not-configured`
+    /// (it does not: the blind checks were not planned), `unavailable` (a
+    /// label could not be minted: the runs after it sent nothing).
+    pub state: String,
+    /// The blind checks selected, planned or not.
+    pub checks: Vec<String>,
+    /// Why the checks did not run or the callbacks were not collected: a
+    /// reason word of the engine binding (`oob-unreachable`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Labels minted (one per point, check and scan).
+    pub labels: u64,
+    /// Sends that carried a label.
+    pub sends: u64,
+    /// The seconds waited before collecting.
+    pub wait_secs: u64,
+    /// Whether the scan collected its callbacks at its end (false: none
+    /// minted, or the poll failed, `reason`).
+    pub polled: bool,
+    /// What the scan's own poll judged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched: Option<crate::commands::oob::OobBlind>,
 }
 
 /// Arguments of `teapot scan status`.
@@ -881,7 +922,8 @@ pub struct ScanReport {
     /// `operator`, `ceiling-reached`, ...).
     pub reason: Option<String>,
     /// Where it is: `planned`, `passive`, `probing`, `checking`,
-    /// `reproducing` (minimised reproductions, bn-zjj3), `done`.
+    /// `collecting` (the blind checks' callbacks), `reproducing`
+    /// (minimised reproductions, bn-zjj3), `done`.
     pub stage: String,
     /// True when the plan ran to its end: every endpoint taken and no stop,
     /// budget or pass ended it, at most half the endpoints blocked, and no
@@ -984,6 +1026,10 @@ pub struct ScanReport {
     /// `--stored`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readback: Option<ScanReadback>,
+    /// The blind checks: planned or why not, labels, sends and the end's
+    /// verdicts; absent when none was selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oob: Option<ScanOob>,
     /// `--macro NAME --step N` (bn-3w0b): the steps before step N; absent
     /// without `--macro`.
     #[serde(default, rename = "macro", skip_serializing_if = "Option::is_none")]
@@ -1037,7 +1083,15 @@ impl Command for ScanStart {
          it: the submission's redirect target and the in-scope GET pages history knows for the \
          origin, at most 8 a run and 256 a scan. A run that left a known page unread is unevaluated, \
          never a clean negative (the result's readback counts them); a POST form needs --methods \
-         all. --profile quick tests query, body and \
+         all. The blind checks (ssrf.oob, xxe.oob, cmdi.oob, ssti.oob) run only when the \
+         project names an `[oob]` server (see `teapot oob status`); without one they are not \
+         planned and the result's `oob` says why. Each mints one label per point, sends \
+         harmless payloads whose only effect on a vulnerable target is a DNS lookup or an \
+         HTTP fetch of that label, and records each send. At the end the scan waits \
+         --oob-wait seconds (default 10, at most 300, 0 collects at once), collects the \
+         callbacks and records a finding for each one that came after the first send of its \
+         label from another address than teapot's own; a later `teapot oob poll` records \
+         those that came after, marked late. --profile quick tests query, body and \
          path points; standard every class, ambient points once per host and session; thorough \
          everything everywhere. First a probe stage: the endpoint's request three times as a \
          baseline, then three harmless requests per point (a marker, a marker with quotes and angle \
@@ -1148,6 +1202,8 @@ impl Command for ScanStart {
         ArgHint::flag("checks").value_name("IDS").kept(Kept::CheckIds),
         // bn-3bhm: the second-order checks, opt-in.
         ArgHint::flag("stored"),
+        // bn-283t: the end's wait for out-of-band callbacks.
+        ArgHint::flag("oob_wait").value_name("SECS"),
         ArgHint::flag("profile").value_name("quick|standard|thorough")
             .words(&["quick", "standard", "thorough"]),
         ArgHint::flag("points").value_name("CLASSES").kept(Kept::WordList(POINT_CLASSES)),

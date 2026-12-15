@@ -228,6 +228,72 @@ expression: pretty(schema)
         "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
         "type": "string"
       },
+      "OobBlind": {
+        "description": "The verdicts on the interactions of the blind checks' labels.\n\nEach interaction is judged once, and only one that arrived after the\nfirst send that carried its label, from an address other than the one\nthe server saw the mint come from, is a finding.",
+        "properties": {
+          "before_send": {
+            "description": "Arrived before the first send that carried the label.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "finding_ids": {
+            "description": "Their ids (the first 50).",
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "findings": {
+            "description": "Findings recorded (a finding found again is merged, not counted\ntwice).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "judged": {
+            "description": "Interactions judged.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "late": {
+            "description": "Of the findings, those recorded after their scan ended (`late` in\nthe finding's detail).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "no_send": {
+            "description": "The label was never sent.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "own_egress": {
+            "description": "From the address the server saw the mint come from: teapot's own\negress, never the target's.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unknown_source": {
+            "description": "The source address does not read, so it cannot be told from\nteapot's own.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "judged",
+          "findings",
+          "finding_ids",
+          "late",
+          "own_egress",
+          "before_send",
+          "no_send",
+          "unknown_source"
+        ],
+        "type": "object"
+      },
       "OobInteraction": {
         "description": "One interaction, as the project holds it. `head` and `body` are\nstandard base64; `method`, `target` and `host` are for display, and the\nexact bytes are in `head` and in `oob export`.",
         "properties": {
@@ -323,6 +389,17 @@ expression: pretty(schema)
       "OobPolled": {
         "description": "What `oob poll` did.",
         "properties": {
+          "blind": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/OobBlind"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The verdicts on the blind checks' interactions this poll\njudged (labels of scans that ended); absent when it judged none."
+          },
           "changed": {
             "description": "Listed with an id the project holds under another label, digest or\nlength: never copied over the stored row. Any makes the poll fail\nits gate (`oob-interaction-changed`, exit 3).",
             "format": "uint64",

@@ -170,6 +170,7 @@ expression: body
     "settings": {
       "active": false,
       "checks": [
+        "cmdi.oob",
         "cmdi.time",
         "cors.reflect",
         "crlf.header",
@@ -180,10 +181,13 @@ expression: body
         "sqli.driver-error",
         "sqli.error",
         "sqli.time",
+        "ssrf.oob",
         "ssti.arith",
+        "ssti.oob",
         "traversal.file",
         "xss.reflected",
-        "xxe.inband"
+        "xxe.inband",
+        "xxe.oob"
       ],
       "classes": [
         "query",

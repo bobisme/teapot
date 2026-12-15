@@ -429,7 +429,8 @@ fn the_engine_classifies_a_project_from_before_noise_classes_once_at_start() {
         let lock = dir.acquire("test").expect("acquire");
         let conn = teapot_store::open::open_write(&dir, &lock.lock).expect("open");
         conn.execute_batch(
-            "DROP TABLE oob_interactions; DROP TABLE oob_labels; \
+            "DROP TABLE oob_verdicts; DROP TABLE oob_sends; \
+             DROP TABLE oob_interactions; DROP TABLE oob_labels; \
              DROP TABLE run_baseline_items; DROP TABLE run_baselines; \
              DROP TABLE api_parameters; DROP TABLE api_operations; DROP TABLE api_documents; \
              DROP TABLE header_links; DROP TABLE header_lines; DROP TABLE header_text; \

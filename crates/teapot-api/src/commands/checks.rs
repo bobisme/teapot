@@ -117,6 +117,11 @@ pub struct CheckRow {
     /// the target, so only `scan start --stored` runs it. Absent when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stored: bool,
+    /// A blind check (`oob = true`): it proves a flaw by a callback to the
+    /// project's out-of-band server, so a scan runs it only when `[oob]`
+    /// names one. Absent when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub oob: bool,
     /// `builtin`, `bundled`, `user` or `project`.
     pub source: String,
     /// `enabled`, `overridden`, `file-replaced`, `conflict`, `not-loaded`

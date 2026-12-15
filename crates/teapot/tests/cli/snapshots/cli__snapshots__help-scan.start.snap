@@ -55,6 +55,11 @@ Options:
           state-changing requests are repeated; needs --yes).
       --no-solve
           Do not open a contained browser to acquire a challenge clearance.
+      --oob-wait <SECS>
+          Seconds the scan waits at its end for out-of-band callbacks before it
+          collects them (default 10, at most 300; 0 collects at once). A
+          callback that comes later becomes a late finding at the next
+          `teapot oob poll`.
       --passive
           Run the passive checks over the selected flows (sends nothing).
           Alone, only them.
@@ -144,9 +149,23 @@ target and the in-scope GET pages history knows for the origin, at most 8 a run
 and 256 a scan.
 
 A run that left a known page unread is unevaluated, never a clean negative (the
-result's readback counts them); a POST form needs --methods all. --profile quick
-tests query, body and path points; standard every class, ambient points once per
-host and session; thorough everything everywhere.
+result's readback counts them); a POST form needs --methods all.
+
+The blind checks (ssrf.oob, xxe.oob, cmdi.oob, ssti.oob) run only when the
+project names an `[oob]` server (see `teapot oob status`); without one they are
+not planned and the result's `oob` says why.
+
+Each mints one label per point, sends harmless payloads whose only effect on a
+vulnerable target is a DNS lookup or an HTTP fetch of that label, and records
+each send.
+
+At the end the scan waits --oob-wait seconds (default 10, at most 300, 0
+collects at once), collects the callbacks and records a finding for each one
+that came after the first send of its label from another address than teapot's
+own; a later `teapot oob poll` records those that came after, marked late.
+
+--profile quick tests query, body and path points; standard every class, ambient
+points once per host and session; thorough everything everywhere.
 
 First a probe stage: the endpoint's request three times as a baseline, then
 three harmless requests per point (a marker, a marker with quotes and angle

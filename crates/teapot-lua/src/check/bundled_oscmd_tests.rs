@@ -85,6 +85,7 @@ impl OpRunner for Fake {
         let value = match op {
             // bn-3bhm added CheckOp::Readback; only stored checks issue it.
             CheckOp::Readback(_) => unreachable!("only a stored check uses ctx:readback"),
+            CheckOp::Oob => unreachable!("only a blind check uses ctx:oob"),
             CheckOp::Timing(request) => {
                 *self.request.lock().expect("lock") = Some(*request);
                 CheckValue::Timing(Box::new(

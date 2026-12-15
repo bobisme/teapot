@@ -1242,6 +1242,7 @@ mod health_tests {
                 last_segment: false,
                 per_directory: false,
                 stored: false,
+                oob: false,
                 line: Some(12),
             }],
             ..Registrations::default()

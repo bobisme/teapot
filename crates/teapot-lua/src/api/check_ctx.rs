@@ -18,6 +18,7 @@
 //! | `ctx:timing{control = p0, delays = {{p1, s1}, {p2, s2}}}` | confirms a suspected delay alone on the host's exclusive timing lane (below) |
 //! | `ctx:marker()` | bn-3bhm: a new marker, unique to this run and call (`tps` and lower-case letters only) |
 //! | `ctx:readback{r1, r2, ...}` | bn-3bhm: a second-order check reads back the pages that may show what its submissions `r1, r2, ...` stored (below) |
+//! | `ctx:oob()` | bn-283t: a blind check's out-of-band label and the callback names that carry it (below) |
 //!
 //! # `ctx:send` (yields [`CheckOp::Send`])
 //!
@@ -171,6 +172,34 @@
 //!
 //! A job that ended raises as `ctx:send` does.
 //!
+//! # `ctx:oob()` (yields [`CheckOp::Oob`]; bn-283t)
+//!
+//! Only for a check that declares `oob = true`. The engine
+//! (`teapot_engine::lua::ops::check`) mints one label for the run on the
+//! project's `[oob]` server, through the engine binding (`teapot oob mint`'s
+//! path: the pinned client, the pass gate before every dial), and records it
+//! with the scan's job, the check, the endpoint's flow and the point, the
+//! address the server saw the request come from (teapot's own egress) and
+//! the two clocks of the mint. A second call in the run gives the same
+//! label: one label per point, check and job. It returns a table:
+//!
+//! | Field | What |
+//! |---|---|
+//! | `label` | the label: 26 lower-case base32 characters |
+//! | `http` | `http://<server>/<label>/`: a URL a target fetches |
+//! | `host` | `http://<label>.<domain>/` when the server has a domain, else nil |
+//! | `https` | the same over HTTPS when the server serves it, else nil |
+//! | `dns` | `<label>.<domain>` when the server answers DNS, else nil |
+//! | `refused`, `message` | why there is no label: `oob-not-declared`, `oob-not-configured` (no `[oob]`), or the binding's word (`oob-unreachable`, `oob-pin-mismatch`, `oob-credential-refused`, a pass refusal, `oob-no-egress` for a server that does not say where the call came from); nothing is sent and the run is recorded unevaluated |
+//!
+//! After the first refusal in a scan, every later call refuses at once
+//! with the same word, so an unreachable server is asked once.
+//!
+//! A `ctx:send` whose payload holds the label (in any case) is recorded as
+//! a send that carried it, with its flow and when it started. The check
+//! itself reports nothing: the scan matches interactions to the label at
+//! its end, and a later `teapot oob poll` matches the late ones.
+//!
 //! # Credentials
 //!
 //! Nothing here logs or formats a value: `Debug` of [`PointEdit`],
@@ -260,7 +289,7 @@ pub const MAX_MARKERS: u32 = 64;
 const METHODS: &str = "teapot.check_ctx.methods";
 
 /// The reference rows of the active ctx (`api/reference.rs`, slot bn-2hj1).
-pub const REFERENCE: [ApiEntry; 11] = [
+pub const REFERENCE: [ApiEntry; 12] = [
     ApiEntry {
         name: "ctx.point",
         availability: Availability::CheckOnly,
@@ -327,6 +356,12 @@ pub const REFERENCE: [ApiEntry; 11] = [
         signature: "local rb = ctx:readback{ r1, r2 }",
         summary: "A second-order check (stored = true) reads back, once per run, the pages that may show what its submissions r1, r2, ... stored (at most 16 named). The pages are the target of each submission's redirect on the same origin, then the GET pages of the origin that history knows, newest first, at most 8 a run and 256 a scan, never one whose target carries the run's marker (decoded until it stops changing, failing closed); each is a fresh GET with every header of the endpoint request (the submissions' scope) but the body, framing, If-* and Range ones, sent like ctx:send (the scan's budget, scope, pass and session), and only a whole 200 answer is read and listed. A read-back that would carry a URL or method override (X-Original-URL, X-HTTP-Method-Override, X-Forwarded-Prefix and the like, after the session is applied) is not sent: the header can route the GET elsewhere or make it a POST, and can carry the submission's scope, so it is neither kept nor stripped; the page is unread and the run unevaluated. Returns {pages = { {path, response}, ... }, read, unread, cap, refused, message, unread_reasons}: path is the page's path without its query; unread counts pages known and not read (a cap, a refusal, a challenge; unread_reasons says why the sender refused one or why its answer is no page: readback-override-header naming the header, readback-needs-csrf-refresh, readback-logged-out, readback-challenged; a read-back causes no other request, no CSRF fetch, login, retry or solve), and the scan records the run as unevaluated when it is not 0, or when no page was read whole. Refused (nothing read): readback-not-declared, readback-once, macro-target. A job that ended raises as ctx:send does.",
     },
+    ApiEntry {
+        name: "ctx:oob",
+        availability: Availability::CheckOnly,
+        signature: "local cb = ctx:oob()",
+        summary: "A blind check (oob = true) asks for its run's out-of-band label: the engine mints one on the project's [oob] server through the engine binding (the pinned client, the pass asked before every dial) and records it with the scan's job, the check, the endpoint's flow and the point, the address the server saw the call come from (teapot's own egress) and both clocks; a second call gives the same label. Returns {label, http (a URL to fetch), host (http://<label>.<domain>/ or nil), https (or nil), dns (<label>.<domain> or nil)}, or {refused, message}: oob-not-declared, oob-not-configured, or the binding's word (oob-unreachable, oob-pin-mismatch, oob-credential-refused, a pass refusal, oob-no-egress); after one refusal in a scan the later calls refuse at once with the same word. Sends nothing to the target. A ctx:send whose payload holds the label is recorded as a send that carried it; the check reports nothing itself: an interaction from another address than teapot's own, after the first such send, becomes a finding when the scan's end or a later teapot oob poll collects it.",
+    },
 ];
 
 // ---- The call ---------------------------------------------------------------------
@@ -385,6 +420,8 @@ pub enum CheckOp {
     Timing(Box<TimingRequest>),
     /// bn-3bhm: `ctx:readback{...}`.
     Readback(Box<ReadbackRequest>),
+    /// bn-283t: `ctx:oob()`.
+    Oob,
 }
 
 /// bn-3bhm: one submission a `ctx:readback` names: what the engine needs
@@ -573,6 +610,39 @@ pub enum CheckValue {
     Timing(Box<TimingResult>),
     /// bn-3bhm: `ctx:readback`.
     Readback(Box<ReadbackResult>),
+    /// bn-283t: `ctx:oob`.
+    Oob(Box<OobResult>),
+}
+
+/// bn-283t: what `ctx:oob` gives back (module doc).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OobResult {
+    /// The label; empty when refused.
+    pub label: String,
+    /// `http://<server>/<label>/`.
+    pub http: Option<String>,
+    /// `http://<label>.<domain>/`.
+    pub host: Option<String>,
+    /// `https://<label>.<domain>/`.
+    pub https: Option<String>,
+    /// `<label>.<domain>`.
+    pub dns: Option<String>,
+    /// Why there is no label, a word.
+    pub refused: Option<String>,
+    /// Why, in words.
+    pub message: Option<String>,
+}
+
+impl OobResult {
+    /// A refusal: no label.
+    #[must_use]
+    pub fn refused(reason: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            refused: Some(reason.into()),
+            message: Some(message.into()),
+            ..Self::default()
+        }
+    }
 }
 
 /// The scan's baseline of an endpoint (the probe stage's
@@ -925,6 +995,8 @@ fn methods(lua: &Lua) -> mlua::Result<Table> {
         "readback",
         yielding(lua, "ctx:readback", readback_request, readback_value)?,
     )?;
+    // bn-283t: ctx:oob (a `CheckOp` variant, yielded like ctx:send).
+    m.set("oob", yielding(lua, "ctx:oob", oob_request, oob_value)?)?;
     lua.set_named_registry_value(METHODS, &m)?;
     Ok(m)
 }
@@ -1284,6 +1356,45 @@ fn readback_value(lua: &Lua, value: OpValue) -> mlua::Result<Value> {
     t.set("refused", refused)?;
     t.set("message", message)?;
     t.set("unread_reasons", lua.create_sequence_from(unread_reasons)?)?;
+    Ok(Value::Table(t))
+}
+
+// ---- ctx:oob (bn-283t) ------------------------------------------------------------
+
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "the signature `yielding` takes for every request"
+)]
+fn oob_request(_: &Lua, args: MultiValue) -> mlua::Result<OpRequest> {
+    if args.len() > 1 {
+        return Err(bad("ctx:oob", "takes no argument: ctx:oob()".to_owned()));
+    }
+    Ok(OpRequest::Check(CheckOp::Oob))
+}
+
+fn oob_value(lua: &Lua, value: OpValue) -> mlua::Result<Value> {
+    let OpValue::Check(CheckValue::Oob(result)) = value else {
+        return Err(unexpected("ctx:oob"));
+    };
+    let OobResult {
+        label,
+        http,
+        host,
+        https,
+        dns,
+        refused,
+        message,
+    } = *result;
+    let t = lua.create_table()?;
+    if refused.is_none() {
+        t.set("label", label)?;
+    }
+    t.set("http", http)?;
+    t.set("host", host)?;
+    t.set("https", https)?;
+    t.set("dns", dns)?;
+    t.set("refused", refused)?;
+    t.set("message", message)?;
     Ok(Value::Table(t))
 }
 

@@ -384,3 +384,56 @@ Where the build adds to or departs from section 5:
   client does not go through an upstream proxy. Command replies are not
   masked: the masker covers logs, audit rows and stored flows, and no reply
   of these commands formats the secret.
+
+## 10. As built (bn-283t)
+
+The blind checks, on top of the binding (section 9):
+
+- **Wire.** `wire::Minted` gains `client_address`: the IP the API saw the
+  mint request come from (canonical, no port). It is additive, with serde
+  default. A blind label from a server that does not send it is refused
+  (`oob-no-egress`), because teapot's own callbacks could not be told from
+  the target's.
+- **Store (project.db v16, `sql/v16_oob_blind.sql`).** `oob_labels` gains
+  `egress`, `asked_ns` (the engine's time just before the mint request was
+  written, after the TLS handshake: `oob::Answer::written_ns`), `server_ns`
+  (the mint's `created_at`) and `blind` (the check, endpoint, point and
+  session of the finding, JSON, at most 64 KiB). `oob_sends` keeps each
+  send that carried a label (flow, admission time). `oob_verdicts` keeps
+  one verdict per interaction (`finding`, `own-egress`, `before-send`,
+  `no-send`, `unknown-source`), the finding it recorded and `late`.
+- **Checks.** `t.check.active{ oob = true }` is the only way to get
+  `ctx:oob()`; a check without it is refused (`oob-not-declared`). The
+  bundled four are in `active-oob.lua`; their payload lists are fixed and
+  short (module header). `scan start` drops them from the plan when
+  `[oob]` is not whole (`blind_checks`, the result's `oob`).
+- **Engine (`teapot_engine::oob_blind`).** `label_for` mints through
+  `commands::oob::mint_label`, the path of `oob mint`, keyed by job, check,
+  flow and point, and keeps the job's first refusal so later runs refuse at
+  once. `send_message` takes the time right after admission; a payload send
+  that carried the label is recorded (`record_carried`); one with no flow,
+  or one the store refused, makes the run unevaluated (`refused` in its
+  `endpoint_tests` row). `verdict` is a pure function of the label, its
+  sends and the interaction. `settle` judges in batches of 200, records a
+  finding through the recorder (fingerprint check, shape, point, so many
+  callbacks of one label merge), then writes the verdict; a verdict already
+  written is skipped. `end_stage` runs after the checks and before the
+  reproductions: the wait (in 200 ms steps, so a stop ends it), then
+  `collect_ours` (every new interaction of the project's labels on the
+  server) and `settle(Jobs::Only(job))`. `oob poll` runs
+  `settle(Jobs::Ended)` with `late`.
+- **Clock.** `skew = server_ns - asked_ns + 1 µs` bounds how far the
+  server's clock runs ahead of the engine's (the server read the request
+  after it was written; its times are to the microsecond). An interaction
+  is after the send only when `received_ns > first_send + skew`.
+- **Tests.** Unit: `oob_blind::tests` (the verdict rules in order),
+  `teapot-store` (`schema_v16.rs`, the store helpers), `teapot-oob`
+  (`serve.rs`: the mint names the caller's address), the bundled checks'
+  payloads (`check/bundled_oob_tests.rs`). End to end:
+  `crates/teapot/tests/cli/oob_blind.rs` against the testbed's
+  `/app/blind/` fixtures and an in-process server with a DNS listener.
+- **Not done.** The scourge ADR's path-fetch control (a second label sent
+  where a fetch of any URL would also call it) is not built, so a target
+  that fetches every URL it is given is reported. A callback is not bounded
+  by a window after the send. Template engines without a fetching
+  construct are left out of `ssti.oob`.

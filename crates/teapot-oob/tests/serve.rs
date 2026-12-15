@@ -145,10 +145,28 @@ impl Reply {
 /// One request over TLS to `api`, trusting only `pin`; the whole reply
 /// (the server closes after it).
 fn api_with_pin(api: SocketAddr, pin: Pin, request: &[u8]) -> Result<Reply, std::io::Error> {
+    api_from(None, api, pin, request)
+}
+
+/// [`api_with_pin`] from the local address `from`, when given.
+fn api_from(
+    from: Option<IpAddr>,
+    api: SocketAddr,
+    pin: Pin,
+    request: &[u8],
+) -> Result<Reply, std::io::Error> {
     let config = Arc::new(pinned_client_config(pin).expect("client config"));
     let name = rustls::pki_types::ServerName::try_from(SERVER_NAME).expect("name");
     let conn = rustls::ClientConnection::new(config, name).expect("client");
-    let sock = TcpStream::connect(api)?;
+    let sock = match from {
+        None => TcpStream::connect(api)?,
+        Some(ip) => {
+            let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
+            socket.bind(&SocketAddr::new(ip, 0).into())?;
+            socket.connect(&api.into())?;
+            socket.into()
+        }
+    };
     sock.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut tls = rustls::StreamOwned::new(conn, sock);
     tls.write_all(request)?;
@@ -223,6 +241,31 @@ fn only(page: &wire::Page) -> &wire::Interaction {
 
 fn sha_hex(bytes: &[u8]) -> String {
     teapot_oob::hex(&Sha256::digest(bytes))
+}
+
+/// bn-283t: the mint answer names the address the request came from, so a
+/// client knows its own egress as the server sees it.
+#[test]
+fn a_mint_answer_names_the_callers_address() {
+    let f = fixture(Limits::default());
+    assert_eq!(
+        f.mint(&f.a, None).client_address.as_deref(),
+        Some("127.0.0.1")
+    );
+    let reply = api_from(
+        Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3))),
+        f.server().api(),
+        f.server().pin(),
+        format!(
+            "POST /v1/labels HTTP/1.1\r\nHost: oob\r\nAuthorization: Bearer {}\r\nContent-Length: 0\r\n\r\n",
+            f.a
+        )
+        .as_bytes(),
+    )
+    .expect("reply");
+    assert_eq!(reply.status, 201, "{}", reply.text());
+    let minted: wire::Minted = serde_json::from_slice(&reply.body).expect("minted");
+    assert_eq!(minted.client_address.as_deref(), Some("127.0.0.3"));
 }
 
 #[test]

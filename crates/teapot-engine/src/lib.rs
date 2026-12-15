@@ -49,6 +49,8 @@ pub mod noise;
 pub mod obs;
 // bn-a4rr: the out-of-band interaction server's one client.
 pub mod oob;
+// bn-283t: the blind checks' labels, sends and verdicts.
+pub mod oob_blind;
 mod operator_edit;
 pub mod passthrough;
 pub mod pipeline;

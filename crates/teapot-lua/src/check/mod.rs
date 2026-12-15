@@ -1465,6 +1465,9 @@ mod bundled_ssti_tests;
 mod bundled_stored_tests;
 #[cfg(test)]
 mod bundled_xxe_tests;
+// bn-283t: the bundled blind checks on built answers.
+#[cfg(test)]
+mod bundled_oob_tests;
 #[cfg(test)]
 mod passive_tests;
 #[cfg(test)]

@@ -1468,7 +1468,7 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     // time and an interaction's listed fields are its data, capped to the
     // store's column bounds.
     ("teapot-engine/src/oob.rs", "read_answer", SLICE),
-    ("teapot-engine/src/commands/oob.rs", "mint", CAP),
+    ("teapot-engine/src/commands/oob.rs", "mint_label", CAP),
     ("teapot-engine/src/commands/oob.rs", "fetched", CAP),
     // bn-3mc2: a failed start's refusal is its final line, found by its
     // newline in the end of the capture; the parts are whole lines, and one

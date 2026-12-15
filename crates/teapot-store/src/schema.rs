@@ -40,6 +40,10 @@
 //! Version 15 is `sql/v15_oob.sql` (bn-a4rr, plan 9.12): `oob_labels` and
 //! `oob_interactions`, the out-of-band labels this project minted and the
 //! interactions `teapot oob poll` copied ([`crate::oob`]).
+//! Version 16 is `sql/v16_oob_blind.sql` (bn-283t, plan 9.12): a check's
+//! label keeps the caller's egress, the two clocks of the mint and the
+//! finding a match records; `oob_sends` and `oob_verdicts` hold the sends
+//! that carried it and the verdict on each of its interactions.
 //!
 //! Migrations run only under the engine lock (plan 5.1): see
 //! [`crate::project::ProjectDir::acquire`]. Every connection checks the result
@@ -155,6 +159,12 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 15,
         sql: &[include_str!("../sql/v15_oob.sql")],
+    },
+    // bn-283t (plan 9.12): the blind checks' label columns, oob_sends,
+    // oob_verdicts (tests/schema_v16.rs).
+    Migration {
+        version: 16,
+        sql: &[include_str!("../sql/v16_oob_blind.sql")],
     },
 ];
 

@@ -482,6 +482,10 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "oob": {
+            "description": "A blind check (`oob = true`): it proves a flaw by a callback to the\nproject's out-of-band server, so a scan runs it only when `[oob]`\nnames one. Absent when false.",
+            "type": "boolean"
+          },
           "profile": {
             "description": "The lowest scan profile that runs it: `quick`, `standard` or\n`thorough`.",
             "type": "string"

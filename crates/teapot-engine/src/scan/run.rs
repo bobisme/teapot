@@ -189,6 +189,8 @@ pub struct ScanJob {
     /// bn-3bhm: the pages its second-order checks read back (`scan start
     /// --stored`); `None` without them.
     pub readback: Option<Arc<super::readback::ReadbackSet>>,
+    /// bn-283t: how long the end waits for the blind checks' callbacks.
+    pub oob_wait: std::time::Duration,
 }
 
 // ---- The live reports ----------------------------------------------------------------
@@ -1230,6 +1232,17 @@ impl Pipeline {
             });
             // bn-3bhm: what a second-order check read back, and left unread
             // (`unread` above 0: not a clean evaluation).
+            // bn-283t: a blind check's label, why it has none, and the sends
+            // that carried it (a refusal or an unrecorded send is counted in
+            // `refused` above: not a clean evaluation).
+            if let Some(oob) = &outcome.oob {
+                detail["oob"] = json!({
+                    "label": oob.label,
+                    "refused": oob.refused,
+                    "sends": oob.sends,
+                    "unrecorded": oob.unrecorded,
+                });
+            }
             if check.reg.stored {
                 detail["readback"] = json!(outcome.readbacks);
                 detail["unread"] = json!(outcome.unread);
@@ -1652,6 +1665,7 @@ pub async fn run_in_job(
         report,
         macro_link,
         readback,
+        oob_wait,
     } = scan;
     let mut p = Progress {
         report,
@@ -1706,6 +1720,26 @@ pub async fn run_in_job(
             .run(&mut p, &mut reported, &mut finding_ids, live)
             .await;
         p.report.findings.reported = reported;
+    }
+    // bn-283t: the blind checks' callbacks, after a bounded wait, judged
+    // before the reproductions so their findings are the scan's.
+    if active
+        && p.report
+            .oob
+            .as_ref()
+            .is_some_and(|o| o.state != "not-configured")
+    {
+        "collecting".clone_into(&mut p.report.stage);
+        live.set(&p.report);
+        let mut oob = p.report.oob.take().unwrap_or_default();
+        Box::pin(crate::oob_blind::end_stage(
+            cx, engine, job, oob_wait, &mut oob,
+        ))
+        .await;
+        p.report.oob = Some(oob);
+        live.set(&p.report);
+    } else {
+        crate::oob_blind::forget(job.id().0);
     }
     // bn-zjj3: reproductions at scan end, inside this job's budget.
     // bn-3w0b: not after an earlier macro step failed (the scan stopped).
@@ -1796,6 +1830,15 @@ pub fn conclude(report: &mut ScanReport, state: &str) {
             Some("target-unreachable".to_owned())
         }
         "completed" if taken < planned && report.settings.active => Some("stopped".to_owned()),
+        // bn-283t: labels were minted and their callbacks not collected.
+        "completed"
+            if report
+                .oob
+                .as_ref()
+                .is_some_and(|o| o.labels > 0 && !o.polled) =>
+        {
+            Some(crate::oob_blind::UNPOLLED.to_owned())
+        }
         "completed" if blocked.saturating_mul(2) > planned && planned > 0 => {
             Some("blocked-endpoints".to_owned())
         }
@@ -1913,6 +1956,7 @@ mod tests {
             readbacks: 0,
             unread: 0,
             unread_reasons: Vec::new(),
+            oob: None,
         };
         let accepted = ActiveOutcome {
             lua_job: teapot_lua::ops::JobId(2),
@@ -1927,6 +1971,7 @@ mod tests {
             readbacks: 0,
             unread: 0,
             unread_reasons: Vec::new(),
+            oob: None,
         };
         let mut completions = [refused.clone(), accepted.clone()].into_iter();
         let mut tries = 0;

@@ -127,8 +127,8 @@ impl OpRunner for Fake {
                     new: true,
                 }
             }
-            CheckOp::Baseline | CheckOp::Timing(_) => {
-                unreachable!("the stored checks send no baseline and no timing")
+            CheckOp::Baseline | CheckOp::Timing(_) | CheckOp::Oob => {
+                unreachable!("the stored checks send no baseline, no timing and no oob")
             }
         };
         done(Ok(OpValue::Check(value)));

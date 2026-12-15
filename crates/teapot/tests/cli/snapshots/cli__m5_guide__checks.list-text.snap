@@ -4,6 +4,7 @@ expression: body
 ---
 id                                    kind     severity  source   state    profile   script                 reason
 authz.idor                            active   high      builtin  enabled  quick     -                      -
+cmdi.oob                              active   high      bundled  enabled  standard  active-oob             -
 cmdi.time                             active   high      bundled  enabled  standard  active-oscmd           -
 cookies.host-prefix                   passive  low       bundled  enabled  standard  passive-cookies        -
 cookies.no-httponly                   passive  low       bundled  enabled  standard  passive-cookies        -
@@ -51,7 +52,9 @@ sqli.boolean                          active   high      bundled  enabled  stand
 sqli.driver-error                     active   medium    bundled  enabled  standard  active-sqli            -
 sqli.error                            active   high      bundled  enabled  standard  active-sqli            -
 sqli.time                             active   high      bundled  enabled  standard  active-sqli            -
+ssrf.oob                              active   high      bundled  enabled  standard  active-oob             -
 ssti.arith                            active   high      bundled  enabled  standard  active-ssti            -
+ssti.oob                              active   high      bundled  enabled  standard  active-oob             -
 ssti.stored                           active   high      bundled  enabled  quick     active-stored          -
 transport.cacheable-auth              passive  low       bundled  enabled  standard  passive-transport      -
 transport.form-http                   passive  medium    bundled  enabled  standard  passive-transport      -
@@ -60,4 +63,5 @@ traversal.file                        active   high      bundled  enabled  stand
 xss.reflected                         active   medium    bundled  enabled  quick     active-xss             -
 xss.stored                            active   high      bundled  enabled  quick     active-stored          -
 xxe.inband                            active   high      bundled  enabled  standard  active-xxe             -
+xxe.oob                               active   high      bundled  enabled  standard  active-oob             -
 Next: teapot checks show authz.idor --project <root>/p

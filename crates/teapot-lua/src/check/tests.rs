@@ -674,6 +674,7 @@ fn the_bundled_active_checks_declare_their_probe_gating() {
     got.sort();
     let want: Vec<(String, bool, bool, bool, u32)> = [
         // (id, waits for a reaction, timing, last segment only, standard sends)
+        ("cmdi.oob", false, false, false, 2),
         ("cmdi.time", false, true, false, 1),
         ("cors.reflect", false, false, false, 2),
         ("crlf.header", true, false, false, 3),
@@ -684,12 +685,15 @@ fn the_bundled_active_checks_declare_their_probe_gating() {
         ("sqli.driver-error", true, false, false, 4),
         ("sqli.error", true, false, false, 4),
         ("sqli.time", false, true, false, 3),
+        ("ssrf.oob", false, false, false, 4),
         ("ssti.arith", true, false, false, 8),
+        ("ssti.oob", false, false, false, 2),
         ("ssti.stored", false, false, false, 1),
         ("traversal.file", true, false, false, 13),
         ("xss.reflected", true, false, false, 6),
         ("xss.stored", false, false, false, 1),
         ("xxe.inband", false, false, false, 4),
+        ("xxe.oob", false, false, false, 2),
     ]
     .into_iter()
     .map(|(id, r, t, l, n)| (id.to_owned(), r, t, l, n))

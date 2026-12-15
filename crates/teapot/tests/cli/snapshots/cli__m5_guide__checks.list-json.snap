@@ -31,6 +31,23 @@ expression: body
     {
       "confidence": "firm",
       "file": null,
+      "id": "cmdi.oob",
+      "kind": "active",
+      "line": 146,
+      "oob": true,
+      "profile": "standard",
+      "reason": null,
+      "replaced_by": null,
+      "replaces": [],
+      "script": "active-oob",
+      "severity": "high",
+      "source": "bundled",
+      "state": "enabled",
+      "title": "OS command injection (out-of-band)"
+    },
+    {
+      "confidence": "firm",
+      "file": null,
       "id": "cmdi.time",
       "kind": "active",
       "line": 29,
@@ -1153,6 +1170,23 @@ expression: body
     {
       "confidence": "firm",
       "file": null,
+      "id": "ssrf.oob",
+      "kind": "active",
+      "line": 84,
+      "oob": true,
+      "profile": "standard",
+      "reason": null,
+      "replaced_by": null,
+      "replaces": [],
+      "script": "active-oob",
+      "severity": "high",
+      "source": "bundled",
+      "state": "enabled",
+      "title": "Server-side request forgery (out-of-band)"
+    },
+    {
+      "confidence": "firm",
+      "file": null,
       "id": "ssti.arith",
       "kind": "active",
       "line": 97,
@@ -1165,6 +1199,23 @@ expression: body
       "source": "bundled",
       "state": "enabled",
       "title": "Server-side template injection"
+    },
+    {
+      "confidence": "firm",
+      "file": null,
+      "id": "ssti.oob",
+      "kind": "active",
+      "line": 171,
+      "oob": true,
+      "profile": "standard",
+      "reason": null,
+      "replaced_by": null,
+      "replaces": [],
+      "script": "active-oob",
+      "severity": "high",
+      "source": "bundled",
+      "state": "enabled",
+      "title": "Template injection (out-of-band)"
     },
     {
       "confidence": "firm",
@@ -1325,6 +1376,23 @@ expression: body
       "source": "bundled",
       "state": "enabled",
       "title": "XML external entity expansion"
+    },
+    {
+      "confidence": "firm",
+      "file": null,
+      "id": "xxe.oob",
+      "kind": "active",
+      "line": 117,
+      "oob": true,
+      "profile": "standard",
+      "reason": null,
+      "replaced_by": null,
+      "replaces": [],
+      "script": "active-oob",
+      "severity": "high",
+      "source": "bundled",
+      "state": "enabled",
+      "title": "XML external entity (out-of-band)"
     }
   ]
 }

@@ -5,7 +5,7 @@ expression: lab.steady(&stdout(&out))
 failed      0
 generation  4
 hooks       0
-running     20
+running     21
 untrusted   0
 name                   source   state    hooks  calls  errors  p95_us  note
 passive-headers        bundled  running  -      0      0       -       -
@@ -27,5 +27,6 @@ active-redirect-crlf   bundled  running  -      0      0       -       -
 active-host-cors       bundled  running  -      0      0       -       -
 active-exposed         bundled  running  -      0      0       -       -
 active-stored          bundled  running  -      0      0       -       -
+active-oob             bundled  running  -      0      0       -       -
 orders                 user     running  -      0      0       -       -
 Next: teapot scripts list --project <root>/p

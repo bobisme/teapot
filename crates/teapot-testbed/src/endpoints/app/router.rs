@@ -392,6 +392,8 @@ pub fn groups() -> Vec<&'static [AppRoute]> {
         super::csrf_refresh::ROUTES,
         // bn-3bhm: second-order fixtures (gap G11).
         super::stored::ROUTES,
+        // bn-283t: blind fixtures.
+        super::blind::ROUTES,
     ]
 }
 
@@ -538,6 +540,10 @@ where
     // bn-3bhm: second-order fixtures (gap G11).
     if let Some(call) = miss.find(req, super::stored::ROUTES) {
         return super::stored::serve(conn, req, &call).await;
+    }
+    // bn-283t: blind fixtures.
+    if let Some(call) = miss.find(req, super::blind::ROUTES) {
+        return super::blind::serve(conn, req, &call).await;
     }
 
     if miss.allow.is_empty() {

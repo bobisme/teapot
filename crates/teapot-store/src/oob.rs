@@ -1,6 +1,9 @@
-//! The out-of-band labels this project minted and the interactions it
-//! copied (`oob_labels`, `oob_interactions`, schema version 15;
-//! notes/oob-layout.md section 5).
+//! The out-of-band labels this project minted and what came of them.
+//!
+//! The labels and the interactions copied are `oob_labels` and
+//! `oob_interactions` (schema version 15; notes/oob-layout.md section 5);
+//! the blind checks' sends and verdicts are `oob_sends` and `oob_verdicts`
+//! (schema version 16; bn-283t).
 //!
 //! The project binding: an interaction is written only under a label of
 //! this project ([`insert_interaction`] refuses any other), so a project
@@ -60,6 +63,15 @@ pub struct LabelRow {
     pub minted_at: String,
     /// When this project recorded it (Unix nanos).
     pub created_at: i64,
+    /// bn-283t: the address the server saw the mint request come from.
+    pub egress: Option<String>,
+    /// bn-283t: the engine's clock just before the mint request (Unix
+    /// nanos).
+    pub asked_ns: Option<i64>,
+    /// bn-283t: the server's clock at the mint (Unix nanos).
+    pub server_ns: Option<i64>,
+    /// bn-283t: a check's label: the finding a match records (JSON).
+    pub blind: Option<String>,
 }
 
 /// One interaction row. `raw` is empty when read without it.
@@ -132,7 +144,8 @@ fn opt_i64(v: Option<u64>) -> Option<i64> {
 pub fn insert_label(conn: &Connection, row: &LabelRow) -> Result<()> {
     let written = conn.execute(
         "INSERT INTO oob_labels (label, server, pin, purpose, job, check_id, flow, point, \
-         callback_http, minted_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+         callback_http, minted_at, created_at, egress, asked_ns, server_ns, blind) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
          ON CONFLICT (label) DO NOTHING",
         params![
             row.label,
@@ -146,6 +159,10 @@ pub fn insert_label(conn: &Connection, row: &LabelRow) -> Result<()> {
             row.callback_http,
             row.minted_at,
             row.created_at,
+            row.egress,
+            row.asked_ns,
+            row.server_ns,
+            row.blind,
         ],
     )?;
     if written == 0 {
@@ -155,7 +172,8 @@ pub fn insert_label(conn: &Connection, row: &LabelRow) -> Result<()> {
 }
 
 const LABEL_COLUMNS: &str = "label, server, pin, purpose, job, check_id, flow, point, \
-                             callback_http, minted_at, created_at";
+                             callback_http, minted_at, created_at, egress, asked_ns, server_ns, \
+                             blind";
 
 fn label_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LabelRow> {
     Ok(LabelRow {
@@ -170,6 +188,10 @@ fn label_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LabelRow> {
         callback_http: r.get(8)?,
         minted_at: r.get(9)?,
         created_at: r.get(10)?,
+        egress: r.get(11)?,
+        asked_ns: r.get(12)?,
+        server_ns: r.get(13)?,
+        blind: r.get(14)?,
     })
 }
 
@@ -399,6 +421,214 @@ pub fn interactions(
     Ok((rows, opt_u64(Some(total)).unwrap_or(0)))
 }
 
+// ---- The blind checks (bn-283t) ------------------------------------------------
+
+/// One send that carried a check's label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SendRow {
+    /// Its flow.
+    pub flow: u64,
+    /// When it started, on the engine's clock (Unix nanos).
+    pub sent_ns: i64,
+}
+
+/// Records that `flow` carried `label`, sent at `sent_ns`. A second record
+/// of the same flow changes nothing.
+///
+/// # Errors
+///
+/// [`OobStoreError::UnknownLabel`] when the label is not this project's,
+/// SQLite errors.
+pub fn insert_send(conn: &Connection, label: &str, send: SendRow) -> Result<()> {
+    let ours = conn
+        .prepare_cached("SELECT 1 FROM oob_labels WHERE label = ?1")?
+        .exists([label])?;
+    if !ours {
+        return Err(OobStoreError::UnknownLabel);
+    }
+    conn.execute(
+        "INSERT INTO oob_sends (label, flow, sent_ns) VALUES (?1, ?2, ?3) \
+         ON CONFLICT (label, flow) DO NOTHING",
+        params![label, opt_i64(Some(send.flow)), send.sent_ns],
+    )?;
+    Ok(())
+}
+
+/// The sends that carried `label`, earliest first.
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn sends(conn: &Connection, label: &str) -> Result<Vec<SendRow>> {
+    let rows = conn
+        .prepare_cached(
+            "SELECT flow, sent_ns FROM oob_sends WHERE label = ?1 ORDER BY sent_ns, flow",
+        )?
+        .query_map([label], |r| {
+            Ok(SendRow {
+                flow: opt_u64(r.get(0)?).unwrap_or(0),
+                sent_ns: r.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// Which check labels' interactions to judge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Jobs {
+    /// Only the labels of this job (a scan at its end).
+    Only(u64),
+    /// The labels of every job that is not running (a later poll): a running
+    /// scan judges its own labels when it ends.
+    Ended,
+}
+
+/// The interactions of this project's check labels on `server` with `pin`
+/// that have no verdict yet, oldest first, at most `limit`, each with its
+/// label.
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn unjudged(
+    conn: &Connection,
+    server: &str,
+    pin: &str,
+    jobs: Jobs,
+    limit: usize,
+) -> Result<Vec<(LabelRow, InteractionRow)>> {
+    let (job_clause, job) = match jobs {
+        Jobs::Only(job) => ("l.job = ?3", opt_i64(Some(job))),
+        Jobs::Ended => (
+            "l.job IS NOT NULL AND NOT EXISTS \
+             (SELECT 1 FROM jobs j WHERE j.id = l.job AND j.state = 'running')",
+            None,
+        ),
+    };
+    let label_columns: String = LABEL_COLUMNS
+        .split(',')
+        .map(|c| format!("l.{}", c.trim()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let interaction_columns: String = INTERACTION_COLUMNS
+        .split(", ")
+        .map(|c| {
+            if c.starts_with("length(") {
+                "length(i.raw)".to_owned()
+            } else {
+                format!("i.{}", c.trim())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT {label_columns}, {interaction_columns} FROM oob_interactions i \
+         JOIN oob_labels l ON l.label = i.label \
+         WHERE l.server = ?1 AND l.pin = ?2 AND l.blind IS NOT NULL AND {job_clause} \
+         AND NOT EXISTS (SELECT 1 FROM oob_verdicts v WHERE v.interaction = i.id) \
+         ORDER BY i.received_ns, i.id LIMIT ?4"
+    );
+    let n = LABEL_COLUMNS.split(',').count();
+    let rows = conn
+        .prepare(&sql)?
+        .query_map(
+            params![server, pin, job, i64::try_from(limit).unwrap_or(i64::MAX)],
+            |r| {
+                let label = label_row(r)?;
+                let i = |k: usize| n + k;
+                let interaction = InteractionRow {
+                    id: r.get(i(0))?,
+                    label: r.get(i(1))?,
+                    received_at: r.get(i(2))?,
+                    received_ns: r.get(i(3))?,
+                    protocol: r.get(i(4))?,
+                    source: r.get(i(5))?,
+                    local: r.get(i(6))?,
+                    method: r.get(i(7))?,
+                    target: r.get(i(8))?,
+                    host: r.get(i(9))?,
+                    head: r.get(i(10))?,
+                    head_truncated: r.get(i(11))?,
+                    body: r.get(i(12))?,
+                    body_truncated: r.get(i(13))?,
+                    raw: Vec::new(),
+                    raw_len: opt_u64(r.get(i(14))?).unwrap_or(0),
+                    raw_sha256: r.get(i(15))?,
+                    polled_at: r.get(i(16))?,
+                };
+                Ok((label, interaction))
+            },
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// The verdict on one interaction of a check's label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerdictRow {
+    /// The interaction.
+    pub interaction: String,
+    /// Its label.
+    pub label: String,
+    /// `finding`, `own-egress`, `before-send` or `no-send`.
+    pub verdict: String,
+    /// The finding it recorded.
+    pub finding: Option<i64>,
+    /// A poll after the scan's end matched it.
+    pub late: bool,
+    /// When (Unix nanos).
+    pub at: i64,
+}
+
+/// Writes a verdict once. `Ok(false)`: the interaction had one already
+/// (another poll judged it first), and nothing changed.
+///
+/// # Errors
+///
+/// SQLite errors (an interaction or label the project does not hold is
+/// refused by the foreign keys).
+pub fn insert_verdict(conn: &Connection, row: &VerdictRow) -> Result<bool> {
+    let written = conn.execute(
+        "INSERT INTO oob_verdicts (interaction, label, verdict, finding, late, at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (interaction) DO NOTHING",
+        params![
+            row.interaction,
+            row.label,
+            row.verdict,
+            row.finding,
+            row.late,
+            row.at
+        ],
+    )?;
+    Ok(written == 1)
+}
+
+/// The verdicts on `label`'s interactions, in the order they were written.
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn verdicts(conn: &Connection, label: &str) -> Result<Vec<VerdictRow>> {
+    let rows = conn
+        .prepare_cached(
+            "SELECT interaction, label, verdict, finding, late, at FROM oob_verdicts \
+             WHERE label = ?1 ORDER BY at, interaction",
+        )?
+        .query_map([label], |r| {
+            Ok(VerdictRow {
+                interaction: r.get(0)?,
+                label: r.get(1)?,
+                verdict: r.get(2)?,
+                finding: r.get(3)?,
+                late: r.get(4)?,
+                at: r.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,6 +653,10 @@ mod tests {
             callback_http: format!("http://127.0.0.1:80/{label}/"),
             minted_at: "2026-12-15T10:00:00.000001Z".to_owned(),
             created_at: 1,
+            egress: None,
+            asked_ns: None,
+            server_ns: None,
+            blind: None,
         }
     }
 
@@ -570,5 +804,105 @@ mod tests {
         );
         let (rows, total) = interactions(&conn, &Filter::default(), 1).expect("cut");
         assert_eq!((rows.len(), total), (1, 2));
+    }
+
+    /// bn-283t: a check label's interactions are judged once each; a poll
+    /// judges only labels whose job is not running; sends are the label's
+    /// own and earliest first.
+    #[test]
+    fn check_labels_are_judged_once_and_only_after_their_job_ends() {
+        let conn = db();
+        conn.execute_batch(
+            "INSERT INTO jobs (id, kind, state, instance, started_at) \
+             VALUES (3, 'scan', 'running', 'e1', 1)",
+        )
+        .expect("job");
+        let mut blind = label_row(L1);
+        blind.blind = Some("{}".to_owned());
+        blind.egress = Some("127.0.0.1".to_owned());
+        insert_label(&conn, &blind).expect("blind label");
+        // A label `oob mint` made is never judged.
+        insert_label(&conn, &label_row(L2)).expect("plain label");
+        insert_send(
+            &conn,
+            L1,
+            SendRow {
+                flow: 9,
+                sent_ns: 20,
+            },
+        )
+        .expect("send");
+        insert_send(
+            &conn,
+            L1,
+            SendRow {
+                flow: 8,
+                sent_ns: 10,
+            },
+        )
+        .expect("send");
+        insert_send(
+            &conn,
+            L1,
+            SendRow {
+                flow: 8,
+                sent_ns: 10,
+            },
+        )
+        .expect("again");
+        assert!(matches!(
+            insert_send(
+                &conn,
+                "a".repeat(26).as_str(),
+                SendRow {
+                    flow: 1,
+                    sent_ns: 1
+                }
+            ),
+            Err(OobStoreError::UnknownLabel)
+        ));
+        assert_eq!(
+            sends(&conn, L1).expect("sends"),
+            [
+                SendRow {
+                    flow: 8,
+                    sent_ns: 10
+                },
+                SendRow {
+                    flow: 9,
+                    sent_ns: 20
+                }
+            ]
+        );
+        insert_interaction(&conn, &interaction_row(ID1, L1, b"a", 30)).expect("1");
+        insert_interaction(&conn, &interaction_row(ID2, L2, b"b", 30)).expect("2");
+        let server = blind.server.clone();
+        let pin = blind.pin;
+        let ids = |jobs| {
+            unjudged(&conn, &server, &pin, jobs, 10)
+                .expect("unjudged")
+                .into_iter()
+                .map(|(l, i)| (l.label, i.id))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(Jobs::Only(3)), [(L1.to_owned(), ID1.to_owned())]);
+        assert_eq!(ids(Jobs::Ended), [], "job 3 is running");
+        conn.execute_batch("UPDATE jobs SET state = 'completed' WHERE id = 3")
+            .expect("ended");
+        assert_eq!(ids(Jobs::Ended), [(L1.to_owned(), ID1.to_owned())]);
+        let verdict = VerdictRow {
+            interaction: ID1.to_owned(),
+            label: L1.to_owned(),
+            verdict: "own-egress".to_owned(),
+            finding: None,
+            late: true,
+            at: 40,
+        };
+        assert!(insert_verdict(&conn, &verdict).expect("verdict"));
+        let mut other = verdict.clone();
+        other.verdict = "finding".to_owned();
+        assert!(!insert_verdict(&conn, &other).expect("once"));
+        assert_eq!(verdicts(&conn, L1).expect("read"), [verdict]);
+        assert_eq!(ids(Jobs::Ended), [], "judged");
     }
 }

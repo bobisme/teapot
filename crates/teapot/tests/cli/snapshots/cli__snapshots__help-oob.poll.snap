@@ -49,6 +49,11 @@ interaction under a label this project did not mint is never copied, even when
 another project shares the client. Returns what the project holds that matches,
 oldest first.
 
+The interactions of a blind check's labels (`scan start` with `[oob]`) whose
+scan has ended are judged once each: one from another address than the server
+saw the label minted from, after the first send that carried it, is recorded as
+that check's finding, marked late (`blind`).
+
 Runs in the engine; the pass decides whether the server may be reached, as for
 `oob status`.
 

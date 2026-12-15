@@ -102,6 +102,7 @@ impl OpRunner for Site {
             }
             // bn-3bhm added CheckOp::Readback; only stored checks issue it.
             CheckOp::Readback(_) => unreachable!("only a stored check uses ctx:readback"),
+            CheckOp::Oob => unreachable!("only a blind check uses ctx:oob"),
             CheckOp::Timing(_) => unreachable!("the redirect/CRLF checks do not use ctx:timing"),
         }
     }

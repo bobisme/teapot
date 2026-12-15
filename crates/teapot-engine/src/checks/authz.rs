@@ -205,6 +205,7 @@ pub fn registration() -> CheckReg {
         last_segment: false,
         per_directory: false,
         stored: false,
+        oob: false,
         line: None,
     }
 }
@@ -566,6 +567,7 @@ pub async fn run(
         readbacks: 0,
         unread: 0,
         unread_reasons: Vec::new(),
+        oob: None,
     })
 }
 

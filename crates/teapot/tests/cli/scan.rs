@@ -103,6 +103,8 @@ pub const SURFACE: Surface = Surface {
         ("teapot projects verify", 0),
         // bn-3ba1: the fix of `--fail-on new` without `--baseline`.
         ("teapot baselines list", 0),
+        // bn-283t: the fix of blind checks named with no `[oob]` server.
+        ("teapot guide oob", 0),
     ],
     printed_templates: &[
         ("teapot crawl start {}", "teapot-engine/tests/lab/scan.rs"),

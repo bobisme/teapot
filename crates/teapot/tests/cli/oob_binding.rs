@@ -1153,6 +1153,7 @@ fn minted() -> Canned {
             label,
             purpose: Some("ssrf".into()),
             created_at: OffsetDateTime::now_utc().format(&Rfc3339).expect("time"),
+            client_address: None,
         },
     )
 }

@@ -52,9 +52,10 @@ use asupersync::time::sleep;
 use serde_json::json;
 use teapot_api::commands::crawl::ReasonCount;
 use teapot_api::commands::scan::{
-    LISTED, MethodSkips, STALL_AFTER_SECS, ScanFindings, ScanPlanned, ScanProbe, ScanProgress,
-    ScanReadback, ScanReport, ScanSelection, ScanSettings, ScanStart, ScanStartArgs, ScanStatus,
-    ScanStatusArgs, ScanStop, ScanStopArgs, ScanWaiting, ScanWall, reasons,
+    LISTED, MethodSkips, OOB_WAIT_DEFAULT, OOB_WAIT_MAX, STALL_AFTER_SECS, ScanFindings, ScanOob,
+    ScanPlanned, ScanProbe, ScanProgress, ScanReadback, ScanReport, ScanSelection, ScanSettings,
+    ScanStart, ScanStartArgs, ScanStatus, ScanStatusArgs, ScanStop, ScanStopArgs, ScanWaiting,
+    ScanWall, reasons,
 };
 use teapot_api::commands::sessions::{SessionSource, SessionUsed};
 use teapot_api::registry::{
@@ -186,6 +187,8 @@ struct Flags {
     fail_on: Option<FailOn>,
     active: bool,
     passive: bool,
+    /// bn-283t: `--oob-wait`.
+    oob_wait: Duration,
 }
 
 fn flags(ctx: &EngineCtx, args: &ScanStartArgs) -> Result<Flags, CommandError> {
@@ -219,6 +222,7 @@ fn flags(ctx: &EngineCtx, args: &ScanStartArgs) -> Result<Flags, CommandError> {
         .transpose()?;
     // bn-3ba1:
     baseline_flags(args, fail_on)?;
+    let oob_wait = oob_wait(args)?;
     if fail_on.is_some() && !args.wait {
         return Err(usage(
             "fail-on-without-wait",
@@ -279,7 +283,22 @@ fn flags(ctx: &EngineCtx, args: &ScanStartArgs) -> Result<Flags, CommandError> {
         fail_on,
         active: args.active || !args.passive,
         passive: args.passive,
+        oob_wait,
     })
+}
+
+/// bn-283t: `--oob-wait`, the end's wait for out-of-band callbacks, bounded.
+fn oob_wait(args: &ScanStartArgs) -> Result<Duration, CommandError> {
+    match args.oob_wait {
+        None => Ok(Duration::from_secs(OOB_WAIT_DEFAULT)),
+        Some(secs) if secs <= OOB_WAIT_MAX => Ok(Duration::from_secs(secs)),
+        Some(secs) => Err(usage(
+            "bad-oob-wait",
+            format!(
+                "--oob-wait is at most {OOB_WAIT_MAX} seconds, not {secs}; a callback that comes later is still collected by `teapot oob poll`"
+            ),
+        )),
+    }
 }
 
 /// bn-3w0b: `--macro NAME --step N [--macro-each once|request]`: what may
@@ -826,6 +845,62 @@ fn checks(
     Ok((specs, by_id))
 }
 
+/// bn-283t: the advice of a scan whose blind checks are not planned.
+pub const OOB_NOT_PLANNED: &str = "oob-not-planned";
+
+/// bn-283t: the blind checks selected (`oob = true`). Without a whole
+/// `[oob]` binding they leave the plan (`specs`, `by_id`) and the report
+/// says why; the advice says it when `--checks` named one.
+fn blind_checks(
+    ctx: &EngineCtx,
+    active: bool,
+    wanted: Option<&str>,
+    specs: &mut Vec<CheckSpec>,
+    by_id: &mut BTreeMap<String, ScanCheck>,
+) -> (Option<ScanOob>, Option<Advice>) {
+    let ids: Vec<String> = by_id
+        .iter()
+        .filter(|(_, c)| c.reg.oob)
+        .map(|(id, _)| id.clone())
+        .collect();
+    if ids.is_empty() || !active {
+        return (None, None);
+    }
+    let Err(failure) = crate::oob::binding(&ctx.project) else {
+        return (
+            Some(ScanOob {
+                state: "ready".to_owned(),
+                checks: ids,
+                ..ScanOob::default()
+            }),
+            None,
+        );
+    };
+    specs.retain(|s| !ids.contains(&s.id));
+    by_id.retain(|id, _| !ids.contains(id));
+    let named = wanted.is_some_and(|w| !w.trim().is_empty());
+    let advice = named.then(|| {
+        Advice::new(
+            AdviceLevel::Warn,
+            OOB_NOT_PLANNED,
+            format!(
+                "{} need the project's out-of-band server and were not planned: {}",
+                ids.iter().map(|id| clip(id)).collect::<Vec<_>>().join(", "),
+                failure.error.message()
+            ),
+        )
+    });
+    (
+        Some(ScanOob {
+            state: "not-configured".to_owned(),
+            checks: ids,
+            reason: Some(failure.error.reason().to_owned()),
+            ..ScanOob::default()
+        }),
+        advice,
+    )
+}
+
 // ---- start: the plan -----------------------------------------------------------------
 
 /// Everything `start` decided before a job exists.
@@ -1134,6 +1209,15 @@ fn finish(
         &mut specs,
         &mut by_id,
     )?;
+    // bn-283t: the blind checks, planned only when the project names an
+    // `[oob]` server: without one they are said, not run.
+    let (oob, oob_advice) = blind_checks(
+        ctx,
+        flags.active,
+        args.checks.as_deref(),
+        &mut specs,
+        &mut by_id,
+    );
     let options = teapot_core::scan::Options {
         profile: flags.profile,
         points: flags.classes.clone(),
@@ -1173,6 +1257,7 @@ fn finish(
             ),
         ));
     }
+    advice.extend(oob_advice);
     if flags.active && by_id.is_empty() {
         advice.push(Advice::new(
             AdviceLevel::Warn,
@@ -1365,6 +1450,7 @@ fn finish(
             per_scan: READBACK_PER_SCAN,
             ..ScanReadback::default()
         }),
+        oob,
     };
     let exact = plan
         .estimate()
@@ -1418,6 +1504,7 @@ fn finish(
             report,
             macro_link: link,
             readback,
+            oob_wait: flags.oob_wait,
         },
         spec,
         advice,
@@ -1848,6 +1935,27 @@ fn failing(ctx: &impl JobsCtx, job: u64, threshold: Severity) -> Result<u64, Com
 /// A real scan whose plan has no work: refused before a job, with the
 /// skips by reason and the command that would include the most.
 fn nothing_to_scan(prepared: &Prepared) -> CommandError {
+    // bn-283t: the blind checks were the selection, and left the plan for
+    // want of an `[oob]` server: that is the reason, with its fix.
+    if let Some(oob) = &prepared.report.oob
+        && oob.state == "not-configured"
+        && prepared.job.checks.is_empty()
+    {
+        return CommandError::usage(
+            // The binding's two words: the config does not load, or `[oob]`
+            // is not whole.
+            if oob.reason.as_deref() == Some("config-invalid") {
+                "config-invalid"
+            } else {
+                "oob-not-configured"
+            },
+            format!(
+                "{} need the project's out-of-band server, and this project names none in [oob]; nothing was sent",
+                oob.checks.iter().map(|id| clip(id)).collect::<Vec<_>>().join(", ")
+            ),
+        )
+        .with_fix("teapot guide oob");
+    }
     let skipped = prepared
         .report
         .plan
@@ -2211,6 +2319,7 @@ fn empty(row: &JobRow) -> ScanReport {
         started: None,
         ended: None,
         readback: None,
+        oob: None,
         macro_run: None,
         baseline: None,
     }

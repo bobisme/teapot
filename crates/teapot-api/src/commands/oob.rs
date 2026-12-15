@@ -293,6 +293,42 @@ pub struct OobPolled {
     pub matched: u64,
     /// The first of them, oldest first (at most 1000).
     pub interactions: Vec<OobInteraction>,
+    /// The verdicts on the blind checks' interactions this poll
+    /// judged (labels of scans that ended); absent when it judged none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blind: Option<OobBlind>,
+}
+
+/// bn-283t: the most finding ids an [`OobBlind`] lists (50).
+pub const BLIND_LISTED: usize = 50;
+
+/// The verdicts on the interactions of the blind checks' labels.
+///
+/// Each interaction is judged once, and only one that arrived after the
+/// first send that carried its label, from an address other than the one
+/// the server saw the mint come from, is a finding.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OobBlind {
+    /// Interactions judged.
+    pub judged: u64,
+    /// Findings recorded (a finding found again is merged, not counted
+    /// twice).
+    pub findings: u64,
+    /// Their ids (the first 50).
+    pub finding_ids: Vec<i64>,
+    /// Of the findings, those recorded after their scan ended (`late` in
+    /// the finding's detail).
+    pub late: u64,
+    /// From the address the server saw the mint come from: teapot's own
+    /// egress, never the target's.
+    pub own_egress: u64,
+    /// Arrived before the first send that carried the label.
+    pub before_send: u64,
+    /// The label was never sent.
+    pub no_send: u64,
+    /// The source address does not read, so it cannot be told from
+    /// teapot's own.
+    pub unknown_source: u64,
 }
 
 /// `teapot oob poll`.
@@ -314,8 +350,12 @@ impl Command for OobPoll {
          after checking their SHA-256 against the server's. It is idempotent by interaction \
          id: a second poll copies nothing new. An interaction under a label this project did \
          not mint is never copied, even when another project shares the client. Returns \
-         what the project holds that matches, oldest first. Runs in the engine; the pass \
-         decides whether the server may be reached, as for `oob status`.",
+         what the project holds that matches, oldest first. The interactions of a blind \
+         check's labels (`scan start` with `[oob]`) whose scan has ended are judged once \
+         each: one from another address than the server saw the label minted from, after \
+         the first send that carried it, is recorded as that check's finding, marked late \
+         (`blind`). Runs in the engine; the pass decides whether the server may be reached, \
+         as for `oob status`.",
     )
     .mutating()
     .omit_empty()

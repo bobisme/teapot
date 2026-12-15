@@ -444,6 +444,9 @@ impl Lab {
             // bn-3bhm: the second-order checks run only with `--stored`,
             // which this scan does not ask for.
             .filter(|c| c["stored"] != true)
+            // bn-283t: the blind checks need an `[oob]` server, which this
+            // lab does not name (`crates/teapot/tests/cli/oob_blind.rs`).
+            .filter(|c| c["oob"] != true)
             .filter_map(|c| c["id"].as_str().map(str::to_owned))
             .collect()
     }

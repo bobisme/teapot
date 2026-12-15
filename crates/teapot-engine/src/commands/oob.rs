@@ -60,7 +60,7 @@ const MAX_LISTED: usize = 1000;
 /// Most pages one poll reads (100 each).
 const MAX_PAGES: usize = 1000;
 
-fn store_error(e: &OobStoreError) -> CommandError {
+pub(crate) fn store_error(e: &OobStoreError) -> CommandError {
     match e {
         OobStoreError::Changed(id) => CommandError::system(
             "oob-interaction-changed",
@@ -76,14 +76,15 @@ fn cx() -> Result<asupersync::Cx, CommandError> {
     super::writer::current_cx()
 }
 
-/// Runs `job` on the store writer, in one transaction.
-async fn write<R: Send + 'static>(
+/// Runs `job` on the store writer in `cx`, in one transaction (bn-283t: a
+/// scan job's context or the command's).
+pub(crate) async fn write_in<R: Send + 'static>(
+    cx: &asupersync::Cx,
     ctx: &EngineCtx,
     job: impl FnOnce(&Connection) -> Result<R, CommandError> + Send + 'static,
 ) -> Result<R, CommandError> {
-    let cx = cx()?;
     crate::capture::writer_wait(
-        &cx,
+        cx,
         ctx.capture.run_on_writer_async(move |conn, _, _, _| {
             let result = conn
                 .transaction()
@@ -112,7 +113,7 @@ async fn write<R: Send + 'static>(
     })?
 }
 
-fn nanos(at: OffsetDateTime) -> i64 {
+pub(crate) fn nanos(at: OffsetDateTime) -> i64 {
     i64::try_from(at.unix_timestamp_nanos()).unwrap_or(i64::MAX)
 }
 
@@ -548,20 +549,78 @@ async fn mint_flow(ctx: &EngineCtx, text: &str) -> Result<u64, CommandError> {
     Ok(id.0)
 }
 
-async fn mint(ctx: &EngineCtx, args: OobMintArgs) -> Result<Reply<OobLabel>, CommandError> {
-    check_mint(&args)?;
-    let flow = match args.flow.as_deref() {
-        Some(text) => Some(mint_flow(ctx, text).await?),
-        None => None,
+/// bn-283t: what a label is minted for, as [`mint_label`] records it.
+pub(crate) struct LabelAsk {
+    pub purpose: Option<String>,
+    pub job: Option<u64>,
+    pub check: Option<String>,
+    pub flow: Option<u64>,
+    pub point: Option<String>,
+    /// A blind check's finding to record on a match (`LabelRow::blind`);
+    /// such a label needs the server to say where the mint came from.
+    pub blind: Option<String>,
+}
+
+/// bn-283t: the server's callback names of a label: each display-safe,
+/// bounded, and carrying the label; any other is refused.
+fn callback_names(
+    urls: &wire::CallbackUrls,
+    label: &str,
+) -> Result<wire::CallbackUrls, CommandError> {
+    let bad = |what: &str| {
+        CommandError::system(
+            "oob-api-error",
+            format!("the server's {what} does not carry the label as a callback name does"),
+        )
     };
-    let api = Api::prepare(ctx)?;
+    let http = &urls.http;
+    if http.len() > 2048 || !http.starts_with("http://") || !http.contains(label) {
+        return Err(bad("callback URL"));
+    }
+    let named =
+        |v: &Option<String>, prefix: &str, what: &str| -> Result<Option<String>, CommandError> {
+            match v {
+                None => Ok(None),
+                Some(v)
+                    if v.len() <= 2048
+                        && v.starts_with(prefix)
+                        && v.contains(label)
+                        && v.bytes().all(|b| b.is_ascii_graphic()) =>
+                {
+                    Ok(Some(v.clone()))
+                }
+                Some(_) => Err(bad(what)),
+            }
+        };
+    Ok(wire::CallbackUrls {
+        http: display_safe(http).into_owned(),
+        host: named(&urls.host, "http://", "host URL")?,
+        https: named(&urls.https, "https://", "HTTPS URL")?,
+        dns: named(&urls.dns, label, "DNS name")?,
+    })
+}
+
+/// Mints one label through `api` and records it in the project: `teapot oob
+/// mint`'s path, which a blind check's `ctx:oob` takes too (bn-283t).
+/// Returns the row and the callback names.
+///
+/// # Errors
+///
+/// The binding's refusals, the server's answer, `oob-no-egress` for a
+/// blind label whose mint answer does not say where the call came from,
+/// the store.
+pub(crate) async fn mint_label(
+    cx: &asupersync::Cx,
+    api: &Api<'_>,
+    ask: LabelAsk,
+) -> Result<(LabelRow, wire::CallbackUrls), CommandError> {
+    let ctx = api.ctx();
     let body = serde_json::to_vec(&wire::MintRequest {
-        purpose: args.purpose.clone(),
+        purpose: ask.purpose.clone(),
     })
     .map_err(|e| CommandError::system("internal", e.to_string()))?;
-    let cx = cx()?;
     let (answer, _) = api
-        .call(&cx, "POST", wire::LABELS, &body, MAX_ANSWER)
+        .call(cx, "POST", wire::LABELS, &body, MAX_ANSWER)
         .await?;
     if answer.status != 201 {
         return Err(api_error(&answer, "was asked for a label"));
@@ -578,35 +637,75 @@ async fn mint(ctx: &EngineCtx, args: OobMintArgs) -> Result<Reply<OobLabel>, Com
                 "the server minted a label that is not 26 base32 characters",
             )
         })?;
-    let callback = minted.urls.http.clone();
-    if callback.len() > 2048 || !callback.starts_with("http://") || !callback.contains(&label) {
+    let urls = callback_names(&minted.urls, &label)?;
+    // bn-283t: the caller's address, as an IP only; a blind label without
+    // one is refused (an interaction from teapot's own egress could not be
+    // told from the target's).
+    let egress = minted
+        .client_address
+        .as_deref()
+        .and_then(|a| a.parse::<std::net::IpAddr>().ok())
+        .map(|ip| ip.to_canonical().to_string());
+    let server_ns = OffsetDateTime::parse(&minted.created_at, &Rfc3339)
+        .ok()
+        .map(nanos);
+    if ask.blind.is_some() && (egress.is_none() || server_ns.is_none()) {
         return Err(CommandError::system(
-            "oob-api-error",
-            "the server's callback URL is not an http URL that carries the label",
-        ));
+            crate::oob_blind::NO_EGRESS,
+            "the out-of-band server's mint answer does not say which address the request came from, or when: a callback from teapot's own address could not be told from the target's, so no blind check runs. Run a teapot oob serve of this version",
+        )
+        .with_fix("teapot oob status"));
     }
     let row = LabelRow {
         label: label.clone(),
         server: api.binding.origin.clone(),
         pin: api.binding.pin_text(),
-        purpose: args.purpose,
-        job: args.job,
-        check: args.check,
-        flow,
-        point: args.point,
-        callback_http: display_safe(&callback).into_owned(),
+        purpose: ask.purpose,
+        job: ask.job,
+        check: ask.check,
+        flow: ask.flow,
+        point: ask.point,
+        callback_http: urls.http.clone(),
         minted_at: display_safe(&minted.created_at).chars().take(64).collect(),
         created_at: nanos(ctx.clock.now_utc()),
+        egress,
+        asked_ns: Some(answer.written_ns),
+        server_ns,
+        blind: ask.blind,
     };
     let stored = row.clone();
-    write(ctx, move |tx| {
+    write_in(cx, ctx, move |tx| {
         store::insert_label(tx, &stored).map_err(|e| store_error(&e))
     })
+    .await?;
+    Ok((row, urls))
+}
+
+async fn mint(ctx: &EngineCtx, args: OobMintArgs) -> Result<Reply<OobLabel>, CommandError> {
+    check_mint(&args)?;
+    let flow = match args.flow.as_deref() {
+        Some(text) => Some(mint_flow(ctx, text).await?),
+        None => None,
+    };
+    let api = Api::prepare(ctx)?;
+    let cx = cx()?;
+    let (row, _) = mint_label(
+        &cx,
+        &api,
+        LabelAsk {
+            purpose: args.purpose,
+            job: args.job,
+            check: args.check,
+            flow,
+            point: args.point,
+            blind: None,
+        },
+    )
     .await?;
     let view = label_view(&row);
     Ok(Reply::new(view).next(CommandLine::with_classed(
         "teapot oob poll --label {} --json",
-        &[(ArgClass::Kept, &label)],
+        &[(ArgClass::Kept, &row.label)],
     )))
 }
 
@@ -838,6 +937,7 @@ fn check_listed(listed: &wire::Interaction, id: &str) -> Result<(), CommandError
 /// project holds by now under another label or digest (a race with
 /// another poll) is counted as changed, never written over.
 async fn write_batch(
+    cx: &asupersync::Cx,
     ctx: &EngineCtx,
     batch: &mut Batch,
     tally: &mut Tally,
@@ -846,7 +946,7 @@ async fn write_batch(
     if rows.is_empty() {
         return Ok(());
     }
-    let (new, held, changed) = write(ctx, move |tx| {
+    let (new, held, changed) = write_in(cx, ctx, move |tx| {
         let mut new = Vec::new();
         let mut held = 0_u64;
         let mut changed = Vec::new();
@@ -896,12 +996,12 @@ struct Asked<'a> {
 /// Pages through the client's interactions and copies the ones this project
 /// does not hold yet, counting into `tally`.
 async fn collect(
-    ctx: &EngineCtx,
+    cx: &asupersync::Cx,
     api: &Api<'_>,
     asked: &Asked<'_>,
     tally: &mut Tally,
 ) -> Result<(), CommandError> {
-    let cx = cx()?;
+    let ctx = api.ctx();
     let mut after: Option<String> = None;
     for page_no in 0.. {
         if page_no == MAX_PAGES {
@@ -909,7 +1009,7 @@ async fn collect(
             break;
         }
         let target = query(asked.label, asked.since, asked.until, after.as_deref());
-        let (answer, _) = api.call(&cx, "GET", &target, b"", MAX_ANSWER).await?;
+        let (answer, _) = api.call(cx, "GET", &target, b"", MAX_ANSWER).await?;
         if answer.status == 404 && asked.label.is_some() {
             return Err(CommandError::system(
                 "oob-label-not-found",
@@ -973,18 +1073,50 @@ async fn collect(
         }
         let mut batch = Batch::default();
         for (at, id) in wanted {
-            let row = fetched(api, &cx, &page.interactions[at], &id, now).await?;
+            let row = fetched(api, cx, &page.interactions[at], &id, now).await?;
             if batch.push(row) {
-                write_batch(ctx, &mut batch, tally).await?;
+                write_batch(cx, ctx, &mut batch, tally).await?;
             }
         }
-        write_batch(ctx, &mut batch, tally).await?;
+        write_batch(cx, ctx, &mut batch, tally).await?;
         match page.next_after {
             Some(next) if !page.interactions.is_empty() => after = Some(next),
             _ => break,
         }
     }
     Ok(())
+}
+
+/// bn-283t: copies the new interactions of every label this project
+/// minted on `api`'s server (a scan's end, before it judges its labels).
+/// Returns how many it copied and whether it read every page.
+///
+/// # Errors
+///
+/// As `teapot oob poll`.
+pub(crate) async fn collect_ours(
+    cx: &asupersync::Cx,
+    api: &Api<'_>,
+) -> Result<(u64, bool), CommandError> {
+    let ours: BTreeSet<String> = {
+        let conn = reader(api.ctx())?;
+        store::labels_on(&conn, &api.binding.origin, &api.binding.pin_text())
+            .map_err(|e| store_error(&e))?
+            .into_iter()
+            .map(|l| l.label)
+            .collect()
+    };
+    let mut tally = Tally::default();
+    if !ours.is_empty() {
+        let asked = Asked {
+            ours: &ours,
+            label: None,
+            since: None,
+            until: None,
+        };
+        collect(cx, api, &asked, &mut tally).await?;
+    }
+    Ok((tally.copied, !tally.pages_cut))
 }
 
 /// The poll's advice: nothing to collect, a shared client, a cut.
@@ -1046,6 +1178,7 @@ async fn poll(ctx: &EngineCtx, args: OobPollArgs) -> Result<Reply<OobPolled>, Co
     // does not allow the server, every command that reaches it refuses.
     let api = Api::prepare_with(ctx, binding)?;
     let mut tally = Tally::default();
+    let cx = cx()?;
     if !ours.is_empty() {
         let asked = Asked {
             ours: &ours,
@@ -1053,8 +1186,11 @@ async fn poll(ctx: &EngineCtx, args: OobPollArgs) -> Result<Reply<OobPolled>, Co
             since: since_text.as_deref(),
             until: until_text.as_deref(),
         };
-        collect(ctx, &api, &asked, &mut tally).await?;
+        collect(&cx, &api, &asked, &mut tally).await?;
     }
+    // bn-283t: the blind checks' labels of scans that ended, judged once
+    // each; a match is that check's finding, marked late.
+    let blind = crate::oob_blind::settle(&cx, &api, teapot_store::oob::Jobs::Ended, true).await?;
     let conn = reader(ctx)?;
     let filter = Filter {
         label,
@@ -1082,6 +1218,7 @@ async fn poll(ctx: &EngineCtx, args: OobPollArgs) -> Result<Reply<OobPolled>, Co
         foreign: tally.foreign,
         matched,
         interactions,
+        blind: (blind.judged > 0).then_some(blind),
     });
     reply = poll_advice(reply, ours.is_empty(), &tally);
     if tally.changed > 0 {

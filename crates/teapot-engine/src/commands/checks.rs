@@ -90,6 +90,8 @@ fn row(entry: &Entry) -> CheckRow {
         profile: c.profile.as_str().to_owned(),
         // bn-3bhm.
         stored: c.stored,
+        // bn-283t.
+        oob: c.oob,
         source: entry.origin.source_str().to_owned(),
         state: entry.state.as_str().to_owned(),
         reason: reason(entry),

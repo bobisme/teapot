@@ -126,7 +126,7 @@ what `poll` copied into the project, with or without an engine.
 | --- | --- |
 | `teapot oob status` | Checks, in order: `config`, `resolve` (a pinned host first, as for any upstream), `connect`, `pin`, `credential`, `listener` and `delegation` (both from `/v1/health`). Each is its own result with a fix. The first that fails ends the run with exit 3; the ones after it are `skipped`. `delegation` is the server's NS delegation check: `ok` when the domain is delegated, `warn` with the NS names found and the server's fix when it is not delegated or unresolvable (DNS callbacks will not arrive; HTTP ones still do), and `not-applicable` on a server with no DNS listener. |
 | `teapot oob mint [--purpose TEXT] [--job N] [--check ID] [--flow FLOW] [--point ID]` | Mints a label and records it with what it is for. `--flow` takes an ID, `@last`, `@-n` or `@sel`. Returns the label and the callback URL. |
-| `teapot oob poll [--label L] [--since T] [--until T]` | Copies this project's new interactions into the project and lists what it holds that matches, oldest first. |
+| `teapot oob poll [--label L] [--since T] [--until T]` | Copies this project's new interactions into the project and lists what it holds that matches, oldest first. It then judges the blind checks' labels of every scan that ended (see [Blind checks](#blind-checks)); `blind` counts the verdicts. |
 | `teapot oob show ID` | One stored interaction and the label it came to. |
 | `teapot oob export ID [--output FILE]` | The exact bytes: to `FILE` (mode 0600), or in base64 as `raw` without `--output`. Their SHA-256 is checked again before they are written. |
 
@@ -171,6 +171,64 @@ again with a new client's secret.
 The client dials the API directly: it does not go through an upstream
 proxy (`[upstream]`), and its requests spend no unit of the pass. Scope does
 not apply to the server: it is not a target.
+
+## Blind checks
+
+Four active checks prove a flaw only by a callback to the server. They run
+in a scan (`teapot scan start`) of a project that names an `[oob]` server.
+Without one they are not planned, and the scan result's `oob` says why
+(`state: not-configured` and the reason); when `--checks` names one, the
+advice says it too (`oob-not-planned`).
+
+| Check | Points | Payloads (each holds the label) |
+| --- | --- | --- |
+| `ssrf.oob` | query, body, header | the label's URLs and DNS name as the whole value: `http://<server>/<label>/`, `http://<label>.<domain>/`, `https://<label>.<domain>/`, `<label>.<domain>`, each when the server has it |
+| `xxe.oob` | an XML element | two whole documents: an external entity whose system id is the label's URL, and the same as a parameter entity |
+| `cmdi.oob` | query, body, path, cookie | `127.0.0.1` then, after each of `;`, `\|`, `&&`, a backtick pair and `$( )`, one command: `nslookup <label>.<domain>` (when the server answers DNS), then `curl -s <URL>`. No other command, no output read, no file written |
+| `ssti.oob` | query, body, path, cookie | a Smarty `{fetch file="<URL>"}` and an Edge Side Include `<esi:include src="<URL>"/>` |
+
+`ssti.oob` sends only constructs that fetch without running code. Jinja2,
+Twig, FreeMarker, Velocity, Thymeleaf, Pebble, Django, Mako, ERB, Razor, Go
+templates, Handlebars, Mustache, Liquid and Java EL have no such construct,
+so they are left out; `ssti.arith` and `ssti.stored` cover them in band.
+
+Each check mints one label per insertion point, check and scan
+(`ctx:oob()`), through the same pinned client and pass gate as `teapot oob
+mint`. The label is recorded with the job, the check, the endpoint's flow,
+the point, the address the server saw the mint come from (teapot's own
+egress) and the mint's two times. A send whose payload holds the label is
+recorded with its flow and the time it was admitted, before anything of it
+was written. If a label cannot be minted (the server is unreachable, the
+pin or the secret is refused, the pass does not allow it), the run sends
+nothing and is unevaluated; every later run of that scan refuses at once
+with the same reason, and the result's `oob` is `state: unavailable` with
+it.
+
+At its end the scan waits `--oob-wait` seconds (default 10, at most 300; 0
+collects at once, and a stop ends the wait), collects the callbacks and
+judges each interaction of its labels once:
+
+1. `no-send`: no send that carried the label was recorded.
+2. `unknown-source`: the source address does not read.
+3. `own-egress`: it came from the address the server saw the mint come
+   from: teapot itself.
+4. `before-send`: it arrived before the first send that carried the label.
+   The server's clock is read against the engine's with the mint: the
+   server's mint time minus the engine's time just before the mint request
+   was written bounds how far the server's clock runs ahead, and the
+   interaction must arrive later than the first send by more than that.
+5. Otherwise it is the check's finding at the endpoint and point. Its
+   evidence is the sends that carried the label before the interaction; its
+   detail names the label, the first send's flow and time, the interaction
+   (id, protocol, source, time, method, target, host, raw SHA-256 and
+   length) and the egress. The client secret is never in it.
+
+A callback that comes after the scan becomes a finding at the next `teapot
+oob poll`, judged by the same rules and marked `late` in its detail. A
+running scan's labels are judged only by its own end. Each verdict is kept
+(`oob_verdicts`), so an interaction is judged once. When the scan minted
+labels and could not collect their callbacks, it is incomplete
+(`oob-unpolled`); a later poll still judges them.
 
 ## The pin
 

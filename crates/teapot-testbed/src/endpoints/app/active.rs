@@ -10,7 +10,9 @@
 //! except with its own four-operator integer calculator ([`sim::eval_expr`]),
 //! never parses XML with a real parser or with external entities enabled
 //! ([`xml`]), never runs SQL built from a request, and never makes an outbound
-//! request to an address taken from a request. Each endpoint recognises the
+//! request to an address taken from a request (bn-283t: the separate
+//! `/app/blind/` section, `blind.rs`, calls back only to loopback addresses a
+//! test configured in-process, and is off by default). Each endpoint recognises the
 //! probe a check would send and answers the way a vulnerable server would:
 //!
 //! - SQL: a MySQL-style error message for an unbalanced quote; a five-row

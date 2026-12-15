@@ -92,7 +92,7 @@ use teapot_core::shape::{Input, Shape};
 use teapot_lua::api::check::CheckReg;
 use teapot_lua::api::check_ctx::{
     ActiveCall, CheckOp, CheckResponse, CheckValue, GivenBaseline, MAX_BODY, MAX_REPORTS,
-    NONCE_LETTERS, PointEdit, ReadPage, ReadbackRequest, ReadbackResult, ReportRequest,
+    NONCE_LETTERS, OobResult, PointEdit, ReadPage, ReadbackRequest, ReadbackResult, ReportRequest,
     ResponseClass, TIMING_PROBES, TimingRequest, TimingResult,
 };
 use teapot_lua::error::{ErrorKind, Reason};
@@ -434,6 +434,24 @@ pub struct ActiveOutcome {
     /// bn-3bhm: why pages the sender refused are unread (`reason: words`),
     /// at most [`MAX_UNREAD_REASONS`], each once.
     pub unread_reasons: Vec<String>,
+    /// bn-283t: what a blind check's `ctx:oob` did; `None` when the run
+    /// never called it.
+    pub oob: Option<RunOob>,
+}
+
+/// bn-283t: one run's label (`ctx:oob`) and the sends that carried it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunOob {
+    /// The label.
+    pub label: Option<String>,
+    /// Why there is none (the run is unevaluated).
+    pub refused: Option<String>,
+    /// Sends that carried it, recorded.
+    pub sends: u32,
+    /// Sends that carried it and could not be recorded (no flow, or the
+    /// store refused): a callback of theirs cannot become a finding, so the
+    /// run is unevaluated.
+    pub unrecorded: u32,
 }
 
 /// bn-3bhm: the most distinct reasons a run keeps for unread pages.
@@ -506,6 +524,10 @@ struct RunState {
     unread: u32,
     /// bn-3bhm: why refused pages are unread.
     unread_reasons: Vec<String>,
+    /// bn-283t: `ctx:oob` was called: its label, refusal and sends.
+    oob: Option<RunOob>,
+    /// bn-283t: the label the payload being sent carries.
+    carrying: Option<String>,
 }
 
 impl RunState {
@@ -695,6 +717,7 @@ pub async fn run_active(cx: &Cx, engine: &EngineCtx, run: ActiveRun) -> ActiveOu
         readbacks: st.readbacks,
         unread: st.unread,
         unread_reasons: std::mem::take(&mut st.unread_reasons),
+        oob: st.oob.take(),
     }
 }
 
@@ -754,6 +777,8 @@ pub async fn run(cx: &Cx, engine: &EngineCtx, job: JobId, op: CheckOp) -> OpResu
         CheckOp::Timing(request) => Box::pin(timing(cx, engine, job, &call, &request)).await,
         // bn-3bhm: `CheckOp::Readback` (a second-order check's read-back).
         CheckOp::Readback(request) => Box::pin(readback(cx, engine, &call, &request)).await,
+        // bn-283t: `CheckOp::Oob` (a blind check's label).
+        CheckOp::Oob => Box::pin(oob(cx, engine, &call)).await,
         _ => Err(OpError {
             code: 1,
             reason: "not-available".to_owned(),
@@ -816,6 +841,16 @@ async fn send(cx: &Cx, engine: &EngineCtx, call: &Active, edit: &PointEdit) -> O
         ));
     }
     let label = format!("scan {} at {}", run.check.id, point.id.as_str());
+    // bn-283t: a payload that carries the run's label is recorded as a
+    // send of it (`send_message`).
+    {
+        let mut st = state(call);
+        st.carrying = st
+            .oob
+            .as_ref()
+            .and_then(|o| o.label.clone())
+            .filter(|l| crate::oob_blind::carries(&edit.payload, l));
+    }
     if let Some(link) = &run.target.macro_link {
         // bn-3w0b: the request with the current values, the payload written
         // at the point of the same id (it wins over a value there).
@@ -1606,6 +1641,9 @@ async fn send_message(
         Ok(admission) => admission,
         Err(refusal) => return Ok(refusal),
     };
+    // bn-283t: when a payload that carries a blind check's label was
+    // admitted: before anything of it was written to the target.
+    let admitted_ns = crate::commands::oob::nanos(engine.clock.now_utc());
     {
         let mut st = state(call);
         match kind {
@@ -1691,6 +1729,9 @@ async fn send_message(
         return Ok(r);
     };
     state(call).own(hop.flow);
+    if matches!(kind, Kind::Payload) {
+        Box::pin(record_carried(cx, engine, call, hop.flow, admitted_ns)).await;
+    }
     let mut r = hop_response(call, job, hop, blocked.as_ref())?;
     // bn-3bhm: a read-back answered logged out is not a page read: no
     // login or retry ran for it (`Send::helpers_allowed`).
@@ -1702,6 +1743,84 @@ async fn send_message(
         );
     }
     Ok(r)
+}
+
+/// bn-283t: records that payload `flow`, admitted at `admitted_ns`, carried
+/// the run's label, when it did. A send that carried it and is not
+/// recorded (no flow, the store refused) leaves the run unevaluated.
+async fn record_carried(
+    cx: &Cx,
+    engine: &EngineCtx,
+    call: &Active,
+    flow: Option<FlowId>,
+    admitted_ns: i64,
+) {
+    let Some(label) = state(call).carrying.clone() else {
+        return;
+    };
+    let job = call.run.job.id().0;
+    let recorded = match flow {
+        Some(flow) => crate::oob_blind::record_send(cx, engine, job, &label, flow.0, admitted_ns)
+            .await
+            .map_err(|e| e.reason().to_owned()),
+        None => Err("not-captured".to_owned()),
+    };
+    let mut st = state(call);
+    let oob = st.oob.get_or_insert_with(RunOob::default);
+    match recorded {
+        Ok(()) => oob.sends += 1,
+        Err(reason) => {
+            tracing::debug!(job, %reason, "a send that carried a blind check's label was not recorded");
+            oob.unrecorded += 1;
+            st.refused += 1;
+        }
+    }
+}
+
+/// bn-283t: `ctx:oob`: the run's label, or why there is none (module docs
+/// of `teapot_lua::api::check_ctx`).
+async fn oob(cx: &Cx, engine: &EngineCtx, call: &Active) -> OpResult {
+    let run = &call.run;
+    let answer = |r: OobResult| Ok(OpValue::Check(CheckValue::Oob(Box::new(r))));
+    let refused = |reason: &str, message: String| {
+        let mut st = state(call);
+        let oob = st.oob.get_or_insert_with(RunOob::default);
+        if oob.refused.is_none() && oob.label.is_none() {
+            oob.refused = Some(reason.to_owned());
+            st.refused += 1;
+        }
+        drop(st);
+        answer(OobResult::refused(reason, message))
+    };
+    if !run.check.oob {
+        return refused(
+            crate::oob_blind::NOT_DECLARED,
+            format!(
+                "check {} does not declare oob = true in t.check.active, so it gets no out-of-band label",
+                run.check.id
+            ),
+        );
+    }
+    let Some(point) = &run.point else {
+        return refused(
+            NO_POINT,
+            "this run tests the endpoint as a whole: a label is minted for a point".to_owned(),
+        );
+    };
+    let ask = crate::oob_blind::Ask {
+        job: &run.job,
+        check: &run.check,
+        flow: run.target.flow.flow.id.0,
+        endpoint: &run.target.endpoint,
+        point,
+    };
+    let r = crate::oob_blind::label_for(cx, engine, &ask).await;
+    if let Some(reason) = &r.refused {
+        let message = r.message.clone().unwrap_or_default();
+        return refused(reason, message);
+    }
+    state(call).oob.get_or_insert_with(RunOob::default).label = Some(r.label.clone());
+    answer(r)
 }
 
 /// What the check sees of a sent hop; the job's end when a stop cut it.

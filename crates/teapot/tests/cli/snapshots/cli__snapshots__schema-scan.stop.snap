@@ -277,6 +277,72 @@ expression: pretty(schema)
         ],
         "type": "object"
       },
+      "OobBlind": {
+        "description": "The verdicts on the interactions of the blind checks' labels.\n\nEach interaction is judged once, and only one that arrived after the\nfirst send that carried its label, from an address other than the one\nthe server saw the mint come from, is a finding.",
+        "properties": {
+          "before_send": {
+            "description": "Arrived before the first send that carried the label.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "finding_ids": {
+            "description": "Their ids (the first 50).",
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "findings": {
+            "description": "Findings recorded (a finding found again is merged, not counted\ntwice).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "judged": {
+            "description": "Interactions judged.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "late": {
+            "description": "Of the findings, those recorded after their scan ended (`late` in\nthe finding's detail).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "no_send": {
+            "description": "The label was never sent.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "own_egress": {
+            "description": "From the address the server saw the mint come from: teapot's own\negress, never the target's.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unknown_source": {
+            "description": "The source address does not read, so it cannot be told from\nteapot's own.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "judged",
+          "findings",
+          "finding_ids",
+          "late",
+          "own_egress",
+          "before_send",
+          "no_send",
+          "unknown_source"
+        ],
+        "type": "object"
+      },
       "ReasonCount": {
         "description": "A count under a stable reason word.",
         "properties": {
@@ -503,6 +569,71 @@ expression: pretty(schema)
         "required": [
           "host",
           "reason"
+        ],
+        "type": "object"
+      },
+      "ScanOob": {
+        "description": "The blind checks of a scan (`oob = true` in `t.check.active`:\n`ssrf.oob`, `xxe.oob`, `cmdi.oob`, `ssti.oob`).",
+        "properties": {
+          "checks": {
+            "description": "The blind checks selected, planned or not.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "labels": {
+            "description": "Labels minted (one per point, check and scan).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "matched": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/OobBlind"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the scan's own poll judged."
+          },
+          "polled": {
+            "description": "Whether the scan collected its callbacks at its end (false: none\nminted, or the poll failed, `reason`).",
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "Why the checks did not run or the callbacks were not collected: a\nreason word of the engine binding (`oob-unreachable`, ...).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sends": {
+            "description": "Sends that carried a label.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "description": "`ready` (the project names an `[oob]` server), `not-configured`\n(it does not: the blind checks were not planned), `unavailable` (a\nlabel could not be minted: the runs after it sent nothing).",
+            "type": "string"
+          },
+          "wait_secs": {
+            "description": "The seconds waited before collecting.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "state",
+          "checks",
+          "labels",
+          "sends",
+          "wait_secs",
+          "polled"
         ],
         "type": "object"
       },
@@ -981,6 +1112,17 @@ expression: pretty(schema)
             "$ref": "#/$defs/MethodSkips",
             "description": "Points skipped for their method, and the command that includes them."
           },
+          "oob": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ScanOob"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The blind checks: planned or why not, labels, sends and the end's\nverdicts; absent when none was selected."
+          },
           "passive": {
             "anyOf": [
               {
@@ -1070,7 +1212,7 @@ expression: pretty(schema)
             "description": "Budgets and options."
           },
           "stage": {
-            "description": "Where it is: `planned`, `passive`, `probing`, `checking`,\n`reproducing` (minimised reproductions, bn-zjj3), `done`.",
+            "description": "Where it is: `planned`, `passive`, `probing`, `checking`,\n`collecting` (the blind checks' callbacks), `reproducing`\n(minimised reproductions, bn-zjj3), `done`.",
             "type": "string"
           },
           "started": {

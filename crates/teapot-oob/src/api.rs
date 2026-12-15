@@ -132,10 +132,10 @@ pub async fn serve(cx: Cx, listener: TcpListener, acceptor: TlsAcceptor, shared:
                 .api_connections
                 .fetch_add(1, Ordering::Relaxed);
         },
-        move |cx, stream, _peer| {
+        move |cx, stream, peer| {
             let shared = Arc::clone(&shared);
             let acceptor = acceptor.clone();
-            async move { connection(&cx, stream, acceptor, shared).await }
+            async move { connection(&cx, stream, peer, acceptor, shared).await }
         },
     )
     .await;
@@ -144,6 +144,7 @@ pub async fn serve(cx: Cx, listener: TcpListener, acceptor: TlsAcceptor, shared:
 async fn connection(
     cx: &Cx,
     stream: asupersync::net::TcpStream,
+    peer: SocketAddr,
     acceptor: TlsAcceptor,
     shared: Arc<Shared>,
 ) {
@@ -163,8 +164,10 @@ async fn connection(
     } else {
         let shared = Arc::clone(&shared);
         Some(
-            asupersync::runtime::spawn_blocking::spawn_blocking(move || handle(&shared, &request))
-                .await,
+            asupersync::runtime::spawn_blocking::spawn_blocking(move || {
+                handle(&shared, &request, peer)
+            })
+            .await,
         )
     };
     if let Some(answer) = answer {
@@ -184,7 +187,7 @@ fn bearer(request: &Request) -> Option<&[u8]> {
     (scheme.eq_ignore_ascii_case(b"bearer ") && !secret.is_empty()).then_some(secret)
 }
 
-fn handle(shared: &Shared, request: &Request) -> Answer {
+fn handle(shared: &Shared, request: &Request, peer: SocketAddr) -> Answer {
     if request.head_truncated {
         return Answer::error(400, "bad-request", "the request head is too long");
     }
@@ -209,7 +212,7 @@ fn handle(shared: &Shared, request: &Request) -> Answer {
     drop(store);
     match path {
         b"/v1/labels" => match method {
-            b"POST" => mint(shared, client, &request.body),
+            b"POST" => mint(shared, client, &request.body, peer),
             _ => not_allowed("POST"),
         },
         b"/v1/interactions" => match method {
@@ -250,7 +253,7 @@ fn raw_id(path: &[u8]) -> Option<&[u8]> {
         .strip_suffix(b"/raw")
 }
 
-fn mint(shared: &Shared, client: i64, body: &[u8]) -> Answer {
+fn mint(shared: &Shared, client: i64, body: &[u8], peer: SocketAddr) -> Answer {
     let request: wire::MintRequest = if body.iter().all(u8::is_ascii_whitespace) {
         wire::MintRequest::default()
     } else {
@@ -289,6 +292,8 @@ fn mint(shared: &Shared, client: i64, body: &[u8]) -> Answer {
                         https,
                         dns,
                     },
+                    // bn-283t: the caller's egress as this server sees it.
+                    client_address: Some(peer.ip().to_canonical().to_string()),
                 },
             )
         }

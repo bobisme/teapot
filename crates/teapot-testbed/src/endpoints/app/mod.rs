@@ -22,6 +22,7 @@
 //! | `hidden_params.rs` | hidden debug inputs (query, body, header, cookie) with a clean and a noisy control (1.1) | bn-cr34 |
 //! | `jwt.rs` | a weak-secret JWT endpoint and the classic verification mistakes, each beside a correct twin (1.1) | bn-cr34 |
 //! | `hidden_noise.rs` | answers that change on their own, a redirect with a hidden input in its target, and a page a hidden input gets challenged on, for `params discover` (1.1) | bn-2bvs |
+//! | `blind.rs` | endpoints whose only sign of a flaw is a callback to a loopback address a test configured (SSRF, XXE, command and template injection) | bn-283t |
 //! | `csrf_refresh.rs` | a single-use token bound to a cookie beside a token-shaped constant, and a token that never changes (1.1) | bn-3nsj |
 //!
 //! bn-11nm owns this file and the hook into `crate::routes`. M4,
@@ -58,3 +59,5 @@ pub mod hidden_noise;
 pub mod csrf_refresh;
 // bn-3bhm: second-order fixtures (gap G11): saved on one request, shown on another page.
 pub mod stored;
+// bn-283t: blind fixtures: a callback is the only sign of the flaw.
+pub mod blind;

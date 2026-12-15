@@ -508,6 +508,9 @@ pub struct Answer {
     pub headers: Vec<(String, String)>,
     /// The body.
     pub body: Vec<u8>,
+    /// bn-283t: the engine's time just before the request was written,
+    /// after the TLS handshake (the earliest the server can have read it).
+    pub written_ns: i64,
 }
 
 impl Answer {
@@ -698,14 +701,17 @@ impl<'a> Api<'a> {
             .as_bytes(),
         );
         request.extend_from_slice(body);
+        let mut written_ns = 0_i64;
         let exchange = async {
+            written_ns =
+                i64::try_from(self.ctx.clock.now_utc().unix_timestamp_nanos()).unwrap_or(i64::MAX);
             tls.write_all(&request).await?;
             tls.flush().await?;
             read_answer(&mut tls, max_success).await
         };
         let answer = asupersync::time::timeout(cx.now(), EXCHANGE, Box::pin(exchange)).await;
         zeroize_vec(&mut request);
-        let answer = match answer {
+        let mut answer = match answer {
             Ok(Ok(answer)) => answer,
             Ok(Err(ReadError::TooLarge { status, len, max })) => {
                 return Err(Failure::new(
@@ -729,6 +735,7 @@ impl<'a> Api<'a> {
         if answer.status == 401 {
             return Err(Failure::new("credential", self.credential_refused()));
         }
+        answer.written_ns = written_ns;
         Ok((answer, addr))
     }
 
@@ -873,5 +880,6 @@ where
         status,
         headers,
         body: buf.split_off(start),
+        written_ns: 0,
     })
 }

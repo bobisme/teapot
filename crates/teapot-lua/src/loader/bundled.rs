@@ -120,6 +120,12 @@ pub const ALL: &[Bundled] = &[
         name: "active-stored",
         text: include_str!("../../bundled/active-stored.lua"),
     },
+    // bn-283t: blind SSRF, XXE, command and template injection with an
+    // out-of-band callback (planned only with `[oob]`).
+    Bundled {
+        name: "active-oob",
+        text: include_str!("../../bundled/active-oob.lua"),
+    },
 ];
 
 /// The bundled modules (`require("<name>")` from any script).

@@ -3766,6 +3766,7 @@ dependencies = [
  "rustls-pki-types",
  "serde_json",
  "sha2 0.11.1",
+ "socket2",
  "teapot-core",
  "teapot-lab",
  "thiserror",

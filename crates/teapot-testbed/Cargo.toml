@@ -20,6 +20,8 @@ rustls.workspace = true
 rustls-pki-types.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+# bn-283t: the blind section calls back from the address a test names.
+socket2 = "=0.6.5"
 thiserror.workspace = true
 time.workspace = true
 

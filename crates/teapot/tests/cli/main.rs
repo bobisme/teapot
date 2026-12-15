@@ -169,6 +169,8 @@ mod oob;
 mod oob_domain;
 // bn-a4rr: oob status|mint|poll|show|export, the engine binding.
 mod oob_binding;
+// bn-283t: the blind checks end to end.
+mod oob_blind;
 // bn-1wcr: proxy setup.
 mod m6_5_proxy_setup;
 // bn-2id7: proxy qr.

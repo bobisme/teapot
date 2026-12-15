@@ -714,6 +714,8 @@ pub const REFERENCE: &[ApiEntry] = &[
     // bn-3bhm: ctx:marker and ctx:readback.
     crate::api::check_ctx::REFERENCE[9],
     crate::api::check_ctx::REFERENCE[10],
+    // bn-283t: ctx:oob.
+    crate::api::check_ctx::REFERENCE[11],
     // bn-3jf5: t.lead, t.findings.list, t.findings.get.
     crate::api::lead::REFERENCE[0],
     crate::api::findings::REFERENCE[0],

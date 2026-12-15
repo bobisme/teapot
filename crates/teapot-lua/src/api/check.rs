@@ -151,6 +151,7 @@ pub const ACTIVE_KEYS: &[&str] = &[
     "last_segment",
     "per_directory",
     "stored",
+    "oob",
     "run",
 ];
 
@@ -166,6 +167,7 @@ const ACTIVE_ONLY: &[&str] = &[
     "last_segment",
     "per_directory",
     "stored",
+    "oob",
 ];
 
 /// bn-2hj1: an active check's payload sends per run, when undeclared.
@@ -203,8 +205,8 @@ pub const REFERENCE: [ApiEntry; 2] = [
     ApiEntry {
         name: "t.check.active",
         availability: Availability::Both,
-        signature: "t.check.active{ id = \"xss.reflected\", title = \"...\", severity = \"high\", points = {\"query\", \"body\"}, timing = false, payloads = {quick = 4, standard = 12, thorough = 40}, baselines = 0, needs_reaction = false, foreign_host = false, last_segment = false, per_directory = false, stored = false, run = function(ctx) ... end }",
-        summary: "Register an active check at a script's top level: the passive keys plus points (the point classes it tests: query, body, path, cookie, header, ambient; default every class) and timing (true when run uses ctx:timing). payloads is the most ctx:send calls one run makes, one number or {quick, standard, thorough} (default 8, 16, 32; at most 1000): the scan's estimate counts it and ctx:send refuses past it (refused = \"payload-ceiling\"). baselines is how many times ctx:baseline may send the unmodified request when the scan gave the run no baseline (default 0, at most 8). needs_reaction = true: in the quick and standard profiles the scan runs it only where its probe saw the point reflect, error or change the answer (the probe's marker must be able to show what the check looks for). foreign_host = true: it writes a Host that is not the destination's, so the scan skips it where the pass names the host. last_segment = true: a path check that acts only at the last path segment; the scan plans it there alone. per_directory = true (with last_segment): its run depends only on the directory it writes in, so the scan plans it once per origin, session, kept request bytes (the query, version, headers and body) and plain directory (a path with a ; or a directory that is not valid UTF-8 has none) and skips the other endpoints there as directory-covered; leave it false when run reads the endpoint's own name, query or headers. stored = true: a second-order check that saves a marker on the target with ctx:send and looks for it on other pages with ctx:readback; it leaves data on the target, so a scan runs it only with --stored. run(ctx) is called by a scan once per selected endpoint and insertion point; it sends only through ctx:send, within the scan's budget, scope and pass. The same id rules as t.check.passive.",
+        signature: "t.check.active{ id = \"xss.reflected\", title = \"...\", severity = \"high\", points = {\"query\", \"body\"}, timing = false, payloads = {quick = 4, standard = 12, thorough = 40}, baselines = 0, needs_reaction = false, foreign_host = false, last_segment = false, per_directory = false, stored = false, oob = false, run = function(ctx) ... end }",
+        summary: "Register an active check at a script's top level: the passive keys plus points (the point classes it tests: query, body, path, cookie, header, ambient; default every class) and timing (true when run uses ctx:timing). payloads is the most ctx:send calls one run makes, one number or {quick, standard, thorough} (default 8, 16, 32; at most 1000): the scan's estimate counts it and ctx:send refuses past it (refused = \"payload-ceiling\"). baselines is how many times ctx:baseline may send the unmodified request when the scan gave the run no baseline (default 0, at most 8). needs_reaction = true: in the quick and standard profiles the scan runs it only where its probe saw the point reflect, error or change the answer (the probe's marker must be able to show what the check looks for). foreign_host = true: it writes a Host that is not the destination's, so the scan skips it where the pass names the host. last_segment = true: a path check that acts only at the last path segment; the scan plans it there alone. per_directory = true (with last_segment): its run depends only on the directory it writes in, so the scan plans it once per origin, session, kept request bytes (the query, version, headers and body) and plain directory (a path with a ; or a directory that is not valid UTF-8 has none) and skips the other endpoints there as directory-covered; leave it false when run reads the endpoint's own name, query or headers. stored = true: a second-order check that saves a marker on the target with ctx:send and looks for it on other pages with ctx:readback; it leaves data on the target, so a scan runs it only with --stored. oob = true: a blind check that asks for an out-of-band label with ctx:oob() and sends payloads that make a vulnerable target call it; a scan plans it only when the project names an [oob] server, and an interaction that came from elsewhere than teapot's own address, after the payload went, becomes a finding when the scan or a later teapot oob poll collects it. run(ctx) is called by a scan once per selected endpoint and insertion point; it sends only through ctx:send, within the scan's budget, scope and pass. The same id rules as t.check.passive.",
     },
 ];
 
@@ -347,6 +349,11 @@ pub struct CheckReg {
     /// `ctx:readback`. A scan runs it only when asked (`scan start
     /// --stored`), because it leaves data on the target.
     pub stored: bool,
+    /// bn-283t: a blind check: it asks for an out-of-band label with
+    /// `ctx:oob()` and sends payloads that make a vulnerable target call it.
+    /// A scan plans it only when the project names an `[oob]` server, and a
+    /// match becomes a finding when the scan or a later poll collects it.
+    pub oob: bool,
     /// The line of the call.
     pub line: Option<u32>,
 }
@@ -842,6 +849,10 @@ fn read_key(
         "stored" if kind == CheckKind::Active => {
             reg.stored = flag(api, "stored", &value)?;
         }
+        // bn-283t: a blind check, which calls ctx:oob().
+        "oob" if kind == CheckKind::Active => {
+            reg.oob = flag(api, "oob", &value)?;
+        }
         "run" => {
             let Value::Function(f) = value else {
                 return Err(format!(
@@ -887,6 +898,7 @@ fn read(
         last_segment: false,
         per_directory: false,
         stored: false,
+        oob: false,
         line,
     };
     let mut required = Required::default();

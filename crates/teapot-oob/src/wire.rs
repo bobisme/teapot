@@ -77,6 +77,11 @@ pub struct Minted {
     pub created_at: String,
     /// Its callback URLs.
     pub urls: CallbackUrls,
+    /// bn-283t: the address the mint request came from, as this server saw
+    /// it (the IP, no port). It is the client's own egress: a blind check
+    /// never counts an interaction from it as the target's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_address: Option<String>,
 }
 
 /// Where a target sends a label.

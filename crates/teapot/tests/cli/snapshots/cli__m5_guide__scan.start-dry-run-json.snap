@@ -72,6 +72,20 @@ expression: body
       "endpoints": 0,
       "points": 0
     },
+    "oob": {
+      "checks": [
+        "cmdi.oob",
+        "ssrf.oob",
+        "ssti.oob",
+        "xxe.oob"
+      ],
+      "labels": 0,
+      "polled": false,
+      "reason": "oob-not-configured",
+      "sends": 0,
+      "state": "not-configured",
+      "wait_secs": 0
+    },
     "passive": null,
     "plan": {
       "endpoints": 2,
