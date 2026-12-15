@@ -204,6 +204,7 @@ pub fn registration() -> CheckReg {
         foreign_host: false,
         last_segment: false,
         per_directory: false,
+        stored: false,
         line: None,
     }
 }
@@ -233,6 +234,7 @@ pub fn spec(sessions: u32) -> CheckSpec {
         foreign_host: false,
         last_segment: false,
         per_directory: false,
+        readback: 0,
     }
 }
 
@@ -561,6 +563,9 @@ pub async fn run(
         findings,
         ended: flow.ended,
         target_down: false,
+        readbacks: 0,
+        unread: 0,
+        unread_reasons: Vec::new(),
     })
 }
 

@@ -1460,6 +1460,9 @@ mod bundled_xss_tests;
 // bn-4xv0:
 #[cfg(test)]
 mod bundled_ssti_tests;
+// bn-3bhm: the bundled second-order checks on built answers.
+#[cfg(test)]
+mod bundled_stored_tests;
 #[cfg(test)]
 mod bundled_xxe_tests;
 #[cfg(test)]

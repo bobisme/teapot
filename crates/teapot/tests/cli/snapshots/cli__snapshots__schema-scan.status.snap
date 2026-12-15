@@ -830,6 +830,49 @@ expression: pretty(schema)
         ],
         "type": "object"
       },
+      "ScanReadback": {
+        "description": "bn-3bhm: what the second-order checks read back (`--stored`).",
+        "properties": {
+          "pages": {
+            "description": "Read-back pages sent.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "per_run": {
+            "description": "The most pages one run reads back.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "per_scan": {
+            "description": "The most pages the scan reads back.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "runs_unevaluated": {
+            "description": "Runs left unevaluated: a page unread, or none read whole.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unread": {
+            "description": "Pages known and not read, over every run (a cap, a refusal, a\nchallenge; 1 for a run that read no page whole): each run that left\none is unevaluated.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "per_run",
+          "per_scan",
+          "pages",
+          "unread",
+          "runs_unevaluated"
+        ],
+        "type": "object"
+      },
       "ScanReport": {
         "description": "A scan: what `scan start`, `scan status` and `scan stop` answer, and the\njob's stored result.",
         "properties": {
@@ -960,6 +1003,17 @@ expression: pretty(schema)
           "progress": {
             "$ref": "#/$defs/ScanProgress",
             "description": "Progress through the work."
+          },
+          "readback": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ScanReadback"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "bn-3bhm: what the second-order checks read back; absent without\n`--stored`."
           },
           "reason": {
             "description": "Why it ended, when it did not complete (`budget-requests`,\n`operator`, `ceiling-reached`, ...).",
@@ -1282,6 +1336,10 @@ expression: pretty(schema)
               "type": "string"
             },
             "type": "array"
+          },
+          "stored": {
+            "description": "bn-3bhm: `--stored`: the second-order checks run (they leave data\non the target).",
+            "type": "boolean"
           }
         },
         "required": [
@@ -1526,6 +1584,10 @@ expression: pretty(schema)
           "probes": {
             "$ref": "#/$defs/Bound",
             "description": "The probe stage."
+          },
+          "readback": {
+            "$ref": "#/$defs/Bound",
+            "description": "bn-3bhm: the read-back pages of second-order checks\n([`CheckSpec::readback`]), an upper bound only. Absent (zero) for a\nscan without them."
           },
           "reproductions": {
             "$ref": "#/$defs/Bound",

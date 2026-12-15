@@ -281,6 +281,7 @@ fn scan_report(job: Option<u64>, methods_all: bool) -> ScanReport {
         passive: None,
         started: job.map(|_| "2026-11-22T10:00:00Z".to_owned()),
         ended: None,
+        readback: None,
         macro_run: None,
         baseline: None,
     }

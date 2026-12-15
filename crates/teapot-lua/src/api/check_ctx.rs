@@ -16,6 +16,8 @@
 //! | `ctx:differs(a, b)` | is response `b` different from `a` (a baseline or a response)? Baseline-aware ([`teapot_core::baseline`]), runs here, sends nothing |
 //! | `ctx:report{title?, severity?, confidence, evidence = {...}, detail}` | a finding, through the engine's findings recorder |
 //! | `ctx:timing{control = p0, delays = {{p1, s1}, {p2, s2}}}` | confirms a suspected delay alone on the host's exclusive timing lane (below) |
+//! | `ctx:marker()` | bn-3bhm: a new marker, unique to this run and call (`tps` and lower-case letters only) |
+//! | `ctx:readback{r1, r2, ...}` | bn-3bhm: a second-order check reads back the pages that may show what its submissions `r1, r2, ...` stored (below) |
 //!
 //! # `ctx:send` (yields [`CheckOp::Send`])
 //!
@@ -125,6 +127,50 @@
 //! anything is sent. Refusals are data (`verdict = "refused"`); a job that
 //! ended raises as `ctx:send` does.
 //!
+//! # `ctx:marker()` (bn-3bhm)
+//!
+//! A string no page holds by chance: `tps`, ten random lower-case letters
+//! drawn by the engine for this run ([`ActiveCall::nonce`]), and a count of
+//! the run's calls written in letters (`a`, `b`, ...). So each marker names
+//! one (endpoint, point, check, attempt), and a page that shows it shows
+//! that one submission. Only letters: a marker next to a number never runs
+//! into it. Sends nothing.
+//!
+//! # `ctx:readback{r1, r2, ...}` (yields [`CheckOp::Readback`]; bn-3bhm)
+//!
+//! Only for a check that declares `stored = true`, and once per run. The
+//! list holds the response objects of the run's submissions (at most
+//! [`MAX_READBACK_FROM`]). The engine (`teapot_engine::lua::ops::check`)
+//! chooses the pages: first the target of each submission's redirect
+//! (same origin only), then the GET pages of the endpoint's origin that
+//! history knows, at most `teapot_core::scan::READBACK_PER_RUN` a run and
+//! `teapot_core::scan::READBACK_PER_SCAN` a scan, never one whose target
+//! carries the run's marker (decoded until it stops changing, failing
+//! closed). Each is a fresh GET with no payload in the submissions' scope:
+//! every header of the endpoint request but the body and framing ones,
+//! `If-*` and `Range` (`READBACK_DROP`), and of the page's only `Accept`
+//! and `Accept-Language`; sent like `ctx:send` (the scan's budget, scope,
+//! pass and session). A read-back that, after the session is applied,
+//! would carry a URL or method override (`X-Original-URL`,
+//! `X-HTTP-Method-Override`, `X-Forwarded-Prefix` and the like,
+//! `READBACK_REFUSE`) is not sent: such a header can route the GET to
+//! another page or have it handled as a POST, and can also carry the
+//! submission's scope, so it can be neither kept nor stripped. The page is
+//! unread (`readback-override-header` in `unread_reasons`) and the run
+//! unevaluated. Only a whole `200` answer is read and listed. It returns a
+//! table:
+//!
+//! | Field | What |
+//! |---|---|
+//! | `pages` | `{ {path = "/board", response = r}, ... }` in the order read: `path` is the page's path without its query, `response` a response object |
+//! | `read` | pages read with a whole answer |
+//! | `unread` | pages known and not read (a cap, a refusal, a challenge, no whole answer): the run is then unevaluated, never a clean negative; so is a run that read no page whole, even with none to read |
+//! | `cap` | the most pages one run reads |
+//! | `refused`, `message` | why nothing was read: `readback-not-declared`, `readback-once`, `macro-target` |
+//! | `unread_reasons` | why pages are unread, `reason: words` each once: `readback-override-header` names a URL or method override the request would have carried; `readback-needs-csrf-refresh`, `readback-logged-out` and `readback-challenged` name the helper (CSRF fetch, login, solve) a read-back never runs (a run with one is unevaluated) |
+//!
+//! A job that ended raises as `ctx:send` does.
+//!
 //! # Credentials
 //!
 //! Nothing here logs or formats a value: `Debug` of [`PointEdit`],
@@ -201,11 +247,20 @@ pub const TIMING_PROBES: u32 = 12;
 /// bn-bgg0: the keys of `ctx:timing{...}`.
 pub const TIMING_KEYS: &[&str] = &["control", "delays", "screen"];
 
+/// bn-3bhm: the most submissions one `ctx:readback` names.
+pub const MAX_READBACK_FROM: usize = 16;
+
+/// bn-3bhm: the random letters of a run's markers ([`ActiveCall::nonce`]).
+pub const NONCE_LETTERS: usize = 10;
+
+/// bn-3bhm: the most markers one run makes (`ctx:marker`).
+pub const MAX_MARKERS: u32 = 64;
+
 /// The named registry slot of the shared methods table.
 const METHODS: &str = "teapot.check_ctx.methods";
 
 /// The reference rows of the active ctx (`api/reference.rs`, slot bn-2hj1).
-pub const REFERENCE: [ApiEntry; 9] = [
+pub const REFERENCE: [ApiEntry; 11] = [
     ApiEntry {
         name: "ctx.point",
         availability: Availability::CheckOnly,
@@ -260,6 +315,18 @@ pub const REFERENCE: [ApiEntry; 9] = [
         signature: "local t = ctx:timing{ control = \"1\", delays = { {\"1 AND SLEEP(3)\", 3}, {\"1 AND SLEEP(6)\", 6} }, screen = true }",
         summary: "Confirm a suspected delay alone (the check declares timing = true). Payloads are strings or ctx.point:with edits; the two delays are different numbers of seconds above 0 and at most 10. The engine takes the host's exclusive timing lane (every job's other requests to the host wait), measures the host's latency with the control, sends the control and both delays in a random order, repeats the round, and confirms only when each delay exceeds the controls' median by its delay minus a tolerance scaled to the host's spread (at least a quarter of the shorter delay) and the two order correctly; a round that shared the host with relayed traffic is repeated once. Probes are never retried and count against the run's timing allowance (12 requests, the scan estimate's timing stage). screen = true sends the first delay once first, on the held lane, as a payload send (counted against payloads): an answer in less than half its delay lets the lane go at once with verdict not-suspected, a slower one goes on into the measurement with the lane still held; a check sends no delay outside the lane this way. Returns {confirmed, verdict (confirmed, not-confirmed, inconclusive, refused, not-suspected), reason, message, confidence (firm, or tentative when relayed traffic was seen), detail (the numbers: latency median and spread, tolerance, rounds), evidence (for ctx:report)}. Refusals are data (verdict refused: no-point, timing-not-declared, payload-ceiling, out-of-scope and the gate's words, host-blocked, a write the point cannot take); a job that ended raises as ctx:send does.",
     },
+    ApiEntry {
+        name: "ctx:marker",
+        availability: Availability::CheckOnly,
+        signature: "local m = ctx:marker()",
+        summary: "A new marker for one submission: tps, ten random lower-case letters drawn for this run, and the call's count in letters. Unique to the endpoint, point, check and attempt, so a page that shows it shows that one submission; letters only, so it never runs into a number beside it. At most 64 a run; sends nothing.",
+    },
+    ApiEntry {
+        name: "ctx:readback",
+        availability: Availability::CheckOnly,
+        signature: "local rb = ctx:readback{ r1, r2 }",
+        summary: "A second-order check (stored = true) reads back, once per run, the pages that may show what its submissions r1, r2, ... stored (at most 16 named). The pages are the target of each submission's redirect on the same origin, then the GET pages of the origin that history knows, newest first, at most 8 a run and 256 a scan, never one whose target carries the run's marker (decoded until it stops changing, failing closed); each is a fresh GET with every header of the endpoint request (the submissions' scope) but the body, framing, If-* and Range ones, sent like ctx:send (the scan's budget, scope, pass and session), and only a whole 200 answer is read and listed. A read-back that would carry a URL or method override (X-Original-URL, X-HTTP-Method-Override, X-Forwarded-Prefix and the like, after the session is applied) is not sent: the header can route the GET elsewhere or make it a POST, and can carry the submission's scope, so it is neither kept nor stripped; the page is unread and the run unevaluated. Returns {pages = { {path, response}, ... }, read, unread, cap, refused, message, unread_reasons}: path is the page's path without its query; unread counts pages known and not read (a cap, a refusal, a challenge; unread_reasons says why the sender refused one or why its answer is no page: readback-override-header naming the header, readback-needs-csrf-refresh, readback-logged-out, readback-challenged; a read-back causes no other request, no CSRF fetch, login, retry or solve), and the scan records the run as unevaluated when it is not 0, or when no page was read whole. Refused (nothing read): readback-not-declared, readback-once, macro-target. A job that ended raises as ctx:send does.",
+    },
 ];
 
 // ---- The call ---------------------------------------------------------------------
@@ -283,6 +350,10 @@ pub struct ActiveCall {
     /// edit only at the field it proves is the run's point (bn-1899). Lua
     /// reads it as `ctx.macro`.
     pub macro_target: bool,
+    /// bn-3bhm: the run's random letters for `ctx:marker` (lower-case
+    /// ASCII, [`NONCE_LETTERS`] of them); empty when the engine had no
+    /// random source, and `ctx:marker` then raises.
+    pub nonce: String,
 }
 
 impl fmt::Debug for ActiveCall {
@@ -294,6 +365,7 @@ impl fmt::Debug for ActiveCall {
             .field("point", &self.point.as_ref().map(|p| p.id.as_str()))
             .field("probe", &self.probe.is_some())
             .field("macro_target", &self.macro_target)
+            .field("nonce", &self.nonce.len())
             .finish()
     }
 }
@@ -311,6 +383,58 @@ pub enum CheckOp {
     // bn-bgg0: `Timing(...)`: ctx:timing on the exclusive timing lane.
     /// `ctx:timing{...}`.
     Timing(Box<TimingRequest>),
+    /// bn-3bhm: `ctx:readback{...}`.
+    Readback(Box<ReadbackRequest>),
+}
+
+/// bn-3bhm: one submission a `ctx:readback` names: what the engine needs
+/// of its response object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Submitted {
+    /// Its flow (the engine takes only the run's own).
+    pub flow: Option<FlowId>,
+    /// Its status.
+    pub status: Option<u16>,
+    /// Its `Location` header, for a redirect.
+    pub location: Option<Vec<u8>>,
+}
+
+/// bn-3bhm: `ctx:readback{...}` as read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadbackRequest {
+    /// The run's submissions, in the order given (at most
+    /// [`MAX_READBACK_FROM`]).
+    pub from: Vec<Submitted>,
+}
+
+/// bn-3bhm: one page `ctx:readback` read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadPage {
+    /// Its path, without the query.
+    pub path: String,
+    /// The answer.
+    pub response: CheckResponse,
+}
+
+/// bn-3bhm: what `ctx:readback` gives back (module doc).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReadbackResult {
+    /// The pages read, in order.
+    pub pages: Vec<ReadPage>,
+    /// Pages read with a whole answer.
+    pub read: u32,
+    /// Pages known and not read.
+    pub unread: u32,
+    /// The most pages one run reads.
+    pub cap: u32,
+    /// Why nothing was read, a word.
+    pub refused: Option<String>,
+    /// Why, in words.
+    pub message: Option<String>,
+    /// Why pages the sender refused are unread (`reason: words`, each
+    /// once): `readback-override-header` names the URL or method override
+    /// the request would have carried.
+    pub unread_reasons: Vec<String>,
 }
 
 /// bn-bgg0: `ctx:timing{...}` as read (module doc).
@@ -447,6 +571,8 @@ pub enum CheckValue {
     },
     /// bn-bgg0: `ctx:timing`.
     Timing(Box<TimingResult>),
+    /// bn-3bhm: `ctx:readback`.
+    Readback(Box<ReadbackResult>),
 }
 
 /// The scan's baseline of an endpoint (the probe stage's
@@ -633,6 +759,7 @@ pub fn ctx_object(lua: &Lua, call: &ActiveCall) -> mlua::Result<Table> {
     let ctx = lua.create_table()?;
     ctx.set("check", call.check.as_str())?;
     ctx.set("macro", call.macro_target)?;
+    ctx.set("marker", marker_fn(lua, &call.nonce)?)?;
     ctx.set("flow", crate::flow::flow_object(lua, (*call.flow).clone())?)?;
     if let Some(point) = &call.point {
         ctx.set("point", point_table(lua, point, call.probe.as_ref())?)?;
@@ -792,6 +919,11 @@ fn methods(lua: &Lua) -> mlua::Result<Table> {
     m.set(
         "timing",
         yielding(lua, "ctx:timing", timing_request, timing_value)?,
+    )?;
+    // bn-3bhm: ctx:readback (a `CheckOp` variant, yielded like ctx:send).
+    m.set(
+        "readback",
+        yielding(lua, "ctx:readback", readback_request, readback_value)?,
     )?;
     lua.set_named_registry_value(METHODS, &m)?;
     Ok(m)
@@ -1034,6 +1166,125 @@ fn to_lua(lua: &Lua, json: &serde_json::Value) -> mlua::Result<Value> {
             .serialize_none_to_null(false)
             .serialize_unit_to_null(false),
     )
+}
+
+// ---- ctx:marker and ctx:readback (bn-3bhm) ------------------------------------------
+
+/// `ctx:marker()` of a run whose letters are `nonce` (module doc).
+fn marker_fn(lua: &Lua, nonce: &str) -> mlua::Result<Function> {
+    let nonce = nonce.to_owned();
+    let count = std::sync::atomic::AtomicU32::new(0);
+    lua.create_function(move |_, _: MultiValue| {
+        if nonce.len() != NONCE_LETTERS || !nonce.bytes().all(|b| b.is_ascii_lowercase()) {
+            return Err(raised(OpError {
+                code: 1,
+                reason: "no-random-source".to_owned(),
+                message: "ctx:marker: the engine had no random source for this run, so no marker would be unique".to_owned(),
+                fix: None,
+            }));
+        }
+        let n = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n >= MAX_MARKERS {
+            return Err(bad(
+                "ctx:marker",
+                format!("a run makes at most {MAX_MARKERS} markers"),
+            ));
+        }
+        Ok(format!("tps{nonce}{}", letters(n)))
+    })
+}
+
+/// `n` in letters: 0 is `a`, 25 `z`, 26 `ba` (base 26, `a` the zero).
+fn letters(mut n: u32) -> String {
+    let mut out = Vec::new();
+    loop {
+        out.push(b'a' + u8::try_from(n % 26).unwrap_or(0));
+        n /= 26;
+        if n == 0 {
+            break;
+        }
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap_or_default()
+}
+
+fn readback_request(_: &Lua, args: MultiValue) -> mlua::Result<OpRequest> {
+    const API: &str = "ctx:readback";
+    const USAGE: &str = "takes one list of the run's submissions: ctx:readback{ r1, r2 }";
+    let Some(Value::Table(list)) = args.into_iter().nth(1) else {
+        return Err(bad(API, USAGE.to_owned()));
+    };
+    let len = list.raw_len();
+    if len > MAX_READBACK_FROM {
+        return Err(bad(
+            API,
+            format!("names at most {MAX_READBACK_FROM} submissions"),
+        ));
+    }
+    if len == 0
+        || list
+            .pairs::<Value, Value>()
+            .take(MAX_READBACK_FROM + 1)
+            .count()
+            != len
+    {
+        return Err(bad(API, USAGE.to_owned()));
+    }
+    let mut from = Vec::with_capacity(len);
+    for i in 1..=len {
+        let r = match list.get::<Value>(i)? {
+            Value::UserData(ud) => ud.borrow::<ResponseUd>().map(|r| Arc::clone(&r.0)).ok(),
+            _ => None,
+        };
+        let Some(r) = r else {
+            return Err(bad(
+                API,
+                format!("entry {i} is not a response object of ctx:send; {USAGE}"),
+            ));
+        };
+        from.push(Submitted {
+            flow: r.flow,
+            status: r.status,
+            location: r.headers.get(b"location").map(<[u8]>::to_vec),
+        });
+    }
+    Ok(OpRequest::Check(CheckOp::Readback(Box::new(
+        ReadbackRequest { from },
+    ))))
+}
+
+fn readback_value(lua: &Lua, value: OpValue) -> mlua::Result<Value> {
+    let OpValue::Check(CheckValue::Readback(result)) = value else {
+        return Err(unexpected("ctx:readback"));
+    };
+    let ReadbackResult {
+        pages,
+        read,
+        unread,
+        cap,
+        refused,
+        message,
+        unread_reasons,
+    } = *result;
+    let t = lua.create_table()?;
+    let list = lua.create_table()?;
+    for page in pages {
+        let entry = lua.create_table()?;
+        entry.set("path", page.path)?;
+        entry.set(
+            "response",
+            lua.create_userdata(ResponseUd(Arc::new(page.response)))?,
+        )?;
+        list.push(entry)?;
+    }
+    t.set("pages", list)?;
+    t.set("read", read)?;
+    t.set("unread", unread)?;
+    t.set("cap", cap)?;
+    t.set("refused", refused)?;
+    t.set("message", message)?;
+    t.set("unread_reasons", lua.create_sequence_from(unread_reasons)?)?;
+    Ok(Value::Table(t))
 }
 
 // ---- ctx:report -------------------------------------------------------------------

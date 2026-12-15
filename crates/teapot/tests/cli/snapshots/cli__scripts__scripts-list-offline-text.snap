@@ -21,6 +21,7 @@ active-xxe             bundled  not-loaded  -      0      0       -       no eng
 active-redirect-crlf   bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
 active-host-cors       bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
 active-exposed         bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
+active-stored          bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
 broken                 user     not-loaded  -      0      0       -       no engine is running, so nothing is loaded
 dup                    user     not-loaded  -      0      0       -       no engine is running, so nothing is loaded
 tagger                 user     not-loaded  -      0      0       -       no engine is running, so nothing is loaded

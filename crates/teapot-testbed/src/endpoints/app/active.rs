@@ -587,6 +587,10 @@ pub mod check {
 
 /// Every bundled active check id; a test requires each to have an
 /// [`EXPECTED`] row.
+///
+/// The second-order checks (`xss.stored`, `ssti.stored`)
+/// run only with `scan start --stored` and have their own fixtures
+/// (`stored.rs`, bn-3bhm), so they are not in this catalogue.
 pub const ACTIVE_CHECK_IDS: [&str; 13] = [
     check::XSS,
     check::SQLI_ERROR,

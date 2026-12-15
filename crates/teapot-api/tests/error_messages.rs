@@ -1454,6 +1454,9 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ("teapot-tui/src/app/attach.rs", "load_pages", LIST),
     ("teapot-impersonate/src/backend.rs", "token_major", SLICE),
     ("teapot-impersonate/src/backend.rs", "trim_ows", SLICE),
+    // bn-3bhm: a read-back page's target split at the `#` and `?` found.
+    ("teapot-engine/src/scan/readback.rs", "origin_form", SLICE),
+    ("teapot-engine/src/scan/readback.rs", "path_of", SLICE),
 ];
 
 /// [`cut_sites`] of every guarded source, [`CUTS_ALLOWED`] left out:

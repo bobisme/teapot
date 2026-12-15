@@ -94,7 +94,11 @@
 //! * timing confirmations: [`CheckSpec::timing`] per work item, upper bound
 //!   only;
 //! * reproductions: [`Options::repro_max`] per work item (each can give one
-//!   finding, minimised at scan end, bn-zjj3), upper bound only.
+//!   finding, minimised at scan end, bn-zjj3), upper bound only;
+//! * read-backs (bn-3bhm): [`CheckSpec::readback`] per work item of a
+//!   second-order check, upper bound only (the pages a run reads are
+//!   chosen when it runs, and the scan as a whole reads at most
+//!   [`READBACK_PER_SCAN`]).
 //!
 //! Lead decision (one rule for every job): [`Estimate::units`] is the
 //! sends that count against a pass ceiling, whether or not the pass has
@@ -151,6 +155,15 @@ pub const MAX_SKIPS_LISTED: usize = 10_000;
 /// The advice type when the pass has fewer units left than the scan may
 /// spend (the same word as the crawl's, bn-32pm).
 pub const ADVICE_OVER_PASS: &str = "budget-over-pass";
+
+/// bn-3bhm: the most pages one run of a second-order check reads back
+/// (`ctx:readback`): its submissions at one point are looked for on at most
+/// this many pages. docs/limits.md.
+pub const READBACK_PER_RUN: u32 = 8;
+
+/// bn-3bhm: the most read-back pages one scan fetches, over all its runs.
+/// A page past it is not read and its run is unevaluated. docs/limits.md.
+pub const READBACK_PER_SCAN: u32 = 256;
 
 /// How much a scan tries (`--profile`, `[scan] profile`).
 #[derive(
@@ -350,6 +363,13 @@ pub struct CheckSpec {
     /// its run may read the endpoint's own name, query or headers.
     #[serde(default)]
     pub per_directory: bool,
+    /// bn-3bhm: a second-order check's read-back pages per run
+    /// ([`READBACK_PER_RUN`] for a check that declares `stored = true`, else
+    /// 0): GET requests to pages that may show what the run submitted. An
+    /// upper bound only: how many pages the site knows is read when the run
+    /// starts.
+    #[serde(default)]
+    pub readback: u32,
 }
 
 impl CheckSpec {
@@ -367,6 +387,7 @@ impl CheckSpec {
             foreign_host: false,
             last_segment: false,
             per_directory: false,
+            readback: 0,
         }
     }
 
@@ -770,6 +791,11 @@ pub struct Stages {
     /// ([`ScanPlan::add_macro_steps`]). Absent (zero) for every other scan.
     #[serde(default, skip_serializing_if = "Bound::is_zero")]
     pub macro_steps: Bound,
+    /// bn-3bhm: the read-back pages of second-order checks
+    /// ([`CheckSpec::readback`]), an upper bound only. Absent (zero) for a
+    /// scan without them.
+    #[serde(default, skip_serializing_if = "Bound::is_zero")]
+    pub readback: Bound,
 }
 
 impl Stages {
@@ -782,6 +808,7 @@ impl Stages {
             .add(self.timing)
             .add(self.reproductions)
             .add(self.macro_steps)
+            .add(self.readback)
     }
 
     const fn add(self, o: Self) -> Self {
@@ -792,6 +819,7 @@ impl Stages {
             timing: self.timing.add(o.timing),
             reproductions: self.reproductions.add(o.reproductions),
             macro_steps: self.macro_steps.add(o.macro_steps),
+            readback: self.readback.add(o.readback),
         }
     }
 }
@@ -1193,6 +1221,7 @@ fn run_cost(check: &CheckSpec, options: &Options, endpoint: &PlannedEndpoint) ->
         timing: Bound::upper(u64::from(check.timing)),
         reproductions: Bound::upper(u64::from(options.repro_max)),
         macro_steps: Bound::default(),
+        readback: Bound::upper(u64::from(check.readback)),
     }
 }
 

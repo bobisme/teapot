@@ -51,6 +51,22 @@ fn answered(body: &[u8], flow: u64) -> CheckResponse {
     }
 }
 
+/// bn-3bhm: the fake's `ctx:readback` answer: one page read, two unread.
+fn one_page_read() -> ReadbackResult {
+    ReadbackResult {
+        pages: vec![ReadPage {
+            path: "/board".to_owned(),
+            response: answered(b"the board", 31),
+        }],
+        read: 1,
+        unread: 2,
+        cap: 8,
+        refused: None,
+        message: None,
+        unread_reasons: vec!["readback-override-header: carries X-Original-URL".to_owned()],
+    }
+}
+
 impl OpRunner for Fake {
     fn start(&self, _job: JobId, _op: OpId, request: OpRequest, done: CompletionFn) {
         let OpRequest::Check(op) = request else {
@@ -115,6 +131,14 @@ impl OpRunner for Fake {
                     finding: 5,
                     new: true,
                 })));
+                return;
+            }
+            // bn-3bhm: one page read, two left unread.
+            CheckOp::Readback(_) => {
+                self.seen.lock().expect("lock").push(op);
+                done(Ok(OpValue::Check(CheckValue::Readback(Box::new(
+                    one_page_read(),
+                )))));
                 return;
             }
             // bn-bgg0: a confirmation with one control and one delay as
@@ -214,6 +238,34 @@ t.check.active{
   end,
 }
 t.check.active{
+  id = "probe.stored", title = "Stored", severity = "low", stored = true,
+  run = function(ctx)
+    local out = { markers = {} }
+    for i = 1, 3 do out.markers[i] = ctx:marker() end
+    local r = ctx:send(ctx.point:with(out.markers[1]))
+    local many = {}
+    for i = 1, 17 do many[i] = r end
+    local bad = {}
+    for _, args in ipairs({ {}, { "x" }, { r, ctx.point:with("y") }, many }) do
+      local ok, e = pcall(ctx.readback, ctx, args)
+      bad[#bad + 1] = ok and "ok" or tostring(e.message)
+    end
+    local ok, e = pcall(ctx.readback, ctx)
+    bad[#bad + 1] = ok and "ok" or tostring(e.message)
+    out.bad = bad
+    local rb = ctx:readback{ r }
+    out.read, out.unread, out.cap, out.pages = rb.read, rb.unread, rb.cap, #rb.pages
+    out.path, out.body, out.flow = rb.pages[1].path, rb.pages[1].response.body, rb.pages[1].response.flow
+    out.refused = rb.refused == nil
+    out.reasons = rb.unread_reasons
+    -- 3 made; 61 more reach the cap of 64, the next raises.
+    for i = 1, 61 do ctx:marker() end
+    local ok, e = pcall(ctx.marker, ctx)
+    out.past_cap = ok and "ok" or tostring(e.message)
+    return out
+  end,
+}
+t.check.active{
   id = "probe.ended", title = "Ended", severity = "low",
   run = function(ctx)
     local ok, e = pcall(ctx.send, ctx, ctx.point:with("end"))
@@ -303,6 +355,7 @@ fn active(id: u64, check: &str, results: &mpsc::Sender<(JobId, JobResult)>) -> J
         id,
         kind: JobKind::Active(Box::new(ActiveCall {
             macro_target: false,
+            nonce: "abcdefghij".to_owned(),
             script: "probe".to_owned(),
             check: check.to_owned(),
             flow: Arc::new(snap),
@@ -492,6 +545,88 @@ fn a_timing_check_declares_one_measurement_to_the_planner() {
     assert_eq!(regs[1].spec().map(|s| s.timing), Some(0));
 }
 
+// ---- ctx:marker and ctx:readback (bn-3bhm) ---------------------------------------
+
+#[test]
+fn markers_carry_the_runs_letters_and_count_in_letters() {
+    let (out, _) = run("probe.stored");
+    assert_eq!(
+        out["markers"],
+        serde_json::json!(["tpsabcdefghija", "tpsabcdefghijb", "tpsabcdefghijc"])
+    );
+    assert!(
+        out["past_cap"]
+            .as_str()
+            .is_some_and(|m| m.contains("at most 64 markers")),
+        "{out}"
+    );
+}
+
+#[test]
+fn ctx_readback_reaches_the_runner_once_with_the_submission_and_returns_pages() {
+    let (out, seen) = run("probe.stored");
+    let readbacks: Vec<&ReadbackRequest> = seen
+        .iter()
+        .filter_map(|op| match op {
+            CheckOp::Readback(r) => Some(&**r),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(readbacks.len(), 1, "bad arguments never yield: {seen:?}");
+    let from = &readbacks[0].from;
+    assert_eq!(from.len(), 1);
+    assert_eq!(
+        (from[0].flow, from[0].status),
+        (Some(FlowId(20)), Some(200))
+    );
+    assert_eq!(
+        (&out["read"], &out["unread"], &out["cap"], &out["pages"]),
+        (
+            &serde_json::json!(1),
+            &serde_json::json!(2),
+            &serde_json::json!(8),
+            &serde_json::json!(1)
+        )
+    );
+    assert_eq!(
+        (&out["path"], &out["body"], &out["flow"]),
+        (
+            &serde_json::json!("/board"),
+            &serde_json::json!("the board"),
+            &serde_json::json!(31)
+        )
+    );
+    assert_eq!(out["refused"], true, "no refusal: {out}");
+    assert_eq!(
+        out["reasons"],
+        serde_json::json!(["readback-override-header: carries X-Original-URL"]),
+        "{out}"
+    );
+    let bad: Vec<String> = serde_json::from_value(out["bad"].clone()).expect("list");
+    assert_eq!(bad.len(), 5);
+    assert!(bad[0].contains("one list"), "empty list: {bad:?}");
+    assert!(bad[1].contains("entry 1 is not a response"), "{bad:?}");
+    assert!(bad[2].contains("entry 2 is not a response"), "{bad:?}");
+    assert!(bad[3].contains("at most 16"), "{bad:?}");
+    assert!(bad[4].contains("one list"), "no argument: {bad:?}");
+}
+
+#[test]
+fn a_stored_check_declares_its_read_back_to_the_planner() {
+    let regs = register(
+        "t.check.active{ id = 'a.s', title = 'x', severity = 'low', stored = true, run = function() end }\n\
+         t.check.active{ id = 'a.u', title = 'x', severity = 'low', run = function() end }",
+    )
+    .expect("loads");
+    assert!(regs[0].stored);
+    assert_eq!(
+        regs[0].spec().map(|s| s.readback),
+        Some(teapot_core::scan::READBACK_PER_RUN)
+    );
+    assert!(!regs[1].stored);
+    assert_eq!(regs[1].spec().map(|s| s.readback), Some(0));
+}
+
 #[test]
 fn an_ended_job_raises_its_state_word() {
     let (out, seen) = run("probe.ended");
@@ -522,6 +657,7 @@ fn debug_shows_sizes_never_bytes() {
         .expect("a point");
     let call = ActiveCall {
         macro_target: false,
+        nonce: String::new(),
         script: "s".to_owned(),
         check: "a.b".to_owned(),
         flow: Arc::new(snap),
@@ -618,6 +754,7 @@ fn bad_declarations_fail_the_load() {
             "`needs_reaction` is true or false",
         ),
         ("foreign_host = 1", "`foreign_host` is true or false"),
+        ("stored = 'yes'", "`stored` is true or false"),
     ] {
         let error = register(&format!(
             "t.check.active{{ id = 'a.b', title = 'x', severity = 'low', {text}, run = function() end }}"
@@ -630,4 +767,9 @@ fn bad_declarations_fail_the_load() {
     )
     .expect_err("passive");
     assert!(error.contains("`payloads` is for active checks"), "{error}");
+    let error = register(
+        "t.check.passive{ id = 'a.b', title = 'x', severity = 'low', stored = true, run = function() end }",
+    )
+    .expect_err("passive");
+    assert!(error.contains("`stored` is for active checks"), "{error}");
 }

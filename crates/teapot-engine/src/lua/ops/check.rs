@@ -38,6 +38,22 @@
 //!   against the run's timing allowance (`check_ctx::TIMING_PROBES`, for a
 //!   check that declares `timing = true`) and in [`ActiveOutcome::sent`].
 //!
+//! - `ctx:readback{...}` (bn-3bhm): a second-order check's read-back. The
+//!   pages are chosen here ([`readback`], `crate::scan::readback`): each
+//!   same-origin redirect target of the run's own submissions, then the
+//!   GET pages of the endpoint's origin that history knows, none whose
+//!   target carries the run's marker, each a fresh GET in the
+//!   submissions' scope (`readback_get`), at most
+//!   `READBACK_PER_RUN` a run and the scan's cap. Each page is a GET sent as
+//!   `ctx:send` sends (admitted in the job, the session sender), counted in
+//!   [`ActiveOutcome::readbacks`]; only a whole `200` answer is read and
+//!   given to the check; a page known and not read is counted in
+//!   [`ActiveOutcome::unread`], and so is every known page of a stored
+//!   check that sent and never read back (at least 1), and a read-back
+//!   that read no page whole (at least 1, even with no page to read). The
+//!   scan writes both in the run's `endpoint_tests` row, and a row with
+//!   `unread` above 0 is never a clean evaluation.
+//!
 //! `ctx:differs` runs in the check state (`teapot_core::baseline`), not
 //! here.
 //!
@@ -70,13 +86,14 @@ use teapot_core::findings::{
 use teapot_core::flow::body::Completeness;
 use teapot_core::flow::{Destination, FlowId, Headers, Origin, Request, WireBytes};
 use teapot_core::points::{self, Location, Point, write};
-use teapot_core::scan::Profile;
+use teapot_core::scan::{Profile, READBACK_PER_RUN};
 use teapot_core::session::SessionRef;
 use teapot_core::shape::{Input, Shape};
 use teapot_lua::api::check::CheckReg;
 use teapot_lua::api::check_ctx::{
     ActiveCall, CheckOp, CheckResponse, CheckValue, GivenBaseline, MAX_BODY, MAX_REPORTS,
-    PointEdit, ReportRequest, ResponseClass, TIMING_PROBES, TimingRequest, TimingResult,
+    NONCE_LETTERS, PointEdit, ReadPage, ReadbackRequest, ReadbackResult, ReportRequest,
+    ResponseClass, TIMING_PROBES, TimingRequest, TimingResult,
 };
 use teapot_lua::error::{ErrorKind, Reason};
 use teapot_lua::handoff::{BodyState, FlowSnapshot};
@@ -128,6 +145,17 @@ pub const VALUE_CHANGED: &str = "value-changed";
 /// bn-bgg0: the reason of `ctx:timing` from a check that does not declare
 /// `timing = true` (the scan's estimate counts no timing for it).
 pub const TIMING_NOT_DECLARED: &str = "timing-not-declared";
+
+/// bn-3bhm: the reason of `ctx:readback` from a check that does not declare
+/// `stored = true`.
+pub const READBACK_NOT_DECLARED: &str = "readback-not-declared";
+
+/// bn-3bhm: the reason of a second `ctx:readback` in one run.
+pub const READBACK_ONCE: &str = "readback-once";
+
+/// bn-3bhm: the reason of `ctx:readback` on a `--macro` scan: the pages of
+/// history would not carry the values the macro bound.
+pub const READBACK_MACRO: &str = "macro-target";
 
 // ---- What a scan hands over -------------------------------------------------------
 
@@ -353,6 +381,9 @@ pub struct ActiveRun {
     /// bn-1b46: every finding writer lifecycle belongs to this run's
     /// retained scan slot, so cancellation cannot race report application.
     pub on_finding: Option<OnFinding>,
+    /// bn-3bhm: the pages the scan's second-order checks read back, and
+    /// the scan's cap (`ctx:readback`); `None` for a scan without them.
+    pub readback: Option<Arc<crate::scan::readback::ReadbackSet>>,
 }
 
 /// bn-1b46: the finding-writer lifecycle an [`ActiveRun`] reports to.
@@ -395,6 +426,44 @@ pub struct ActiveOutcome {
     /// bn-3m6r: a send of the run was skipped because the job found the
     /// target down (`host-unreachable`): the run did not test the endpoint.
     pub target_down: bool,
+    /// bn-3bhm: read-back pages admitted (`ctx:readback`).
+    pub readbacks: u32,
+    /// bn-3bhm: read-back pages known and not read: a run with any is not
+    /// a clean evaluation.
+    pub unread: u32,
+    /// bn-3bhm: why pages the sender refused are unread (`reason: words`),
+    /// at most [`MAX_UNREAD_REASONS`], each once.
+    pub unread_reasons: Vec<String>,
+}
+
+/// bn-3bhm: the most distinct reasons a run keeps for unread pages.
+pub const MAX_UNREAD_REASONS: usize = 8;
+
+/// bn-3bhm: why the read-back answer `r` is unread, when the sender says:
+/// blocked or challenged (no solve runs for a read-back), else its refusal.
+fn unread_reason(r: &CheckResponse) -> Option<String> {
+    let message = r.message.as_deref().unwrap_or("");
+    if r.class == ResponseClass::Blocked {
+        let what = r
+            .blocked
+            .as_deref()
+            .or(r.refused.as_deref())
+            .unwrap_or("blocked");
+        return Some(format!(
+            "{}: the read-back was answered {what}; no challenge solve or retry runs for a read-back, so the page is unread",
+            crate::scan::readback::CHALLENGED
+        ));
+    }
+    r.refused
+        .as_ref()
+        .map(|reason| format!("{reason}: {message}"))
+}
+
+/// Keep `why` in `reasons`, once, up to [`MAX_UNREAD_REASONS`].
+fn note_reason(reasons: &mut Vec<String>, why: String) {
+    if reasons.len() < MAX_UNREAD_REASONS && !reasons.contains(&why) {
+        reasons.push(why);
+    }
 }
 
 // ---- The calls in flight ----------------------------------------------------------
@@ -402,6 +471,9 @@ pub struct ActiveOutcome {
 /// One registered call.
 struct Active {
     run: ActiveRun,
+    /// bn-3bhm: the run's marker letters ([`ActiveCall::nonce`]): a
+    /// read-back target that carries them is never read.
+    nonce: String,
     state: Mutex<RunState>,
 }
 
@@ -426,6 +498,14 @@ struct RunState {
     timing: u32,
     /// bn-2evr: the last `not-in-check` the run was answered with.
     last_refusal: Option<OpError>,
+    /// bn-3bhm: `ctx:readback` was called.
+    readback_done: bool,
+    /// bn-3bhm: read-back pages admitted.
+    readbacks: u32,
+    /// bn-3bhm: read-back pages known and not read.
+    unread: u32,
+    /// bn-3bhm: why refused pages are unread.
+    unread_reasons: Vec<String>,
 }
 
 impl RunState {
@@ -542,6 +622,7 @@ impl Drop for Registered<'_> {
 /// cancelled), the Lua job is cancelled with it.
 pub async fn run_active(cx: &Cx, engine: &EngineCtx, run: ActiveRun) -> ActiveOutcome {
     let id = crate::lua::next_job_id();
+    let letters = nonce();
     let call = ActiveCall {
         script: run.script.clone(),
         check: run.check.id.clone(),
@@ -549,6 +630,7 @@ pub async fn run_active(cx: &Cx, engine: &EngineCtx, run: ActiveRun) -> ActiveOu
         point: run.point.clone(),
         probe: run.probe.clone(),
         macro_target: run.target.macro_link.is_some(),
+        nonce: letters.clone(),
     };
     let caller = Caller {
         script: Some(run.script.clone()),
@@ -556,6 +638,7 @@ pub async fn run_active(cx: &Cx, engine: &EngineCtx, run: ActiveRun) -> ActiveOu
     };
     let registered = Arc::new(Active {
         run,
+        nonce: letters,
         state: Mutex::new(RunState::default()),
     });
     calls().insert(id, Arc::clone(&registered));
@@ -594,6 +677,11 @@ pub async fn run_active(cx: &Cx, engine: &EngineCtx, run: ActiveRun) -> ActiveOu
         }
         (result, _) => result,
     };
+    // bn-3bhm: a second-order check that stored something and never read
+    // it back evaluated nothing: every page it could have read is unread.
+    if registered.run.check.stored && st.sent > 0 && !st.readback_done {
+        st.unread = st.unread.max(known_pages(&registered.run).max(1));
+    }
     ActiveOutcome {
         lua_job: id,
         result,
@@ -604,7 +692,35 @@ pub async fn run_active(cx: &Cx, engine: &EngineCtx, run: ActiveRun) -> ActiveOu
         findings: std::mem::take(&mut st.findings),
         ended: st.ended.take(),
         target_down: st.target_down,
+        readbacks: st.readbacks,
+        unread: st.unread,
+        unread_reasons: std::mem::take(&mut st.unread_reasons),
     }
+}
+
+/// bn-3bhm: the run's random letters for `ctx:marker`
+/// (`check_ctx::NONCE_LETTERS` lower-case letters); empty without a random
+/// source, and `ctx:marker` then raises: a marker that is not unique would
+/// tie a page to the wrong submission.
+fn nonce() -> String {
+    let mut bytes = [0u8; NONCE_LETTERS];
+    if getrandom::fill(&mut bytes).is_err() {
+        tracing::warn!("no random source for a second-order check's markers");
+        return String::new();
+    }
+    bytes.iter().map(|b| char::from(b'a' + b % 26)).collect()
+}
+
+/// bn-3bhm: how many pages of its origin the run's scan knows (the count a
+/// run that never read back leaves unread).
+fn known_pages(run: &ActiveRun) -> u32 {
+    let origin = crate::scan::readback::origin_of(&run.target.destination);
+    run.readback
+        .as_ref()
+        .and_then(|set| set.known(&origin))
+        .map_or(0, |k| {
+            u32::try_from(k.pages.len()).unwrap_or(u32::MAX) + u32::from(k.more)
+        })
 }
 
 // ---- The operations ---------------------------------------------------------------
@@ -636,6 +752,8 @@ pub async fn run(cx: &Cx, engine: &EngineCtx, job: JobId, op: CheckOp) -> OpResu
         CheckOp::Report(report) => report_one(cx, engine, &call, &report).await,
         // bn-bgg0: `CheckOp::Timing` (the exclusive timing lane).
         CheckOp::Timing(request) => Box::pin(timing(cx, engine, job, &call, &request)).await,
+        // bn-3bhm: `CheckOp::Readback` (a second-order check's read-back).
+        CheckOp::Readback(request) => Box::pin(readback(cx, engine, &call, &request)).await,
         _ => Err(OpError {
             code: 1,
             reason: "not-available".to_owned(),
@@ -1313,6 +1431,8 @@ enum Kind {
     Baseline,
     /// bn-bgg0: a `ctx:timing` probe (counted as a payload send).
     Timing,
+    /// bn-3bhm: a `ctx:readback` page.
+    Readback,
 }
 
 /// bn-bgg0: a probe on a held timing lane, and how long it waits.
@@ -1470,6 +1590,7 @@ async fn send_message(
         match kind {
             Kind::Payload | Kind::Timing => st.sent += 1,
             Kind::Baseline => st.baselines += 1,
+            Kind::Readback => st.readbacks += 1,
         }
     }
     let mut send = Send::replay(message, destination.clone(), target.parent);
@@ -1478,6 +1599,11 @@ async fn send_message(
     send.label = label;
     send.follow = 0;
     send.keep_answer = true;
+    // bn-3bhm: a read-back is checked as a plain GET in the sender, after
+    // the session and every hook (`crate::scan::readback::is_plain_get`).
+    if matches!(kind, Kind::Readback) {
+        send.wire_check = crate::replay::WireCheck::PlainGet;
+    }
     send.tags = vec![TAG.to_owned(), format!("check:{}", run.check.id)];
     send.job = Some(job.id());
     let mut options = SendOptions::default().in_job(job.clone());
@@ -1528,6 +1654,7 @@ async fn send_message(
         }
     };
     admission.sent();
+    let logged_out = answered.logged_out.is_some();
     let blocked = answered.blocked().cloned();
     if !answered.job_block_accounted() {
         job.record_block(&request_target.host, blocked.as_ref());
@@ -1543,7 +1670,17 @@ async fn send_message(
         return Ok(r);
     };
     state(call).own(hop.flow);
-    hop_response(call, job, hop, blocked.as_ref())
+    let mut r = hop_response(call, job, hop, blocked.as_ref())?;
+    // bn-3bhm: a read-back answered logged out is not a page read: no
+    // login or retry ran for it (`Send::helpers_allowed`).
+    if matches!(kind, Kind::Readback) && logged_out {
+        r.refused = Some(crate::scan::readback::LOGGED_OUT.to_owned());
+        r.message = Some(
+            "the read-back was answered logged out; no login or retry runs for a read-back, so the page is unread"
+                .to_owned(),
+        );
+    }
+    Ok(r)
 }
 
 /// What the check sees of a sent hop; the job's end when a stop cut it.
@@ -1745,6 +1882,193 @@ async fn baseline(cx: &Cx, engine: &EngineCtx, call: &Active) -> OpResult {
     let samples: Arc<[CheckResponse]> = samples.into();
     state(call).baseline = Some(Arc::clone(&samples));
     Ok(OpValue::Check(CheckValue::Baseline(samples.to_vec())))
+}
+
+// ---- ctx:readback (bn-3bhm) ---------------------------------------------------------
+
+fn readback_value(result: ReadbackResult) -> OpResult {
+    Ok(OpValue::Check(CheckValue::Readback(Box::new(result))))
+}
+
+fn readback_refused(word: &str, message: String) -> OpResult {
+    readback_value(ReadbackResult {
+        cap: READBACK_PER_RUN,
+        refused: Some(word.to_owned()),
+        message: Some(message),
+        ..ReadbackResult::default()
+    })
+}
+
+/// One page a run may read: its origin-form target and the request sent.
+struct Candidate {
+    target: Vec<u8>,
+    request: Request,
+}
+
+/// The pages run `call` reads back after `request`'s submissions, in
+/// order (module docs), and whether more are known than listed.
+fn candidates(call: &Active, request: &ReadbackRequest) -> (Vec<Candidate>, bool) {
+    use crate::scan::readback::{
+        avoided, carries_marker, origin_of, readback_get, redirect_target,
+    };
+    let run = &call.run;
+    let target = &run.target;
+    let dest = &target.destination;
+    let from = target
+        .request
+        .line
+        .as_ref()
+        .map_or_else(Vec::new, |l| l.target.0.clone());
+    let own = state(call).own.clone();
+    let avoid = teapot_core::crawl::Avoid::default();
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for sub in &request.from {
+        // Only the run's own submissions, and only a redirect.
+        let mine = sub.flow.is_some_and(|f| own.contains(&f));
+        let redirect = sub.status.is_some_and(|s| (300..400).contains(&s));
+        let Some(location) = sub.location.as_deref().filter(|_| mine && redirect) else {
+            continue;
+        };
+        let Some(to) = redirect_target(dest, &from, location) else {
+            continue;
+        };
+        // A target that names the marker would show it because it asked.
+        if carries_marker(&to, &call.nonce)
+            || avoided(&avoid, dest, &to)
+            || !seen.insert(to.clone())
+        {
+            continue;
+        }
+        let request = readback_get(&target.request, &target.request, &to);
+        out.push(Candidate {
+            target: to,
+            request,
+        });
+    }
+    let known = run
+        .readback
+        .as_ref()
+        .and_then(|set| set.known(&origin_of(dest)));
+    let Some(known) = known else {
+        return (out, false);
+    };
+    let own_path =
+        crate::scan::readback::origin_form(&from).map(|t| crate::scan::readback::path_of(&t));
+    let same: Vec<_> = known
+        .pages
+        .iter()
+        .filter(|p| Some(crate::scan::readback::path_of(&p.target)) == own_path)
+        .collect();
+    let rest = known
+        .pages
+        .iter()
+        .filter(|p| Some(crate::scan::readback::path_of(&p.target)) != own_path);
+    for page in same.into_iter().chain(rest) {
+        if !carries_marker(&page.target, &call.nonce) && seen.insert(page.target.clone()) {
+            out.push(Candidate {
+                target: page.target.clone(),
+                request: readback_get(&target.request, &page.request, &page.target),
+            });
+        }
+    }
+    (out, known.more)
+}
+
+/// `ctx:readback{...}`: the pages read, counted against the run's and the
+/// scan's caps (module docs).
+async fn readback(
+    cx: &Cx,
+    engine: &EngineCtx,
+    call: &Active,
+    request: &ReadbackRequest,
+) -> OpResult {
+    let run = &call.run;
+    if !run.check.stored {
+        return readback_refused(
+            READBACK_NOT_DECLARED,
+            format!(
+                "check {} does not declare `stored = true` in t.check.active, so it reads nothing back",
+                run.check.id
+            ),
+        );
+    }
+    {
+        let mut st = state(call);
+        if st.readback_done {
+            drop(st);
+            return readback_refused(
+                READBACK_ONCE,
+                "a run reads back once, after all its submissions".to_owned(),
+            );
+        }
+        st.readback_done = true;
+    }
+    if run.target.macro_link.is_some() {
+        let known = known_pages(run).max(1);
+        state(call).unread += known;
+        return readback_refused(
+            READBACK_MACRO,
+            "a --macro scan cannot read pages of history back: they would not carry the values the macro bound; the run is unevaluated".to_owned(),
+        );
+    }
+    let (pages, more) = candidates(call, request);
+    let mut result = ReadbackResult {
+        cap: READBACK_PER_RUN,
+        unread: u32::from(more),
+        ..ReadbackResult::default()
+    };
+    let total = pages.len();
+    for (i, page) in pages.into_iter().enumerate() {
+        let left = u32::try_from(total - i).unwrap_or(u32::MAX);
+        if result.pages.len() >= READBACK_PER_RUN as usize
+            || i >= READBACK_PER_RUN as usize
+            || !run.readback.as_ref().is_some_and(|set| set.take())
+        {
+            result.unread = result.unread.saturating_add(left);
+            break;
+        }
+        let path = crate::scan::readback::path_of(&page.target);
+        let label = format!("scan {} read-back", run.check.id);
+        let message = Message::Request {
+            request: Box::new(page.request),
+            body: None,
+        };
+        let r = Box::pin(send_message(
+            cx,
+            engine,
+            call,
+            &run.target,
+            message,
+            label,
+            Kind::Readback,
+            None,
+        ))
+        .await?;
+        // Only the whole current page is read: a 304, a 206, a redirect or
+        // an error shows nothing of what was stored.
+        if r.class == ResponseClass::Answered
+            && r.status == Some(200)
+            && !r.truncated
+            && r.refused.is_none()
+        {
+            result.read += 1;
+            result.pages.push(ReadPage { path, response: r });
+        } else {
+            result.unread = result.unread.saturating_add(1);
+            // A page the sender refused (an override header, a CSRF token
+            // to refresh, a scope refusal), or answered logged out, blocked
+            // or challenged: why it is unread, in the result and the row.
+            if let Some(why) = unread_reason(&r) {
+                note_reason(&mut result.unread_reasons, why.clone());
+                note_reason(&mut state(call).unread_reasons, why);
+            }
+        }
+    }
+    // A run that read no page whole checked nothing: unevaluated, even
+    // when no page was there to read (never a clean negative).
+    state(call).unread += result.unread.max(u32::from(result.read == 0));
+    readback_value(result)
 }
 
 /// What `ctx:report` records under (bn-89xq).

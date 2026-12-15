@@ -531,6 +531,10 @@ expression: pretty(schema)
             "description": "`enabled`, `overridden`, `file-replaced`, `conflict`, `not-loaded`\nor `disabled`.",
             "type": "string"
           },
+          "stored": {
+            "description": "A second-order check (`stored = true`; bn-3bhm): it leaves data on\nthe target, so only `scan start --stored` runs it. Absent when false.",
+            "type": "boolean"
+          },
           "title": {
             "description": "What a finding of it is called.",
             "type": "string"

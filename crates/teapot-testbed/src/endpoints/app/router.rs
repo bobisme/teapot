@@ -390,6 +390,8 @@ pub fn groups() -> Vec<&'static [AppRoute]> {
         super::hidden_noise::ROUTES,
         // bn-3nsj: forms for the CSRF refresh.
         super::csrf_refresh::ROUTES,
+        // bn-3bhm: second-order fixtures (gap G11).
+        super::stored::ROUTES,
     ]
 }
 
@@ -532,6 +534,10 @@ where
     // bn-3nsj: forms for the CSRF refresh.
     if let Some(call) = miss.find(req, super::csrf_refresh::ROUTES) {
         return super::csrf_refresh::serve(conn, req, &call).await;
+    }
+    // bn-3bhm: second-order fixtures (gap G11).
+    if let Some(call) = miss.find(req, super::stored::ROUTES) {
+        return super::stored::serve(conn, req, &call).await;
     }
 
     if miss.allow.is_empty() {

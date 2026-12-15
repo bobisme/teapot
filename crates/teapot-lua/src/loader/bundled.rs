@@ -115,6 +115,11 @@ pub const ALL: &[Bundled] = &[
         name: "active-exposed",
         text: include_str!("../../bundled/active-exposed.lua"),
     },
+    // bn-3bhm: second-order stored XSS and SSTI (opt-in, `--stored`).
+    Bundled {
+        name: "active-stored",
+        text: include_str!("../../bundled/active-stored.lua"),
+    },
 ];
 
 /// The bundled modules (`require("<name>")` from any script).

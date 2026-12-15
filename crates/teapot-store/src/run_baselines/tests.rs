@@ -212,6 +212,43 @@ fn a_decided_skip_is_an_outcome_and_never_evidence() {
     );
 }
 
+/// bn-3bhm: a second-order run that left a read-back page unread looked
+/// for its marker on fewer pages than it knew: never a clean negative, in
+/// the baseline's tests and in the CI gate's outcomes alike.
+#[test]
+fn a_stored_run_with_unread_pages_is_not_clean() {
+    let conn = conn();
+    job(&conn, 1);
+    node(&conn, A, "/a");
+    for detail in [
+        r#"{"check": "xss.stored", "sent": 1, "refused": 0, "readback": 8, "unread": 3, "error": null}"#,
+        r#"{"check": "ssti.stored", "sent": 4, "refused": 0, "readback": 2, "unread": 0, "error": null}"#,
+    ] {
+        tested(&conn, 1, A, None, detail);
+    }
+    let (_, e) = evidence(&conn, 1, &Limits::DEFAULT)
+        .expect("reads")
+        .expect("job");
+    let clean: Vec<_> = e
+        .tests
+        .iter()
+        .map(|t| (t.check.as_str(), t.clean))
+        .collect();
+    assert_eq!(clean, [("xss.stored", false), ("ssti.stored", true)]);
+    let outcomes: Vec<_> = outcomes(&conn, 1, &Limits::DEFAULT)
+        .expect("reads")
+        .into_iter()
+        .map(|o| (o.check, o.outcome))
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            ("xss.stored".to_owned(), Outcome::Unfinished),
+            ("ssti.stored".to_owned(), Outcome::Clean),
+        ]
+    );
+}
+
 #[test]
 fn a_run_that_errored_was_cut_or_refused_is_not_clean() {
     let conn = conn();

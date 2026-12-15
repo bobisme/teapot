@@ -193,7 +193,7 @@ pub enum Outcome {
     /// The check ran and finished cleanly (with or without a finding).
     Clean,
     /// The check ran and did not finish cleanly: an error, a cut, a refused
-    /// request.
+    /// request, or (bn-3bhm) a read-back page left unread.
     Unfinished,
     /// The scan decided not to run it, for this reason (`check-method`,
     /// `silent`).
@@ -232,6 +232,7 @@ pub fn outcomes(
          json_extract(detail, '$.error') IS NULL \
            AND coalesce(json_extract(detail, '$.cut'), 0) = 0 \
            AND coalesce(json_extract(detail, '$.refused'), 0) = 0 \
+           AND coalesce(json_extract(detail, '$.unread'), 0) = 0 \
          FROM endpoint_tests WHERE job = ?1 AND kind = 'scanned' ORDER BY id LIMIT ?2",
     )?;
     let rows = stmt
@@ -282,6 +283,7 @@ fn tests_of(
          json_extract(detail, '$.error') IS NULL \
            AND coalesce(json_extract(detail, '$.cut'), 0) = 0 \
            AND coalesce(json_extract(detail, '$.refused'), 0) = 0 \
+           AND coalesce(json_extract(detail, '$.unread'), 0) = 0 \
          FROM endpoint_tests WHERE job = ?1 AND kind = 'scanned' \
            AND json_extract(detail, '$.skipped') IS NULL ORDER BY id LIMIT ?2",
     )?;

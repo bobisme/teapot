@@ -245,6 +245,13 @@ pub struct Send {
     /// `crate::sessions::SessionSend`, never by a caller directly. Only the
     /// stored error's words depend on it ([`Outcome::stored_error`]).
     pub resend_if_unknown: bool,
+    /// bn-3bhm (review cr-1338pw): with [`WireCheck::PlainGet`], only a
+    /// plain `GET` may be written: each
+    /// request, the first and every redirect hop, is checked exactly as it
+    /// would be written, after the session and every hook
+    /// ([`crate::scan::readback::is_plain_get`]), and refused before any
+    /// gate or byte when it is not. Set only by a scan's read-back.
+    pub wire_check: WireCheck,
     /// bn-6e58: where its request units come from: the shared block, or
     /// (a referenced `requests send`) a hallpass debit of its own for each
     /// request it writes, the first and every redirect hop. A clone (a
@@ -397,6 +404,18 @@ pub struct HopAnswer<'a> {
     pub blocked: bool,
 }
 
+/// bn-3bhm: what [`Send::wire_check`] checks of each request exactly as it
+/// would be written, after the session and every hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WireCheck {
+    /// Nothing more: every sender but a scan's read-back.
+    #[default]
+    Any,
+    /// A plain `GET` only ([`crate::scan::readback::is_plain_get`]): a
+    /// scan's read-back.
+    PlainGet,
+}
+
 /// A shared [`HopSession`] on a [`Send`]. Equal only to itself (the same
 /// allocation); `Debug` shows the session's name and nothing else.
 #[derive(Clone)]
@@ -417,6 +436,17 @@ impl PartialEq for SessionHook {
 impl Eq for SessionHook {}
 
 impl Send {
+    /// bn-3bhm (review cr-1338pw): whether a helper may send anything on
+    /// this send's behalf: a CSRF source fetch or token refresh, a login
+    /// or relogin, a retry, a challenge switch or solve. Not for a read-back
+    /// ([`WireCheck::PlainGet`]): a read-back sends exactly one request,
+    /// plus its own redirect hops, and never causes any other. Every helper
+    /// asks through `crate::sessions::SessionRequest::helpers_allowed`.
+    #[must_use]
+    pub const fn helpers_allowed(&self) -> bool {
+        matches!(self.wire_check, WireCheck::Any)
+    }
+
     /// A replay of `parent`'s request: origin `replay`, work `replay`, no
     /// redirects followed.
     #[must_use]
@@ -439,6 +469,7 @@ impl Send {
             job: None,
             session: None,
             resend_if_unknown: false,
+            wire_check: WireCheck::Any,
             units: UnitSource::Shared,
             run: None,
         }
@@ -996,8 +1027,12 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
     /// [`SendError`] when a check refused (nothing spent).
     pub fn checked(&self, send: Send) -> Result<Checked, SendError> {
         let base = self.prepare(&send)?;
-        let (prepared, hop_edits) =
-            self.applied(send.session.as_ref(), &base, &send.destination)?;
+        let (prepared, hop_edits) = self.applied(
+            send.session.as_ref(),
+            &base,
+            &send.destination,
+            send.wire_check,
+        )?;
         let tags: Vec<String> = send.tags.iter().cloned().chain(hop_edits.tags).collect();
         let provenance = FlowProvenance::originated(send.origin, send.parent);
         let work = Work::new(send.kind, send.label.clone());
@@ -1078,7 +1113,35 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
     /// `prepared` with the session applied for `destination` (bn-wef0):
     /// the bytes are built again from the edited request. Raw bytes and a
     /// send with no session are returned as they are.
+    ///
+    /// bn-3bhm: with [`WireCheck::PlainGet`] (a read-back), the result, exactly as
+    /// it will be written, must be a plain `GET`
+    /// ([`crate::scan::readback::is_plain_get`]); this is the one place it
+    /// is checked.
     fn applied(
+        &self,
+        session: Option<&SessionHook>,
+        prepared: &Prepared,
+        destination: &Destination,
+        wire_check: WireCheck,
+    ) -> Result<(Prepared, HopEdits), SendError> {
+        let applied = self.with_session(session, prepared, destination)?;
+        if wire_check == WireCheck::PlainGet {
+            let (wire, _) = &applied;
+            if wire.raw {
+                return Err(SendError::Hook(HookRefusal::new(
+                    crate::scan::readback::NOT_PLAIN,
+                    "raw bytes are never a read-back; nothing was sent",
+                )));
+            }
+            crate::scan::readback::is_plain_get(&wire.sent, wire.given_body.as_deref())
+                .map_err(SendError::Hook)?;
+        }
+        Ok(applied)
+    }
+
+    /// [`Self::applied`] before its read-back check.
+    fn with_session(
         &self,
         session: Option<&SessionHook>,
         prepared: &Prepared,
@@ -1326,7 +1389,8 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
     ) -> Result<Hop, SendError> {
         // bn-wef0: the session goes on before any check, so the scope and
         // the pass judge the request as it will be written.
-        let (applied, hop_edits) = self.applied(leg.session, leg.prepared, leg.destination)?;
+        let (applied, hop_edits) =
+            self.applied(leg.session, leg.prepared, leg.destination, send.wire_check)?;
         let tags: Vec<String> = leg.tags.iter().cloned().chain(hop_edits.tags).collect();
         let leg = Leg {
             prepared: &applied,

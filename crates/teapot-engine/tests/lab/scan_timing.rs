@@ -841,6 +841,7 @@ impl Lab {
                             baseline: None,
                             probe: None,
                             on_finding: None,
+                            readback: None,
                         });
                     }
                     let futures = runs.into_iter().map(|run| {

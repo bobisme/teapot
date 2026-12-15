@@ -273,6 +273,8 @@ pub struct State {
     pub(super) jwt: super::jwt::JwtState,
     // bn-3nsj: the Cookie pairs each CSRF form post carried.
     pub(super) csrf: super::csrf_refresh::CsrfState,
+    // bn-3bhm: the second-order fixtures' saved values.
+    pub(super) stored: super::stored::StoredState,
 }
 
 impl State {
@@ -306,6 +308,8 @@ impl State {
             jwt: super::jwt::JwtState::default(),
             // bn-3nsj.
             csrf: super::csrf_refresh::CsrfState::default(),
+            // bn-3bhm.
+            stored: super::stored::StoredState::default(),
         }
     }
 

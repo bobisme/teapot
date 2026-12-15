@@ -98,6 +98,8 @@ impl OpRunner for Fake {
                     new: true,
                 }
             }
+            // bn-3bhm added CheckOp::Readback; only stored checks issue it.
+            CheckOp::Readback(_) => unreachable!("only a stored check uses ctx:readback"),
             CheckOp::Timing(_) => unreachable!("the SSTI check does not use ctx:timing"),
         };
         done(Ok(OpValue::Check(value)));
@@ -226,6 +228,7 @@ fn run_on(captured: &str, site: Site) -> Outcome {
         id: JobId(1),
         kind: JobKind::Active(Box::new(ActiveCall {
             macro_target: false,
+            nonce: String::new(),
             script: "active-ssti".to_owned(),
             check: CHECK.to_owned(),
             flow: Arc::new(snap),

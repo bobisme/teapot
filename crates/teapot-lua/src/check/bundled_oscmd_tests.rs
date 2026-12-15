@@ -83,6 +83,8 @@ impl OpRunner for Fake {
             panic!("only check ops are expected");
         };
         let value = match op {
+            // bn-3bhm added CheckOp::Readback; only stored checks issue it.
+            CheckOp::Readback(_) => unreachable!("only a stored check uses ctx:readback"),
             CheckOp::Timing(request) => {
                 *self.request.lock().expect("lock") = Some(*request);
                 CheckValue::Timing(Box::new(
@@ -238,6 +240,7 @@ fn run_timed(result: TimingResult) -> (Option<TimingRequest>, Vec<ReportRequest>
         id: JobId(1),
         kind: JobKind::Active(Box::new(ActiveCall {
             macro_target: false,
+            nonce: String::new(),
             script: "active-oscmd".to_owned(),
             check: CHECK.to_owned(),
             flow: Arc::new(snap),

@@ -88,6 +88,8 @@ fn row(entry: &Entry) -> CheckRow {
         severity: c.severity.as_str().to_owned(),
         confidence: c.confidence.as_str().to_owned(),
         profile: c.profile.as_str().to_owned(),
+        // bn-3bhm.
+        stored: c.stored,
         source: entry.origin.source_str().to_owned(),
         state: entry.state.as_str().to_owned(),
         reason: reason(entry),

@@ -52,10 +52,12 @@ sqli.driver-error                     active   medium    bundled  enabled  stand
 sqli.error                            active   high      bundled  enabled  standard  active-sqli            -
 sqli.time                             active   high      bundled  enabled  standard  active-sqli            -
 ssti.arith                            active   high      bundled  enabled  standard  active-ssti            -
+ssti.stored                           active   high      bundled  enabled  quick     active-stored          -
 transport.cacheable-auth              passive  low       bundled  enabled  standard  passive-transport      -
 transport.form-http                   passive  medium    bundled  enabled  standard  passive-transport      -
 transport.mixed-content               passive  medium    bundled  enabled  standard  passive-transport      -
 traversal.file                        active   high      bundled  enabled  standard  active-path-traversal  -
 xss.reflected                         active   medium    bundled  enabled  quick     active-xss             -
+xss.stored                            active   high      bundled  enabled  quick     active-stored          -
 xxe.inband                            active   high      bundled  enabled  standard  active-xxe             -
 Next: teapot checks show authz.idor --project <root>/p

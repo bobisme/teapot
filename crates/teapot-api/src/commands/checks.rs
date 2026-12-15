@@ -113,6 +113,10 @@ pub struct CheckRow {
     /// The lowest scan profile that runs it: `quick`, `standard` or
     /// `thorough`.
     pub profile: String,
+    /// A second-order check (`stored = true`; bn-3bhm): it leaves data on
+    /// the target, so only `scan start --stored` runs it. Absent when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stored: bool,
     /// `builtin`, `bundled`, `user` or `project`.
     pub source: String,
     /// `enabled`, `overridden`, `file-replaced`, `conflict`, `not-loaded`

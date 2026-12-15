@@ -90,6 +90,8 @@ impl OpRunner for Fake {
                 new: true,
             },
             // bn-bgg0 added CheckOp::Timing; these checks never issue it.
+            // bn-3bhm added CheckOp::Readback; only stored checks issue it.
+            CheckOp::Readback(_) => unreachable!("only a stored check uses ctx:readback"),
             CheckOp::Timing(_) => unreachable!("host/CORS checks do not use ctx:timing"),
         };
         self.seen.lock().expect("lock").push(op);
@@ -209,6 +211,7 @@ fn run(
         id,
         kind: JobKind::Active(Box::new(ActiveCall {
             macro_target: false,
+            nonce: String::new(),
             script: SCRIPT.to_owned(),
             check: check.to_owned(),
             flow: Arc::new(snap),
@@ -237,7 +240,7 @@ fn run(
                 .sent
                 .push(String::from_utf8_lossy(&e.payload).into_owned()),
             CheckOp::Report(r) => ran.reports.push(*r),
-            CheckOp::Baseline | CheckOp::Timing(_) => {}
+            CheckOp::Baseline | CheckOp::Timing(_) | CheckOp::Readback(_) => {}
         }
     }
     ran

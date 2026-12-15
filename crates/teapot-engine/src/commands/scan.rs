@@ -53,8 +53,8 @@ use serde_json::json;
 use teapot_api::commands::crawl::ReasonCount;
 use teapot_api::commands::scan::{
     LISTED, MethodSkips, STALL_AFTER_SECS, ScanFindings, ScanPlanned, ScanProbe, ScanProgress,
-    ScanReport, ScanSelection, ScanSettings, ScanStart, ScanStartArgs, ScanStatus, ScanStatusArgs,
-    ScanStop, ScanStopArgs, ScanWaiting, ScanWall, reasons,
+    ScanReadback, ScanReport, ScanSelection, ScanSettings, ScanStart, ScanStartArgs, ScanStatus,
+    ScanStatusArgs, ScanStop, ScanStopArgs, ScanWaiting, ScanWall, reasons,
 };
 use teapot_api::commands::sessions::{SessionSource, SessionUsed};
 use teapot_api::registry::{
@@ -67,7 +67,8 @@ use teapot_core::flow::{FlowId, FlowState, Origin};
 use teapot_core::html::Url;
 use teapot_core::points::{self, Parts, PointClass};
 use teapot_core::scan::{
-    CheckSpec, FlowInput, FlowMeta, Methods, OverLevel, Profile, ScanPlan, representatives,
+    CheckSpec, FlowInput, FlowMeta, Methods, OverLevel, Profile, READBACK_PER_RUN,
+    READBACK_PER_SCAN, ScanPlan, representatives,
 };
 use teapot_core::shape::{Input, Shape};
 use teapot_lua::handoff::FlowSnapshot;
@@ -108,6 +109,10 @@ const WAIT_GRACE_SECS: u64 = 60;
 pub const MAX_FLOWS: usize = 2_000;
 /// Bytes of target text quoted in a message or a listed row.
 const CLIP: usize = 200;
+/// bn-3bhm: the reason of a second-order check named without `--stored`.
+pub const STORED_NOT_ASKED: &str = "stored-not-asked";
+/// bn-3bhm: the advice of a scan that runs the second-order checks.
+pub const STORED_LEAVES_DATA: &str = "stored-leaves-data";
 /// Rounds of picking representatives again when one cannot be loaded.
 const LOAD_ROUNDS: usize = 8;
 
@@ -314,6 +319,15 @@ fn macro_flags(args: &ScanStartArgs) -> Result<(), CommandError> {
             reasons::BAD_MACRO,
             "--sessions compares sessions at each endpoint, and the values a macro binds are \
              one session's (--session)",
+        ));
+    }
+    // bn-3bhm: a read-back sends pages of history, which would not carry
+    // the values the macro bound.
+    if args.stored {
+        return Err(usage(
+            reasons::BAD_MACRO,
+            "--stored reads pages of history back, and they would not carry the values a macro \
+             binds: scan the macro step without --stored",
         ));
     }
     MacroEach::parse(args.macro_each.as_deref())
@@ -713,11 +727,15 @@ fn load(
     (inputs, targets, unusable)
 }
 
-/// The active checks of the profile, narrowed by `--checks`.
+/// The active checks of the profile, narrowed by `--checks`. bn-3bhm: a
+/// second-order check (`stored = true`) is in the set only with `stored`
+/// (`--stored`); naming one in `--checks` without it is refused
+/// (`stored-not-asked`).
 fn checks(
     ctx: &EngineCtx,
     profile: Profile,
     wanted: Option<&str>,
+    stored: bool,
 ) -> Result<(Vec<CheckSpec>, BTreeMap<String, ScanCheck>), CommandError> {
     let registry = ctx.checks.registry(&ctx.lua.scripts());
     let lua_profile = teapot_lua::api::check::Profile::parse(profile.as_str())
@@ -738,9 +756,24 @@ fn checks(
     for word in &words {
         if registry
             .active(lua_profile)
-            .any(|e| matches(&e.check.id, word))
+            .any(|e| matches(&e.check.id, word) && (stored || !e.check.stored))
         {
             continue;
+        }
+        // bn-3bhm: a word that names only second-order checks.
+        if let Some(e) = registry
+            .active(lua_profile)
+            .find(|e| matches(&e.check.id, word) && e.check.stored)
+        {
+            return Err(CommandError::usage(
+                STORED_NOT_ASKED,
+                format!(
+                    "{} is a second-order check: it saves a marker on the target and leaves it \
+                     there, so it runs only with --stored",
+                    clip(&e.check.id)
+                ),
+            )
+            .with_fix("teapot scan start --help"));
         }
         let other = registry.running().find(|e| {
             e.check.kind == teapot_lua::api::check::CheckKind::Active && matches(&e.check.id, word)
@@ -770,6 +803,10 @@ fn checks(
     let mut by_id = BTreeMap::new();
     for entry in registry.active(lua_profile) {
         if !words.is_empty() && !words.iter().any(|w| matches(&entry.check.id, w)) {
+            continue;
+        }
+        // bn-3bhm: never in the default set.
+        if entry.check.stored && !stored {
             continue;
         }
         // A check written in Rust has no script to run here (bn-3twn runs
@@ -1087,7 +1124,7 @@ fn finish(
         unusable,
         link,
     } = source;
-    let (mut specs, mut by_id) = checks(ctx, flags.profile, args.checks.as_deref())?;
+    let (mut specs, mut by_id) = checks(ctx, flags.profile, args.checks.as_deref(), args.stored)?;
     // bn-3twn: the built-in authz.idor, planned only with two --sessions.
     let authz_skip = crate::checks::authz::plan(
         ctx,
@@ -1152,6 +1189,46 @@ fn finish(
             .as_ref()
             .map(crate::checks::authz::Skipped::advice),
     );
+    // bn-3bhm: the second-order checks, said in the dry run and the start.
+    let stored_ids: Vec<&String> = by_id
+        .iter()
+        .filter(|(_, c)| c.reg.stored)
+        .map(|(id, _)| id)
+        .collect();
+    let stored_planned = flags.active && plan.work().any(|w| w.check.readback > 0);
+    if !stored_ids.is_empty() {
+        advice.push(Advice::new(
+            AdviceLevel::Info,
+            STORED_LEAVES_DATA,
+            format!(
+                "--stored: {} save a marker on the target with each submission and leave it \
+                 there, then read back at most {READBACK_PER_RUN} page(s) a run and \
+                 {READBACK_PER_SCAN} a scan; a run that leaves a known page unread is \
+                 unevaluated",
+                stored_ids
+                    .iter()
+                    .map(|id| clip(id))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ));
+    }
+    // bn-3bhm: the pages the second-order checks read back, from history,
+    // per origin of a planned endpoint.
+    let readback = if stored_planned {
+        let origins = plan
+            .endpoints
+            .iter()
+            .filter_map(|e| targets.get(&e.flow))
+            .map(|t| crate::scan::readback::origin_of(&t.destination))
+            .collect();
+        let reader = open_reader(ctx)?;
+        Some(Arc::new(crate::scan::readback::ReadbackSet::load(
+            &reader, &origins,
+        )))
+    } else {
+        None
+    };
     // bn-1fva: the names the record keeps on the derived lines, read now.
     let known = super::known_names(ctx);
     let skipped_method = plan.skipped_for_method();
@@ -1217,6 +1294,7 @@ fn finish(
                     .map(clip)
                     .collect()
             }),
+            stored: args.stored,
         },
         plan: ScanPlanned {
             // bn-36jp: the wall time at the rate this job is paced by.
@@ -1282,6 +1360,11 @@ fn finish(
         ended: None,
         macro_run: link.as_ref().map(|l| l.counts()),
         baseline: None,
+        readback: stored_planned.then(|| ScanReadback {
+            per_run: READBACK_PER_RUN,
+            per_scan: READBACK_PER_SCAN,
+            ..ScanReadback::default()
+        }),
     };
     let exact = plan
         .estimate()
@@ -1334,6 +1417,7 @@ fn finish(
             repro_max: flags.repro_max,
             report,
             macro_link: link,
+            readback,
         },
         spec,
         advice,
@@ -2126,6 +2210,7 @@ fn empty(row: &JobRow) -> ScanReport {
         passive: None,
         started: None,
         ended: None,
+        readback: None,
         macro_run: None,
         baseline: None,
     }

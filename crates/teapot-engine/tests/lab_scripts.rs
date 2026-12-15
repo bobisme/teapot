@@ -25,6 +25,9 @@ mod active_sqli;
 // bn-4xv0: the bundled SSTI arithmetic check through a real scan.
 #[path = "lab/active_ssti.rs"]
 mod active_ssti;
+// bn-3bhm: the bundled second-order checks through real scans.
+#[path = "lab/active_stored.rs"]
+mod active_stored;
 // bn-1yet: the bundled reflected-XSS check through a real scan.
 #[path = "lab/active_xss.rs"]
 mod active_xss;

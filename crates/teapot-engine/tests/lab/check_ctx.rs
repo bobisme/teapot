@@ -268,6 +268,7 @@ impl Lab {
                             baseline: None,
                             probe: None,
                             on_finding: None,
+                            readback: None,
                         });
                     }
                     let futures = runs.into_iter().map(|run| {
@@ -405,6 +406,31 @@ t.check.active{
     local rep = ctx:report{ confidence = "tentative", evidence = { base, r },
                             detail = { different = different } }
     return { samples = base.samples, flows = #base.flows, finding = rep.finding, new = rep.new }
+  end,
+}
+t.check.active{
+  id = "lab.unstored", title = "Reads back undeclared", severity = "info",
+  run = function(ctx)
+    local r = ctx:send(ctx.point:with("u1"))
+    local rb = ctx:readback{ r }
+    return { refused = rb.refused, read = rb.read, pages = #rb.pages }
+  end,
+}
+t.check.active{
+  id = "lab.stored", title = "Reads back twice", severity = "info", stored = true,
+  run = function(ctx)
+    local r = ctx:send(ctx.point:with(ctx:marker()))
+    local one = ctx:readback{ r }
+    local two = ctx:readback{ r }
+    return { first = one.refused == nil, read = one.read, unread = one.unread,
+             pages = #one.pages, second = two.refused }
+  end,
+}
+t.check.active{
+  id = "lab.noread", title = "Never reads back", severity = "info", stored = true,
+  run = function(ctx)
+    ctx:send(ctx.point:with(ctx:marker()))
+    return { done = true }
   end,
 }
 "#;
@@ -616,6 +642,59 @@ fn a_report_records_one_finding_with_the_point_the_job_and_the_runs_flows() {
     assert_eq!(source, "active");
     let evidence: i64 = lab.query("SELECT count(*) FROM finding_evidence");
     assert_eq!(evidence, 3, "two baseline flows and the response");
+    lab.stop();
+}
+
+// ---- ctx:readback (bn-3bhm) -----------------------------------------------------------
+
+#[test]
+fn a_read_back_is_refused_unless_declared_and_after_the_first_and_never_sends() {
+    let lab = Lab::start(&[("lab", CHECKS)]);
+    let flow = lab.base("/app/vuln/xss/html?q=hi");
+    let before = lab.requests();
+    let (outcomes, _) = lab.run(
+        vec![Ask::new(flow, "lab.unstored", (Location::Query, "q"))],
+        100,
+    );
+    let out = value(&outcomes[0]);
+    assert_eq!(out["refused"], "readback-not-declared", "{out}");
+    assert_eq!(out["pages"], 0, "{out}");
+    assert_eq!(lab.requests() - before, 1, "the submission only");
+    assert_eq!((outcomes[0].readbacks, outcomes[0].unread), (0, 0));
+
+    // A stored check outside a scan: no redirect and no pages known, so
+    // nothing is read and the run is unevaluated; the second read-back is
+    // refused and sends nothing.
+    let before = lab.requests();
+    let (outcomes, _) = lab.run(
+        vec![Ask::new(flow, "lab.stored", (Location::Query, "q"))],
+        100,
+    );
+    let out = value(&outcomes[0]);
+    assert_eq!(out["first"], true, "{out}");
+    assert_eq!(
+        (&out["read"], &out["pages"]),
+        (&json!(0), &json!(0)),
+        "{out}"
+    );
+    assert_eq!(out["second"], "readback-once", "{out}");
+    assert_eq!(lab.requests() - before, 1, "the submission only");
+    assert_eq!(outcomes[0].readbacks, 0);
+    assert_eq!(outcomes[0].unread, 1, "read nothing: unevaluated");
+    lab.stop();
+}
+
+#[test]
+fn a_stored_check_that_sends_and_never_reads_back_is_unevaluated() {
+    let lab = Lab::start(&[("lab", CHECKS)]);
+    let flow = lab.base("/app/vuln/xss/html?q=hi");
+    let (outcomes, _) = lab.run(
+        vec![Ask::new(flow, "lab.noread", (Location::Query, "q"))],
+        100,
+    );
+    value(&outcomes[0]);
+    assert_eq!(outcomes[0].sent, 1);
+    assert_eq!(outcomes[0].unread, 1, "never a clean negative");
     lab.stop();
 }
 

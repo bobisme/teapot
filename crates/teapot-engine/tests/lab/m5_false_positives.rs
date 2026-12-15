@@ -441,6 +441,9 @@ impl Lab {
         rows.iter()
             .filter(|c| c["kind"] == kind)
             .filter(|c| c["source"] != "user" && c["source"] != "project")
+            // bn-3bhm: the second-order checks run only with `--stored`,
+            // which this scan does not ask for.
+            .filter(|c| c["stored"] != true)
             .filter_map(|c| c["id"].as_str().map(str::to_owned))
             .collect()
     }

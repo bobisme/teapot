@@ -685,8 +685,10 @@ fn the_bundled_active_checks_declare_their_probe_gating() {
         ("sqli.error", true, false, false, 4),
         ("sqli.time", false, true, false, 3),
         ("ssti.arith", true, false, false, 8),
+        ("ssti.stored", false, false, false, 1),
         ("traversal.file", true, false, false, 13),
         ("xss.reflected", true, false, false, 6),
+        ("xss.stored", false, false, false, 1),
         ("xxe.inband", false, false, false, 4),
     ]
     .into_iter()

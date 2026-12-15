@@ -1167,6 +1167,23 @@ expression: body
       "title": "Server-side template injection"
     },
     {
+      "confidence": "firm",
+      "file": null,
+      "id": "ssti.stored",
+      "kind": "active",
+      "line": 178,
+      "profile": "quick",
+      "reason": null,
+      "replaced_by": null,
+      "replaces": [],
+      "script": "active-stored",
+      "severity": "high",
+      "source": "bundled",
+      "state": "enabled",
+      "stored": true,
+      "title": "Stored server-side template injection"
+    },
+    {
       "confidence": "tentative",
       "file": null,
       "health": {
@@ -1275,6 +1292,23 @@ expression: body
       "source": "bundled",
       "state": "enabled",
       "title": "Reflected cross-site scripting"
+    },
+    {
+      "confidence": "firm",
+      "file": null,
+      "id": "xss.stored",
+      "kind": "active",
+      "line": 126,
+      "profile": "quick",
+      "reason": null,
+      "replaced_by": null,
+      "replaces": [],
+      "script": "active-stored",
+      "severity": "high",
+      "source": "bundled",
+      "state": "enabled",
+      "stored": true,
+      "title": "Stored cross-site scripting"
     },
     {
       "confidence": "firm",

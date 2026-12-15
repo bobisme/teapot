@@ -65,6 +65,11 @@ pub const SURFACE: Surface = Surface {
             "teapot scan start 'host:app.example.test' --profile thorough --session alice --yes",
             2,
         ),
+        // bn-3bhm: the second-order checks.
+        (
+            "teapot scan start 'host:app.example.test' --stored --methods all --yes",
+            2,
+        ),
         (
             "teapot scan start 'host:app.example.test' --passive --wait",
             2,

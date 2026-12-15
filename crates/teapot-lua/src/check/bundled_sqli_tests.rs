@@ -140,6 +140,8 @@ impl OpRunner for Fake {
                     .collect();
                 CheckValue::Baseline(samples)
             }
+            // bn-3bhm added CheckOp::Readback; only stored checks issue it.
+            CheckOp::Readback(_) => unreachable!("only a stored check uses ctx:readback"),
             CheckOp::Timing(mut request) => {
                 self.resolve(&mut request.control);
                 for (edit, _) in &mut request.delays {
@@ -323,6 +325,7 @@ fn run_on(
         id: JobId(1),
         kind: JobKind::Active(Box::new(ActiveCall {
             macro_target,
+            nonce: String::new(),
             script: "active-sqli".to_owned(),
             check: check.to_owned(),
             flow: Arc::new(snap),

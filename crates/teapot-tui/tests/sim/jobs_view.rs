@@ -578,6 +578,7 @@ fn scan_report(job: u64) -> ScanReport {
         passive: None,
         started: Some("2026-11-22T10:00:00Z".to_owned()),
         ended: None,
+        readback: None,
         macro_run: None,
         baseline: None,
     }

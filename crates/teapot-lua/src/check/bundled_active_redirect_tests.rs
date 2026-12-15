@@ -100,6 +100,8 @@ impl OpRunner for Site {
                     new: true,
                 })));
             }
+            // bn-3bhm added CheckOp::Readback; only stored checks issue it.
+            CheckOp::Readback(_) => unreachable!("only a stored check uses ctx:readback"),
             CheckOp::Timing(_) => unreachable!("the redirect/CRLF checks do not use ctx:timing"),
         }
     }
@@ -254,6 +256,7 @@ fn run_at(
         id: JobId(1),
         kind: JobKind::Active(Box::new(ActiveCall {
             macro_target: false,
+            nonce: String::new(),
             script: "active-redirect-crlf".to_owned(),
             check: check.to_owned(),
             flow: Arc::new(snap),
@@ -567,6 +570,7 @@ fn a_parameter_that_already_holds_the_reserved_name_is_left_alone() {
         id: JobId(1),
         kind: JobKind::Active(Box::new(ActiveCall {
             macro_target: false,
+            nonce: String::new(),
             script: "active-redirect-crlf".to_owned(),
             check: REDIRECT.to_owned(),
             flow: Arc::new(snap),

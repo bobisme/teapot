@@ -1003,7 +1003,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
 }
 
 const fn allows_again(in_login: bool, request: &SessionRequest) -> bool {
-    !in_login && !request.options.probe && !request.options.single_request
+    !in_login && !request.options.probe && request.helpers_allowed()
 }
 
 const PAUSED_ACTION: &str = super::login::PAUSED;
@@ -1476,6 +1476,18 @@ mod tests {
         ));
         assert!(!allows_again(false, &request));
         assert!(!unknown_retry_applies(&request));
+    }
+
+    #[test]
+    fn a_read_back_enters_no_retry_relogin_or_challenge_path() {
+        let mut request = asking("GET");
+        request.session = Some(SessionRef::Named(
+            SessionName::new("alice").expect("session name"),
+        ));
+        assert!(allows_again(false, &request), "an ordinary send may");
+        request.send.wire_check = crate::replay::WireCheck::PlainGet;
+        assert!(!request.helpers_allowed());
+        assert!(!allows_again(false, &request));
     }
 
     #[test]

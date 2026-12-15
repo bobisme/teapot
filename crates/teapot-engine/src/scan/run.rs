@@ -17,7 +17,10 @@
 //!    as one [`run_active`] under the scan job: its payloads go
 //!    only where [`payloads_go`] says, never to an endpoint whose baseline
 //!    was challenged, never with a method the check does not take;
-//! 3. one `endpoint_tests` row (`scanned`) per work item run, per endpoint;
+//! 3. one `endpoint_tests` row (`scanned`) per work item run, per endpoint
+//!    (bn-3bhm: a second-order check's row also says how many pages it read
+//!    back, `readback`, and how many it left unread, `unread`; a row with
+//!    `unread` above 0 is not a clean evaluation);
 //! 4. the result: the [`ScanReport`] the job row stores, so a finished scan
 //!    reads the same with or without an engine.
 //!
@@ -179,6 +182,9 @@ pub struct ScanJob {
     /// bn-3w0b: `--macro NAME --step N`: the one endpoint's macro link
     /// (also on its target); `None` for a scan of history.
     pub macro_link: Option<Arc<super::fresh::MacroLink>>,
+    /// bn-3bhm: the pages its second-order checks read back (`scan start
+    /// --stored`); `None` without them.
+    pub readback: Option<Arc<super::readback::ReadbackSet>>,
 }
 
 // ---- The live reports ----------------------------------------------------------------
@@ -767,6 +773,9 @@ struct Slot {
     not_run: bool,
     /// The pipeline reached its end (not cancelled).
     finished: bool,
+    /// bn-3bhm: read-back pages the runs sent, pages they left unread, and
+    /// runs that left any unread.
+    readback: (u64, u64, u64),
 }
 
 /// The active check run in flight in a pipeline (bn-1b46): enough to write
@@ -876,6 +885,8 @@ struct Pipeline {
     seed: u64,
     ordinals: Ordinals,
     slot: Arc<Mutex<Slot>>,
+    /// bn-3bhm: the scan's read-back pages and cap.
+    readback: Option<Arc<super::readback::ReadbackSet>>,
 }
 
 impl Pipeline {
@@ -908,6 +919,7 @@ impl Pipeline {
             seed,
             ordinals,
             slot,
+            readback,
         } = self;
         let Some(target) = target else {
             // The plan names a flow no target stands for: nothing to send.
@@ -1107,6 +1119,7 @@ impl Pipeline {
                 baseline: baseline.clone(),
                 probe: point_probe.and_then(|pr| serde_json::to_value(pr).ok()),
                 on_finding: Some(sink),
+                readback: readback.clone(),
             };
             // bn-3twn: a built-in check runs in Rust (`checks::authz`), not
             // as a script.
@@ -1189,24 +1202,39 @@ impl Pipeline {
                 locked(&slot).over = true;
                 break;
             }
+            let mut detail = json!({
+                "check": item.check,
+                "sent": outcome.sent,
+                "refused": outcome.refused,
+                // Filled from the retained writer count after every
+                // queued or claimed finding call settles.
+                "findings": 0,
+                "error": error,
+            });
+            // bn-3bhm: what a second-order check read back, and left unread
+            // (`unread` above 0: not a clean evaluation).
+            if check.reg.stored {
+                detail["readback"] = json!(outcome.readbacks);
+                detail["unread"] = json!(outcome.unread);
+                if !outcome.unread_reasons.is_empty() {
+                    detail["unread_reasons"] = json!(outcome.unread_reasons);
+                }
+            }
             let test = EndpointTest {
                 shape_key: endpoint.shape.as_str().to_owned(),
                 point_id: item.point.as_ref().map(|id| id.as_str().to_owned()),
                 kind: TestKind::Scanned,
                 job: Some(job.id().0),
                 flow: target.parent,
-                detail: json!({
-                    "check": item.check,
-                    "sent": outcome.sent,
-                    "refused": outcome.refused,
-                    // Filled from the retained writer count after every
-                    // queued or claimed finding call settles.
-                    "findings": 0,
-                    "error": error,
-                }),
+                detail,
                 at: engine.clock.now_utc(),
             };
             let mut s = locked(&slot);
+            if check.reg.stored {
+                s.readback.0 += u64::from(outcome.readbacks);
+                s.readback.1 += u64::from(outcome.unread);
+                s.readback.2 += u64::from(outcome.unread > 0);
+            }
             s.inflight = None;
             s.settled += 1;
             s.ran += 1;
@@ -1258,6 +1286,8 @@ struct Scheduler<'a> {
     slots: Vec<Arc<Mutex<Slot>>>,
     /// The pipelines running now, by endpoint index.
     running: BTreeMap<usize, TaskHandle<()>>,
+    /// bn-3bhm: the scan's read-back pages and cap.
+    readback: Option<Arc<super::readback::ReadbackSet>>,
 }
 
 impl Scheduler<'_> {
@@ -1381,6 +1411,7 @@ impl Scheduler<'_> {
             seed: self.seed,
             ordinals: self.ordinals.clone(),
             slot: Arc::clone(&self.slots[i]),
+            readback: self.readback.clone(),
         }
     }
 
@@ -1429,6 +1460,7 @@ impl Scheduler<'_> {
             skipped,
             inflight,
             decided,
+            readback,
         ) = {
             let mut s = locked(&slot);
             (
@@ -1449,8 +1481,15 @@ impl Scheduler<'_> {
                 std::mem::take(&mut s.skipped),
                 s.inflight.take(),
                 std::mem::take(&mut s.decided),
+                std::mem::take(&mut s.readback),
             )
         };
+        // bn-3bhm: the read-back totals, in plan order.
+        if let Some(r) = p.report.readback.as_mut() {
+            r.pages += readback.0;
+            r.unread += readback.1;
+            r.runs_unevaluated += readback.2;
+        }
         let mut tests: Vec<EndpointTest> = tests
             .into_iter()
             .map(|mut test| {
@@ -1595,6 +1634,7 @@ pub async fn run_in_job(
         repro_max,
         report,
         macro_link,
+        readback,
     } = scan;
     let mut p = Progress {
         report,
@@ -1643,6 +1683,7 @@ pub async fn run_in_job(
                 .map(|_| Arc::new(Mutex::new(Slot::default())))
                 .collect(),
             running: BTreeMap::new(),
+            readback,
         };
         sched
             .run(&mut p, &mut reported, &mut finding_ids, live)
@@ -1852,6 +1893,9 @@ mod tests {
             findings: Vec::new(),
             ended: None,
             target_down: false,
+            readbacks: 0,
+            unread: 0,
+            unread_reasons: Vec::new(),
         };
         let accepted = ActiveOutcome {
             lua_job: teapot_lua::ops::JobId(2),
@@ -1863,6 +1907,9 @@ mod tests {
             findings: vec![42],
             ended: None,
             target_down: false,
+            readbacks: 0,
+            unread: 0,
+            unread_reasons: Vec::new(),
         };
         let mut completions = [refused.clone(), accepted.clone()].into_iter();
         let mut tries = 0;

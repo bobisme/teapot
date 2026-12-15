@@ -339,6 +339,33 @@ fn scan_quick_skips_ambient_unless_points_ask() {
     assert_eq!(plan.classes, vec![PointClass::Query, PointClass::Ambient]);
 }
 
+// bn-3bhm: a second-order check's read-back is an upper bound of its own
+// stage, READBACK_PER_RUN per work item; a check with none adds nothing.
+#[test]
+fn scan_estimate_counts_the_read_back_of_a_stored_check() {
+    let stored = CheckSpec {
+        classes: vec![PointClass::Query],
+        readback: READBACK_PER_RUN,
+        ..CheckSpec::new("xss.stored", Payloads::flat(1))
+    };
+    let flows = [flow(9, "GET", "/items/42?q=a")];
+    let plan = ScanPlan::build(&flows, &[stored, traversal()], &standard());
+    let work = plan.endpoints[0]
+        .points
+        .iter()
+        .filter(|p| p.checks.iter().any(|c| c == "xss.stored"))
+        .count() as u64;
+    assert_eq!(work, 1, "the query point only");
+    let s = plan.estimate.stages;
+    assert_eq!(s.readback, Bound::upper(work * u64::from(READBACK_PER_RUN)));
+    assert!(s.total().at_most >= s.readback.at_most + s.payloads.at_most);
+    // None without a stored check, and the stage is not serialized then.
+    let unstored = ScanPlan::build(&flows, &[traversal()], &standard());
+    assert_eq!(unstored.estimate.stages.readback, Bound::default());
+    let json = serde_json::to_value(unstored.estimate.stages).expect("json");
+    assert!(json.get("readback").is_none(), "{json}");
+}
+
 #[test]
 fn scan_estimate_counts_each_stage() {
     // One endpoint, path segment `items@1`, segment `{id}@2`, query `q`,

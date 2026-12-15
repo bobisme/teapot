@@ -356,6 +356,16 @@ pub struct SessionRequest {
 }
 
 impl SessionRequest {
+    /// Whether a helper may send anything on this request's behalf (a CSRF
+    /// source fetch, a login, a retry, a challenge solve): the one rule
+    /// every helper asks. Not when the caller budgeted exactly one request
+    /// ([`SendOptions::single_request`]) or the send is a read-back
+    /// ([`Send::helpers_allowed`]).
+    #[must_use]
+    pub const fn helpers_allowed(&self) -> bool {
+        !self.options.single_request && self.send.helpers_allowed()
+    }
+
     /// `send` as `session`, with the default options.
     #[must_use]
     pub fn new(send: Send, session: Option<SessionRef>) -> Self {
@@ -1261,6 +1271,17 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         // request sends nothing, not even a CSRF source fetch.
         self.precheck(&request)
             .map_err(PrepareRefused::before_helpers)?;
+        // bn-3bhm: a send no helper may act for (a read-back) whose CSRF
+        // token would need a source fetch is not sent stale: refused here,
+        // before any helper, with nothing written.
+        if !request.send.helpers_allowed() && csrf::needs_refresh(&self.sessions, &request) {
+            return Err(PrepareRefused::before_helpers(SessionSendError::Send(
+                SendError::Hook(HookRefusal::new(
+                    crate::scan::readback::NEEDS_CSRF_REFRESH,
+                    "the read-back carries a CSRF token its session would refresh with a source-page fetch; a read-back sends no request but its own, so it was not sent and the page is unread",
+                )),
+            )));
+        }
         // Boxed: clippy large_futures (callers embed this future in theirs).
         let before = Box::pin(csrf::before(self, cx, &request)).await;
         let helper_writes = before.helper_writes;

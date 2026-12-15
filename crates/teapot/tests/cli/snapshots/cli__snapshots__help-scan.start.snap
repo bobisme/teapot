@@ -80,6 +80,10 @@ Options:
           comma-separated.
       --step <N>
           With --macro: the step whose request is scanned (from 1).
+      --stored
+          Also run the second-order checks (xss.stored, ssti.stored): each
+          saves a marker on the target, leaves it there, and reads back the
+          pages that may show it. Never run without this flag.
       --wait
           Wait for the scan to end and print its result (Ctrl-C stops the
           scan). Exit 3 when it is incomplete or, with
@@ -133,8 +137,16 @@ The plan: the insertion points of each representative (`[scan] headers` adds
 header points) of the classes the profile or --points selects, times the active
 checks of the profile (--checks limits them by id or family).
 
---profile quick tests query, body and path points; standard every class, ambient
-points once per host and session; thorough everything everywhere.
+--stored adds the second-order checks (xss.stored, ssti.stored), which are never
+run without it: each saves a unique inert marker on the target and leaves it
+there, then reads back the pages that may show it: the submission's redirect
+target and the in-scope GET pages history knows for the origin, at most 8 a run
+and 256 a scan.
+
+A run that left a known page unread is unevaluated, never a clean negative (the
+result's readback counts them); a POST form needs --methods all. --profile quick
+tests query, body and path points; standard every class, ambient points once per
+host and session; thorough everything everywhere.
 
 First a probe stage: the endpoint's request three times as a baseline, then
 three harmless requests per point (a marker, a marker with quotes and angle
@@ -233,6 +245,9 @@ Examples:
 
   # Every class at every endpoint of a filter, as alice
   teapot scan start 'host:app.example.test' --profile thorough --session alice --yes
+
+  # Add the second-order checks: save a marker in each form and read it back from other pages
+  teapot scan start 'host:app.example.test' --stored --methods all --yes
 
   # Run the passive checks over history (sends nothing)
   teapot scan start 'host:app.example.test' --passive --wait

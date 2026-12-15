@@ -23,6 +23,19 @@
 //! passive checks over the same flows (sends nothing); both run both.
 //! `--checks` limits the checks by id or family (`xss.reflected`, `xss`).
 //!
+//! `--stored` (bn-3bhm) adds the second-order checks (`stored = true` in
+//! `t.check.active`: `xss.stored`, `ssti.stored`). They are never in the
+//! default set: each run saves a marker on the target and leaves it there,
+//! then reads back the pages that may show it (`ctx:readback`). The read-back
+//! pages are the redirect target of each submission and the in-scope GET
+//! pages history knows for the origin, at most
+//! `teapot_core::scan::READBACK_PER_RUN` a run and
+//! `teapot_core::scan::READBACK_PER_SCAN` a scan (docs/limits.md); a run that
+//! left a known page unread is unevaluated, never a clean negative
+//! ([`ScanReadback`]). The submissions follow the method rule below: a
+//! `POST` form needs `--methods all --yes`. Naming a second-order check in
+//! `--checks` without `--stored` is refused (`stored-not-asked`).
+//!
 //! # Budgets and refusals
 //!
 //! Every request is admitted in the job (`--max-requests`, `--max-time`,
@@ -175,6 +188,11 @@ pub struct ScanStartArgs {
     /// (`xss.reflected,sqli`).
     #[serde(default)]
     pub checks: Option<String>,
+    /// Also run the second-order checks (xss.stored, ssti.stored): each
+    /// saves a marker on the target, leaves it there, and reads back the
+    /// pages that may show it. Never run without this flag.
+    #[serde(default)]
+    pub stored: bool,
     /// `quick`, `standard` or `thorough` (default `[scan] profile`, else
     /// standard).
     #[serde(default)]
@@ -310,6 +328,27 @@ pub struct ScanSettings {
     pub fail_on: Option<String>,
     /// `--sessions`, for the authorization check.
     pub sessions: Vec<String>,
+    /// bn-3bhm: `--stored`: the second-order checks run (they leave data
+    /// on the target).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stored: bool,
+}
+
+/// bn-3bhm: what the second-order checks read back (`--stored`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScanReadback {
+    /// The most pages one run reads back.
+    pub per_run: u32,
+    /// The most pages the scan reads back.
+    pub per_scan: u32,
+    /// Read-back pages sent.
+    pub pages: u64,
+    /// Pages known and not read, over every run (a cap, a refusal, a
+    /// challenge; 1 for a run that read no page whole): each run that left
+    /// one is unevaluated.
+    pub unread: u64,
+    /// Runs left unevaluated: a page unread, or none read whole.
+    pub runs_unevaluated: u64,
 }
 
 /// The plan and its estimate (`teapot_core::scan`).
@@ -939,6 +978,10 @@ pub struct ScanReport {
     pub reproductions: ScanRepros,
     /// What `--passive` did; null without it.
     pub passive: Option<ScanPassive>,
+    /// bn-3bhm: what the second-order checks read back; absent without
+    /// `--stored`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readback: Option<ScanReadback>,
     /// `--macro NAME --step N` (bn-3w0b): the steps before step N; absent
     /// without `--macro`.
     #[serde(default, rename = "macro", skip_serializing_if = "Option::is_none")]
@@ -986,7 +1029,13 @@ impl Command for ScanStart {
          skip flows from scans, fuzzing, races and minimisation. One representative flow per \
          endpoint shape is tested. The plan: the insertion points of each representative (`[scan] headers` \
          adds header points) of the classes the profile or --points selects, times the active checks \
-         of the profile (--checks limits them by id or family). --profile quick tests query, body and \
+         of the profile (--checks limits them by id or family). --stored adds the second-order \
+         checks (xss.stored, ssti.stored), which are never run without it: each saves a unique \
+         inert marker on the target and leaves it there, then reads back the pages that may show \
+         it: the submission's redirect target and the in-scope GET pages history knows for the \
+         origin, at most 8 a run and 256 a scan. A run that left a known page unread is unevaluated, \
+         never a clean negative (the result's readback counts them); a POST form needs --methods \
+         all. --profile quick tests query, body and \
          path points; standard every class, ambient points once per host and session; thorough \
          everything everywhere. First a probe stage: the endpoint's request three times as a \
          baseline, then three harmless requests per point (a marker, a marker with quotes and angle \
@@ -1080,6 +1129,7 @@ impl Command for ScanStart {
         "methods",
         "findings",
         "passive",
+        "readback",
         "baseline",
         "started",
         "ended",
@@ -1094,6 +1144,8 @@ impl Command for ScanStart {
         // classes, `--macro-each` and `--fail-on` words; any other text of
         // these is its size.
         ArgHint::flag("checks").value_name("IDS").kept(Kept::CheckIds),
+        // bn-3bhm: the second-order checks, opt-in.
+        ArgHint::flag("stored"),
         ArgHint::flag("profile").value_name("quick|standard|thorough")
             .words(&["quick", "standard", "thorough"]),
         ArgHint::flag("points").value_name("CLASSES").kept(Kept::WordList(POINT_CLASSES)),
@@ -1132,6 +1184,10 @@ impl Command for ScanStart {
         Example::new(
             "Every class at every endpoint of a filter, as alice",
             "teapot scan start 'host:app.example.test' --profile thorough --session alice --yes",
+        ),
+        Example::new(
+            "Add the second-order checks: save a marker in each form and read it back from other pages",
+            "teapot scan start 'host:app.example.test' --stored --methods all --yes",
         ),
         Example::new(
             "Run the passive checks over history (sends nothing)",

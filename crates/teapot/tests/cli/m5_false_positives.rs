@@ -284,7 +284,8 @@ fn a_thorough_scan_of_every_clean_control_exits_0_with_fail_on_and_finds_nothing
         assert_eq!(scan["settings"]["fail_on"], "info", "{target}: {done:#}");
         endpoints += scan["endpoints"].as_array().map_or(0, Vec::len);
         // Every bundled active check was planned (the list is read, not
-        // written here, so a new check is covered without an edit).
+        // written here, so a new check is covered without an edit), but
+        // the second-order ones, which only `--stored` runs (bn-3bhm).
         let planned: Vec<&str> = scan["settings"]["checks"]
             .as_array()
             .expect("checks")
@@ -293,7 +294,7 @@ fn a_thorough_scan_of_every_clean_control_exits_0_with_fail_on_and_finds_nothing
             .collect();
         for check in listed["checks"].as_array().expect("rows") {
             let id = check["id"].as_str().expect("an id");
-            if id != NEEDS_SESSIONS && check["source"] == "bundled" {
+            if id != NEEDS_SESSIONS && check["source"] == "bundled" && check["stored"] != true {
                 assert!(
                     planned.contains(&id),
                     "{target}: {id} was not planned: {done:#}"

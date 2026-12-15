@@ -759,9 +759,26 @@ fn tracked<'a>(
     sessions: &Sessions,
     request: &'a SessionRequest,
 ) -> Option<(&'a SessionName, &'a Request, Vec<String>)> {
-    if !allows_source_fetch(&request.options) {
+    if !allows_source_fetch(request) {
         return None;
     }
+    carried(sessions, request)
+}
+
+/// bn-3bhm: whether `request` carries a CSRF token of its session with no
+/// fresh value: one the session would refresh with a source-page fetch.
+/// A send no helper may act for (a read-back) is refused for it
+/// (`SessionSend::prepare`).
+pub(super) fn needs_refresh(sessions: &Sessions, request: &SessionRequest) -> bool {
+    carried(sessions, request)
+        .is_some_and(|(name, _, keys)| !missing_and_page(sessions, name, &keys).0.is_empty())
+}
+
+/// [`tracked`] whatever the send allows.
+fn carried<'a>(
+    sessions: &Sessions,
+    request: &'a SessionRequest,
+) -> Option<(&'a SessionName, &'a Request, Vec<String>)> {
     let Some(SessionRef::Named(name)) = &request.session else {
         return None;
     };
@@ -944,8 +961,10 @@ async fn source_turn<R: Resolve + 'static, D: Dial>(
     }
 }
 
-const fn allows_source_fetch(options: &super::SendOptions) -> bool {
-    !options.single_request
+/// The one rule ([`SessionRequest::helpers_allowed`]): no source fetch for
+/// a send that budgeted one request, or for a read-back.
+const fn allows_source_fetch(request: &SessionRequest) -> bool {
+    request.helpers_allowed()
 }
 
 /// What a source fetch got.
@@ -1040,7 +1059,22 @@ mod single_request_tests {
 
     #[test]
     fn single_request_policy_forbids_a_csrf_source_fetch() {
-        let options = super::super::SendOptions::default().single_request();
-        assert!(!allows_source_fetch(&options));
+        let send = crate::replay::Send::replay(
+            crate::replay::Message::Raw(Vec::new()),
+            teapot_core::flow::Destination {
+                scheme: teapot_core::flow::Scheme::Http,
+                host: "h".to_owned(),
+                port: 80,
+            },
+            None,
+        );
+        let mut request = SessionRequest::new(send, None)
+            .with_options(super::super::SendOptions::default().single_request());
+        assert!(!allows_source_fetch(&request));
+        request.options = super::super::SendOptions::default();
+        assert!(allows_source_fetch(&request));
+        // bn-3bhm: a read-back's helpers are off by the same rule.
+        request.send.wire_check = crate::replay::WireCheck::PlainGet;
+        assert!(!allows_source_fetch(&request));
     }
 }

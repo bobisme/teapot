@@ -56,3 +56,5 @@ pub mod jwt;
 pub mod hidden_noise;
 // bn-3nsj: forms for the CSRF refresh of sends without a named session.
 pub mod csrf_refresh;
+// bn-3bhm: second-order fixtures (gap G11): saved on one request, shown on another page.
+pub mod stored;
