@@ -55,6 +55,7 @@ use teapot_engine::engine::{self, EngineOptions};
 use teapot_engine::obs::log::LogOptions;
 use teapot_store::blob::{BlobConfig, BlobStore, Verify};
 use teapot_store::project::ProjectDir;
+use teapot_test_support::refused::RefusedPort;
 
 use crate::exit_codes::{stderr, stdout};
 use crate::kill::{GUARD, Scratch, exchange, recover, start_engine, wait_exit, walk};
@@ -293,6 +294,27 @@ fn tls_name(proxy: SocketAddr) -> Vec<u8> {
     all
 }
 
+/// What another test process does under a parallel check: bind `port` the
+/// moment it is free and answer every connection with a `404`. A test that
+/// frees a port and expects a refused connection fails when this wins; a test
+/// that holds the port ([`RefusedPort`]) cannot lose to it (bn-5hgf).
+fn take_the_port_if_free(port: u16) -> bool {
+    let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) else {
+        return false;
+    };
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let _ = stream.set_read_timeout(Some(GUARD));
+            let _ = read_head(&mut stream);
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            );
+        }
+    });
+    true
+}
+
 // ------------------------------------------------------------------ the role
 
 fn config(extra: &str) -> String {
@@ -352,10 +374,14 @@ fn role_leaky_session() {
 
     // Local replies: a loop to the proxy itself, a refused upstream, the
     // TLS name. Each carries planted values.
-    let closed = {
-        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
-        l.local_addr().expect("addr").port()
-    };
+    // A port nothing listens on, held until the test ends: a dropped port is
+    // free for another process to answer on (bn-7cy2, bn-5hgf).
+    let closed_hold = RefusedPort::new();
+    let closed = closed_hold.port();
+    assert!(
+        !take_the_port_if_free(closed),
+        "another process could take the port that must refuse"
+    );
     let mut local = Vec::new();
     local.push(exchange(
         proxy,
