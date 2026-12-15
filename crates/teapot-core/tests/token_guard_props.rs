@@ -22,6 +22,12 @@
 //!   (`token-in-*`); a chain past it as `token-unchecked-part` (`TooDeep`);
 //!   a request with no token in any body up to the cap (form, JSON, words,
 //!   base64, percent, binary, other tokens in chains) is accepted.
+//! - **The display** (bn-13bjk). Output is held to the guard's contract:
+//!   for any chain, at any place in a shown field, when `left_in` does not
+//!   accept the field, `withhold_text` shows none of the token (the guard
+//!   finds no copy in what it shows), and `withhold_tokens` withholds a
+//!   claim that holds it or its signature; a claim `left_in` accepts is
+//!   shown as it is.
 //!
 //! The default run is bounded (a few seconds in a debug build). A longer
 //! run is behind an environment variable:
@@ -47,7 +53,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use proptest::prelude::*;
 use teapot_core::flow::Headers;
-use teapot_core::token::select::{Gap, Left, MAX_BODY_SCAN, MAX_DECODE_DEPTH, Message, left_in};
+use teapot_core::token::select::{
+    FIELD_WITHHELD, Gap, Left, MAX_BODY_SCAN, MAX_DECODE_DEPTH, Message, TOKEN_SHOWN, WITHHELD,
+    left_in, withhold_text, withhold_tokens,
+};
 
 /// Cases of each chain property; `TEAPOT_TOKEN_GUARD_CASES` overrides.
 const DEFAULT_CASES: u32 = 160;
@@ -737,5 +746,116 @@ fn a_body_up_to_the_cap_with_no_token_is_accepted() {
             &text,
         );
         assert_eq!(got, Ok(()), "{name} ({} bytes)", body.len());
+    }
+}
+
+// ---- the display: what the guard finds, no output shows (bn-13bjk) ------
+
+/// `text` alone as a request header value, searched for `token`.
+fn left_in_value(text: &[u8], token: &str) -> Result<(), Left> {
+    let mut headers = Headers::default();
+    headers.push(b"X-Shown".to_vec(), text.to_vec());
+    left_in(
+        Message {
+            headers: &headers,
+            target: Some(b"/"),
+            body: None,
+            body_whole: true,
+            pending: false,
+        },
+        token,
+    )
+}
+
+/// A field output shows (a path, a URL, a location, a message) with `enc`
+/// in it among `junk`, by `variant`.
+fn display_field(variant: u8, enc: &str, junk: &[String], delim: usize) -> String {
+    let word = |i: usize| junk.get(i).cloned().unwrap_or_else(|| "x".to_owned());
+    let sep = [" ", ", ", "; ", " | ", ":", "\t", ""][delim % 7];
+    match variant {
+        0 => format!("/v1/{enc}/me"),
+        1 => format!("https://api.test/v1/me?a={}&t={enc}&b={}", word(0), word(1)),
+        2 => format!("{}{sep}{enc}{sep}{}", word(0), word(1)),
+        3 => format!("request header x-auth, {enc}"),
+        _ => enc.to_owned(),
+    }
+}
+
+proptest! {
+    #![proptest_config(config(1))]
+
+    /// A chain of any length the guard does not accept, in a shown field,
+    /// is never shown: what `withhold_text` shows holds no copy by the
+    /// guard's own search, and the parts around a withheld one stay.
+    #[test]
+    fn a_chain_the_guard_finds_is_never_shown(
+        (text, _) in token(),
+        chain in proptest::collection::vec(layer(), 1..=(MAX_DECODE_DEPTH + 3)),
+        variant in 0u8..5,
+        junk in proptest::collection::vec(junk(), 2),
+        delim in 0usize..7,
+    ) {
+        let enc = String::from_utf8(wrap(text.as_bytes(), &chain)).unwrap();
+        let field = display_field(variant, &enc, &junk, delim);
+        let guard = left_in_value(field.as_bytes(), &text);
+        prop_assume!(guard.is_err());
+        let shown = withhold_text(&field);
+        let left = left_in_value(shown.as_bytes(), &text);
+        prop_assert!(
+            !matches!(left, Err(Left::Copy(_))),
+            "{left:?} for {chain:?}\nfield {field:?}\nshown {shown:?}"
+        );
+        prop_assert!(
+            shown == FIELD_WITHHELD || shown.contains(TOKEN_SHOWN),
+            "{chain:?}\nfield {field:?}\nshown {shown:?}"
+        );
+        if variant == 0 && shown != FIELD_WITHHELD {
+            prop_assert!(shown.starts_with("/v1/") && shown.ends_with("/me"), "{shown:?}");
+        }
+    }
+
+    /// Another candidate under a chain the guard does not accept, whole or
+    /// its signature alone, in a claim of the chosen token, is withheld.
+    #[test]
+    fn a_chain_the_guard_finds_is_withheld_from_a_claim(
+        (text, signature) in token(),
+        signature_only in any::<bool>(),
+        chain in proptest::collection::vec(layer(), 1..=(MAX_DECODE_DEPTH + 3)),
+        variant in 0u8..5,
+        junk in proptest::collection::vec(junk(), 2),
+        delim in 0usize..7,
+    ) {
+        let plain = if signature_only { &signature } else { &text };
+        let enc = String::from_utf8(wrap(plain.as_bytes(), &chain)).unwrap();
+        let field = display_field(variant, &enc, &junk, delim);
+        prop_assume!(left_in_value(field.as_bytes(), &text).is_err());
+        let mut claims = serde_json::Map::new();
+        claims.insert("sub".to_owned(), serde_json::Value::from("alice"));
+        claims.insert("t".to_owned(), serde_json::Value::from(field.as_str()));
+        claims.insert(field.clone(), serde_json::Value::from(1));
+        let shown = withhold_tokens(&claims, &[&text]);
+        prop_assert_eq!(&shown["t"], WITHHELD, "{:?}\nfield {:?}", chain, field);
+        prop_assert_eq!(&shown[format!("{WITHHELD} 1")], 1);
+        prop_assert_eq!(&shown["sub"], "alice");
+        prop_assert!(!shown.to_string().contains(&*field), "{shown}");
+    }
+}
+
+proptest! {
+    #![proptest_config(config(4))]
+
+    /// A claim the guard accepts is shown as it is: the display withholds
+    /// no more than the guard refuses (other tokens, base64, binary).
+    #[test]
+    fn a_claim_the_guard_accepts_is_shown(
+        (text, _) in token(),
+        body in clean(),
+    ) {
+        let field = String::from_utf8_lossy(&body).into_owned();
+        prop_assume!(left_in_value(field.as_bytes(), &text).is_ok());
+        let mut claims = serde_json::Map::new();
+        claims.insert("t".to_owned(), serde_json::Value::from(field.as_str()));
+        let shown = withhold_tokens(&claims, &[&text]);
+        prop_assert_eq!(&shown["t"], &serde_json::Value::from(field.as_str()));
     }
 }

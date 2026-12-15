@@ -28,14 +28,15 @@
 //! Everything else a reply says that the wire wrote is a fixed word or went
 //! through one helper (review cr-2k9x6g): every name in a `location` is
 //! `teapot_core::token::select::wire_label`, `typ` too, an `alg` is a
-//! known JWS name or `other` (`select::alg_label`). One textual test,
+//! known JWS name or `other` (`select::alg_label`). One test,
 //! `select::withheld`, decides for every label: text with a `.` between
-//! base64url characters, or an escape (`%`, `\`), is shown as
+//! base64url characters, or an escape (`%`, `\`), or in which the token
+//! guard's search finds a token in any view (base64 too), is shown as
 //! `(withheld: may hold a token)`. It withholds some harmless text (a host
 //! name, a URL), never a token. The chosen token's own header and claims
 //! go through `select::withhold_tokens`: a string or key that holds the
-//! text of another candidate token of the flow is withheld, the rest is
-//! shown as decoded.
+//! text of another candidate token of the flow, or its signature, in any
+//! view the guard reads, is withheld, the rest is shown as decoded.
 
 use std::io::Read;
 use std::path::Path;
