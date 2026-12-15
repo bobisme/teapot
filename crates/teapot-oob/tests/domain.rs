@@ -1176,10 +1176,31 @@ fn records(message: &[u8], version: [u8; 2], cuts: &[usize]) -> Vec<u8> {
 
 /// Sends `bytes` from [`TARGET`], half-closes, and reads until the server
 /// closes, with no HTTP bytes ever sent.
+///
+/// The server may close as soon as it has judged a malformed or oversized
+/// hello, before this side has written everything or half-closed (bn-21sg).
+/// A write or shutdown that fails because the peer already closed is that
+/// close, which is what this waits for; any other error fails the test.
 fn hello_then_close(https: SocketAddr, bytes: &[u8]) {
     let mut sock = target_tcp(https);
-    sock.write_all(bytes).expect("send");
-    sock.shutdown(std::net::Shutdown::Write).expect("shutdown");
+    let peer_closed = |e: &std::io::Error| {
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::NotConnected
+        )
+    };
+    match sock.write_all(bytes) {
+        Ok(()) => {}
+        Err(e) if peer_closed(&e) => return,
+        Err(e) => panic!("send: {e}"),
+    }
+    match sock.shutdown(std::net::Shutdown::Write) {
+        Ok(()) => {}
+        Err(e) if peer_closed(&e) => return,
+        Err(e) => panic!("shutdown: {e}"),
+    }
     closed_within(&mut sock, Duration::from_secs(10));
 }
 
