@@ -12,7 +12,7 @@
 
 use std::fs;
 use std::io::{Read as _, Write as _};
-use std::net::TcpListener;
+use std::net::{IpAddr, TcpListener};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -25,8 +25,9 @@ use teapot_api::commands::guide::command_of;
 use teapot_api::registry::error_schema;
 use teapot_store::lock::EngineLock;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::pair;
 use teapot_testbed::endpoints::app::state;
-use teapot_testbed::server::Testbed;
+use teapot_testbed::server::{StartError, Testbed};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -221,13 +222,41 @@ impl World {
         scripts: &[(&str, &str)],
         config: &[(&str, &str)],
     ) -> Self {
+        Self::build_beside(alice_origins, level, scripts, config, None).0
+    }
+
+    /// [`World::new`] and a listener at `peer_ip` on the testbed's port, both
+    /// held (bn-2a1jg): for a test that needs an address the pass does not
+    /// list at the number it does. The listener is bound first, and the
+    /// testbed takes its number, because a port free at `127.0.0.1` is often
+    /// held at `127.0.0.2`.
+    #[cfg(feature = "impersonate")]
+    pub(crate) fn new_beside(alice_origins: &[&str], peer_ip: IpAddr) -> (Self, TcpListener) {
+        let (world, peer) = Self::build_beside(alice_origins, None, &[], &[], Some(peer_ip));
+        (world, peer.expect("the peer listener"))
+    }
+
+    fn build_beside(
+        alice_origins: &[&str],
+        level: Option<&str>,
+        scripts: &[(&str, &str)],
+        config: &[(&str, &str)],
+        peer_ip: Option<IpAddr>,
+    ) -> (Self, Option<TcpListener>) {
         let tmp = tempfile::tempdir().expect("tempdir");
         for dir in ["bin", "run", "config/teapot/scripts"] {
             fs::create_dir_all(tmp.path().join(dir)).expect("dir");
         }
         fs::set_permissions(tmp.path().join("run"), fs::Permissions::from_mode(0o700))
             .expect("chmod");
-        let testbed = Testbed::start().expect("testbed");
+        let (testbed, peer) = peer_ip.map_or_else(
+            || (Testbed::start().expect("testbed"), None),
+            |ip| {
+                let (peer, testbed) =
+                    pair::beside(ip, Testbed::start_on_port, StartError::is_addr_in_use);
+                (testbed, Some(peer))
+            },
+        );
         let a = TcpListener::bind("127.0.0.1:0").expect("bind a");
         let b = TcpListener::bind("127.0.0.1:0").expect("bind b");
         let world = Self { tmp, testbed, a, b };
@@ -300,7 +329,7 @@ impl World {
         assert_eq!(exit, 0, "{value:#}");
         let (exit, value) = world.json(&["scope", "add", "127.0.0.1"]);
         assert_eq!(exit, 0, "{value:#}");
-        world
+        (world, peer)
     }
 
     pub(crate) fn root(&self) -> &Path {

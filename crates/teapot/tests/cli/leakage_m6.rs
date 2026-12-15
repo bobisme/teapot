@@ -17,6 +17,8 @@ use std::fs;
 use std::io::{Read as _, Write as _};
 #[cfg(feature = "impersonate")]
 use std::net::TcpStream;
+#[cfg(feature = "impersonate")]
+use std::net::{IpAddr, Ipv4Addr};
 use std::net::{SocketAddr, TcpListener};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -841,11 +843,10 @@ struct CommandContainment {
 #[cfg(feature = "impersonate")]
 impl CommandContainment {
     fn new() -> Self {
-        let world = World::new(&[]);
+        // The ungated peer is bound with the testbed, on its number (bn-2a1jg).
+        let (world, denied) = World::new_beside(&[], IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)));
         stop(&world);
         let port = world.testbed().http_addr().port();
-        let denied = TcpListener::bind(SocketAddr::from(([127, 0, 0, 2], port)))
-            .expect("ungated peer listener");
         denied
             .set_nonblocking(true)
             .expect("nonblocking denied peer");

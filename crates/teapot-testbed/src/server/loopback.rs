@@ -84,6 +84,16 @@ pub enum StartError {
     ThreadDied,
 }
 
+impl StartError {
+    /// True when a listener could not bind because something holds the
+    /// address: a port asked for by number, taken.
+    #[must_use]
+    pub fn is_addr_in_use(&self) -> bool {
+        matches!(self, Self::Io { what: "bind", source }
+            if source.kind() == std::io::ErrorKind::AddrInUse)
+    }
+}
+
 /// A running testbed on loopback. Dropping it shuts it down.
 pub struct Testbed {
     listeners: Vec<Listener>,
@@ -117,6 +127,20 @@ impl Testbed {
     /// See [`StartError`].
     pub fn start() -> Result<Self, StartError> {
         Self::start_with(Options::default())
+    }
+
+    /// Start with the plain HTTP listener on `port` of `127.0.0.1` (the TLS
+    /// listener on an ephemeral one). For a lab that holds the number at
+    /// another address first (`teapot_test_support::pair::beside`): it gets
+    /// [`StartError::is_addr_in_use`] when something holds the number here.
+    ///
+    /// # Errors
+    /// See [`StartError`].
+    pub fn start_on_port(port: u16) -> Result<Self, StartError> {
+        Self::start_with(Options {
+            port,
+            ..Options::default()
+        })
     }
 
     /// Start with `options`. Every address is checked to be loopback before

@@ -31,7 +31,7 @@
 
 use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -50,8 +50,9 @@ use teapot_lua::ops::OpValue;
 use teapot_store::findings::{self, FindingQuery};
 use teapot_store::open::open_read;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::pair;
 use teapot_testbed::catalogue;
-use teapot_testbed::server::Testbed;
+use teapot_testbed::server::{StartError, Testbed};
 
 /// A hang guard for every wait in this file, not a performance bound.
 const GUARD: Duration = Duration::from_secs(90);
@@ -91,10 +92,14 @@ impl Lab {
         let project = root.join("p");
         std::fs::create_dir_all(project.join(".teapot")).expect("project dir");
         std::fs::create_dir_all(root.join("run")).expect("run dir");
-        let testbed = Testbed::start().expect("testbed");
+        // The foreign listener first, then the testbed on the number it holds
+        // (bn-2a1jg): a port free at 127.0.0.1 is often held at 127.0.0.2.
+        let (foreign, testbed) = pair::beside(
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+            Testbed::start_on_port,
+            StartError::is_addr_in_use,
+        );
         let port = testbed.http_addr().port();
-        let foreign = TcpListener::bind(SocketAddr::from(([127, 0, 0, 2], port)))
-            .expect("the second loopback listener");
         foreign.set_nonblocking(true).expect("non-blocking");
         let mut config = String::from("[proxy]\nport = 0\nworkers = 2\n\n[hosts]\n");
         for name in FOREIGN {

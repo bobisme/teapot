@@ -54,6 +54,7 @@ use teapot_lab::vnet::VirtualNet;
 use teapot_store::config::challenge::ChallengeConfig;
 use teapot_store::config::upstream::Upstream;
 use teapot_store::config::{Config, SECTIONS};
+use teapot_test_support::pair;
 
 use super::m6_impersonate::{on_runtime, serve_responses_and_count};
 
@@ -355,10 +356,14 @@ fn refused(address: SocketAddr, pass_name: &str, in_scope: bool, answer: IpAddr)
 
 #[test]
 fn an_unlisted_resolved_address_reaches_no_peer() {
-    let allowed = TcpListener::bind("127.0.0.1:0").expect("allowed peer");
+    // The unlisted peer first, then the listed one on its number (bn-2a1jg): a
+    // port free at 127.0.0.1 is often held at 127.0.0.2.
+    let (denied, allowed) = pair::tcp_beside(
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+    );
     let allowed_addr = allowed.local_addr().expect("allowed address");
-    let denied_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), allowed_addr.port());
-    let denied = TcpListener::bind(denied_addr).expect("unlisted peer");
+    let denied_addr = denied.local_addr().expect("unlisted address");
     assert_eq!(refused(allowed_addr, HOST, true, denied_addr.ip()), 1);
     assert_untouched(&allowed, "listed peer");
     assert_untouched(&denied, "unlisted peer");

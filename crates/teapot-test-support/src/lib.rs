@@ -78,6 +78,12 @@
 //! - A port that must refuse, or that code must not bind:
 //!   [`refused::RefusedPort::on`], held for the test.
 //! - UDP and TCP on one port: [`pair::udp_tcp_pair`].
+//! - One port at two loopback addresses (a peer at `127.0.0.1:P` and a
+//!   listener at `127.0.0.2:P` the pass does not list): [`pair::beside`] or
+//!   [`pair::tcp_beside`] (bn-2a1jg). Bind the `127.0.0.2` side to port 0
+//!   first, then give the other side its number. Never read a port at one
+//!   address and bind it at the other: the testbed's callbacks leave
+//!   `127.0.0.2` ports in `TIME_WAIT`, and the bind fails.
 //! - Something that cannot bind port 0 (OpenSSH's `sshd`): it is handed the
 //!   bound socket (`sshd -i`).
 

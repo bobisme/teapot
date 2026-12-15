@@ -12,6 +12,12 @@
 //!   (`TcpListener::bind(..).expect("..").local_addr()`), which drops the
 //!   socket at the end of the statement.
 //!
+//! - an address built from `127.0.0.2` and a port number taken from a socket
+//!   at another address (`([127, 0, 0, 2], port)`): the port was free at
+//!   `127.0.0.1`, not at `127.0.0.2`, where a testbed callback's `TIME_WAIT`
+//!   socket can hold it (bn-2a1jg). Bind the `127.0.0.2` side first with
+//!   `pair::beside` and give the other side its number.
+//!
 //! The fix is in the crate docs of `teapot-test-support` (the section
 //! "Ports"): keep the socket, or hold the port with `RefusedPort`.
 
@@ -88,6 +94,16 @@ fn asks_its_address(mut rest: &str) -> bool {
     }
 }
 
+/// True when `code` builds a `127.0.0.2` address from a variable port: a
+/// `127, 0, 0, 2` array or `Ipv4Addr::new(127, 0, 0, 2)` with a `port` after it
+/// on the line.
+fn builds_a_foreign_address_from_a_port(code: &str) -> bool {
+    let Some(at) = code.find("127, 0, 0, 2") else {
+        return false;
+    };
+    code[at..].contains("port")
+}
+
 fn line_of(text: &str, at: usize) -> usize {
     text[..at].matches('\n').count() + 1
 }
@@ -110,6 +126,12 @@ fn no_test_finds_a_port_and_binds_it_later() {
             let code = line.trim_start();
             if code.starts_with("//") {
                 continue;
+            }
+            if builds_a_foreign_address_from_a_port(code) {
+                found.push(format!(
+                    "{shown}:{}: a `127.0.0.2` address from a port taken at another address",
+                    i + 1
+                ));
             }
             if let Some(at) = code.find("fn ") {
                 let name = code[at + 3..]
@@ -162,4 +184,20 @@ fn the_guard_sees_what_it_looks_for() {
     let question = "UdpSocket::bind(addr)?\n    .local_addr()?";
     let open = question.find("::bind").expect("bind") + "::bind".len();
     assert!(after_call(question, open).is_some_and(asks_its_address));
+}
+
+#[test]
+fn the_guard_sees_a_port_carried_to_another_address() {
+    assert!(builds_a_foreign_address_from_a_port(
+        "let l = TcpListener::bind(SocketAddr::from(([127, 0, 0, 2], port)))"
+    ));
+    assert!(builds_a_foreign_address_from_a_port(
+        "SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), allowed_addr.port())"
+    ));
+    assert!(!builds_a_foreign_address_from_a_port(
+        "let l = TcpListener::bind(SocketAddr::from(([127, 0, 0, 2], 0)))"
+    ));
+    assert!(!builds_a_foreign_address_from_a_port(
+        "IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),"
+    ));
 }
