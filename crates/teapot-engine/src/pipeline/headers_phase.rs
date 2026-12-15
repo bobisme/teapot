@@ -396,7 +396,12 @@ pub(crate) fn run_response_headers(
     response: &mut Response,
     tags: &mut Vec<String>,
     stream: &mut bool,
-    (facts, destination, request_body): (&ConnectionFacts, Option<&Destination>, SentBody<'_>),
+    (facts, destination, request_body, provenance): (
+        &ConnectionFacts,
+        Option<&Destination>,
+        SentBody<'_>,
+        teapot_core::flow::Provenance,
+    ),
     (prefix, challenge): (
         Option<&[u8]>,
         &mut Option<teapot_core::challenge::Challenge>,
@@ -414,6 +419,7 @@ pub(crate) fn run_response_headers(
             destination,
             prefix,
             challenge: Some(&mut *challenge),
+            provenance,
         };
         let outcome = stage.response_headers(&mut edit);
         if outcome != StageOutcome::Continue {

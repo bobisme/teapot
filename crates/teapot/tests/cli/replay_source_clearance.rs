@@ -20,11 +20,11 @@ use crate::flows::{Spec, flow, spec, write_flows};
 use crate::macros_run::World;
 
 /// Every captured value starts with this; none may reach the testbed.
-const MARK: &str = "bn2phr-captured";
-const COOKIE: &str = "cf_clearance=bn2phr-captured-cookie";
-const AGENT: &str = "bn2phr-captured-agent/1";
-const HINT: &str = "\"bn2phr-captured-hint\";v=\"1\"";
-const PLATFORM: &str = "\"bn2phr-captured-platform\"";
+pub const MARK: &str = "bn2phr-captured";
+pub const COOKIE: &str = "cf_clearance=bn2phr-captured-cookie";
+pub const AGENT: &str = "bn2phr-captured-agent/1";
+pub const HINT: &str = "\"bn2phr-captured-hint\";v=\"1\"";
+pub const PLATFORM: &str = "\"bn2phr-captured-platform\"";
 
 /// A user check for `scan start`: one probe at the query point.
 const CHECK: &str = r#"local t = require("teapot")
@@ -141,7 +141,7 @@ const CASES: &[(&str, &[&str], &[i32])] = &[
 
 /// The flow of `case`: a `GET /hello?case=<case>&page=base` to the testbed
 /// as a clearance-applied send recorded it.
-fn captured(world: &World, case: &str) -> Flow {
+pub fn captured(world: &World, case: &str) -> Flow {
     let addr = world.testbed().http_addr();
     let path = format!("/hello?case={case}&page=base");
     let mut request_headers = vec![
@@ -182,12 +182,12 @@ fn captured(world: &World, case: &str) -> Flow {
 }
 
 /// The tag of `case`'s flow.
-fn tag(case: &str) -> String {
+pub fn tag(case: &str) -> String {
     format!("bn2phr-{}", case.replace('.', "-"))
 }
 
 /// The id of the flow tagged for `case`.
-fn flow_of(world: &World, case: &str) -> String {
+pub fn flow_of(world: &World, case: &str) -> String {
     let (exit, listed) = world.json(&["flows", "list", &format!("tag:{}", tag(case))]);
     assert_eq!(exit, 0, "{listed:#}");
     let ids: Vec<u64> = listed["flows"]
@@ -201,7 +201,7 @@ fn flow_of(world: &World, case: &str) -> String {
 }
 
 /// The request heads the testbed read on connections from `from` on.
-fn heads_since(world: &World, from: usize) -> Vec<String> {
+pub fn heads_since(world: &World, from: usize) -> Vec<String> {
     world
         .testbed()
         .recorder()

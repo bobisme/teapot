@@ -583,6 +583,7 @@ mod tests {
             destination: Some(&destination),
             facts: &facts,
             tags: &[],
+            provenance: teapot_core::flow::Provenance::Relayed,
         };
         let websocket = WebSocketIntercept::new(
             intercept.clone(),

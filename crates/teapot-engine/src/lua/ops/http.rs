@@ -526,7 +526,9 @@ fn answer(replayed: &Replayed) -> OpResult {
     snapshot(hop, parent).map(|s| OpValue::Flow(Box::new(s)))
 }
 
-/// The hop's flow as a script sees it.
+/// The hop's flow as a script sees it: as `t.flows.get` gives the stored
+/// flow (bn-gg6g, [`crate::replay::script_snapshot`]), with the provenance
+/// the store records for it (`clearance` when a clearance was applied).
 fn snapshot(hop: &Hop, parent: Option<FlowId>) -> Result<FlowSnapshot, OpError> {
     let answered = hop.answer.as_deref().ok_or_else(|| OpError {
         code: 2,
@@ -570,11 +572,16 @@ fn snapshot(hop: &Hop, parent: Option<FlowId>) -> Result<FlowSnapshot, OpError> 
         state: hop.state,
         origin: Origin::Script,
         parent,
-        provenance: Provenance::Originated,
+        provenance: if hop.clearance {
+            Provenance::Clearance
+        } else {
+            Provenance::Originated
+        },
         destination: Some(hop.destination.clone()),
         connection: ConnectionFacts::default(),
         request: answered.request.clone(),
-        request_sent: Some(answered.request_sent.clone()),
+        // A script reads no `request_sent` (`script_snapshot`).
+        request_sent: None,
         response: answered.response.clone(),
         response_sent: None,
         tunnel: None,
@@ -585,11 +592,11 @@ fn snapshot(hop: &Hop, parent: Option<FlowId>) -> Result<FlowSnapshot, OpError> 
             ..Annotations::default()
         },
     };
-    Ok(FlowSnapshot {
+    // It passed the scope check, or it would not have been sent.
+    Ok(crate::replay::script_snapshot(
         flow,
         request_body,
         response_body,
-        // It passed the scope check, or it would not have been sent.
-        in_scope: true,
-    })
+        true,
+    ))
 }

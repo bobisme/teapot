@@ -10,7 +10,7 @@
 //! | `ctx.macro` | true when the endpoint is a macro step (`scan start --macro`): every send is built from a fresh run of the macro, and an edit is written only at the field the engine proves is the run's point (bn-1899) |
 //! | `ctx.point` | the point under test: `id`, `location`, `name`, `class`, `value` (the original, decoded), `present`, `file`, `encoding` (a nested point's chain), `probe` (the probe stage's result, or nil); `nil` for a run with no point |
 //! | `ctx.point:with(payload, {jwt = false, document = false, append = false})` | the point with `payload` written in: an edit for `ctx:send` (nothing is sent yet); `document = true` replaces an XML point's whole document; `append = true` writes `payload` after the point's value, which goes exactly as captured (bn-10kc) |
-//! | `ctx.flow` | the endpoint's base flow, read only (as `t.flows.get` gives it) |
+//! | `ctx.flow` | the endpoint's base flow, read only (as `t.flows.get` gives it: its request as a replay starts from it, bn-gg6g) |
 //! | `ctx:send(edit)` | sends the edit through the scan job: a response object (below) |
 //! | `ctx:baseline()` | the point's baseline: the scan's, or the unmodified request sent `baselines` times |
 //! | `ctx:differs(a, b)` | is response `b` different from `a` (a baseline or a response)? Baseline-aware ([`teapot_core::baseline`]), runs here, sends nothing |
@@ -277,7 +277,7 @@ pub const REFERENCE: [ApiEntry; 11] = [
         name: "ctx.flow",
         availability: Availability::CheckOnly,
         signature: "ctx.flow",
-        summary: "The endpoint's base flow, read only (the object t.flows.get gives).",
+        summary: "The endpoint's base flow, read only (the object t.flows.get gives): its request is the one every ctx:send starts from, so a flow sent under a clearance shows no Cookie, User-Agent or Sec-CH-UA*.",
     },
     ApiEntry {
         name: "ctx.check",

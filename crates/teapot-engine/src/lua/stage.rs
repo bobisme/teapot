@@ -306,10 +306,11 @@ impl LuaStage {
         self.snapshots.load(Ordering::Relaxed)
     }
 
-    /// The flow in hand as a hook filter and a flow object see it.
+    /// The flow in hand as a hook filter and a flow object see it, labelled
+    /// with `provenance`, the clearance fact of `request` (bn-gg6g).
     fn flow(
         &self,
-        request: Request,
+        (request, provenance): (Request, Provenance),
         response: Option<Response>,
         destination: Option<&Destination>,
         (facts, tags): (&ConnectionFacts, &[String]),
@@ -321,7 +322,7 @@ impl LuaStage {
             state: FlowState::Live,
             origin: Origin::Proxy,
             parent: None,
-            provenance: Provenance::Relayed,
+            provenance,
             destination: destination.cloned(),
             connection: facts.clone(),
             request,
@@ -341,19 +342,18 @@ impl LuaStage {
         (flow, in_scope)
     }
 
+    /// bn-gg6g: both snapshots go through `script_snapshot` with the
+    /// request's clearance fact, so a hook never sees the identity a
+    /// clearance supplied (the response hooks get the request as sent,
+    /// after the finalizer).
     fn request_snapshot(&self, edit: &RequestEdit<'_>, body: BodyState) -> FlowSnapshot {
         let (flow, in_scope) = self.flow(
-            edit.request().clone(),
+            (edit.request().clone(), edit.clearance_provenance()),
             None,
             Some(edit.destination()),
             (edit.facts(), edit.tags.as_slice()),
         );
-        FlowSnapshot {
-            flow,
-            request_body: body,
-            response_body: BodyState::None,
-            in_scope,
-        }
+        crate::replay::script_snapshot(flow, body, BodyState::None, in_scope)
     }
 
     fn response_snapshot(&self, edit: &ResponseEdit<'_>, body: BodyState) -> FlowSnapshot {
@@ -364,17 +364,12 @@ impl LuaStage {
             SentBody::Buffered(sent) => body_state(&request.headers, Some(sent.to_vec())),
         };
         let (flow, in_scope) = self.flow(
-            request.clone(),
+            (request.clone(), edit.provenance),
             Some(edit.response().clone()),
             edit.destination(),
             (edit.facts(), edit.tags.as_slice()),
         );
-        FlowSnapshot {
-            flow,
-            request_body,
-            response_body: body,
-            in_scope,
-        }
+        crate::replay::script_snapshot(flow, request_body, body, in_scope)
     }
 
     /// The call for `event` on `snapshot`, or `Continue` when no hook

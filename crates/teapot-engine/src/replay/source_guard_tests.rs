@@ -178,3 +178,132 @@ fn the_guard_sees_clones_and_moves_and_not_borrows() {
         ]
     );
 }
+
+/// bn-gg6g: where the engine may build a `FlowSnapshot` (what a script
+/// reads a flow through) itself: only in [`super::script_snapshot`], which
+/// withholds the request's clearance identity by its provenance. Stored and
+/// live flows alike go through it.
+const SNAPSHOT_SITES: &[(&str, &str)] = &[("replay/mod.rs", "teapot_lua::handoff::FlowSnapshot {")];
+
+/// bn-gg6g: every call of `script_snapshot`, per file, and where the
+/// clearance fact (the flow's provenance) it withholds by comes from. A new
+/// caller is added here with that reason, checked in the code.
+const SNAPSHOT_CALLERS: &[(&str, usize, &str)] = &[
+    // `t.flows.list` and `t.flows.get`: the stored provenance (also a
+    // scan's `ctx.flow`, which `commands/scan.rs` reads through `get`).
+    ("lua/ops/flows.rs", 2, "stored provenance"),
+    // Passive checks and lead rules: the stored provenance.
+    ("checks/passive.rs", 1, "stored provenance"),
+    // The flow `t.http.send` returns: `clearance` when the hop had one,
+    // the rule the replay client stores.
+    ("lua/ops/http.rs", 1, "hop.clearance"),
+    // Request hooks: `RequestEdit::clearance_provenance` (the clearance
+    // stage marks the edit; it is a finalizer, after these hooks). Response
+    // hooks: `ResponseEdit::provenance`, the exchange's policy, which is
+    // `clearance-sent` once the finalizer applied a clearance.
+    ("lua/stage.rs", 2, "the edit's clearance fact"),
+    // `flow_error` and `websocket_message`: the exchange's policy
+    // (`Exchange::provenance`, `Upgrade::provenance`); `tls_connect`:
+    // `relayed`, its request is the `CONNECT`, which no finalizer touches.
+    ("lua/events.rs", 2, "the exchange's policy"),
+    // A `--macro` scan's step: built by the runner before anything is sent,
+    // `originated`.
+    ("scan/fresh.rs", 1, "originated, nothing sent"),
+];
+
+/// The lines of `code` that build a `FlowSnapshot` (a struct literal, not
+/// a type in a signature).
+fn snapshot_literals(code: &str) -> Vec<String> {
+    const LITERAL: &str = "FlowSnapshot {";
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(pos) = code[from..].find(LITERAL) {
+        let at = from + pos;
+        from = at + LITERAL.len();
+        let before = &code[..at];
+        let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+        let line_end = code[at..].find('\n').map_or(code.len(), |i| at + i);
+        let line = code[line_start..line_end].trim();
+        if line.starts_with("//") || line.starts_with("pub struct") {
+            continue;
+        }
+        let path_start = before
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
+            .map_or(0, |i| i + 1);
+        // `-> FlowSnapshot {` is a function's return type.
+        if before[..path_start].trim_end().ends_with("->") {
+            continue;
+        }
+        found.push(line.to_owned());
+    }
+    found
+}
+
+#[test]
+fn a_script_sees_a_flow_only_through_script_snapshot() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut found: Vec<(String, String)> = Vec::new();
+    for (rel, code) in sources(&root) {
+        for line in snapshot_literals(&code) {
+            found.push((rel.clone(), line));
+        }
+    }
+    found.sort();
+    let mut allowed: Vec<(String, String)> = SNAPSHOT_SITES
+        .iter()
+        .map(|(f, l)| ((*f).to_owned(), (*l).to_owned()))
+        .collect();
+    allowed.sort();
+    assert_eq!(
+        found, allowed,
+        "every flow reaches a script through crate::replay::script_snapshot"
+    );
+}
+
+#[test]
+fn every_script_snapshot_caller_is_listed_with_its_clearance_fact() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut found: Vec<(String, usize)> = Vec::new();
+    for (rel, code) in sources(&root) {
+        let calls = code
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .filter(|l| l.contains("script_snapshot(") && !l.contains("fn script_snapshot("))
+            .count();
+        if calls > 0 {
+            found.push((rel, calls));
+        }
+    }
+    found.sort();
+    let mut listed: Vec<(String, usize)> = SNAPSHOT_CALLERS
+        .iter()
+        .map(|(f, n, _)| ((*f).to_owned(), *n))
+        .collect();
+    listed.sort();
+    assert_eq!(
+        found, listed,
+        "a new caller of crate::replay::script_snapshot belongs in SNAPSHOT_CALLERS, \
+         with where the provenance it withholds by comes from"
+    );
+}
+
+#[test]
+fn the_snapshot_guard_sees_literals_and_not_types() {
+    let seen = snapshot_literals(
+        "fn a() -> FlowSnapshot {\n\
+         FlowSnapshot {\n\
+         let s = Arc::new(FlowSnapshot {\n\
+         fn b(x: u8) -> teapot_lua::handoff::FlowSnapshot {\n\
+         teapot_lua::handoff::FlowSnapshot {\n\
+         // FlowSnapshot { in a comment\n\
+         let t: FlowSnapshot = *snapshot;\n",
+    );
+    assert_eq!(
+        seen,
+        [
+            "FlowSnapshot {",
+            "let s = Arc::new(FlowSnapshot {",
+            "teapot_lua::handoff::FlowSnapshot {",
+        ]
+    );
+}

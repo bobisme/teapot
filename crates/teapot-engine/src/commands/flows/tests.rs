@@ -988,6 +988,53 @@ fn clearance_provenance_replay_source_discards_stored_identity_only() {
     assert!(super::super::flows_replay::check_as_sent_clearance(FlowId(72), &ordinary).is_ok());
 }
 
+/// bn-gg6g: a script sees a stored flow's request as `replay_source` gives
+/// it, and nothing else of it is changed; an ordinary flow's request is
+/// shown as stored.
+#[test]
+fn a_script_sees_a_stored_flows_request_as_its_replay_source() {
+    use teapot_lua::handoff::BodyState;
+    let headers = vec![
+        (b"host".to_vec(), b"app.example.test".to_vec()),
+        (b"cookie".to_vec(), b"cf_clearance=stale-cookie".to_vec()),
+        (b"user-agent".to_vec(), b"stale-agent".to_vec()),
+        (b"sec-ch-ua".to_vec(), b"stale-hint".to_vec()),
+        (b"accept".to_vec(), b"text/plain".to_vec()),
+    ];
+    let mut captured = flow(Spec {
+        request_headers: headers.clone(),
+        ..Spec::default()
+    });
+    captured.provenance = Provenance::Clearance;
+    captured.request_sent = Some(captured.request.clone());
+    let snap =
+        crate::replay::script_snapshot(captured.clone(), BodyState::None, BodyState::NotRead, true);
+    assert_eq!(
+        snap.flow.request,
+        super::super::flows_replay::replay_source(&captured)
+    );
+    for name in [b"cookie".as_slice(), b"user-agent", b"sec-ch-ua"] {
+        assert!(!snap.flow.request.headers.contains(name), "{name:?}");
+    }
+    assert_eq!(snap.flow.request_sent, None);
+    assert_eq!(snap.flow.response, captured.response);
+    assert_eq!(snap.flow.provenance, Provenance::Clearance);
+    assert_eq!(snap.response_body, BodyState::NotRead);
+    assert!(snap.in_scope);
+
+    let ordinary = flow(Spec {
+        request_headers: headers,
+        ..Spec::default()
+    });
+    let snap =
+        crate::replay::script_snapshot(ordinary.clone(), BodyState::None, BodyState::None, false);
+    assert_eq!(snap.flow.request, ordinary.request);
+    assert_eq!(
+        snap.flow.request.headers.get(b"cookie"),
+        Some(&b"cf_clearance=stale-cookie"[..])
+    );
+}
+
 #[test]
 #[allow(
     clippy::too_many_lines,

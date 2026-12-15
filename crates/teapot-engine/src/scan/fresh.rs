@@ -749,39 +749,38 @@ impl MacroLink {
 }
 
 /// A stand-in flow of step N before anything was sent: id 0 (never a stored
-/// flow's id), no response. Its request is step N's.
+/// flow's id), no response. Its request is step N's, built by the runner:
+/// no finalizer has run on it, so it is `originated` (bn-gg6g: it still goes
+/// through `script_snapshot`, as every snapshot for a script does).
 fn synthetic(built: &Built, destination: &Destination) -> FlowSnapshot {
     let request: Request = built.request.clone();
-    FlowSnapshot {
-        flow: Flow {
-            http_version: None,
-            h2_stream: None,
-            id: FlowId(0),
-            state: FlowState::Complete,
-            origin: Origin::Scan,
-            parent: None,
-            provenance: Provenance::Originated,
-            destination: Some(destination.clone()),
-            connection: ConnectionFacts::default(),
-            request,
-            request_sent: None,
-            response: None,
-            response_sent: None,
-            tunnel: None,
-            websocket: None,
-            error: None,
-            annotations: teapot_core::flow::Annotations::default(),
-        },
-        request_body: built
-            .body
-            .as_ref()
-            .map_or(BodyState::None, |b| BodyState::Buffered {
-                decoded: b.clone(),
-                raw: None,
-            }),
-        response_body: BodyState::None,
-        in_scope: true,
-    }
+    let flow = Flow {
+        http_version: None,
+        h2_stream: None,
+        id: FlowId(0),
+        state: FlowState::Complete,
+        origin: Origin::Scan,
+        parent: None,
+        provenance: Provenance::Originated,
+        destination: Some(destination.clone()),
+        connection: ConnectionFacts::default(),
+        request,
+        request_sent: None,
+        response: None,
+        response_sent: None,
+        tunnel: None,
+        websocket: None,
+        error: None,
+        annotations: teapot_core::flow::Annotations::default(),
+    };
+    let request_body = built
+        .body
+        .as_ref()
+        .map_or(BodyState::None, |b| BodyState::Buffered {
+            decoded: b.clone(),
+            raw: None,
+        });
+    crate::replay::script_snapshot(flow, request_body, BodyState::None, true)
 }
 
 #[cfg(test)]

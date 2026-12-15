@@ -408,6 +408,20 @@ pub struct RequestEdit<'a> {
 }
 
 impl RequestEdit<'_> {
+    /// bn-gg6g: the clearance fact of the request as it stands: provenance
+    /// `clearance-sent` once the clearance stage supplied its identity (a
+    /// finalizer, so never before the request hooks), else `relayed`. What a
+    /// hook's view of the request is withheld by
+    /// (`crate::replay::script_snapshot`).
+    #[must_use]
+    pub(crate) fn clearance_provenance(&self) -> teapot_core::flow::Provenance {
+        if self.clearance.as_deref().is_some_and(Option::is_some) {
+            teapot_core::flow::Provenance::ClearanceSent
+        } else {
+            teapot_core::flow::Provenance::Relayed
+        }
+    }
+
     /// True when a stage (this one or an earlier one) has sent the request
     /// somewhere other than where it arrived going: what the pipeline records
     /// as `EditScope::Destination`. A scope check of the edited request
@@ -541,6 +555,11 @@ pub struct ResponseEdit<'a> {
     /// bn-2iph: where the classify stage leaves its verdict, in the
     /// headers phase (`None` elsewhere).
     pub(crate) challenge: Option<&'a mut Option<teapot_core::challenge::Challenge>>,
+    /// bn-gg6g: the provenance the store records for the exchange
+    /// (`FlowProvenance::policy`): `clearance-sent` when the finalizer
+    /// applied a clearance to `request`. A hook's view of `request` is
+    /// withheld by it (`crate::replay::script_snapshot`).
+    pub(crate) provenance: teapot_core::flow::Provenance,
 }
 
 impl ResponseEdit<'_> {

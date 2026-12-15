@@ -51,6 +51,7 @@ mod leakage_m4;
 mod leakage_m5;
 mod lua_eval;
 mod lua_faults;
+mod lua_flow_clearance;
 mod m2_surface;
 mod m2_trial;
 mod m3_exit;

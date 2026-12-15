@@ -3570,6 +3570,7 @@ where
                 destination: fl.ex.destination(),
                 facts: &self.facts,
                 tags: fl.ex.tags(),
+                provenance: fl.ex.provenance().policy(),
             }),
             _ => None,
         };

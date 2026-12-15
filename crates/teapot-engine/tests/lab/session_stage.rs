@@ -26,7 +26,7 @@ use asupersync::Cx;
 use asupersync::io::{AsyncReadExt, AsyncWriteExt};
 use asupersync::signal::ShutdownController;
 use asupersync::time::sleep;
-use asupersync::tls::TlsConnector;
+use asupersync::tls::{TlsAcceptor, TlsConnector};
 use hallpass::StateDir;
 use teapot_api::registry::{CommandError, Exit};
 use teapot_core::cookie::CookieRequest;
@@ -164,6 +164,15 @@ fn http(host: &str) -> Destination {
 // ---- the world -----------------------------------------------------------------
 
 fn world(pki: Option<&LabPki>) -> (VirtualNet, ScriptedResolver) {
+    world_with(pki, &|_, _| None)
+}
+
+/// [`world`], with `tls_peer(host, acceptor)` in place of the HTTPS peer of
+/// a host where it gives one (bn-gg6g: an app that closes, or upgrades).
+fn world_with(
+    pki: Option<&LabPki>,
+    tls_peer: &dyn Fn(&str, TlsAcceptor) -> Option<Peer>,
+) -> (VirtualNet, ScriptedResolver) {
     let net = VirtualNet::new();
     net.peer(
         sock(APP_IP, 80),
@@ -183,10 +192,9 @@ fn world(pki: Option<&LabPki>) -> (VirtualNet, ScriptedResolver) {
             (OFF, OFF_IP, OK),
         ] {
             let acceptor = pki.acceptor(host, Variant::Valid).expect("acceptor");
-            net.peer(
-                sock(ip, 443),
-                Peer::http(HttpPeer::new().respond(reply).tls(acceptor)),
-            );
+            let peer = tls_peer(host, acceptor.clone())
+                .unwrap_or_else(|| Peer::http(HttpPeer::new().respond(reply).tls(acceptor)));
+            net.peer(sock(ip, 443), peer);
         }
     }
     let ip = |s: &str| [s.parse::<IpAddr>().expect("ip")];
@@ -1639,6 +1647,115 @@ fn bound_tls_clearance(
         other_accepted: other.accepted(),
         other_bytes: other.bytes_received(),
     }
+}
+
+/// bn-gg6g: the bound job listener of [`bound_https_clearance`] (alice
+/// applied, `clearances` installed, a TLS peer for every host) with the Lua
+/// stage and Lua events installed: `lua` is built by the caller over the
+/// scope of [`every_host`]. `tls_peer` replaces a host's HTTPS peer where
+/// it gives one. `client` runs against the listener (its address, the
+/// network and a client TLS config that trusts teapot's CA); its output is
+/// returned.
+pub fn bound_lua_clearance<T, F, Fut>(
+    seed: u64,
+    clearances: teapot_engine::clearance::Clearances,
+    lua: (
+        teapot_engine::lua::stage::LuaStage,
+        teapot_engine::lua::events::LuaEvents,
+    ),
+    tls_peer: &dyn Fn(&str, TlsAcceptor) -> Option<Peer>,
+    client: F,
+) -> T
+where
+    T: std::marker::Send + 'static,
+    F: FnOnce(SocketAddr, VirtualNet, rustls::ClientConfig) -> Fut + std::marker::Send + 'static,
+    Fut: Future<Output = T> + std::marker::Send + 'static,
+{
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clock = LabClock::default().shared();
+    let teapot_pki = LabPki::new(seed, clock.clone()).expect("teapot pki");
+    let origin_pki = LabPki::new(seed.wrapping_add(1), clock.clone()).expect("origin pki");
+    let tls_client = teapot_pki.client_config().expect("client tls");
+    let origin_root = origin_pki.root().cert_der().to_vec();
+    let (net, resolver) = world_with(Some(&origin_pki), tls_peer);
+    let (gate, _pass) = gate(dir.path(), &clock, every_host());
+    let gate = Arc::new(gate);
+    let intercept = Intercept::new(
+        InterceptSet::default(),
+        gate.scope().clone(),
+        clock.clone(),
+        None,
+    );
+    let (sessions, _) = registry(&clock, vec![alice(&clock)]);
+    sessions.bind_listener(
+        addr(JOB_LISTENER),
+        as_("alice").expect("alice"),
+        ListenerUse::Apply,
+    );
+    let (stage, events) = lua;
+    let installed = Installed {
+        session: SessionStage::new(sessions).with_clearances(clearances),
+        lua: stage,
+        ..Installed::new(
+            RulesStage::new(Rules::default(), gate.scope().clone()),
+            intercept.stage(),
+        )
+    };
+    let stages = installed::stages(&installed);
+    Lab::new("clearance-bound-lua")
+        .workers(2)
+        .max_steps(MAX_STEPS)
+        .run(seed, move |cx| async move {
+            let peers = net.start(&cx).expect("peers");
+            let mut ctx = ConnContext::new(
+                clock.clone(),
+                Arc::new(resolver),
+                Arc::new(net.clone()),
+                ConnSettings::new(Duration::from_secs(5), Duration::from_secs(60)),
+            )
+            .with_relay(RelayParts {
+                tls: Some(
+                    UpstreamTls::new(clock.clone(), &TrustSettings::only(vec![origin_root]))
+                        .expect("upstream tls"),
+                ),
+                ..RelayParts::new(Arc::clone(&gate), vec![addr(JOB_LISTENER)])
+            });
+            ctx.minter = Arc::new(MinterSlot::new(teapot_pki.minter()));
+            ctx.streaming.stages = stages;
+            ctx.lua = events;
+            let ctx = Arc::new(ctx);
+            let shutdown = Arc::new(ShutdownController::new());
+            let mut rx = shutdown.subscribe();
+            let serve_ctx = Arc::clone(&ctx);
+            let listener = net.listen(addr(JOB_LISTENER));
+            let mut serve = cx
+                .spawn(move |scx| async move {
+                    listener::serve(
+                        &scx,
+                        listener,
+                        Arc::new(Dispatcher),
+                        serve_ctx,
+                        ServeConfig {
+                            max_connections: 4,
+                            shutdown_grace: Duration::from_secs(1),
+                            regions: RegionMode::Shared,
+                        },
+                        Arc::new(ListenerStats::default()),
+                        async move { rx.wait().await },
+                    )
+                    .await
+                })
+                .expect("serve");
+            let out = client(addr(JOB_LISTENER), net.clone(), tls_client).await;
+            sleep(cx.now(), Duration::from_millis(50)).await;
+            shutdown.shutdown();
+            let report = serve.join(&cx).await.expect("serve task").expect("serve");
+            assert!(report.quiescent, "{report:?}");
+            drop(ctx);
+            peers.stop(&cx).await;
+            out
+        })
+        .output
 }
 
 /// Runs the proxy's main listener (and, with sessions, a job listener

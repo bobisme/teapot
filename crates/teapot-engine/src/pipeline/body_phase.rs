@@ -143,7 +143,12 @@ pub(crate) fn run_response_body(
     response: &mut Response,
     body: &mut Option<Vec<u8>>,
     tags: &mut Vec<String>,
-    (facts, destination, request_body): (&ConnectionFacts, Option<&Destination>, SentBody<'_>),
+    (facts, destination, request_body, provenance): (
+        &ConnectionFacts,
+        Option<&Destination>,
+        SentBody<'_>,
+        teapot_core::flow::Provenance,
+    ),
 ) -> (StageOutcome, usize) {
     for (at, stage) in stages.response_order().enumerate().skip(from) {
         let mut edit = ResponseEdit {
@@ -157,6 +162,7 @@ pub(crate) fn run_response_body(
             destination,
             prefix: None,
             challenge: None,
+            provenance,
         };
         let outcome = stage.response_body(&mut edit);
         if outcome != StageOutcome::Continue {
@@ -197,7 +203,11 @@ pub(crate) fn response_streamed_tags(
     stages: &Stages,
     request: &Request,
     response: &mut Response,
-    (facts, destination): (&ConnectionFacts, Option<&Destination>),
+    (facts, destination, provenance): (
+        &ConnectionFacts,
+        Option<&Destination>,
+        teapot_core::flow::Provenance,
+    ),
 ) -> Vec<String> {
     let mut tags = Vec::new();
     let mut scratch = Vec::new();
@@ -213,6 +223,7 @@ pub(crate) fn response_streamed_tags(
             destination,
             prefix: None,
             challenge: None,
+            provenance,
         };
         tags.extend(stage.response_streamed(&edit));
     }

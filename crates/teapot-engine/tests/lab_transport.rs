@@ -1,6 +1,9 @@
 //! Later engine lab suites, including milestones, pass gates, and proxy
 //! transport. The clearance suites share the `session_stage` fixture.
 
+// bn-gg6g: no request a Lua hook sees carries clearance identity.
+#[path = "lab/lua_clearance.rs"]
+mod lua_clearance;
 #[path = "lab/m5_containment.rs"]
 mod m5_containment;
 #[path = "lab/m5_false_positives.rs"]
@@ -90,6 +93,8 @@ mod scope_gate;
 mod scope_suggest;
 #[path = "lab/scope_suite.rs"]
 mod scope_suite;
+#[path = "lab/script_host.rs"]
+mod script_host;
 #[path = "lab/session_stage.rs"]
 mod session_stage;
 #[path = "lab/setup_page.rs"]

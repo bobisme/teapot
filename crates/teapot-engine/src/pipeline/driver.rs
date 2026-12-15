@@ -1261,6 +1261,7 @@ impl Exchange {
             prefix: self.response_prefix.as_deref(),
             // The classify stage runs first, never after a hook call.
             challenge: None,
+            provenance: self.parts.provenance.policy(),
         };
         let resumed = resume.on_response(reply, &mut edit);
         self.working_response = Some(working);
@@ -1340,6 +1341,7 @@ impl Exchange {
                     destination: self.destination.as_ref(),
                     prefix: None,
                     challenge: None,
+                    provenance: self.parts.provenance.policy(),
                 };
                 let resumed = resume.on_response(reply, &mut edit);
                 self.working_response = Some(working);
@@ -1564,7 +1566,11 @@ impl Exchange {
                 &self.parts.stages,
                 &request,
                 working,
-                (&self.parts.facts, self.destination.as_ref()),
+                (
+                    &self.parts.facts,
+                    self.destination.as_ref(),
+                    self.parts.provenance.policy(),
+                ),
             );
             for tag in tags {
                 self.tag(&tag);
@@ -2207,7 +2213,12 @@ impl Exchange {
             &mut working,
             &mut self.tags,
             &mut stream,
-            (&self.parts.facts, self.destination.as_ref(), request_body),
+            (
+                &self.parts.facts,
+                self.destination.as_ref(),
+                request_body,
+                self.parts.provenance.policy(),
+            ),
             (self.response_prefix.as_deref(), &mut self.challenge),
         );
         self.flush_tags();
@@ -2554,7 +2565,12 @@ impl Exchange {
             &mut working,
             &mut body,
             &mut self.tags,
-            (&self.parts.facts, self.destination.as_ref(), request_body),
+            (
+                &self.parts.facts,
+                self.destination.as_ref(),
+                request_body,
+                self.parts.provenance.policy(),
+            ),
         );
         self.flush_tags();
         self.working_response = Some(working.clone());

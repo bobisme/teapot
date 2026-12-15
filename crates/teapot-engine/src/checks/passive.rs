@@ -711,12 +711,13 @@ fn load(
     let request_body = body_of(reader, &mut flow, MessageKind::Request, body)?;
     let response_body = body_of(reader, &mut flow, MessageKind::Response, body)?;
     Ok(Loaded::Check(Checked {
-        snapshot: Arc::new(FlowSnapshot {
+        // bn-gg6g: the request as a replay starts from it.
+        snapshot: Arc::new(crate::replay::script_snapshot(
             flow,
             request_body,
             response_body,
-            in_scope: true,
-        }),
+            true,
+        )),
         base,
     }))
 }

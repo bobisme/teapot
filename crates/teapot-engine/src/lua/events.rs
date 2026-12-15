@@ -449,6 +449,10 @@ pub struct Upgrade<'a> {
     pub facts: &'a ConnectionFacts,
     /// The flow's tags so far.
     pub tags: &'a [String],
+    /// bn-gg6g: the provenance the store records for the exchange
+    /// (`FlowProvenance::policy`): `clearance-sent` when the finalizer
+    /// applied a clearance to `request`, which the hooks then see withheld.
+    pub provenance: Provenance,
 }
 
 impl LuaEvents {
@@ -511,15 +515,13 @@ impl LuaEvents {
         );
     }
 
+    /// bn-gg6g: through `script_snapshot`, with the flow's clearance fact
+    /// (`live_flow`'s provenance), so an event never shows the identity a
+    /// clearance supplied.
     fn snapshot(&self, mut flow: Flow) -> FlowSnapshot {
         flow.annotations.noise = crate::noise::FlowNoise(self.noise.as_deref()).noise(&flow);
         let in_scope = self.scope.current().contains_flow(&flow);
-        FlowSnapshot {
-            flow,
-            request_body: BodyState::None,
-            response_body: BodyState::None,
-            in_scope,
-        }
+        crate::replay::script_snapshot(flow, BodyState::None, BodyState::None, in_scope)
     }
 
     /// The `websocket_message` hooks for a relay that starts now; `None`
@@ -532,7 +534,7 @@ impl LuaEvents {
         }
         let flow = live_flow(
             upgrade.id,
-            upgrade.request.clone(),
+            (upgrade.request.clone(), upgrade.provenance),
             Some(upgrade.response.clone()),
             upgrade.destination.cloned(),
             upgrade.facts.clone(),
@@ -561,9 +563,10 @@ impl LuaEvents {
             return Vec::new();
         }
         let set = self.scripts.current();
+        // The `CONNECT` request: no finalizer has run on it.
         let flow = live_flow(
             None,
-            request.clone(),
+            (request.clone(), Provenance::Relayed),
             None,
             Some(destination),
             facts.clone(),
@@ -661,7 +664,7 @@ impl LuaEvents {
         };
         let mut flow = live_flow(
             id,
-            request.clone(),
+            (request.clone(), ex.provenance().policy()),
             ex.received_response().cloned(),
             ex.destination().cloned(),
             facts.clone(),
@@ -681,12 +684,8 @@ impl WsHooks {
         let set = events.scripts.current();
         let mut flow = self.base.clone();
         flow.websocket = Some(vec![message.clone()]);
-        let snap = FlowSnapshot {
-            flow,
-            request_body: BodyState::None,
-            response_body: BodyState::None,
-            in_scope: self.in_scope,
-        };
+        let snap =
+            crate::replay::script_snapshot(flow, BodyState::None, BodyState::None, self.in_scope);
         let Ok(mut plan) = set.table.plan_or_back(HookEvent::WebsocketMessage, snap) else {
             return WsVerdict::forward(Vec::new());
         };
@@ -751,10 +750,12 @@ impl WsHooks {
     }
 }
 
-/// A flow in hand as a hook sees it.
+/// A flow in hand as a hook sees it, labelled with `provenance`, the
+/// clearance fact of `request` (bn-gg6g: never `relayed` for a request the
+/// finalizer gave a clearance).
 fn live_flow(
     id: Option<FlowId>,
-    request: Request,
+    (request, provenance): (Request, Provenance),
     response: Option<Response>,
     destination: Option<Destination>,
     connection: ConnectionFacts,
@@ -767,7 +768,7 @@ fn live_flow(
         state: FlowState::Live,
         origin: Origin::Proxy,
         parent: None,
-        provenance: Provenance::Relayed,
+        provenance,
         destination,
         connection,
         request,

@@ -36,6 +36,17 @@
 //! 20 MB reads as `too_large`. A flow that does not exist raises
 //! `{reason = "no-such-flow"}`.
 //!
+//! # The request a script sees (bn-gg6g)
+//!
+//! Both show a flow's request as a replay starts from it (the engine's
+//! `replay::script_snapshot`, through `replay::withhold_clearance_identity`,
+//! the rule `replay_source` uses), as do `ctx.flow`, the flow a passive
+//! check or lead rule gets, and every hook's flow. For a request sent under
+//! a clearance there is no `Cookie`, `User-Agent` or `Sec-CH-UA*`: a script
+//! that copies its headers into `t.http.send` cannot send the captured
+//! identity again. Any other request is shown as it is. The response is
+//! shown as it is.
+//!
 //! Owner: bn-2ps4. Installed from `api/mod.rs` under its slot. The engine
 //! side is `engine/lua/ops/flows.rs`.
 

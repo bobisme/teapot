@@ -446,6 +446,7 @@ mod generation_tests {
             destination: Some(&destination),
             prefix: None,
             challenge: None,
+            provenance: teapot_core::flow::Provenance::Relayed,
         };
         assert_eq!(stage.response_headers(&mut edit), StageOutcome::Continue);
     }

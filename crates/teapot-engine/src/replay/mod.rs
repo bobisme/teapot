@@ -108,27 +108,76 @@ pub use outcome::{
 };
 pub use raw::HOST_NONCANONICAL_TAG;
 
+/// Withholds the identity a clearance supplied from `request`, the request
+/// as it was finalized with `provenance` (bn-gg6g).
+///
+/// The one rule for the clearance identity a request may still carry: for
+/// a request whose provenance says a clearance supplied its outgoing
+/// identity ([`teapot_core::flow::Provenance::is_clearance`], the fact the
+/// store records), the whole `Cookie` field, `User-Agent`, `Sec-CH-UA` and
+/// every `Sec-CH-UA-*` are removed
+/// ([`teapot_core::session::strip_clearance_identity`]); any other request
+/// is left as it is. A new send from a stored flow starts from it
+/// ([`replay_source`]), and so does everything a Lua script sees of a
+/// request ([`script_snapshot`]): stored, or live after the finalizer.
+pub fn withhold_clearance_identity(
+    request: &mut Request,
+    provenance: teapot_core::flow::Provenance,
+) {
+    if provenance.is_clearance() {
+        teapot_core::session::strip_clearance_identity(&mut request.headers);
+    }
+}
+
 /// The parsed request a new send from a stored flow starts from.
 ///
-/// It is the flow's request, and for a flow of clearance provenance without
-/// its captured `Cookie` field and browser identity
-/// ([`teapot_core::session::strip_clearance_identity`]). Those were a
-/// previous send's credentials, not input for a new one: a revoked or
-/// expired record must not travel again, and the live session and clearance
-/// managers rebuild them for each send. Every send built from a stored
-/// flow starts here (bn-2phr): `flows replay` (and through it `authz
-/// compare` and `findings repro --verify`), `params discover`, `flows race`,
-/// `flows minimise`, `fuzz start`, the scanner's targets
-/// (`ActiveTarget::from_snapshot`, also the scan-end reproductions)
-/// and the steps `macros record` writes. `source_guard_tests` refuses a by-value
-/// use of a stored flow's request anywhere else in the engine.
+/// It is the flow's request, with the identity a clearance supplied
+/// withheld ([`withhold_clearance_identity`]). Those were a previous send's
+/// credentials, not input for a new one: a revoked or expired record must
+/// not travel again, and the live session and clearance managers rebuild
+/// them for each send. Every send built from a stored flow starts here
+/// (bn-2phr): `flows replay` (and through it `authz compare` and `findings
+/// repro --verify`), `params discover`, `flows race`, `flows minimise`,
+/// `fuzz start`, the scanner's targets (`ActiveTarget::from_snapshot`, also
+/// the scan-end reproductions) and the steps `macros record` writes.
+/// `source_guard_tests` refuses a by-value use of a stored flow's request
+/// anywhere else in the engine.
 #[must_use]
 pub fn replay_source(flow: &teapot_core::flow::Flow) -> Request {
     let mut source = flow.request.clone();
-    if flow.provenance.is_clearance() {
-        teapot_core::session::strip_clearance_identity(&mut source.headers);
-    }
+    withhold_clearance_identity(&mut source, flow.provenance);
     source
+}
+
+/// A flow as a Lua script sees it (bn-gg6g): every `FlowSnapshot` the
+/// engine hands to Lua is built here.
+///
+/// The invariant: no request a script can see carries the identity a
+/// clearance supplied. `flow.provenance` must be the clearance fact of the
+/// request in `flow.request`: for a stored flow its stored provenance, for
+/// a live one the provenance the store records for the exchange
+/// (`FlowProvenance::policy`, which is `clearance-sent` once the finalizer
+/// applied a clearance). The request is withheld with
+/// [`withhold_clearance_identity`], so a stored flow's request is exactly
+/// its [`replay_source`]; the snapshot keeps no `request_sent` (no script
+/// API reads it, and it would be a second copy of the request). The
+/// response is left as it is. `source_guard_tests` refuses a
+/// `FlowSnapshot` built anywhere else in the engine.
+#[must_use]
+pub fn script_snapshot(
+    mut flow: teapot_core::flow::Flow,
+    request_body: teapot_lua::handoff::BodyState,
+    response_body: teapot_lua::handoff::BodyState,
+    in_scope: bool,
+) -> teapot_lua::handoff::FlowSnapshot {
+    withhold_clearance_identity(&mut flow.request, flow.provenance);
+    flow.request_sent = None;
+    teapot_lua::handoff::FlowSnapshot {
+        flow,
+        request_body,
+        response_body,
+        in_scope,
+    }
 }
 
 use crate::allocator::{AllocError, Allocator, Draw, UnitSource, Units};

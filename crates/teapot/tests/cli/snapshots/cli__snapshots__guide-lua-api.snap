@@ -69,7 +69,7 @@ flow.timing  [both]
 
 flow.request  [both]
   flow.request
-  The request as received (userdata).
+  The request as received (userdata). A script never sees the identity a clearance supplied: for a request sent under a clearance (a stored flow in t.flows, ctx.flow or a passive check, or a job listener's request in a response, flow_error or websocket_message hook) Cookie, User-Agent and Sec-CH-UA* are withheld, so a script cannot send that identity again.
 
 flow.response  [both]
   flow.response
@@ -605,7 +605,7 @@ ctx.point:with  [check]
 
 ctx.flow  [check]
   ctx.flow
-  The endpoint's base flow, read only (the object t.flows.get gives).
+  The endpoint's base flow, read only (the object t.flows.get gives): its request is the one every ctx:send starts from, so a flow sent under a clearance shows no Cookie, User-Agent or Sec-CH-UA*.
 
 ctx.check  [check]
   ctx.check

@@ -9,12 +9,18 @@
 //! found.
 //!
 //! - `FlowsList`: at most `limit` rows (1 to [`MAX_LIMIT`]) newest first,
-//!   each as a [`FlowSnapshot`] with the record and its heads but no bodies
-//!   ([`BodyState::NotRead`]); `cut` and `next` say when more matched (or a
-//!   scan limit stopped the query), as the CLI's page does.
+//!   each as a [`teapot_lua::handoff::FlowSnapshot`] with the record and
+//!   its heads but no bodies ([`BodyState::NotRead`]); `cut` and `next`
+//!   say when more matched (or a scan limit stopped the query), as the
+//!   CLI's page does.
 //! - `FlowsGet`: one flow with its bodies, decoded (and the wire bytes when
 //!   a content-coding was removed), read through the store's bounded body
 //!   reader; a body above the reader's limit is [`BodyState::TooLarge`].
+//!
+//! Both build each snapshot with [`crate::replay::script_snapshot`]
+//! (bn-gg6g): a script sees a stored flow's request as a replay starts from
+//! it, so a flow captured under a clearance shows no captured `Cookie`,
+//! `User-Agent` or `Sec-CH-UA*`.
 //!
 //! Owner: bn-2ps4.
 
@@ -23,7 +29,7 @@ use teapot_api::registry::CommandError;
 use teapot_core::filter::Filter;
 use teapot_core::flow::{Flow, FlowId};
 use teapot_lua::api::flows::MAX_LIMIT;
-use teapot_lua::handoff::{BodyState, FlowSnapshot};
+use teapot_lua::handoff::BodyState;
 use teapot_lua::ops::{OpError, OpRequest, OpResult, OpValue};
 use teapot_store::query::{
     BodyRead, Cursor, FlowReader, ListOptions, MAX_BODY_READ, Order, ScanLimits, SortKey,
@@ -135,12 +141,12 @@ pub fn list(
             .id_in_scope(summary.id)
             .map_err(query_error)?
             .unwrap_or(false);
-        flows.push(FlowSnapshot {
+        flows.push(crate::replay::script_snapshot(
             flow,
-            request_body: BodyState::NotRead,
-            response_body: BodyState::NotRead,
+            BodyState::NotRead,
+            BodyState::NotRead,
             in_scope,
-        });
+        ));
     }
     Ok(OpValue::Flows { flows, cut, next })
 }
@@ -175,12 +181,12 @@ pub fn get(ctx: &impl ProjectCtx, id: FlowId) -> Result<OpValue, CommandError> {
         response.is_some_and(|r| r.body.is_some()),
         response.is_some_and(|r| r.headers.contains(b"content-encoding")),
     )?;
-    Ok(OpValue::Flow(Box::new(FlowSnapshot {
+    Ok(OpValue::Flow(Box::new(crate::replay::script_snapshot(
         flow,
         request_body,
         response_body,
         in_scope,
-    })))
+    ))))
 }
 
 /// One message's body for a script: decoded, plus the wire bytes when a

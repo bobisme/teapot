@@ -117,7 +117,7 @@ pub const REFERENCE: &[ApiEntry] = &[
     crate::flow::read::entry(
         "flow.request",
         "flow.request",
-        "The request as received (userdata).",
+        "The request as received (userdata). A script never sees the identity a clearance supplied: for a request sent under a clearance (a stored flow in t.flows, ctx.flow or a passive check, or a job listener's request in a response, flow_error or websocket_message hook) Cookie, User-Agent and Sec-CH-UA* are withheld, so a script cannot send that identity again.",
     ),
     crate::flow::read::entry(
         "flow.response",
