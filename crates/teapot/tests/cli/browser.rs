@@ -135,12 +135,24 @@ impl World {
     /// and the project given.
     fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_teapot"));
-        let path = format!("{}:/usr/bin:/bin", self.root().join("bin").display());
         // `--project` first: after `run --` it would be the command's.
-        cmd.arg("--project")
-            .arg(self.project())
-            .args(args)
-            .env("HOME", self.root())
+        cmd.arg("--project").arg(self.project()).args(args);
+        self.environment(&mut cmd);
+        cmd
+    }
+
+    /// [`World::command`] without the `--project` it adds: `args` name one.
+    fn bare(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_teapot"));
+        cmd.args(args);
+        self.environment(&mut cmd);
+        cmd
+    }
+
+    /// The world's environment for `cmd`.
+    fn environment(&self, cmd: &mut Command) {
+        let path = format!("{}:/usr/bin:/bin", self.root().join("bin").display());
+        cmd.env("HOME", self.root())
             .env("PATH", path)
             .env("XDG_RUNTIME_DIR", self.root().join("run"))
             .env("XDG_DATA_HOME", self.root().join("data"))
@@ -159,9 +171,9 @@ impl World {
             .env_remove("TEAPOT_DETACHED")
             .env_remove("SSL_CERT_FILE")
             .env_remove("NO_COLOR")
+            .env_remove("TEAPOT_ENGINE_LOG")
             .current_dir(self.root())
             .stdin(Stdio::null());
-        cmd
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -545,23 +557,7 @@ fn doctor_in_a_running_engine_finds_the_approval_and_probes_the_browser() {
         "a running engine keeps its WAL"
     );
     // The digest, from the refusal of a wrong one.
-    let zeros = "0".repeat(64);
-    let out = world.run(&[
-        "browser", "approve", &exe_text, "--digest", &zeros, "--yes", "--json",
-    ]);
-    assert_eq!(code(&out), 1, "{}", stderr(&out));
-    let error = json_lines(&stderr(&out)).pop().expect("error");
-    let message = error["error"]["message"].as_str().expect("message");
-    let digest = message
-        .split("have the digest ")
-        .nth(1)
-        .and_then(|rest| rest.get(..64))
-        .unwrap_or_else(|| panic!("no digest in {message}"))
-        .to_owned();
-    let out = world.run(&[
-        "browser", "approve", &exe_text, "--digest", &digest, "--yes", "--json",
-    ]);
-    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    approve_browser(&world, &exe_text);
 
     let out = world.run(&["doctor", "--json"]);
     let value: Value = json_lines(&stdout(&out)).pop().expect("envelope");
@@ -589,6 +585,110 @@ fn doctor_in_a_running_engine_finds_the_approval_and_probes_the_browser() {
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     world.engine_gone();
     world.assert_no_leftovers();
+}
+
+/// bn-3mc2: a detached engine hands its children none of its own markers
+/// (`TEAPOT_ENGINE_LOG`, `TEAPOT_DETACHED`) and a `/dev/null` standard input,
+/// so a child that is itself a teapot starts and does its work instead of
+/// failing closed on a lock that is not its own.
+///
+/// The engine runs the approved browser with `--version` (what `doctor`
+/// does in the engine, `RealSystem::version_of`); this browser is a script
+/// that records what it was given and then starts a second, detached engine
+/// for another project with the same binary.
+#[test]
+fn a_child_teapot_of_a_detached_engine_starts_and_does_its_work() {
+    let world = World::new();
+    let out = world.root().join("child-out");
+    fs::create_dir(&out).expect("out dir");
+    let other = world.root().join("other-project");
+    fs::create_dir(&other).expect("other project");
+    let browser = world.root().join("bin/chromium-teapot");
+    fs::write(
+        &browser,
+        format!(
+            r#"#!/bin/sh
+case "$1" in --version) ;; *) exit 0 ;; esac
+{{
+  echo "log=${{TEAPOT_ENGINE_LOG-unset}}"
+  echo "detached=${{TEAPOT_DETACHED-unset}}"
+  echo "stdin=$(readlink /proc/$$/fd/0)"
+}} > "{out}/env"
+"{teapot}" --project "{other}" proxy start --detach --listen 127.0.0.1:0 --json \
+  > "{out}/start.out" 2> "{out}/start.err" < /dev/null
+echo $? > "{out}/start.code"
+echo "Chromium 120.0.0.0"
+"#,
+            out = out.display(),
+            teapot = env!("CARGO_BIN_EXE_teapot"),
+            other = other.display(),
+        ),
+    )
+    .expect("write");
+    fs::set_permissions(&browser, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let exe_text = browser.display().to_string();
+    world.config(&format!(
+        "[proxy]\nport = 0\n[browser]\npath = \"{exe_text}\"\n"
+    ));
+    let run = world.run(&["proxy", "start", "--detach", "--json"]);
+    assert_eq!(code(&run), 0, "{}", stderr(&run));
+    approve_browser(&world, &exe_text);
+
+    let doctor = world.run(&["doctor", "--json"]);
+    assert!(
+        !stdout(&doctor).is_empty(),
+        "doctor answered: {}",
+        stderr(&doctor)
+    );
+    let seen = fs::read_to_string(out.join("env")).expect("the browser was probed");
+    assert_eq!(
+        seen, "log=unset\ndetached=unset\nstdin=/dev/null\n",
+        "the child saw the engine's markers or standard input"
+    );
+    let start_code = fs::read_to_string(out.join("start.code")).expect("the child teapot ran");
+    let start_err = fs::read_to_string(out.join("start.err")).unwrap_or_default();
+    assert_eq!(
+        start_code.trim(),
+        "0",
+        "the child teapot failed: {start_err}"
+    );
+    let started = json_lines(&fs::read_to_string(out.join("start.out")).expect("start.out"))
+        .pop()
+        .expect("envelope");
+    assert_eq!(started["proxy"]["state"], "running", "{started}");
+
+    // Both engines stop, and nothing is left.
+    let stop_other = world
+        .bare(&["--project", &other.display().to_string(), "proxy", "stop"])
+        .output()
+        .expect("stop");
+    assert_eq!(code(&stop_other), 0, "{}", stderr(&stop_other));
+    let stop = world.run(&["proxy", "stop"]);
+    assert_eq!(code(&stop), 0, "{}", stderr(&stop));
+    world.engine_gone();
+    world.assert_no_leftovers();
+}
+
+/// Approves the browser at `exe_text` for the world's project, through its
+/// running engine (the digest comes from the refusal of a wrong one).
+fn approve_browser(world: &World, exe_text: &str) {
+    let zeros = "0".repeat(64);
+    let out = world.run(&[
+        "browser", "approve", exe_text, "--digest", &zeros, "--yes", "--json",
+    ]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    let error = json_lines(&stderr(&out)).pop().expect("error");
+    let message = error["error"]["message"].as_str().expect("message");
+    let digest = message
+        .split("have the digest ")
+        .nth(1)
+        .and_then(|rest| rest.get(..64))
+        .unwrap_or_else(|| panic!("no digest in {message}"))
+        .to_owned();
+    let out = world.run(&[
+        "browser", "approve", exe_text, "--digest", &digest, "--yes", "--json",
+    ]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
 }
 
 #[test]

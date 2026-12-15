@@ -491,9 +491,9 @@ pub(crate) fn playpen_doctor() -> Doctor {
         .name("teapot-doctor".to_owned())
         .spawn(move || {
             let output = crate::spawn_retry::output(crate::plain_text::colour_off(
-                std::process::Command::new(program)
-                    .args(["doctor", "--format", "json"])
-                    .stdin(std::process::Stdio::null()),
+                teapot_core::child::plain_child(
+                    std::process::Command::new(program).args(["doctor", "--format", "json"]),
+                ),
             ));
             let _ = tx.send(output);
         });

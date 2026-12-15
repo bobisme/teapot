@@ -8,6 +8,7 @@ mod browser;
 mod browser_tests_guard;
 mod browser_tests_verdict;
 mod ca;
+mod child_spawns;
 mod fake_renderer;
 mod flow_selectors;
 // M5 (notes/m5-layout.md, bn-2qw2): checks, findings, findings_export,

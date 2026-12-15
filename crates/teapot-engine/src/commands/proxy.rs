@@ -104,12 +104,13 @@ use crate::obs::engine_logs;
 use crate::obs::log::LogOptions;
 use crate::policy_lock::{StartPolicy, pass_in_force};
 
-/// Set in the environment of the background process `--detach` starts: it
-/// runs the engine in the foreground of its own process group.
-pub const DETACHED_ENV: &str = "TEAPOT_DETACHED";
-
-/// Internal marker propagated by a TUI-started detached engine.
-pub const TUI_STARTED_ENV: &str = "TEAPOT_STARTED_BY_TUI";
+// `DETACHED_ENV`: set in the environment of the background process `--detach`
+// starts, which runs the engine in the foreground of its own process group.
+// `TUI_STARTED_ENV`: internal marker propagated by a TUI-started detached
+// engine. Both are defined in `teapot_store::child` with the other markers a
+// child of an engine must not inherit (bn-3mc2).
+pub use teapot_core::child::DETACHED_ENV;
+pub use teapot_core::child::TUI_STARTED_ENV;
 
 /// The innermost child reports its instance through this launch's stderr.
 const TUI_START_RECEIPT: &str = "teapot: TUI engine instance ";
@@ -124,8 +125,16 @@ pub const CAPTURE_WATCH_PERIOD: Duration = Duration::from_millis(250);
 /// How often a waiting CLI looks again (engine gone, engine up).
 const POLL: Duration = Duration::from_millis(25);
 
-/// Most bytes of a failed background start's standard error shown.
-const STDERR_TAIL: u64 = 8 * 1024;
+/// Most bytes of a failed background start's standard error read, and most
+/// bytes of it shown ([`startup_tail`]).
+pub const STDERR_TAIL: u64 = 8 * 1024;
+
+/// Most bytes of a failed start's own refusal, the end of its standard error.
+///
+/// See [`startup_refusal`]. This bound is separate from [`STDERR_TAIL`]: the
+/// display cap decides what is shown, never the verdict (bn-3mc2, review
+/// cr-35e7m7).
+pub const REFUSAL_BOUND: u64 = 64 * 1024;
 
 // ---------------------------------------------------------------------------
 // Engine control: lock, capture supervisor, indexer.
@@ -1339,6 +1348,15 @@ fn run_here(
     Ok(reply)
 }
 
+/// The exit class a child's exit status stands for.
+fn exit_of(status: ExitStatus) -> Option<Exit> {
+    status
+        .code()
+        .and_then(|code| u8::try_from(code).ok())
+        .and_then(Exit::from_code)
+        .filter(|exit| *exit != Exit::Success)
+}
+
 const fn class_of(exit: Exit) -> ErrorClass {
     match exit {
         Exit::Usage => ErrorClass::Usage,
@@ -1572,6 +1590,23 @@ impl DetachLog {
         })
     }
 
+    /// What the engine said while it started, bounded and masked
+    /// ([`startup_tail`]); empty when the capture cannot be read.
+    #[must_use]
+    pub fn tail(&self) -> String {
+        self.reader()
+            .map_or_else(|_| String::new(), |capture| startup_tail(&capture))
+    }
+
+    /// The child's own refusal: all it said while it started, masked
+    /// ([`startup_refusal`]); `None` past [`REFUSAL_BOUND`] or when unreadable.
+    #[must_use]
+    pub fn refusal(&self) -> Option<String> {
+        self.reader()
+            .ok()
+            .and_then(|capture| startup_refusal(&capture))
+    }
+
     /// Removes the capture file; the handle from [`DetachLog::reader`] still
     /// reads it.
     pub fn remove_capture(&self) {
@@ -1682,14 +1717,181 @@ fn startup_error(tail: &str, tui: bool) -> Option<CommandError> {
         .filter(|e| tui || e.reason().starts_with("upstream-proxy-"))
 }
 
-fn tail_of(file: &File) -> String {
+/// What a background engine said on standard error while it started, for
+/// the person who started it (bn-3mc2): the last lines of the capture, at
+/// most [`STDERR_TAIL`] bytes of them as shown.
+///
+/// - **Bounded.** Only the last [`STDERR_TAIL`] bytes of the file are read.
+///   When that cuts a line, the cut line goes (it could hold half of a
+///   secret). Each line is then made safe, which can make it longer (a
+///   control character becomes six bytes), and whole lines are kept from the
+///   end while they fit in [`STDERR_TAIL`] bytes: a line that does not fit
+///   is not shown, and nothing before it.
+/// - **Masked.** Every line passes through [`crate::obs::mask::sanitize_line`],
+///   the function the engine's log writers use: control characters and
+///   bidirectional overrides are escaped and every registered secret is
+///   masked. The capture was never in the log; this is its only way out.
+///
+/// An empty string when the file cannot be read.
+#[must_use]
+pub fn startup_tail(file: &File) -> String {
     let len = file.metadata().map_or(0, |m| m.len());
     let count = len.min(STDERR_TAIL);
     let mut bytes = vec![0; usize::try_from(count).unwrap_or_default()];
     if file.read_exact_at(&mut bytes, len - count).is_err() {
         return String::new();
     }
-    String::from_utf8_lossy(&bytes).trim().to_owned()
+    let text = String::from_utf8_lossy(&bytes);
+    // A window that starts inside a line has lost the start of it.
+    let text = if len > count {
+        text.split_once('\n').map_or("", |(_, rest)| rest)
+    } else {
+        &text
+    };
+    let budget = usize::try_from(STDERR_TAIL).unwrap_or(usize::MAX);
+    let mut kept: Vec<String> = Vec::new();
+    let mut used = 0_usize;
+    for line in text.lines().rev() {
+        let line =
+            String::from_utf8_lossy(&crate::obs::mask::sanitize_line(line.as_bytes())).into_owned();
+        // The newline the join adds.
+        used = used.saturating_add(line.len() + 1);
+        if used > budget {
+            break;
+        }
+        kept.push(line);
+    }
+    kept.reverse();
+    kept.join("\n").trim().to_owned()
+}
+
+/// Where the last byte that is not white space ends in the first `len` bytes
+/// of `file` (`0` when there is none), read back from the end in small steps
+/// and no further than [`REFUSAL_BOUND`] bytes of white space. `None` past
+/// that, or when the file cannot be read.
+fn last_content_end(file: &File, len: u64) -> Option<u64> {
+    const STEP: u64 = 4096;
+    let mut end = len;
+    while end > 0 {
+        if len - end > REFUSAL_BOUND {
+            return None;
+        }
+        let from = end.saturating_sub(STEP);
+        let mut chunk = vec![0; usize::try_from(end - from).ok()?];
+        file.read_exact_at(&mut chunk, from).ok()?;
+        if let Some(at) = chunk.iter().rposition(|b| !b.is_ascii_whitespace()) {
+            return Some(from + at as u64 + 1);
+        }
+        end = from;
+    }
+    Some(0)
+}
+
+/// A failed background start's own refusal: the last thing it said on
+/// standard error, read from the end of the capture.
+///
+/// For reading the structured refusal (bn-3mc2, review cr-35e7m7). The
+/// refusal is the child's **final line**: in JSON mode (`--json`, and every
+/// TUI start) the error envelope is one line and the last one. In text mode
+/// the error is `Error: <message> (<reason>)` and, when the error has a fix,
+/// one `Fix: ...` line after it (the message is escaped to one line). So
+/// when the final line starts with `Fix: ` and the line before it starts
+/// with `Error: `, the refusal is those two lines; otherwise it is the final
+/// line alone.
+///
+/// [`REFUSAL_BOUND`] (64 KiB) applies to that refusal alone. The capture is
+/// read from the end, no further back than the bound plus one byte: what the
+/// child said earlier, however much, never counts against the bound and is
+/// never read as the refusal. Each line is masked as [`startup_tail`] masks
+/// it, and the text is never cut. It is not limited by the display cap
+/// [`STDERR_TAIL`]: the parent's error class and exit code must not depend on
+/// whether the text fits a display.
+///
+/// `Some("")` when the child said nothing. `None` when the refusal is longer
+/// than the bound, or the capture cannot be read: the refusal is then
+/// withheld whole, and the caller keeps the child's exit status and says so
+/// ([`withheld_refusal`]).
+#[must_use]
+pub fn startup_refusal(file: &File) -> Option<String> {
+    let len = file.metadata().ok()?.len();
+    let end = last_content_end(file, len)?;
+    let window = end.min(REFUSAL_BOUND + 1);
+    let mut body = vec![0; usize::try_from(window).ok()?];
+    file.read_exact_at(&mut body, end - window).ok()?;
+    // True when the window starts at the first byte of the capture.
+    let whole = window == end;
+    let body = &body[..];
+    if body.is_empty() {
+        return Some(String::new());
+    }
+    // Where the line that ends at `before` starts; `None` when it starts
+    // before the window.
+    let line_start = |before: usize| -> Option<usize> {
+        match body[..before].iter().rposition(|b| *b == b'\n') {
+            Some(at) => Some(at + 1),
+            None if whole => Some(0),
+            None => None,
+        }
+    };
+    let last = line_start(body.len())?;
+    let mut start = last;
+    // Text mode: `Error: <message> (<reason>)`, then at most one `Fix: ...`.
+    // A final `Fix: ` line takes the line before it when that is the error;
+    // when that line starts before the window the block is over the bound.
+    if body[last..].starts_with(b"Fix: ") && last > 0 {
+        let previous = line_start(last - 1)?;
+        if body[previous..].starts_with(b"Error: ") {
+            start = previous;
+        }
+    }
+    let refusal = &body[start..];
+    if refusal.len() as u64 > REFUSAL_BOUND {
+        return None;
+    }
+    let text = String::from_utf8_lossy(refusal);
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| {
+            String::from_utf8_lossy(&crate::obs::mask::sanitize_line(line.as_bytes())).into_owned()
+        })
+        .collect();
+    Some(lines.join("\n").trim().to_owned())
+}
+
+/// The error for a child that exited with `exit` and whose refusal is past
+/// [`REFUSAL_BOUND`] ([`startup_refusal`] gave `None`): the child's error
+/// class, a note that its message is withheld whole, and the `fix`.
+#[must_use]
+pub fn withheld_refusal(exit: Exit, what: &str, fix: &'static str) -> CommandError {
+    CommandError::new(
+        class_of(exit),
+        "startup-refusal-withheld",
+        format!(
+            "{what} did not start (exit {}); what it said is over {} KiB and is not shown",
+            exit.code(),
+            REFUSAL_BOUND / 1024
+        ),
+    )
+    .with_fix(fix)
+}
+
+/// One line for a failed launcher's message: the message of the child's
+/// structured refusal, else the last line of what it said, else (past
+/// [`REFUSAL_BOUND`]) a note that it is withheld.
+fn refusal_detail(stderr: &File) -> Option<String> {
+    startup_refusal(stderr).map_or_else(
+        || {
+            Some(format!(
+                "what it said is over {} KiB and is not shown",
+                REFUSAL_BOUND / 1024
+            ))
+        },
+        |text| {
+            startup_error(&text, true)
+                .map(|error| error.message().to_owned())
+                .or_else(|| text.lines().next_back().map(str::to_owned))
+        },
+    )
 }
 
 /// The reaper for a TUI-owned background engine.
@@ -1715,10 +1917,11 @@ impl DetachedEngine {
         match self.exited.recv_timeout(timeout) {
             Ok(Ok(status)) if status.success() => Ok(()),
             Ok(Ok(status)) => {
-                let tail = tail_of(&self.stderr);
-                let detail = startup_error(&tail, true)
-                    .map(|error| error.message().to_owned())
-                    .or_else(|| tail.lines().next_back().map(str::to_owned));
+                let tail = startup_tail(&self.stderr);
+                // The detail is the child's own refusal, never a line of what
+                // it said before: a refusal past the bound is named as
+                // withheld, not replaced by an earlier line of the tail.
+                let detail = refusal_detail(&self.stderr);
                 let mut message = format!("the background engine launcher exited with {status}");
                 if let Some(detail) = detail {
                     message.push_str(": ");
@@ -1766,6 +1969,8 @@ fn detach(
             return Err(error);
         }
     };
+    // engine-child: this starts the background engine itself: `log.apply`
+    // gives it the markers and the lock on purpose (bn-3mc2).
     let mut process = std::process::Command::new(&command[0]);
     let tui = env.get(TUI_STARTED_ENV).is_some();
     if tui {
@@ -1961,7 +2166,11 @@ fn wait_up(child: &mut Child, watch: LaunchWatch<'_>) -> Result<Ready, CommandEr
         // may have found another engine.
         if let Ok(Some(mut found)) = find_engine_until(dir, env, &config, attempt) {
             let state = if tui {
-                tui_start_state(&tail_of(stderr), &found.holder.instance, exited.is_some())
+                tui_start_state(
+                    &startup_tail(stderr),
+                    &found.holder.instance,
+                    exited.is_some(),
+                )
             } else {
                 Some(if exited.is_some() {
                     StartState::AlreadyRunning
@@ -1977,8 +2186,12 @@ fn wait_up(child: &mut Child, watch: LaunchWatch<'_>) -> Result<Ready, CommandEr
             }
         }
         if let Some(status) = exited {
-            let tail = tail_of(stderr);
-            if let Some(refusal) = startup_error(&tail, tui) {
+            // The child's own refusal (its last line, or its `Error: ` and
+            // `Fix: ` lines) is read apart from the display tail: its class never
+            // depends on the display cap or on what it said before.
+            let whole = startup_refusal(stderr);
+            let tail = startup_tail(stderr);
+            if let Some(refusal) = whole.as_deref().and_then(|text| startup_error(text, tui)) {
                 return Err(if log_path.exists() {
                     refusal.with_advice(Advice::new(
                         AdviceLevel::Info,
@@ -1989,19 +2202,27 @@ fn wait_up(child: &mut Child, watch: LaunchWatch<'_>) -> Result<Ready, CommandEr
                     refusal
                 });
             }
-            return Err(CommandError::system(
-                "engine-start-failed",
-                format!(
-                    "the background engine exited ({status}) before it answered{}{}",
-                    if tail.is_empty() {
-                        String::new()
-                    } else {
-                        format!(": {tail}")
-                    },
-                    log_hint(log_path)
+            let message = format!(
+                "the background engine exited ({status}) before it answered{}{}",
+                if tail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {tail}")
+                },
+                log_hint(log_path)
+            );
+            // A refusal past the bound keeps the engine's exit status and
+            // its class; only the text is withheld.
+            let error = match (whole, exit_of(status)) {
+                (None, Some(exit)) => withheld_refusal(
+                    exit,
+                    "the background engine",
+                    "teapot proxy start (in the foreground, to see why)",
                 ),
-            )
-            .with_fix("teapot proxy start (in the foreground, to see why)"));
+                _ => CommandError::system("engine-start-failed", message)
+                    .with_fix("teapot proxy start (in the foreground, to see why)"),
+            };
+            return Err(error);
         }
         std::thread::sleep(POLL.min(remaining_until(deadline)));
     }
@@ -2076,6 +2297,328 @@ fn detached_reply(
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    /// A real start-up capture (bn-3mc2): the state directory is the
+    /// test's, and `said` is what the engine "wrote" on standard error.
+    fn capture_with(said: &[u8]) -> (tempfile::TempDir, DetachLog) {
+        use std::io::Write as _;
+        let state = tempfile::tempdir().expect("state directory");
+        let env = Env::new().with("XDG_STATE_HOME", state.path());
+        let log = detach_log(&env).expect("a detach log");
+        log.reader()
+            .expect("a handle on the capture")
+            .write_all(said)
+            .expect("the engine's stderr");
+        (state, log)
+    }
+
+    /// The tail shown after a failed start is bounded: 100 KiB of
+    /// standard error gives the last lines that fit in [`STDERR_TAIL`]
+    /// bytes, whole, and never a byte more.
+    #[test]
+    fn the_tail_of_an_oversized_stderr_is_bounded_and_ends_with_the_last_line() {
+        let said = "line 00000 of the engine's noise\n".repeat(4000);
+        let said = said
+            .lines()
+            .enumerate()
+            .map(|(n, l)| l.replace("00000", &format!("{n:05}")) + "\n")
+            .collect::<Vec<_>>()
+            .concat();
+        assert!(said.len() > 100_000);
+        let (_state, log) = capture_with(said.as_bytes());
+        let tail = startup_tail(&log.reader().expect("reader"));
+        assert!(
+            tail.len() as u64 <= STDERR_TAIL,
+            "{} bytes shown",
+            tail.len()
+        );
+        assert!(tail.len() as u64 > STDERR_TAIL / 2, "{} bytes", tail.len());
+        assert!(tail.ends_with("line 03999 of the engine's noise"), "{tail}");
+        // Whole lines only: the first one shown is a complete line.
+        assert!(tail.starts_with("line "), "{tail}");
+        assert!(tail.lines().all(|l| l.ends_with("of the engine's noise")));
+    }
+
+    /// Escaping can make a line longer (a control character is six
+    /// bytes): the bound holds for what is shown, not for what was read.
+    #[test]
+    fn the_bound_holds_after_the_lines_are_made_safe() {
+        let mut said = Vec::new();
+        for _ in 0..40 {
+            said.extend_from_slice(&[0x1b; 200]);
+            said.push(b'\n');
+        }
+        said.extend_from_slice(b"last line\n");
+        let (_state, log) = capture_with(&said);
+        let tail = startup_tail(&log.reader().expect("reader"));
+        assert!(tail.len() as u64 <= STDERR_TAIL, "{} bytes", tail.len());
+        assert!(tail.ends_with("last line"), "{tail}");
+        assert!(!tail.contains('\u{1b}'), "a raw escape was shown");
+        assert!(tail.contains("\\u001b"), "the escapes are written out");
+    }
+
+    /// One line longer than the whole bound is not shown, and nothing
+    /// before it: no half of a line is ever the tail.
+    #[test]
+    fn a_line_over_the_bound_is_withheld_whole() {
+        let mut said = b"first\n".to_vec();
+        said.extend(std::iter::repeat_n(b'x', 20_000));
+        said.extend_from_slice(b"\nlast\n");
+        let (_state, log) = capture_with(&said);
+        assert_eq!(startup_tail(&log.reader().expect("reader")), "last");
+    }
+
+    /// A secret the engine registered is masked in the tail, wherever it is
+    /// in the child's stderr, and so is a hostile byte.
+    #[test]
+    fn a_registered_secret_and_hostile_bytes_do_not_reach_the_tail() {
+        let secret = "bn3mc2-tail-secret-0123456789abcdef";
+        teapot_core::redact::literal::register(secret.as_bytes()).expect("register");
+        let said = format!(
+            "error: cannot start {secret}\nforged \u{1b}[2J\u{202e}line\nand {secret} again\n"
+        );
+        let (_state, log) = capture_with(said.as_bytes());
+        let tail = startup_tail(&log.reader().expect("reader"));
+        assert!(!tail.contains(secret), "{tail}");
+        assert!(tail.contains("error: cannot start "), "{tail}");
+        assert!(tail.contains("again"), "{tail}");
+        assert!(
+            !tail.contains('\u{1b}') && !tail.contains('\u{202e}'),
+            "{tail:?}"
+        );
+    }
+
+    /// The display cap decides only what is shown, never the verdict
+    /// (review cr-35e7m7): a refusal that is one JSON line over
+    /// [`STDERR_TAIL`] is withheld from the tail but read whole as the
+    /// child's refusal, and its error class comes through.
+    #[test]
+    fn a_refusal_over_the_display_tail_is_still_read_whole() {
+        let reason = "upstream-proxy-refused";
+        let error = CommandError::refused(reason, "x".repeat(9000));
+        let line = serde_json::to_string(&error.to_envelope().to_value()).expect("json");
+        assert!(line.len() as u64 > STDERR_TAIL);
+        let (_state, log) = capture_with(format!("{line}\n").as_bytes());
+        let capture = log.reader().expect("reader");
+        assert_eq!(startup_tail(&capture), "", "the display cap withholds it");
+        let whole = startup_refusal(&capture).expect("within the refusal bound");
+        let parsed = startup_error(&whole, false).expect("the child's refusal");
+        assert_eq!(parsed.reason(), reason);
+        assert_eq!(parsed.message().len(), 9000);
+        assert_eq!(log.refusal().as_deref(), Some(whole.as_str()));
+    }
+
+    /// Past [`REFUSAL_BOUND`] the text is `None`, never cut, and the caller's
+    /// error keeps the exit class and says the text is withheld.
+    #[test]
+    fn a_refusal_past_its_bound_is_withheld_whole_and_keeps_the_class() {
+        let said = vec![b'x'; usize::try_from(REFUSAL_BOUND).expect("fits") + 1];
+        let (_state, log) = capture_with(&said);
+        assert_eq!(startup_refusal(&log.reader().expect("reader")), None);
+        assert_eq!(log.refusal(), None);
+        let error = withheld_refusal(Exit::Usage, "the background demo", "teapot demo");
+        assert_eq!(error.class(), ErrorClass::Usage);
+        assert_eq!(error.reason(), "startup-refusal-withheld");
+        assert!(error.message().contains("not shown"), "{}", error.message());
+        assert_eq!(
+            withheld_refusal(Exit::Refused, "x", "y").class(),
+            ErrorClass::Refused
+        );
+        // Exactly at the bound it is still read.
+        let (_state, log) = capture_with(&said[1..]);
+        assert!(log.refusal().is_some());
+    }
+
+    /// The refusal is masked like the tail: a registered secret and hostile
+    /// bytes do not reach it.
+    #[test]
+    fn the_refusal_is_masked_like_the_tail() {
+        let secret = "bn3mc2-refusal-secret-0123456789abcdef";
+        teapot_core::redact::literal::register(secret.as_bytes()).expect("register");
+        let said = format!("Error: {secret} (r)\nFix: forged \u{1b}[2J\u{202e}x\n");
+        let (_state, log) = capture_with(said.as_bytes());
+        let text = log.refusal().expect("within the bound");
+        assert!(!text.contains(secret), "{text}");
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{202e}'),
+            "{text:?}"
+        );
+        assert!(text.starts_with("Error: "), "{text}");
+    }
+
+    /// The reviewer's fixture (review cr-35e7m7, round 2): 32,768 lines of
+    /// `n`, then one short refusal envelope.
+    fn preamble_then(last: &str) -> Vec<u8> {
+        let mut said = b"n\n".repeat(32_768);
+        said.extend_from_slice(last.as_bytes());
+        said.push(b'\n');
+        said
+    }
+
+    fn envelope_line(message: &str) -> String {
+        let error = CommandError::refused("upstream-proxy-refused", message);
+        serde_json::to_string(&error.to_envelope().to_value()).expect("json")
+    }
+
+    /// The bound applies to the refusal, not to what came before it: a long
+    /// preamble does not cost the final short refusal its reason.
+    #[test]
+    fn a_short_final_refusal_after_a_long_preamble_keeps_its_reason() {
+        let line = envelope_line("port unavailable");
+        let said = preamble_then(&line);
+        assert!(said.len() as u64 > REFUSAL_BOUND, "the preamble is long");
+        let (_state, log) = capture_with(&said);
+        let text = log.refusal().expect("the refusal is short");
+        assert_eq!(text, line, "only the final line, never the preamble");
+        let error = startup_error(&text, false).expect("the child's refusal");
+        assert_eq!(error.reason(), "upstream-proxy-refused");
+        assert_eq!(error.message(), "port unavailable");
+    }
+
+    /// The bound is on the final line alone: exactly the bound is read, one
+    /// byte more is withheld whole, whatever came before it.
+    #[test]
+    fn a_final_line_just_under_and_just_over_the_bound_after_a_preamble() {
+        let bound = usize::try_from(REFUSAL_BOUND).expect("fits");
+        for (len, read) in [(bound - 1, true), (bound, true), (bound + 1, false)] {
+            let last = "x".repeat(len);
+            let (_state, log) = capture_with(&preamble_then(&last));
+            assert_eq!(log.refusal().is_some(), read, "a final line of {len} bytes");
+            if read {
+                assert_eq!(log.refusal().as_deref(), Some(last.as_str()));
+            }
+        }
+        // The same for a JSON envelope: the message grows the line.
+        let fixed = envelope_line("").len();
+        let under = envelope_line(&"m".repeat(bound - fixed));
+        let over = envelope_line(&"m".repeat(bound - fixed + 1));
+        assert_eq!(under.len(), bound);
+        let (_state, log) = capture_with(&preamble_then(&under));
+        let text = log.refusal().expect("at the bound");
+        assert_eq!(
+            startup_error(&text, false).map(|e| e.message().len()),
+            Some(bound - fixed)
+        );
+        let (_state, log) = capture_with(&preamble_then(&over));
+        assert_eq!(log.refusal(), None);
+    }
+
+    /// What came before the final line is never read as the refusal: an
+    /// earlier envelope followed by a plain final line is not a refusal.
+    #[test]
+    fn an_earlier_envelope_is_not_the_refusal_when_the_last_line_is_plain() {
+        let said = format!("{}\nn\n", envelope_line("old news"));
+        let (_state, log) = capture_with(said.as_bytes());
+        let text = log.refusal().expect("short");
+        assert_eq!(text, "n");
+        assert!(startup_error(&text, true).is_none());
+    }
+
+    /// Text mode is two lines: the refusal is the `Error: ` line and the
+    /// `Fix: ` line after it, and what came before them is left out.
+    #[test]
+    fn a_text_mode_refusal_is_its_error_line_and_what_follows_it() {
+        let said = preamble_then("Error: no pass (pass-not-found)\nFix: teapot pass add");
+        let (_state, log) = capture_with(&said);
+        assert_eq!(
+            log.refusal().as_deref(),
+            Some("Error: no pass (pass-not-found)\nFix: teapot pass add")
+        );
+    }
+
+    /// A text-mode error whose message is over the bound is withheld whole,
+    /// though its `Fix: ` line is short: the reason is never half shown.
+    #[test]
+    fn a_text_mode_error_over_the_bound_is_withheld_though_its_fix_is_short() {
+        let bound = usize::try_from(REFUSAL_BOUND).expect("fits");
+        let error = format!("Error: {} (pass-not-found)", "x".repeat(bound));
+        let (_state, log) = capture_with(&preamble_then(&format!("{error}\nFix: teapot")));
+        assert_eq!(log.refusal(), None);
+        // A `Fix: ` line after something else is the final line alone.
+        let (_state, log) = capture_with(&preamble_then("Fix: teapot"));
+        assert_eq!(log.refusal().as_deref(), Some("Fix: teapot"));
+    }
+
+    fn watch_start(
+        dir: &tempfile::TempDir,
+        capture: &File,
+        exit: i32,
+    ) -> Result<Ready, CommandError> {
+        let runtime = dir.path().join("run");
+        std::fs::create_dir_all(&runtime).expect("runtime");
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700))
+            .expect("private runtime");
+        let env = Env::new()
+            .with("XDG_STATE_HOME", dir.path().join("state"))
+            .with("XDG_DATA_HOME", dir.path().join("data"))
+            .with("XDG_CONFIG_HOME", dir.path().join("config"))
+            .with("XDG_RUNTIME_DIR", &runtime);
+        let project = ProjectDir::new(dir.path().join("project"));
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("exit {exit}"))
+            .spawn()
+            .expect("a child that exits");
+        wait_up(
+            &mut child,
+            LaunchWatch {
+                dir: &project,
+                env: &env,
+                log_path: &dir.path().join("none.log"),
+                stderr: capture,
+                tui: false,
+                deadline: deadline_after(Duration::from_secs(20)),
+                cancelled: &|| false,
+            },
+        )
+    }
+
+    /// `proxy start --detach`'s path (`wait_up`): the reviewer's fixture
+    /// keeps the child's reason and message.
+    #[test]
+    fn a_failed_proxy_start_after_a_long_preamble_keeps_the_childs_refusal() {
+        let (state, log) = capture_with(&preamble_then(&envelope_line("port unavailable")));
+        let Err(error) = watch_start(&state, &log.reader().expect("reader"), 4) else {
+            panic!("the child exited");
+        };
+        assert_eq!(error.reason(), "upstream-proxy-refused");
+        assert_eq!(error.message(), "port unavailable");
+    }
+
+    /// Past the bound, the final line alone is withheld whole with the
+    /// child's exit class, whatever the preamble.
+    #[test]
+    fn a_failed_proxy_start_with_an_overlong_final_line_keeps_the_class() {
+        let bound = usize::try_from(REFUSAL_BOUND).expect("fits");
+        let (state, log) = capture_with(&preamble_then(&"x".repeat(bound + 1)));
+        let Err(error) = watch_start(&state, &log.reader().expect("reader"), 4) else {
+            panic!("the child exited");
+        };
+        assert_eq!(error.reason(), "startup-refusal-withheld");
+        assert_eq!(error.class(), ErrorClass::Refused);
+    }
+
+    /// The capture of a start that came to nothing is removed, and its set
+    /// goes with it when the engine never made its log (bn-3mc2, item 3's
+    /// shared path: `proxy start --detach` and `demo --detach` end here).
+    #[test]
+    fn a_failed_start_that_made_no_log_leaves_no_file_behind() {
+        let (state, log) = capture_with(b"error: refused\n");
+        let logs = state.path().join("teapot/logs");
+        let names = |dir: &Path| -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .expect("logs dir")
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(&logs).len(), 2, "{:?}", names(&logs));
+        log.finish(true);
+        assert_eq!(names(&logs), Vec::<String>::new());
+    }
 
     #[test]
     fn a_tui_owns_only_the_instance_reported_by_its_child() {

@@ -42,9 +42,23 @@ error.
 
 What teapot prints while a detached engine starts (the listener, the
 project path) is not in the log. It goes to a capture file that the start
-reads, shows in the error if the start fails, and removes. Once the engine
-has started, its standard error is `/dev/null`. If a start fails, run `teapot
-proxy start` in the foreground to see everything.
+reads, shows in the error if the start fails, and removes. What it shows is
+the last lines only, at most 8 KiB, and each line is masked like a log line:
+control characters are written out and every registered secret is hidden. A
+line longer than 8 KiB is left out. The 8 KiB only limits what is shown: the
+start's exit code and error class come from the engine's own exit status and
+refusal, the last thing the engine said, which is read whole up to 64 KiB
+(masked the same way) however much it said before. A refusal
+longer than that is not shown at all (`startup-refusal-withheld`), and the exit
+code and class stay the engine's. Once the engine has started, its standard
+error is `/dev/null`. If a start fails, run `teapot proxy start` in the
+foreground to see everything.
+
+A program a detached engine starts (the browser it probes or launches, a
+`playpen` check) gets none of the engine's markers (`TEAPOT_ENGINE_LOG`,
+`TEAPOT_DETACHED`, `TEAPOT_STARTED_BY_TUI`) and, for a probe, `/dev/null` as
+standard input. So a teapot started by such a program is not taken for that
+engine and does not fail on the engine's lock.
 
 The log is bounded. One file holds at most `[log] max-file-kib` (10 MiB by
 default). When it is full, it becomes `.1`, `.1` becomes `.2`, and so on, up

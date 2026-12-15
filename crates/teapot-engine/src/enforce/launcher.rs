@@ -321,9 +321,7 @@ fn output_of(program: &Path, args: &[&str]) -> Result<String, String> {
     // Colour off in the child (bn-3huj): `CLICOLOR_FORCE=1` makes playpen
     // colour its help even into a pipe, and teapot reads that text.
     let out = crate::spawn_retry::output(crate::plain_text::colour_off(
-        Command::new(program)
-            .args(args)
-            .stdin(std::process::Stdio::null()),
+        teapot_core::child::plain_child(Command::new(program).args(args)),
     ))
     .map_err(|e| format!("cannot run {} {}: {e}", program.display(), args.join(" ")))?;
     Ok(crate::plain_text::strip_escapes(&String::from_utf8_lossy(
@@ -1098,6 +1096,10 @@ impl Launch {
         let term = signal(SignalKind::terminate()).map_err(|e| setup("SIGTERM", &e))?;
         let int = signal(SignalKind::interrupt()).map_err(|e| setup("SIGINT", &e))?;
         let hup = signal(SignalKind::hangup()).map_err(|e| setup("SIGHUP", &e))?;
+        // engine-child: playpen runs the inner engine, which is the engine
+        // the markers (TEAPOT_ENGINE_LOG, TEAPOT_DETACHED) and the lock on
+        // standard input are for: this one start keeps them, on purpose
+        // (bn-3mc2), and so does not go through `teapot_core::child`.
         let mut child = crate::spawn_retry::spawn(
             Command::new(&self.program)
                 .args(&self.args)

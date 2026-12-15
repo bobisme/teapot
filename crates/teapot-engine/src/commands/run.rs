@@ -424,6 +424,8 @@ fn run_child(outcome: &RunOutcome) -> Result<ExitStatus, CommandError> {
     .map_err(|e| CommandError::system(reason::INTERNAL, format!("runtime: {e}")))?;
     let mut command = Command::new(program);
     command.args(rest);
+    // bn-3mc2: the command may be a teapot, started from an engine's child.
+    teapot_core::child::without_engine_markers(&mut command);
     for name in &outcome.unset {
         command.env_remove(name);
     }

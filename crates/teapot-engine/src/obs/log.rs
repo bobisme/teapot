@@ -59,14 +59,15 @@ use super::engine_logs;
 use super::log_file::{FileSink, LogFile, LogFileConfig, LogFileError, LogFileStats, StderrSink};
 use crate::clock::SharedClock;
 
-/// The environment variable that names a detached engine's own log.
-///
-/// Its value is the file name ([`engine_logs::log_name`]) in the state
-/// directory's `logs/`; the engine writes there instead of
-/// `<project-id>.log`. Only that exact shape is accepted: anything else stops
-/// the engine at start. With it, standard input is the engine's liveness lock
-/// ([`claim_engine_lock`]).
-pub const ENGINE_LOG_ENV: &str = "TEAPOT_ENGINE_LOG";
+// The environment variable that names a detached engine's own log (defined in
+// `teapot_store::child`, with the other markers a child must not inherit).
+//
+// Its value is the file name ([`engine_logs::log_name`]) in the state
+// directory's `logs/`; the engine writes there instead of
+// `<project-id>.log`. Only that exact shape is accepted: anything else stops
+// the engine at start. With it, standard input is the engine's liveness lock
+// ([`claim_engine_lock`]).
+pub use teapot_core::child::ENGINE_LOG_ENV;
 
 /// How the engine logs, from the caller (`teapot proxy start` flags).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

@@ -1474,6 +1474,14 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ("teapot-engine/src/oob.rs", "read_answer", SLICE),
     ("teapot-engine/src/commands/oob.rs", "mint", CAP),
     ("teapot-engine/src/commands/oob.rs", "fetched", CAP),
+    // bn-3mc2: a failed start's refusal is its final line, found by its
+    // newline in the end of the capture; the parts are whole lines, and one
+    // over the bound is withheld whole, never cut.
+    (
+        "teapot-engine/src/commands/proxy.rs",
+        "startup_refusal",
+        SLICE,
+    ),
 ];
 
 /// [`cut_sites`] of every guarded source, [`CUTS_ALLOWED`] left out:

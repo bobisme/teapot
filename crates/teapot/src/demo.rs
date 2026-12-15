@@ -161,6 +161,37 @@ fn install_signals() -> Result<(Arc<AtomicBool>, Arc<AtomicBool>), CommandError>
     Ok((interrupted, terminated))
 }
 
+/// The child's refusal as its parent's answer: the child's own text and its
+/// exit code. `refusal` is what [`DetachLog::refusal`] read: past its bound
+/// (`None`) the text is withheld whole, with the child's exit code and class
+/// kept. `None` back when the child said nothing (the caller reports a
+/// generic failure).
+fn forward_refusal(
+    refusal: Option<&str>,
+    exit: Exit,
+    stderr: &mut dyn Write,
+    style: &Style,
+) -> Option<Exit> {
+    match refusal.map(str::trim) {
+        Some("") => None,
+        Some(text) => {
+            let _ = stderr.write_all(text.as_bytes());
+            let _ = stderr.write_all(b"\n");
+            let _ = stderr.flush();
+            Some(exit)
+        }
+        None => {
+            let error = teapot_engine::commands::proxy::withheld_refusal(
+                exit,
+                "the background demo",
+                "teapot demo (in the foreground, to see why)",
+            );
+            let _ = fail(stderr, style, &error);
+            Some(exit)
+        }
+    }
+}
+
 /// `--detach`: runs this command line again in the background (its own
 /// process group, as `proxy start --detach` does), forwards the one JSON
 /// response it prints and returns. The background demo is stopped with
@@ -195,8 +226,10 @@ fn detach(
         Ok(log) => log,
         Err(e) => return fail(stderr, style, &e),
     };
-    let capture_path = detach_log.capture_path.clone();
     let log_path = detach_log.log_path.clone();
+    // engine-child: this starts the background demo engine itself:
+    // `detach_log.apply` gives it the marker and the lock on purpose
+    // (bn-3mc2).
     let mut process = std::process::Command::new(&command[0]);
     // bn-1zne: under the tests, the background demo ends with the test.
     teapot_engine::test_owner::bind(&mut process, &env.vars);
@@ -238,7 +271,11 @@ fn detach(
             }
             let status = child.wait();
             let _ = reader.join();
-            let log_text = std::fs::read_to_string(&capture_path).unwrap_or_default();
+            // The child's verdict is its exit status, and its refusal is
+            // read whole under a bound of its own, never the display tail
+            // (bn-3mc2, review cr-35e7m7).
+            let refusal = detach_log.refusal();
+            let log_text = detach_log.tail();
             // It has exited (or was killed and waited for): nothing runs.
             detach_log.finish(true);
             // The child refused on its own (demo-running, not-a-demo-project,
@@ -251,11 +288,9 @@ fn detach(
                 .and_then(Exit::from_code)
                 .filter(|exit| !timed_out && *exit != Exit::Success);
             if let Some(exit) = child_exit
-                && !log_text.trim().is_empty()
+                && let Some(done) = forward_refusal(refusal.as_deref(), exit, stderr, style)
             {
-                let _ = stderr.write_all(log_text.as_bytes());
-                let _ = stderr.flush();
-                return exit;
+                return done;
             }
             let detail = match other {
                 Err(_) => "timed out".to_owned(),
@@ -532,5 +567,66 @@ pub fn run(
     match result.and(stopped) {
         Ok(()) => Exit::Success,
         Err(e) => fail(stderr, style, &e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::Format;
+    use teapot_engine::commands::proxy::{REFUSAL_BOUND, startup_refusal};
+
+    fn style() -> Style {
+        Style {
+            format: Format::Text,
+            color: false,
+            quiet: false,
+            raw: false,
+            fields: Vec::new(),
+            blocks: false,
+            ascii: false,
+            header: true,
+            bool_words: &[],
+            rows_field: None,
+            facts: false,
+            omit_empty: false,
+            fields_given: false,
+        }
+    }
+
+    /// What a failed detached demo's capture holds: 32,768 lines of `n`
+    /// (more than the refusal bound), then `last`.
+    fn forwarded(last: &str, exit: Exit) -> (Option<Exit>, String) {
+        let mut capture = tempfile::tempfile().expect("capture");
+        capture.write_all(&b"n\n".repeat(32_768)).expect("preamble");
+        capture.write_all(last.as_bytes()).expect("last line");
+        capture.write_all(b"\n").expect("newline");
+        let refusal = startup_refusal(&capture);
+        let mut stderr = Vec::new();
+        let code = forward_refusal(refusal.as_deref(), exit, &mut stderr, &style());
+        (code, String::from_utf8(stderr).expect("text"))
+    }
+
+    /// The reviewer's fixture (cr-35e7m7, round 2): a short refusal after a
+    /// long preamble reaches the person, and the demo exits with the
+    /// child's own code.
+    #[test]
+    fn a_short_refusal_after_a_long_preamble_is_forwarded_with_the_childs_exit() {
+        let error = CommandError::refused("upstream-proxy-refused", "port unavailable");
+        let line = serde_json::to_string(&error.to_envelope().to_value()).expect("json");
+        let (code, said) = forwarded(&line, Exit::Refused);
+        assert_eq!(code, Some(Exit::Refused));
+        assert_eq!(said, format!("{line}\n"));
+    }
+
+    /// A final line over the bound is withheld whole, with the child's exit
+    /// and class, whatever came before it.
+    #[test]
+    fn an_overlong_final_line_is_withheld_with_the_childs_exit_and_class() {
+        let last = "x".repeat(usize::try_from(REFUSAL_BOUND).expect("fits") + 1);
+        let (code, said) = forwarded(&last, Exit::Refused);
+        assert_eq!(code, Some(Exit::Refused));
+        assert!(said.contains("startup-refusal-withheld"), "{said}");
+        assert!(!said.contains("xxxx"), "the text is not shown");
     }
 }

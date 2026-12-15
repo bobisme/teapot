@@ -842,3 +842,183 @@ fn a_detached_demo_writes_its_log_where_proxy_status_says() {
     stop_and_wait(home, &started);
     assert!(path.exists(), "the log outlives the demo");
 }
+
+/// bn-3mc2 (item 3 of bn-mnt4's follow-ups): the failed-start path of
+/// `demo --detach`, which ends in `DetachLog::finish` like `proxy start
+/// --detach` does. A start the running demo's engine refuses (`demo-running`,
+/// before it opens a log):
+///
+/// - leaves no startup capture;
+/// - leaves no lock without a log (the refused set never existed), and the
+///   running demo's set whole, its lock still held;
+/// - prunes the dead sets past five (the planted ones, dated ahead so they
+///   are newer than the demo's).
+///
+/// The refusal's text is the child's own, bounded and masked on its way out.
+#[test]
+fn a_refused_detached_demo_start_leaves_no_capture_and_no_orphan_lock() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path();
+    let (exit, started, guard) = start_detached(home, &[]);
+    assert_eq!(exit, 0, "{started}");
+    let _guard = guard.expect("guard");
+    let logs = home.join("state/teapot/logs");
+    let names = |dir: &std::path::Path| -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("logs dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let live = names(&logs);
+    assert_eq!(live.len(), 2, "the demo's log and lock: {live:?}");
+    let live_lock = logs.join(
+        live.iter()
+            .find(|n| {
+                std::path::Path::new(n)
+                    .extension()
+                    .is_some_and(|e| e == "lock")
+            })
+            .expect("lock"),
+    );
+
+    // Seven dead sets, dated ahead.
+    for n in 1..=7_u32 {
+        let key = teapot_engine::obs::engine_logs::key(4_000_000 + n, u64::from(n));
+        let at = std::time::SystemTime::now() + Duration::from_secs(3600 + u64::from(n) * 10);
+        for name in [
+            teapot_engine::obs::engine_logs::log_name(&key),
+            teapot_engine::obs::engine_logs::lock_name(&key),
+        ] {
+            let path = logs.join(name);
+            fs::write(&path, b"{}\n").expect("write");
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .expect("open")
+                .set_modified(at)
+                .expect("mtime");
+        }
+    }
+
+    for text_mode in [false, true] {
+        let args: &[&str] = if text_mode {
+            &["demo", "--detach"]
+        } else {
+            &["demo", "--detach", "--json"]
+        };
+        let out = run(home, args);
+        assert_eq!(code(&out), 4, "{}", stderr(&out));
+        assert!(stderr(&out).contains("demo-running"), "{}", stderr(&out));
+        // The child's text is forwarded whole and short: the refusal, no
+        // more (the bound is 8 KiB, and a refusal is a few lines).
+        assert!(stderr(&out).len() < 8 * 1024, "{}", stderr(&out).len());
+        let after = names(&logs);
+        assert!(
+            after.iter().all(|n| !n.starts_with("detach-")),
+            "a startup capture is left: {after:?}"
+        );
+        let locks = after
+            .iter()
+            .filter(|n| {
+                std::path::Path::new(n)
+                    .extension()
+                    .is_some_and(|e| e == "lock")
+            })
+            .count();
+        let dead_logs = after
+            .iter()
+            .filter(|n| {
+                n.starts_with("engine-4")
+                    && std::path::Path::new(n)
+                        .extension()
+                        .is_some_and(|e| e == "log")
+            })
+            .count();
+        // The demo's lock and five dead ones: none for the refused start.
+        assert_eq!(locks, 6, "{after:?}");
+        assert_eq!(dead_logs, 5, "{after:?}");
+        assert!(live_lock.exists());
+        assert!(
+            fs::File::open(&live_lock)
+                .expect("lock")
+                .try_lock_shared()
+                .is_err(),
+            "the running demo's lock is free"
+        );
+    }
+}
+
+/// bn-3mc2 (review cr-35e7m7, th-2xd8p2): the display cap decides only what
+/// is shown, never the verdict. `demo --detach --pass P`, with a pass path of
+/// 9000 bytes that does not exist, makes the child refuse with a one-line
+/// `pass-not-found` (JSON or text) over 8 KiB, the size of the display tail.
+/// The parent still gives the child's own refusal and its exit 1, not a
+/// generic `detach-failed` and exit 2.
+#[test]
+fn a_child_refusal_over_the_display_tail_keeps_its_reason_and_exit_code() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pass = format!("/no-such/{}", "x".repeat(9000));
+    let json = run(tmp.path(), &["demo", "--detach", "--json", "--pass", &pass]);
+    assert_eq!(code(&json), 1, "{}", stderr(&json).len());
+    let error: Value = serde_json::from_str(stderr(&json).trim()).expect("the child's envelope");
+    assert_eq!(error["error"]["reason"], "pass-not-found", "{error}");
+
+    let text = run(tmp.path(), &["demo", "--detach", "--pass", &pass]);
+    assert_eq!(code(&text), 1, "{}", stderr(&text).len());
+    let text = stderr(&text);
+    assert!(text.contains("pass-not-found"), "{}", text.len());
+    assert!(!text.contains("detach-failed"), "{}", text.len());
+    assert_logs_clean(tmp.path());
+}
+
+/// A refusal past its own bound (64 KiB: a pass path of 70000 bytes) keeps
+/// the child's exit code and error class; its text is withheld whole, with a
+/// note, never cut.
+#[test]
+fn a_child_refusal_past_the_refusal_bound_keeps_its_exit_code_and_class() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pass = format!("/no-such/{}", "x".repeat(70_000));
+    for json in [true, false] {
+        let mut args = vec!["demo", "--detach", "--pass", &pass];
+        if json {
+            args.push("--json");
+        }
+        let out = run(tmp.path(), &args);
+        let err = stderr(&out);
+        assert_eq!(code(&out), 1, "json {json}: {err}");
+        assert!(
+            err.contains("startup-refusal-withheld"),
+            "json {json}: {err}"
+        );
+        assert!(err.contains("not shown"), "json {json}: {err}");
+        assert!(
+            !err.contains("xxxxxxxx"),
+            "the text was shown, or cut: {}",
+            err.len()
+        );
+        if json {
+            let error: Value = serde_json::from_str(err.trim()).expect("envelope");
+            // The child's class (usage, exit 1), not a system error.
+            assert_eq!(error["error"]["code"], 1, "{error}");
+        }
+    }
+    assert_logs_clean(tmp.path());
+}
+
+/// No startup capture and no lock without a log is left.
+fn assert_logs_clean(home: &std::path::Path) {
+    let logs = home.join("state/teapot/logs");
+    let left: Vec<String> = fs::read_dir(&logs)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        left.iter().all(|n| !n.starts_with("detach-")),
+        "a startup capture is left: {left:?}"
+    );
+}

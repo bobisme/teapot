@@ -414,6 +414,9 @@ impl LiveBrowser {
                 .stdout(Stdio::from(pipes.child_messages))
                 .stderr(Stdio::piped())
                 .process_group(0);
+            // bn-3mc2: the browser's own standard input is its pipe; it, and
+            // anything it runs, gets none of the engine's markers.
+            teapot_core::child::without_engine_markers(&mut command);
             for (name, value) in profile.env() {
                 command.env(name, value);
             }

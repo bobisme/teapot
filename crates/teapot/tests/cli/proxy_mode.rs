@@ -599,3 +599,49 @@ fn six_failed_starts_after_the_log_opened_leave_at_most_five_dead_engine_sets() 
     }
     assert_eq!(world.leftovers().len(), 0, "{:?}", world.leftovers());
 }
+
+/// bn-3mc2 (item 3 of bn-mnt4's follow-ups): the bind failure again, with the
+/// port from `[proxy] port` in the project's `config.toml` and no `--listen`
+/// flag. The error names the configured address, the start leaves no capture,
+/// and six such starts, from six projects, leave at most five dead sets.
+#[test]
+fn six_failed_starts_on_a_configured_port_leave_at_most_five_dead_engine_sets() {
+    let world = World::new();
+    let held = std::net::TcpListener::bind("127.0.0.1:0").expect("a port to hold");
+    let port = held.local_addr().expect("address").port();
+    for cycle in 1..=6 {
+        let project = world.root().join(format!("configured-{cycle}"));
+        let store = project.join(".teapot");
+        fs::create_dir_all(&store).expect("store dir");
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).expect("chmod");
+        fs::write(
+            store.join("config.toml"),
+            format!("[proxy]\nport = {port}\n"),
+        )
+        .expect("config");
+        let out = world.run_at(&project, &["proxy", "start", "--detach", "--json"]);
+        assert_ne!(
+            code(&out),
+            0,
+            "the configured, held port must refuse the start: {}",
+            stdout(&out)
+        );
+        let text = stderr(&out);
+        assert!(
+            text.contains(&format!("cannot listen on 127.0.0.1:{port}")) && text.contains("in use"),
+            "the error names the configured address: {text}"
+        );
+        let names = log_dir_names(&world);
+        let logs = names.iter().filter(|n| has_extension(n, "log")).count();
+        let locks = names.iter().filter(|n| has_extension(n, "lock")).count();
+        assert!(logs <= 5 && locks <= 5, "after start {cycle}: {names:?}");
+        assert!(
+            names.iter().all(|n| !n.starts_with("detach-")),
+            "after start {cycle}: {names:?}"
+        );
+        if cycle == 6 {
+            assert_eq!(logs, 5, "the failed starts did log: {names:?}");
+        }
+    }
+    assert_eq!(world.leftovers().len(), 0, "{:?}", world.leftovers());
+}

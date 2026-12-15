@@ -260,9 +260,7 @@ impl System for RealSystem {
         // Its own process group, so a timeout or a cancel kills the program
         // and anything it started (bn-9lrq).
         let mut child = crate::spawn_retry::spawn(crate::plain_text::colour_off(
-            Command::new(exe)
-                .arg("--version")
-                .stdin(Stdio::null())
+            teapot_core::child::plain_child(Command::new(exe).arg("--version"))
                 .stderr(Stdio::null())
                 .stdout(Stdio::piped())
                 .process_group(0),

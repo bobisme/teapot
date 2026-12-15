@@ -294,9 +294,8 @@ fn sibling(args: &SiblingArgs) -> Result<Reply<SiblingResult>, CommandError> {
                 .with_fix("teapot debug sibling -- true"),
         );
     };
-    let status = std::process::Command::new(program)
-        .args(rest)
-        .stdin(std::process::Stdio::null())
+    // bn-3mc2: a stand-in may be a teapot; it is no engine's child.
+    let status = teapot_core::child::plain_child(std::process::Command::new(program).args(rest))
         .status()
         .map_err(|e| {
             CommandError::system(

@@ -841,6 +841,168 @@ fn with_a_pass_and_playpen_the_engine_runs_enforced_by_default() {
     );
 }
 
+// --------------------------------- the lock held by playpen's wrapper
+
+/// The processes that have `path` open, `(pid, command line)`.
+fn holders_of(path: &Path) -> Vec<(u32, String)> {
+    use std::os::unix::fs::MetadataExt as _;
+    // By inode: the lock was opened under a staging name that is gone.
+    let wanted = fs::metadata(path).expect("the file");
+    let wanted = (wanted.dev(), wanted.ino());
+    let mut found = Vec::new();
+    for entry in fs::read_dir("/proc").expect("proc").flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(fds) = fs::read_dir(entry.path().join("fd")) else {
+            continue;
+        };
+        if fds
+            .flatten()
+            .any(|fd| fs::metadata(fd.path()).is_ok_and(|m| (m.dev(), m.ino()) == wanted))
+        {
+            let line = fs::read(entry.path().join("cmdline")).unwrap_or_default();
+            found.push((pid, String::from_utf8_lossy(&line).replace('\0', " ")));
+        }
+    }
+    found
+}
+
+/// True while some open file description holds a lock on `path`.
+fn lock_is_held(path: &Path) -> bool {
+    let file = fs::File::open(path).expect("lock file");
+    match file.try_lock_shared() {
+        Ok(()) => false,
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(e) => panic!("cannot tell: {e}"),
+    }
+}
+
+/// The files of the engines in the world's logs directory.
+fn engine_files(world: &World) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(world.root().join("state/teapot/logs"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("engine-") || name.starts_with("detach-"))
+        .collect();
+    names.sort();
+    names
+}
+
+/// Makes the files of a dead engine: a log, a rotated log and a lock that
+/// nobody holds, all dated `ahead` seconds from now (so they are newer than
+/// any engine started now). Returns the lock's name.
+fn plant_dead_set(world: &World, pid: u32, ahead: u64) -> String {
+    let logs = world.root().join("state/teapot/logs");
+    fs::create_dir_all(&logs).expect("logs dir");
+    let key = teapot_engine::obs::engine_logs::key(pid, u64::from(pid));
+    let at = std::time::SystemTime::now() + Duration::from_secs(ahead);
+    for name in [
+        teapot_engine::obs::engine_logs::log_name(&key),
+        format!("{}.1", teapot_engine::obs::engine_logs::log_name(&key)),
+        teapot_engine::obs::engine_logs::lock_name(&key),
+    ] {
+        let path = logs.join(name);
+        fs::write(&path, b"{}\n").expect("write");
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("open")
+            .set_modified(at)
+            .expect("mtime");
+    }
+    teapot_engine::obs::engine_logs::lock_name(&key)
+}
+
+/// bn-3mc2 (item 2 of bn-mnt4's follow-ups): under enforcement the engine's
+/// liveness lock is held by playpen's wrapper (here the fake playpen script,
+/// which keeps the lock on its standard input as the real one does) and not
+/// by the inner engine, whose standard input is `/dev/null`. Liveness, stop
+/// and the stale-lock prune work all the same.
+///
+/// playpen is not installed on every machine: this is the lab test with the
+/// stub wrapper; the real one is `real_playpen_*` in `enforce.rs`.
+#[test]
+fn an_enforced_engines_lock_is_held_by_the_wrapper_and_liveness_stop_and_prune_work() {
+    let world = World::new();
+    world.fake_playpen(true);
+    world.attach_pass("");
+    // Seven dead sets, all dated in the future: newer than any engine
+    // started now, so a live engine whose lock is not seen as held would be
+    // the oldest set and the first to go.
+    let planted: Vec<String> = (1..=7)
+        .map(|n| plant_dead_set(&world, 4_000_000 + n, 3600 + u64::from(n) * 10))
+        .collect();
+
+    let engine = world.start_detached(&[]);
+    assert_eq!(engine["enforced"], true, "{engine:#}");
+    let status = world.status();
+    let log = PathBuf::from(
+        status["health"]["log"]["file"]["path"]
+            .as_str()
+            .expect("log path in status"),
+    );
+    let lock = log.with_extension("lock");
+    assert!(lock.exists(), "no lock beside {}", log.display());
+
+    // Liveness: the lock is held, by the wrapper and the launcher, never by
+    // the inner engine.
+    assert!(lock_is_held(&lock), "an enforced engine's lock is free");
+    let holders = holders_of(&lock);
+    let engine_pid = u32::try_from(engine["pid"].as_u64().expect("engine pid")).expect("pid");
+    assert!(
+        holders.iter().any(|(_, line)| line.contains("playpen")),
+        "the wrapper does not hold the lock: {holders:?}"
+    );
+    assert!(
+        holders.iter().all(|(pid, _)| *pid != engine_pid),
+        "the inner engine holds the lock: {holders:?}"
+    );
+
+    // The start pruned the dead sets to five, oldest first, and kept its own.
+    let locks_of = |names: &[String]| {
+        names
+            .iter()
+            .filter(|n| Path::new(n).extension().is_some_and(|e| e == "lock"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let names = engine_files(&world);
+    let locks = locks_of(&names);
+    assert_eq!(locks.len(), 6, "five dead sets and this one: {names:?}");
+    for gone in &planted[..2] {
+        assert!(!locks.contains(gone), "{gone} was not pruned: {names:?}");
+    }
+    for kept in &planted[2..] {
+        assert!(locks.contains(kept), "{kept} was pruned: {names:?}");
+    }
+
+    // A second start prunes again (and reports the engine already running):
+    // the live set is the oldest of six, and stays, because its lock is held.
+    let (exit, again) = world.json(&["proxy", "start", "--detach", "--listen", "127.0.0.1:0"]);
+    assert_eq!(exit, 0, "{again:#}");
+    assert!(log.exists() && lock.exists(), "the live set was pruned");
+    assert!(lock_is_held(&lock));
+
+    // Stop: the engine, the wrapper and the launcher all end, the lock is
+    // free, and the set is counted with its own in the five that stay.
+    let stopped = world.stop();
+    assert_eq!(stopped["stopped"], true);
+    world.assert_gone(&engine);
+    world.assert_no_leftovers();
+    assert!(!lock_is_held(&lock), "the lock outlived the engine");
+    assert_eq!(holders_of(&lock).len(), 0);
+    assert!(log.exists(), "the log outlives its engine");
+    let names = engine_files(&world);
+    assert_eq!(locks_of(&names).len(), 5, "{names:?}");
+    assert!(
+        names.iter().all(|n| !n.starts_with("detach-")),
+        "a capture is left: {names:?}"
+    );
+}
+
 /// Starts in the foreground, stops it from another process, and returns
 /// the engine and what was printed on stderr.
 fn foreground_run(world: &World, extra: &[&str]) -> (Value, String) {

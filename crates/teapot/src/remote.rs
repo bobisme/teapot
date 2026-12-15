@@ -430,6 +430,8 @@ impl Remote {
             self.check_master(Path::new(socket))?;
         }
         let mut command = Command::new("ssh");
+        // bn-3mc2: no marker of a local engine goes to the far side.
+        teapot_core::child::without_engine_markers(&mut command);
         command
             .args(self.ssh_args())
             .stdin(Stdio::piped())
@@ -540,10 +542,11 @@ impl Remote {
     /// log in.
     fn exit_master(&self) {
         let mut command = Command::new("ssh");
+        // bn-3mc2: no marker of a local engine goes to the far side.
+        teapot_core::child::plain_child(&mut command);
         command
             .args(self.share_options())
             .args(["-O", "exit", "--", self.dest.as_str()])
-            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         no_prompts(&mut command);

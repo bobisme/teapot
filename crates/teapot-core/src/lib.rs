@@ -20,6 +20,7 @@ pub mod baseline;
 // bn-1ikr: the one capped line reader (`token crack`, `fuzz --payloads`).
 pub mod capped_lines;
 pub mod challenge;
+pub mod child;
 pub mod codec;
 pub mod codec_text;
 pub mod cookie;
