@@ -234,6 +234,12 @@ pub const KNOWN_COUNTERS: &[&str] = &[
     "hidden_jump",
     "hidden_guarded",
     "hidden_guarded_challenged",
+    // bn-3nsj: CSRF refresh forms: tokens issued, posts accepted and refused.
+    "csrf_form_issued",
+    "csrf_form_accepted",
+    "csrf_form_refused",
+    "csrf_steady_accepted",
+    "csrf_steady_refused",
 ];
 
 /// A live session: who it belongs to.
@@ -265,6 +271,8 @@ pub struct State {
     // M6.5 (notes/m6-5-layout.md): one field per bone (and its line in `fresh`).
     // bn-cr34: the clock the JWT rows judge exp and nbf by.
     pub(super) jwt: super::jwt::JwtState,
+    // bn-3nsj: the Cookie pairs each CSRF form post carried.
+    pub(super) csrf: super::csrf_refresh::CsrfState,
 }
 
 impl State {
@@ -296,6 +304,8 @@ impl State {
             // M6.5, as in the struct.
             // bn-cr34.
             jwt: super::jwt::JwtState::default(),
+            // bn-3nsj.
+            csrf: super::csrf_refresh::CsrfState::default(),
         }
     }
 

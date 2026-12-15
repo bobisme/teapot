@@ -148,6 +148,7 @@ pub(crate) async fn fresh_step<R: Resolve + 'static, D: Dial>(
         checked,
         current,
         &mut hook,
+        None,
     ))
     .await;
     captured.ok_or_else(|| {

@@ -164,6 +164,29 @@ pub struct CsrfUsed {
     /// history for the page's path. Null for a session's refresh.
     #[serde(default)]
     pub source_flow: Option<u64>,
+    /// A dry run's history refresh: the method of the request it
+    /// would send to the page first (`GET`). Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_method: Option<String>,
+    /// A dry run's history refresh: the request's fields the page
+    /// held, which a fetch would compare (names, never values). Empty
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<CsrfEditUsed>,
+    /// A history refresh: how many times the page was fetched (at
+    /// most one before each copy: again only after a copy that used a token
+    /// up). 0 for a session's refresh.
+    #[serde(default)]
+    pub fetches: u64,
+    /// A history refresh: the copies it was run for (`--times`), 0
+    /// for a session's refresh.
+    #[serde(default)]
+    pub copies: u64,
+    /// A history refresh: the cookies the fetched page set
+    /// (`Set-Cookie`, same origin, as the cookie jar keeps and sends them)
+    /// that the request took. Names, never values.
+    #[serde(default)]
+    pub cookies: Vec<String>,
 }
 
 /// What the session sender did about a logged-out answer; null in

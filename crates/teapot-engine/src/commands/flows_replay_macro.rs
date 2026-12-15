@@ -45,6 +45,7 @@
 //! result names the session and its source, and the header names the origin
 //! rule kept off step N (`withheld`, names only).
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use teapot_api::registry::{ArgClass, CommandLine};
 
@@ -71,10 +72,11 @@ use super::session_flag::{Chosen, choose, csrf_used, withheld_advice, withheld_h
 use crate::engine::EngineCtx;
 use crate::jobs::JobSpec;
 use crate::macros::run::{
-    Built, MacroEnv, MacroOutcome, StoreSecrets, Variables, check, literal_destination,
-    run_edited_step, run_in_job,
+    Built, MacroEnv, MacroOutcome, StepRefresh, StoreSecrets, Variables, check,
+    literal_destination, run_edited_step, run_in_job,
 };
-use crate::replay::SendError;
+use crate::replay::{Message, SendError};
+use crate::sessions::history_refresh as refresh;
 
 /// The kind of the job a macro replay is (`jobs.kind`).
 pub const JOB_KIND: &str = "replay-macro";
@@ -287,6 +289,13 @@ fn apply_edits(
     Ok(built)
 }
 
+/// bn-3nsj: whether step N is refreshed from history: no named session (a
+/// session tracks its own tokens; `anon` sends none), no `--no-refresh`, and
+/// no `--body` (it writes the whole body).
+const fn refreshes(args: &FlowsReplayArgs, session: Option<&SessionRef>) -> bool {
+    !args.no_refresh && session.is_none() && args.body.is_none()
+}
+
 /// The run's variables, names and lengths, with how each was set.
 fn variables_of(outcome: &MacroOutcome) -> Vec<VariableSet> {
     outcome
@@ -437,10 +446,10 @@ fn reply_of(
 /// `--dry-run`: the steps, the units and what the edits would replace.
 fn dry_run(
     ctx: &EngineCtx,
-    mac: &Macro,
-    step: usize,
+    (mac, step): (&Macro, usize),
     list: &EditList,
     chosen: &Chosen,
+    args: &FlowsReplayArgs,
 ) -> Result<Reply<FlowReplayed>, CommandError> {
     check(
         mac,
@@ -473,6 +482,17 @@ fn dry_run(
             if step == 1 { "" } else { "s" },
         ),
     ));
+    if refreshes(args, chosen.reference.as_ref()) {
+        // The step is rendered from what the steps before it extract, so a
+        // dry run cannot name its page.
+        planned = planned.advise(Advice::new(
+            AdviceLevel::Info,
+            "csrf-refresh",
+            format!(
+                "with no named session, step {step} is checked against history when it runs: a field whose value a recorded page of its origin held is refreshed first (one more GET in the job and one more unit); --no-refresh sends it as rendered"
+            ),
+        ));
+    }
     if plan.within_ceiling == Some(false) {
         planned = planned.advise(Advice::new(
             AdviceLevel::Warn,
@@ -564,7 +584,7 @@ pub(super) async fn replay_macro(
     let chosen = choose(ctx.sessions.sessions(), args.session.as_deref(), false)?;
     let session = chosen.reference.clone();
     if args.dry_run {
-        return dry_run(ctx, &mac, step, &list, &chosen);
+        return dry_run(ctx, (&mac, step), &list, &chosen, &args);
     }
     let secrets = StoreSecrets(ctx.project.clone());
     // The load checks before the job: a refused macro starts no job.
@@ -649,6 +669,29 @@ pub(super) async fn replay_macro(
         }
         apply_edits(&list, credentials, built, &mut applied)
     };
+    // bn-3nsj: without a named session, step N is refreshed from history
+    // as any replay is (`crate::sessions::history_refresh`): the names the
+    // macro substituted and the edits wrote are its own and stay.
+    let reader = if refreshes(&args, session.as_ref()) {
+        Some(super::flows::open_reader(ctx)?)
+    } else {
+        None
+    };
+    let mut find = move |built: &Built| {
+        let reader = reader.as_ref()?;
+        let skip: BTreeSet<String> = built
+            .caller_set
+            .iter()
+            .map(|n| n.to_ascii_lowercase())
+            .collect();
+        let message = Message::Request {
+            request: Box::new(built.request.clone()),
+            body: built.body.clone(),
+        };
+        refresh::find(reader, &built.url.destination, &message, &skip)
+            .map(|found| refresh::Refresh::new(found, skip, None))
+    };
+    let mut refreshed: Option<refresh::Refresh> = None;
     let edited = Box::pin(run_edited_step(
         &cx,
         &env,
@@ -659,6 +702,10 @@ pub(super) async fn replay_macro(
         &checked,
         variables,
         &mut hook,
+        Some(StepRefresh {
+            find: &mut find,
+            done: &mut refreshed,
+        }),
     ))
     .await;
     // The flows can be read at once (`flows show`).
@@ -693,7 +740,10 @@ pub(super) async fn replay_macro(
     let withheld = report
         .and_then(|r| r.withheld.clone())
         .map(withheld_headers);
-    let csrf = report.and_then(|r| r.csrf.as_ref()).and_then(csrf_used);
+    let csrf = report
+        .and_then(|r| r.csrf.as_ref())
+        .and_then(csrf_used)
+        .or_else(|| refreshed.as_ref().map(refresh::Refresh::used));
     let sent_by = Sent {
         withheld: withheld.clone(),
         csrf,
@@ -705,6 +755,9 @@ pub(super) async fn replay_macro(
         (chosen.used.clone(), sent_by),
         true,
     );
+    if let Some(line) = answer.value.csrf.as_ref().and_then(refresh::line) {
+        let _ = writeln!(answer.value.text, "{line}");
+    }
     if let Some(w) = &withheld {
         answer = answer.advise(withheld_advice(&chosen.used, w, &destination));
     }

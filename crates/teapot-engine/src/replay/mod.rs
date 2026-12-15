@@ -445,6 +445,25 @@ impl Send {
     }
 }
 
+/// bn-3nsj: one `--times N` batch sent a copy at a time
+/// ([`ReplayClient::batch_gate`]).
+#[derive(Debug, Clone)]
+pub struct BatchGate {
+    window: Window,
+    generation: u64,
+}
+
+impl BatchGate {
+    /// The stop that came since the batch began, as [`Batch::ended_by`]
+    /// holds it; `None` when there was none.
+    #[must_use]
+    pub fn stopped(&self) -> Option<SendError> {
+        self.window
+            .stopped_since(self.generation)
+            .map(|stopped| SendError::Stopped(Box::new(stopped)))
+    }
+}
+
 /// Timeouts and bounds of a send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplaySettings {
@@ -1096,6 +1115,27 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         {
             crate::commands::flows::committed_so_far(&writer).await;
         }
+    }
+
+    /// bn-3nsj: the batch checks of [`Self::send_times`] for a caller that
+    /// sends `times` copies one at a time, each built again (a CSRF refresh
+    /// before each, `sessions::history_refresh`): the window checked once for
+    /// all of them, and the stop path's generation read now, so a stop that
+    /// comes between two copies ends the batch ([`BatchGate::stopped`]).
+    ///
+    /// # Errors
+    ///
+    /// [`SendError::Admission`] when the window cannot hold `times` requests.
+    pub fn batch_gate(&self, times: u32) -> Result<BatchGate, SendError> {
+        if times > 1 {
+            self.window
+                .check_many(self.settings.time.needed(), times)
+                .map_err(|e| SendError::Admission(e.into()))?;
+        }
+        Ok(BatchGate {
+            generation: self.window.generation(),
+            window: self.window.clone(),
+        })
     }
 
     /// Sends `send` `times` times, one after another (`--times N`): the

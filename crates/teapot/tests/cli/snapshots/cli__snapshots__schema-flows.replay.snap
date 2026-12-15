@@ -357,6 +357,28 @@ expression: pretty(schema)
       "CsrfUsed": {
         "description": "What CSRF tracking did in a send; null in a result when it did\nnothing. Never a token value.",
         "properties": {
+          "checks": {
+            "description": "A dry run's history refresh: the request's fields the page\nheld, which a fetch would compare (names, never values). Empty\notherwise.",
+            "items": {
+              "$ref": "#/$defs/CsrfEditUsed"
+            },
+            "type": "array"
+          },
+          "cookies": {
+            "default": [],
+            "description": "A history refresh: the cookies the fetched page set\n(`Set-Cookie`, same origin, as the cookie jar keeps and sends them)\nthat the request took. Names, never values.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "copies": {
+            "default": 0,
+            "description": "A history refresh: the copies it was run for (`--times`), 0\nfor a session's refresh.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "fetched": {
             "description": "The source page flow fetched first, if one was.",
             "format": "uint64",
@@ -365,6 +387,13 @@ expression: pretty(schema)
               "integer",
               "null"
             ]
+          },
+          "fetches": {
+            "default": 0,
+            "description": "A history refresh: how many times the page was fetched (at\nmost one before each copy: again only after a copy that used a token\nup). 0 for a session's refresh.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "learned": {
             "description": "Tokens learned from the responses.",
@@ -407,6 +436,13 @@ expression: pretty(schema)
             "minimum": 0,
             "type": [
               "integer",
+              "null"
+            ]
+          },
+          "source_method": {
+            "description": "A dry run's history refresh: the method of the request it\nwould send to the page first (`GET`). Absent otherwise.",
+            "type": [
+              "string",
               "null"
             ]
           },

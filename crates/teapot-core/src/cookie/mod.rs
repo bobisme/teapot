@@ -64,6 +64,8 @@
 //! Owner: bn-39r3 (M4, notes/m4-layout.md).
 
 mod date;
+pub mod request_jar;
+
 #[cfg(test)]
 mod tests;
 
@@ -290,15 +292,20 @@ impl Cookie {
     /// True when the cookie would be sent with `request`.
     #[must_use]
     pub fn matches(&self, request: &CookieRequest, now: OffsetDateTime) -> bool {
+        self.reaches(request) && !self.is_expired(now)
+    }
+
+    /// True when `request` is in the cookie's scope (domain, path,
+    /// `Secure`), whether or not it has expired: where a deletion of it
+    /// takes effect. [`Self::matches`] is this and unexpired.
+    #[must_use]
+    pub fn reaches(&self, request: &CookieRequest) -> bool {
         let host_ok = if self.host_only {
             request.host == self.domain
         } else {
             domain_cookie_matches(&request.host, request.host_is_ip, &self.domain)
         };
-        host_ok
-            && path_match(&request.path, &self.path)
-            && (!self.secure || request.secure)
-            && !self.is_expired(now)
+        host_ok && path_match(&request.path, &self.path) && (!self.secure || request.secure)
     }
 
     /// Checks the bounds and shape a stored cookie must have, for a jar
@@ -764,6 +771,19 @@ impl Jar {
         now: OffsetDateTime,
     ) -> Result<Stored, Ignored> {
         self.remove_expired(now);
+        let cookie = self.admit(parsed, request, now)?;
+        Ok(self.place(cookie, now))
+    }
+
+    /// The cookie `parsed` would be, received for `request` at `now`, when
+    /// the jar would store it (RFC 6265bis 5.7 steps up to the store): its
+    /// domain, path, expiry and flags. An expired one is a deletion.
+    fn admit(
+        &self,
+        parsed: SetCookie,
+        request: &CookieRequest,
+        now: OffsetDateTime,
+    ) -> Result<Cookie, Ignored> {
         let expires = expiry(&parsed, now);
         let (domain, host_only) = cookie_domain(parsed.domain.as_deref(), request)?;
         let path = parsed
@@ -812,6 +832,23 @@ impl Jar {
         {
             return Err(Ignored::ShadowsSecure);
         }
+        Ok(cookie)
+    }
+
+    /// Puts an admitted `cookie` in the jar: a deletion when it has expired
+    /// at `now`, else an add or a replacement, then the bounds.
+    fn place(&mut self, cookie: Cookie, now: OffsetDateTime) -> Stored {
+        self.place_keeping(cookie, now, &|_| false)
+    }
+
+    /// [`Self::place`], where the cookies `kept` names are neither counted
+    /// against the bounds nor evicted (`request_jar`: a request's own).
+    fn place_keeping(
+        &mut self,
+        cookie: Cookie,
+        now: OffsetDateTime,
+        kept: &dyn Fn(&Cookie) -> bool,
+    ) -> Stored {
         let old = self
             .cookies
             .iter()
@@ -820,7 +857,7 @@ impl Jar {
             if let Some(index) = old {
                 self.cookies.remove(index);
             }
-            return Ok(Stored::Deleted(old.is_some()));
+            return Stored::Deleted(old.is_some());
         }
         if let Some(index) = old {
             let created_at = self.cookies[index].created_at;
@@ -828,33 +865,39 @@ impl Jar {
                 created_at,
                 ..cookie
             };
-            return Ok(Stored::Replaced);
+            return Stored::Replaced;
         }
         let domain = cookie.domain.clone();
         self.cookies.push(cookie);
-        self.evict(&domain);
-        Ok(Stored::Added)
+        self.evict(&domain, kept);
+        Stored::Added
     }
 
     /// Keeps the jar inside its bounds after an insert: the least recently
     /// used cookie of `domain`, then of the whole jar, goes first (ties: the
     /// older, then the earlier stored).
-    fn evict(&mut self, domain: &str) {
+    fn evict(&mut self, domain: &str, kept: &dyn Fn(&Cookie) -> bool) {
         let oldest = |cookies: &[Cookie], only: Option<&str>| {
             cookies
                 .iter()
                 .enumerate()
-                .filter(|(_, c)| only.is_none_or(|d| c.domain == d))
+                .filter(|(_, c)| !kept(c) && only.is_none_or(|d| c.domain == d))
                 .min_by_key(|(i, c)| (c.last_access_at, c.created_at, *i))
                 .map(|(i, _)| i)
         };
-        while self.cookies.iter().filter(|c| c.domain == domain).count() > MAX_COOKIES_PER_DOMAIN {
+        while self
+            .cookies
+            .iter()
+            .filter(|c| !kept(c) && c.domain == domain)
+            .count()
+            > MAX_COOKIES_PER_DOMAIN
+        {
             let Some(index) = oldest(&self.cookies, Some(domain)) else {
                 break;
             };
             self.cookies.remove(index);
         }
-        while self.cookies.len() > MAX_COOKIES_PER_JAR {
+        while self.cookies.iter().filter(|c| !kept(c)).count() > MAX_COOKIES_PER_JAR {
             let Some(index) = oldest(&self.cookies, None) else {
                 break;
             };

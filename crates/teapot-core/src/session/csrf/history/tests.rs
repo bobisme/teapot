@@ -415,6 +415,27 @@ fn duplicate_source_slots_pair_by_order_or_fail_closed() {
     assert_eq!(plan.rotations, Vec::new());
 }
 
+/// bn-3nsj review th-rs2cdl: a field the recorded page held that the fresh
+/// page lacks, or holds empty, is missing (nothing replaced); one it holds
+/// with the same value is a control, neither missing nor replaced.
+#[test]
+fn a_field_the_fresh_page_lacks_or_empties_is_missing() {
+    let recorded = [("csrf_token", "old12345"), ("form_build", "build-0001")];
+    for fresh in [
+        [("form_build", "build-0001"), ("other", "x")].as_slice(),
+        &[("form_build", "build-0001"), ("csrf_token", "")],
+    ] {
+        let (request, body) = form_post("csrf_token=old12345&form_build=build-0001");
+        let (_, text, plan) = run(request, body, &recorded, fresh);
+        assert_eq!(text, "|csrf_token=old12345&form_build=build-0001");
+        assert_eq!(plan.missing, ["csrf_token"], "{fresh:?}");
+        assert_eq!(plan.rotations, Vec::new());
+    }
+    let (request, body) = form_post("csrf_token=old12345&form_build=build-0001");
+    let (_, _, plan) = run(request, body, &recorded, &recorded);
+    assert_eq!(plan, Plan::default(), "unchanged: controls");
+}
+
 /// Two forms hold `csrf_token` twice: the page keeps both values, so a
 /// request carrying the second one is refreshed with the second fresh one.
 #[test]

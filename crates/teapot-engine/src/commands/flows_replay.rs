@@ -46,9 +46,7 @@ use teapot_api::commands::flows_replay::{
     FlowReplayed, FlowsReplay, FlowsReplayArgs, MAX_FOLLOW, MAX_INPUT_BYTES, MAX_TIMES, ReplayDiff,
     ReplayPlan, ReplayedFlow, WouldRefuse,
 };
-use teapot_api::registry::{
-    Advice, AdviceLevel, CommandError, ErrorClass, Failure as _, Handler, Reply, reason,
-};
+use teapot_api::registry::{Advice, AdviceLevel, CommandError, ErrorClass, Handler, Reply, reason};
 use teapot_core::codec::raw::exact_request;
 use teapot_core::codec::serialize::{Message as WireMessage, NextHop, Persistence, write_buffered};
 use teapot_core::diff::{Change, DiffOptions, diff_flows};
@@ -65,7 +63,7 @@ use teapot_store::selector::{Selector, SelectorError};
 use super::flows::{Written, open_reader, query_error, selector_error, written};
 use super::flows_diff::StoreBodies;
 use super::session_flag::{Chosen, choose, csrf_used, withheld_advice, withheld_headers};
-use crate::allocator::{Draw, ReservedUnits, UnitSource};
+use crate::allocator::UnitSource;
 use crate::engine::EngineCtx;
 use crate::replay::{Batch, Hop, Message, Outcome, Send as ReplaySend, SendError};
 use crate::sessions::history_refresh as refresh;
@@ -713,7 +711,7 @@ fn plan(
     ctx: &EngineCtx,
     built: &Built,
     args: &FlowsReplayArgs,
-    (version, refresh_fetch): (&str, bool),
+    (version, refresh_gets): (&str, u64),
 ) -> Result<ReplayPlan, CommandError> {
     let bytes = wire_bytes(&built.message)?;
     let scope = ctx.scope.current();
@@ -751,7 +749,8 @@ fn plan(
         version: version.to_owned(),
         would_refuse,
         not_checked: NOT_CHECKED.to_owned(),
-        units_needed: u64::from(args.times) + u64::from(refresh_fetch),
+        // bn-3nsj: with a refresh, at most one GET before each copy.
+        units_needed: u64::from(args.times) + refresh_gets,
         units_left: ctx.allocator.left(),
     })
 }
@@ -808,14 +807,14 @@ fn dry_run(
     (id, sel): (FlowId, Selector),
     args: &FlowsReplayArgs,
     chosen: &Chosen,
-    (version, history): (&str, Option<&refresh::Found>),
+    (version, history): (&str, Option<&refresh::Refresh>),
 ) -> Result<Reply<FlowReplayed>, CommandError> {
     let destination = origin_text(&built.destination);
-    let refresh_fetch = history.is_some_and(refresh::Found::will_fetch);
-    let plan = plan(ctx, &built, args, (version, refresh_fetch))?;
+    let refresh_gets = history.map_or(0, |h| h.most_gets(args.times));
+    let plan = plan(ctx, &built, args, (version, refresh_gets))?;
     let mut text = plan_text(&destination, &plan);
     let _ = writeln!(text, "{}", chosen.used.line());
-    let csrf = history.map(refresh::Found::would);
+    let csrf = history.map(|h| h.would(args.times));
     if let Some(line) = csrf.as_ref().and_then(refresh::line) {
         let _ = writeln!(text, "{line}");
     }
@@ -958,6 +957,126 @@ async fn send_through(
     ))
 }
 
+/// bn-3nsj: the copies of a replay refreshed from history
+/// (`crate::sessions::history_refresh`): before each copy the page is fetched
+/// again when it is due, then the copy goes alone. The batch rules are those
+/// of `send_times`: the window holds every copy, a stop between two ends the
+/// batch, and only the first copy's refusal is the call's error. A page that
+/// could not be fetched ends it too, and is returned beside what was sent:
+/// the copy that needed it is never sent with a stale token.
+async fn refreshed_copies(
+    ctx: &EngineCtx,
+    cx: &Cx,
+    history: &mut refresh::Refresh,
+    mut send: ReplaySend,
+    times: u32,
+) -> Result<(Batch, Option<(u32, CommandError)>), CommandError> {
+    // The window holds every request the batch may send: the copies and a
+    // GET before each.
+    let most = u64::from(times) + history.most_gets(times);
+    let gate = ctx
+        .replay
+        .batch_gate(u32::try_from(most).unwrap_or(u32::MAX))
+        .map_err(|e| CommandError::from(&e))?;
+    let mut batch = Batch::default();
+    for i in 0..times {
+        if i > 0
+            && let Some(stopped) = gate.stopped()
+        {
+            batch.ended_by = Some(stopped);
+            break;
+        }
+        let mut copy = send.clone();
+        let charge = refresh::Charge {
+            units: &send.units,
+            job: None,
+            tags: &[],
+            label: &send.label,
+        };
+        let destination = copy.destination.clone();
+        match Box::pin(history.before_copy(
+            &ctx.sessions,
+            cx,
+            &mut copy.message,
+            &destination,
+            &charge,
+        ))
+        .await
+        {
+            Ok(tags) => copy.tags.extend(tags),
+            Err(error) => return Ok((batch, Some((i + 1, error)))),
+        }
+        // The next copy starts from this one: its fresh values and cookies.
+        send.message = copy.message.clone();
+        let request = crate::sessions::SessionRequest::new(copy, None);
+        match Box::pin(ctx.sessions.send(cx, request)).await {
+            Ok(answered) => {
+                let cut = answered
+                    .replayed
+                    .hops
+                    .iter()
+                    .any(|h| matches!(h.outcome, Outcome::Stopped { .. }));
+                batch.sent.push(answered.replayed);
+                if cut {
+                    break;
+                }
+            }
+            Err(error) if i == 0 => return Err(CommandError::from(&error)),
+            Err(crate::sessions::SessionSendError::Send(error)) => {
+                batch.ended_by = Some(error);
+                break;
+            }
+            Err(error) => return Err(CommandError::from(&error)),
+        }
+    }
+    Ok((batch, None))
+}
+
+/// bn-3nsj: the error of a replay whose copy `copy` (from 1) was not sent
+/// because its CSRF source page could not be fetched again: the refusal's
+/// class and reason, what was sent before it, and the way to send the
+/// recorded tokens.
+fn not_refreshed(
+    (copy, error): (u32, CommandError),
+    flows: &[ReplayedFlow],
+    (parent, times): (FlowId, u32),
+) -> CommandError {
+    let sent = flows.iter().filter(|f| f.id.is_some()).count();
+    let what = if times > 1 {
+        format!(
+            "copy {copy} of {times} was not sent, nor any after it; {}",
+            sent_summary(flows, sent)
+        )
+    } else {
+        "the replay was not sent".to_owned()
+    };
+    let mut out = CommandError::with_reason(
+        error.class(),
+        error.reason().to_owned(),
+        refresh::SKIPPED,
+        format!("{}; {what}, as its token would be stale", error.message()),
+    );
+    out = match error.fix_line() {
+        Some(fix) => out.with_fix(fix),
+        None => out.with_fix(CommandLine::with_ids(
+            "teapot flows replay {} --no-refresh",
+            &[&parent],
+        )),
+    };
+    let ids: Vec<String> = flows
+        .iter()
+        .filter_map(|f| f.id.map(|i| i.to_string()))
+        .collect();
+    if !ids.is_empty() {
+        out = out.with_advice(Advice::new(
+            AdviceLevel::Info,
+            "flows-recorded",
+            format!("recorded as flow {}", ids.join(", ")),
+        ));
+    }
+    out
+}
+
 /// bn-k64x: the relogin line and its advice (`crate::sessions::sender`).
 fn relogin_advice(mut reply: Reply<FlowReplayed>, used: &SessionUsed) -> Reply<FlowReplayed> {
     let Some(relogin) = reply.value.relogin.clone() else {
@@ -996,8 +1115,9 @@ async fn replay(
     // bn-1vrq: without a named session, the project's history is where a
     // stale CSRF token's page is found.
     let skip = built.written.clone();
-    let history_source = if refresh::wanted(&args, &built.message, chosen.reference.is_some()) {
+    let mut history = if refresh::wanted(&args, &built.message, chosen.reference.is_some()) {
         refresh::find(&reader, &built.destination, &built.message, &skip)
+            .map(|found| refresh::Refresh::new(found, skip, Some(id)))
     } else {
         None
     };
@@ -1009,7 +1129,7 @@ async fn replay(
             (id, sel),
             &args,
             &chosen,
-            (version, history_source.as_ref()),
+            (version, history.as_ref()),
         );
     }
     let destination = origin_text(&built.destination);
@@ -1019,12 +1139,14 @@ async fn replay(
             "the replay handler has no runtime context",
         )
     })?;
-    // bn-1vrq: a refresh costs one more unit. Every unit of the call, the
-    // source request and the `--times` copies, is reserved in one
-    // all-or-none step before anything is sent, and both sends draw from
-    // it: too few units sends nothing, and success spends exactly times+1.
-    let held = match &history_source {
-        Some(found) if found.will_fetch() => {
+    // bn-1vrq, bn-3nsj: a refresh costs at most one more unit per copy.
+    // Every unit the call may need, the copies and a source request before
+    // each, is reserved in one all-or-none step before anything is sent, and
+    // every send draws from it: too few units sends nothing, and what is not
+    // used goes back.
+    let fetching = history.as_ref().filter(|h| h.fetches());
+    let units = match fetching {
+        Some(history) => {
             // The replay's own admission (the stop, the window, scope with
             // its path, the pass) is decided first, on the request as it
             // stands, with nothing sent or spent: the source request never
@@ -1040,45 +1162,20 @@ async fn replay(
                     chosen.reference.clone(),
                 ))
                 .map_err(|e| CommandError::from(&e))?;
-            let units = u64::from(args.times) + 1;
-            let held = ctx
-                .allocator
-                .reserve(&cx, Draw::units(units))
-                .await
-                .map_err(|e| {
-                    let error = CommandError::new(e.class(), e.reason(), e.to_string());
-                    error.with_failure_fix(&e)
-                })?;
-            Some(ReservedUnits::new(held).then_shared())
-        }
-        _ => None,
-    };
-    let units = held
-        .as_ref()
-        .map_or(UnitSource::Shared, |h| UnitSource::Reserved(h.clone()));
-    let refreshed = match history_source {
-        Some(found) => {
-            refresh::apply(
+            refresh::hold(
                 ctx,
                 &cx,
-                id,
-                found,
-                &mut built.message,
-                &built.destination,
-                (&skip, &units),
+                u64::from(args.times) + history.most_gets(args.times),
             )
-            .await
+            .await?
         }
-        None => None,
+        None => UnitSource::Shared,
     };
-    let mut tags = if built.operator_edited {
+    let tags = if built.operator_edited {
         vec!["replay-edited".to_owned()]
     } else {
         Vec::new()
     };
-    if let Some(r) = &refreshed {
-        tags.extend(r.tags.iter().cloned());
-    }
     let send = ReplaySend {
         source_body: built.source_body,
         follow: args.follow,
@@ -1089,10 +1186,29 @@ async fn replay(
     };
     // bn-wef0: through `SessionSend`; a raw replay goes as written.
     let had_cookie = request_has_cookie(&send.message);
-    let request = crate::sessions::SessionRequest::new(send, chosen.reference.clone());
-    let (batch, withheld, csrf, relogin) = send_through(ctx, &cx, request, args.times).await?;
+    // bn-3nsj: with a page to fetch, each copy with its own refresh.
+    let (batch, withheld, csrf, relogin) =
+        if let Some(history) = history.as_mut().filter(|h| h.fetches()) {
+            let (batch, skipped) = refreshed_copies(ctx, &cx, history, send, args.times).await?;
+            if let Some(error) = skipped {
+                let flows = rows(&batch, id);
+                if flows.iter().any(|f| f.id.is_some()) {
+                    ctx.replay.committed().await;
+                }
+                return Err(not_refreshed(error, &flows, (id, args.times)));
+            }
+            (
+                batch,
+                None,
+                crate::sessions::csrf::CsrfReport::default(),
+                None,
+            )
+        } else {
+            let request = crate::sessions::SessionRequest::new(send, chosen.reference.clone());
+            send_through(ctx, &cx, request, args.times).await?
+        };
     let withheld = withheld.map(withheld_headers);
-    let csrf = csrf_used(&csrf).or_else(|| refreshed.map(|r| r.used));
+    let csrf = csrf_used(&csrf).or_else(|| history.as_ref().map(refresh::Refresh::used));
 
     let flows = rows(&batch, id);
     let ended_by = batch

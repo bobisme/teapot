@@ -909,6 +909,7 @@ async fn macro_sends(
         &plan.checked,
         variables,
         &mut hook,
+        None,
     ))
     .await;
     let Some(built) = kept else {

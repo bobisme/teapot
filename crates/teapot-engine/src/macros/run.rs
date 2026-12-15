@@ -873,6 +873,23 @@ pub(crate) struct Built {
 pub(crate) type EditStep<'a> =
     &'a mut (dyn FnMut(Built) -> Result<Built, CommandError> + std::marker::Send);
 
+/// bn-3nsj: the history CSRF refresh of the step [`run_edited_step`] sends
+/// (`flows replay --macro` without a named session,
+/// `crate::sessions::history_refresh`): `find` looks for the page its fields
+/// came from once the step is built and edited; the refresh it returns runs
+/// between the step's admission and its send, in the job and from the step's
+/// own units, and is left in `done` for the result. A page that cannot be
+/// fetched again refuses the step: it is not sent with a stale token.
+pub(crate) struct StepRefresh<'a> {
+    /// Looks for the page of the built (and edited) request.
+    pub(crate) find: &'a mut (
+                dyn FnMut(&Built) -> Option<crate::sessions::history_refresh::Refresh>
+                    + std::marker::Send
+            ),
+    /// The refresh, after the step, whatever it did.
+    pub(crate) done: &'a mut Option<crate::sessions::history_refresh::Refresh>,
+}
+
 /// Builds step `index`'s request with a placeholder for every reference, so
 /// its structure (the insertion points of its body and query) can be read
 /// before the steps that bind its real values have run: `scan`/`fuzz --macro`
@@ -1141,6 +1158,7 @@ pub(crate) async fn run_edited_step<R: NameResolve + 'static, D: Dial>(
     checked: &Checked,
     initial: Variables,
     edit: EditStep<'_>,
+    refresh: Option<StepRefresh<'_>>,
 ) -> MacroOutcome {
     let mut outcome = MacroOutcome {
         steps: Vec::new(),
@@ -1164,7 +1182,7 @@ pub(crate) async fn run_edited_step<R: NameResolve + 'static, D: Dial>(
             checked,
             &mut outcome,
             &mut report,
-            Some(edit),
+            Some((edit, refresh)),
             &UnitSource::Shared,
         ));
     if let Err(error) = running.await {
@@ -1193,7 +1211,7 @@ async fn run_step<R: NameResolve + 'static, D: Dial>(
     checked: &Checked,
     outcome: &mut MacroOutcome,
     report: &mut StepReport,
-    edit: Option<EditStep<'_>>,
+    edit: Option<(EditStep<'_>, Option<StepRefresh<'_>>)>,
     units: &UnitSource,
 ) -> Result<(), CommandError> {
     report.outcome = StepOutcome::Refused;
@@ -1244,10 +1262,15 @@ async fn run_step<R: NameResolve + 'static, D: Dial>(
     // `flows replay --macro`: the caller's edits, after the substitutions,
     // so an edit wins for the location it names.
     let extract = edit.is_none();
-    let built = match edit {
-        Some(edit) => edit(built).inspect_err(|e| fail(report, e.reason()))?,
-        None => built,
+    let (built, refresh) = match edit {
+        Some((edit, refresh)) => (
+            edit(built).inspect_err(|e| fail(report, e.reason()))?,
+            refresh,
+        ),
+        None => (built, None),
     };
+    // bn-3nsj: the page the edited request's fields came from, if any.
+    let mut history = refresh.map(|r| ((r.find)(&built), r.done));
     if built.url.destination != url.destination {
         let e = CommandError::system(
             "step-unsendable",
@@ -1317,6 +1340,55 @@ async fn run_step<R: NameResolve + 'static, D: Dial>(
     request.tags = vec![format!("{TAG_PREFIX}{}", mac.name)];
     request.job = Some(job.id());
     request.units.clone_from(units);
+    // bn-3nsj: the history refresh, admitted in this job and charged as the
+    // step is; a page that cannot be fetched again refuses the step.
+    if let Some((found, done)) = history.as_mut()
+        && let Some(refresh) = found.as_mut().filter(|r| r.fetches())
+    {
+        let tags = request.tags.clone();
+        let charge = crate::sessions::history_refresh::Charge {
+            units,
+            job: Some(job),
+            tags: &tags,
+            label: &request.label,
+        };
+        let destination = request.destination.clone();
+        let refreshed = Box::pin(refresh.before_copy(
+            env.sender,
+            cx,
+            &mut request.message,
+            &destination,
+            &charge,
+        ))
+        .await;
+        **done = found.take();
+        match refreshed {
+            Ok(fresh) => request.tags.extend(fresh),
+            Err(e) => {
+                admission.refused(e.reason(), &listed);
+                fail(report, e.reason());
+                let mut error = CommandError::with_reason(
+                    e.class(),
+                    e.reason().to_owned(),
+                    crate::sessions::history_refresh::SKIPPED,
+                    format!(
+                        "{} was not sent, as its token would be stale: {}",
+                        step_words(index, step),
+                        e.message()
+                    ),
+                );
+                if let Some(fix) = e.fix_line() {
+                    error = error.with_fix(fix);
+                }
+                return Err(error);
+            }
+        }
+    }
+    if let Some((found, done)) = history
+        && found.is_some()
+    {
+        *done = found;
+    }
     // The names the step set itself are its own (CSRF tracking leaves them),
     // and a source page the tracker fetches for this step is admitted in
     // this job.

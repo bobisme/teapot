@@ -165,10 +165,33 @@ an earlier captured page held) is refreshed: the page is fetched again (one more
 request, same scope and pass checks, a flow tagged csrf-source whose parent is
 the flow), and a field whose value changed there takes the new value.
 
-A field that did not change is left alone. The result's `csrf` says what was
-replaced (names, never values) and from which page; a page that cannot be
-fetched says `not-refreshed` and the request goes as it is. --no-refresh turns
-it off; edits with --body or --request are never refreshed.
+A field that did not change is left alone. The cookies the page set or deleted
+for the request's own origin (scheme, host and port), go into one cookie jar
+with the request's own cookies, kept across the copies.
+
+A recorded pair has no provenance, so it is taken as host-only with Path=/ and
+is never dropped; a page cookie keeps its real Domain and Path, so the same name
+on another path is another cookie and both are sent, the longer path first, and
+a set or deletion changes only the cookie of the same identity.
+
+Names you wrote are never touched. A name the request carries twice stays as
+written, and a page cookie of that name that would be sent to the request's URL,
+or a header over the cap, fails closed (one on another path is kept apart and
+sent nowhere here). A named session gives exact cookie identity.
+
+With --times N the page is fetched again before each copy after one that used a
+token up, at most N times, from the same units.
+
+The result's `csrf` says what was replaced and which cookies were taken (names,
+never values) and from which page; a page that gives no usable token fails
+closed (it cannot be fetched, is not a whole 2xx HTML or JSON page, or lacks a
+token it held): that copy and the ones after it are not sent (exit 4, the
+refusal's reason or csrf-not-refreshed).
+
+--dry-run lists the GET it would send and the fields it would look at.
+--no-refresh turns it off; edits with --body or --request are never refreshed. A
+macro step without a named session (--macro) is refreshed the same way, in its
+job.
 
 With --macro, the session is the one that sends the steps; a macro may name only
 that session's secrets.

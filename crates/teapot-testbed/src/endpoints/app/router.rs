@@ -388,6 +388,8 @@ pub fn groups() -> Vec<&'static [AppRoute]> {
         super::jwt::ROUTES,
         // bn-2bvs: noise and a redirect for params discover.
         super::hidden_noise::ROUTES,
+        // bn-3nsj: forms for the CSRF refresh.
+        super::csrf_refresh::ROUTES,
     ]
 }
 
@@ -526,6 +528,10 @@ where
     // bn-2bvs: noise and a redirect for params discover.
     if let Some(call) = miss.find(req, super::hidden_noise::ROUTES) {
         return super::hidden_noise::serve(conn, req, &call).await;
+    }
+    // bn-3nsj: forms for the CSRF refresh.
+    if let Some(call) = miss.find(req, super::csrf_refresh::ROUTES) {
+        return super::csrf_refresh::serve(conn, req, &call).await;
     }
 
     if miss.allow.is_empty() {

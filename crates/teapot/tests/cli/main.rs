@@ -151,6 +151,8 @@ mod m6_5_baselines;
 mod m6_5_baselines_diff;
 // bn-3ba1: scan start --baseline NAME --fail-on new.
 mod m6_5_ci_exit;
+// bn-3nsj: CSRF refresh from history per copy, for requests send and macro replays.
+mod m6_5_csrf_refresh;
 // bn-3czy: engine pipe.
 mod m6_5_engine_pipe;
 // bn-2bvs: params discover.

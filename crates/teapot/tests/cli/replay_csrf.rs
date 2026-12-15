@@ -32,9 +32,9 @@ use crate::authz_compare::teapot_command;
 use crate::exit_codes::{code, stderr, stdout};
 
 const GUARD: Duration = Duration::from_secs(30);
-const FORM: &str = "Content-Type: application/x-www-form-urlencoded";
+pub const FORM: &str = "Content-Type: application/x-www-form-urlencoded";
 
-fn exchange(at: SocketAddr, request: &str) -> String {
+pub fn exchange(at: SocketAddr, request: &str) -> String {
     let mut stream = TcpStream::connect(at).expect("connect");
     stream.set_read_timeout(Some(GUARD)).expect("timeout");
     stream.write_all(request.as_bytes()).expect("write");
@@ -72,25 +72,33 @@ fn log_in(at: SocketAddr) -> String {
 }
 
 /// The `value` of the hidden input `name` in `page`.
-fn value_of(page: &str, name: &str) -> String {
+pub fn value_of(page: &str, name: &str) -> String {
     let marker = format!("name=\"{name}\" value=\"");
     let start = page.find(&marker).expect("the field") + marker.len();
     page[start..start + page[start..].find('"').expect("quote")].to_owned()
 }
 
-struct World {
+pub struct World {
     tmp: tempfile::TempDir,
     testbed: Testbed,
     ceiling: u64,
+    /// Ports of 127.0.0.1 the pass lists beside the testbed's (bn-3nsj: a
+    /// test's own peer).
+    ports: Vec<u16>,
 }
 
 impl World {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::with_ceiling(1000)
     }
 
     /// A world whose pass allows `ceiling` requests in all.
-    fn with_ceiling(ceiling: u64) -> Self {
+    pub(crate) fn with_ceiling(ceiling: u64) -> Self {
+        Self::with_ports(ceiling, &[])
+    }
+
+    /// [`Self::with_ceiling`], the pass listing `ports` of 127.0.0.1 too.
+    pub(crate) fn with_ports(ceiling: u64, ports: &[u16]) -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         for dir in ["bin", "run"] {
             fs::create_dir_all(tmp.path().join(dir)).expect("dir");
@@ -102,6 +110,7 @@ impl World {
             tmp,
             testbed,
             ceiling,
+            ports: ports.to_vec(),
         };
         let out = w.run(&["projects", "init"]);
         assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
@@ -125,15 +134,15 @@ impl World {
         self.tmp.path()
     }
 
-    fn project(&self) -> PathBuf {
+    pub(crate) fn project(&self) -> PathBuf {
         self.root().join("p")
     }
 
-    fn addr(&self) -> SocketAddr {
+    pub(crate) fn addr(&self) -> SocketAddr {
         self.testbed.http_addr()
     }
 
-    fn url(&self, path: &str) -> String {
+    pub(crate) fn url(&self, path: &str) -> String {
         format!("http://{}{path}", self.addr())
     }
 
@@ -157,7 +166,11 @@ impl World {
              [ceilings]\nrequests = {}\n",
             stamp(now - time::Duration::hours(1)),
             stamp(now + time::Duration::days(1)),
-            self.addr().port(),
+            std::iter::once(self.addr().port())
+                .chain(self.ports.iter().copied())
+                .map(|p| p.to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
             self.ceiling,
         );
         let path = self.pass_path();
@@ -172,7 +185,7 @@ impl World {
     }
 
     /// With `--json`: the exit code and the envelope.
-    fn json(&self, args: &[&str]) -> (i32, Value) {
+    pub(crate) fn json(&self, args: &[&str]) -> (i32, Value) {
         let mut all = args.to_vec();
         all.push("--json");
         let out = self.run(&all);
@@ -196,8 +209,10 @@ impl World {
         (code(&out), value)
     }
 
-    /// `requests send` with no session: the new flow's id and status.
-    fn record(&self, method: &str, path: &str, extra: &[&str]) -> (u64, u64) {
+    /// `requests send` with no session and no refresh (bn-3nsj: the
+    /// recording is exactly what the test wrote): the new flow's id and
+    /// status.
+    pub(crate) fn record(&self, method: &str, path: &str, extra: &[&str]) -> (u64, u64) {
         let url = self.url(path);
         let mut args = vec![
             "requests",
@@ -206,6 +221,7 @@ impl World {
             url.as_str(),
             "--session",
             "none",
+            "--no-refresh",
         ];
         args.extend_from_slice(extra);
         let (exit, value) = self.json(&args);
@@ -216,12 +232,12 @@ impl World {
         )
     }
 
-    fn reader(&self) -> FlowReader {
+    pub(crate) fn reader(&self) -> FlowReader {
         FlowReader::open(&ProjectDir::new(self.project())).expect("reader")
     }
 
     /// A message body of a stored flow, as text.
-    fn body(&self, id: u64, kind: MessageKind) -> String {
+    pub(crate) fn body(&self, id: u64, kind: MessageKind) -> String {
         let read = self
             .reader()
             .read_body(FlowId(id), kind, BodyRead::default())
@@ -231,7 +247,7 @@ impl World {
     }
 
     /// Requests the testbed read whose line starts with `prefix`.
-    fn seen(&self, prefix: &str) -> usize {
+    pub(crate) fn seen(&self, prefix: &str) -> usize {
         self.testbed
             .recorder()
             .connections()
@@ -422,8 +438,8 @@ fn no_refresh_sends_the_recorded_tokens() {
 /// The login form has a constant hidden `next` beside the rotating
 /// `csrf_token`; with no cookie at all the replay of the login POST is
 /// refreshed, and only the token is replaced. (The control that looks like
-/// a token but does not change is in `csrf::history`'s unit tests: the
-/// testbed has no such field.)
+/// a token but does not change is the testbed's `form_build`:
+/// `m6_5_csrf_refresh`.)
 #[test]
 fn a_replay_with_no_cookie_replaces_only_the_token() {
     let w = World::new();

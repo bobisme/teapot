@@ -31,6 +31,10 @@ pub const USER_AGENT_PREFIX: &str = "teapot/";
 
 /// Arguments of `teapot requests send`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "the send wire schema exposes independent CLI switches"
+)]
 pub struct RequestsSendArgs {
     /// The method (`GET`, `POST`, ...), as written on the wire. With
     /// `--raw-file` there is no method: give only the URL.
@@ -104,6 +108,10 @@ pub struct RequestsSendArgs {
     /// `--ref` and is not a secret.
     #[serde(default)]
     pub run: Option<String>,
+    /// Do not refresh CSRF tokens from the project's history when no named
+    /// session is used: send the fields as given.
+    #[serde(default)]
+    pub no_refresh: bool,
 }
 
 /// bn-1gah: the longest reference, in bytes.
@@ -363,6 +371,24 @@ impl Command for RequestsSend {
              none) and the names of headers the origin rule kept off (`withheld`; \
              never a value). A paused session exits 4 (session-paused), an unknown \
              one exits 1 (no-such-session).\n\n\
+             CSRF refresh:\n\
+             Without a named session, a field of the request whose value a \
+             recorded GET page of the same origin held (a token name, or a value \
+             shaped like a token) is refreshed first, as `flows replay` does: the \
+             page is fetched again (one more request, same checks, tagged \
+             csrf-source), a field whose value changed takes the new value and \
+             one that did not is left alone, and the cookies the page set or \
+             deleted for this origin go into one jar with the request's own \
+             cookies. A recorded pair has no provenance, so it is taken as \
+             host-only with Path=/; the same name set on another path is another \
+             cookie and both are sent, the longer path first. A named session \
+             gives exact cookie identity. The result's `csrf` names \
+             the fields and the page, never a value. A page that gives no usable \
+             token (it cannot be fetched, is not a whole 2xx HTML or JSON page, or \
+             lacks a token it held) fails closed: nothing else is sent (exit 4, \
+             the refusal's reason or csrf-not-refreshed). `--dry-run` lists the GET it would send. \
+             `--no-refresh` sends the fields as given; raw bytes are never \
+             refreshed.\n\n\
              References (for a caller that must learn what happened if the reply is lost):\n\
              --ref REF names the send with a reference of your own: 1 to 128 bytes of \
              A-Z a-z 0-9 . _ : -, unique in the project. It is recorded in the project \
@@ -416,6 +442,7 @@ impl Command for RequestsSend {
             ArgHint::flag("run")
                 .redact(Redaction::Kept)
                 .value_name("RUN"),
+            ArgHint::flag("no_refresh"),
         ])
         .columns(&[
             "flow",

@@ -15,6 +15,7 @@
 //! The flow's origin is `replay` and it has no parent; its work kind on the
 //! stop path is `send`.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::io::Read as _;
 use std::path::Path;
@@ -42,6 +43,7 @@ use super::session_flag::{Chosen, choose, csrf_used, withheld_advice, withheld_h
 use crate::engine::EngineCtx;
 use crate::gate::scope::check_originated;
 use crate::replay::{Message, Replayed, Send as Sending};
+use crate::sessions::history_refresh as refresh;
 use crate::stop::WorkKind;
 use teapot_api::commands::sessions::{SessionUsed, WithheldHeaders};
 
@@ -505,11 +507,18 @@ fn dry_run(
     ctx: &EngineCtx,
     built: &Built,
     chosen: &Chosen,
-    reference: Option<&str>,
-    http2: bool,
+    (reference, http2): (Option<&str>, bool),
+    history: Option<&refresh::Refresh>,
 ) -> Result<Reply<RequestSent>, CommandError> {
     let bytes = dry_bytes(&built.message)?;
     let would_refuse = scope_verdict(ctx, built);
+    // bn-3nsj: the refresh it would make, named; nothing is fetched.
+    let csrf = history.map(|h| h.would(1));
+    let mut session_text = chosen.used.line();
+    if let Some(line) = csrf.as_ref().and_then(refresh::line) {
+        session_text.push('\n');
+        session_text.push_str(&line);
+    }
     let mut reply = Reply::new(RequestSent {
         dry_run: true,
         destination: show(&built.destination),
@@ -522,10 +531,10 @@ fn dry_run(
         hops: Vec::new(),
         flow_ids: Vec::new(),
         would_refuse: would_refuse.clone(),
-        session_text: chosen.used.line(),
+        session_text,
         session: chosen.used.clone(),
         withheld: None,
-        csrf: None,
+        csrf,
         relogin: None,
     })
     .advise(Advice::new(
@@ -606,7 +615,59 @@ const fn wrote_before_error(error: &crate::sessions::SessionSendError) -> bool {
     )
 }
 
+/// bn-3nsj: the history refresh of a send (`crate::sessions::history_refresh`):
+/// the send's own admission is checked first, on the request as it stands,
+/// so a refused send never fetches its page; the units of both (the page and
+/// the send) are reserved together unless a reference charges each request
+/// as its own debit; then the page is fetched again and the send takes what
+/// changed.
+async fn refresh_send(
+    (ctx, cx, client): (&EngineCtx, &Cx, &crate::sessions::EngineSessionSend),
+    history: &mut refresh::Refresh,
+    send: &mut Sending,
+    (args, referenced): (&RequestsSendArgs, bool),
+) -> Result<(), CommandError> {
+    client
+        .check_held(crate::sessions::SessionRequest::new(send.clone(), None))
+        .map_err(|e| CommandError::from(&e))?;
+    if !referenced {
+        send.units = refresh::hold(ctx, cx, 1 + history.most_gets(1)).await?;
+    }
+    let tags = send.tags.clone();
+    let charge = refresh::Charge {
+        units: &send.units,
+        job: None,
+        tags: &tags,
+        label: LABEL,
+    };
+    let destination = send.destination.clone();
+    let fresh = history
+        .before_copy(client, cx, &mut send.message, &destination, &charge)
+        .await
+        .map_err(|e| {
+            // The way to send the fields as given, unless the refusal has
+            // its own fix.
+            if e.fix_line().is_some() {
+                return e;
+            }
+            let again = teapot_api::registry::call_command::<RequestsSend>(&RequestsSendArgs {
+                no_refresh: true,
+                ..args.clone()
+            });
+            match again {
+                Some(line) => e.with_fix(line),
+                None => e,
+            }
+        })?;
+    send.tags.extend(fresh);
+    Ok(())
+}
+
 impl Handler<EngineCtx> for RequestsSend {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one handler in its order: build, choose the session, refresh, record the reference, send, report"
+    )]
     fn run(
         ctx: &EngineCtx,
         args: RequestsSendArgs,
@@ -626,8 +687,33 @@ impl Handler<EngineCtx> for RequestsSend {
                 args.session.as_deref(),
                 matches!(built.message, Message::Raw(_)),
             )?;
+            // bn-3nsj: without a named session, a field whose value a
+            // recorded page held is refreshed from it first, as `flows
+            // replay` does (`crate::sessions::history_refresh`). Every field
+            // is the caller's here, so none is left out by name.
+            let mut history = if !args.no_refresh
+                && chosen.reference.is_none()
+                && matches!(built.message, Message::Request { .. })
+            {
+                let reader = super::flows::open_reader(ctx)?;
+                refresh::find(
+                    &reader,
+                    &built.destination,
+                    &built.message,
+                    &BTreeSet::new(),
+                )
+                .map(|found| refresh::Refresh::new(found, BTreeSet::new(), None))
+            } else {
+                None
+            };
             if args.dry_run {
-                return dry_run(ctx, &built, &chosen, reference.as_deref(), args.http2);
+                return dry_run(
+                    ctx,
+                    &built,
+                    &chosen,
+                    (reference.as_deref(), args.http2),
+                    history.as_ref(),
+                );
             }
             let cx = Cx::current().ok_or_else(|| {
                 CommandError::system(
@@ -677,11 +763,29 @@ impl Handler<EngineCtx> for RequestsSend {
             if let Some(ledger) = &ledger {
                 send.units = ledger.units();
             }
+            // bn-3nsj: the refresh, before the send is prepared; a page that
+            // cannot be fetched again sends nothing more.
+            if let Some(history) = history.as_mut().filter(|h| h.fetches()) {
+                let refreshed = Box::pin(refresh_send(
+                    (ctx, &cx, &client),
+                    history,
+                    &mut send,
+                    (&args, ledger.is_some()),
+                ))
+                .await;
+                if let Err(error) = refreshed {
+                    return Err(match &ledger {
+                        Some(ledger) => ledger.refused(&cx, error).await,
+                        None => error,
+                    });
+                }
+            }
             // bn-wef0: through `SessionSend`; raw bytes go as written.
             let request = crate::sessions::SessionRequest::new(send, chosen.reference.clone());
             let answered = Box::pin(send_recorded(&cx, &client, request, ledger.as_ref())).await?;
             let withheld = answered.withheld.map(withheld_headers);
-            let csrf = csrf_used(&answered.csrf);
+            let csrf =
+                csrf_used(&answered.csrf).or_else(|| history.as_ref().map(refresh::Refresh::used));
             // bn-k64x: what the sender did about a logged-out answer.
             let relogin = answered.relogin;
             let replayed = answered.replayed;
@@ -703,6 +807,10 @@ impl Handler<EngineCtx> for RequestsSend {
                 withheld.as_ref(),
                 args.http2,
             );
+            if let Some(line) = csrf.as_ref().and_then(refresh::line) {
+                out.value.session_text.push('\n');
+                out.value.session_text.push_str(&line);
+            }
             out.value.csrf = csrf;
             if let Some(r) = &relogin {
                 out.value.session_text.push('\n');

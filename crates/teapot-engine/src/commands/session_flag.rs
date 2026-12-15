@@ -177,6 +177,11 @@ pub fn csrf_used(report: &crate::sessions::csrf::CsrfReport) -> Option<CsrfUsed>
         learned: report.learned as u64,
         source_origin: None,
         source_flow: None,
+        source_method: None,
+        checks: Vec::new(),
+        fetches: 0,
+        copies: 0,
+        cookies: Vec::new(),
     })
 }
 

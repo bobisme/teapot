@@ -346,6 +346,11 @@ pub struct Plan {
     /// not be paired with the request's occurrences: none of them is
     /// replaced.
     pub ambiguous: Vec<String>,
+    /// Names (as the request wrote them) the recorded page held and the
+    /// fresh page does not hold with a usable value (absent, empty, or not
+    /// a token value the parent's rules accept): a page that should give the
+    /// next token gave none (bn-3nsj review th-rs2cdl). None is replaced.
+    pub missing: Vec<String>,
 }
 
 /// `values` without repeats, in order.
@@ -360,8 +365,11 @@ fn distinct(values: &[&Secret]) -> Vec<Secret> {
 }
 
 /// The occurrences of `wanted` that `recorded` held and `fresh` holds again
-/// with another value. A field the fresh page holds with the same value, or
-/// does not hold at all, is not a token and is left out.
+/// with another value.
+///
+/// A field the fresh page holds with the same value is not a token and is
+/// left out; one it does not hold with a usable value is in
+/// [`Plan::missing`].
 ///
 /// Per name and place: one recorded value and one fresh value rotate every
 /// occurrence that has the recorded value. When the page holds the name
@@ -402,7 +410,11 @@ pub fn plan(wanted: &[RequestField], recorded: &[PageField], fresh: &[PageField]
         );
         let matched: Vec<&&RequestField> =
             group.iter().filter(|w| old.contains(&w.value)).collect();
-        if matched.is_empty() || new.is_empty() {
+        if matched.is_empty() {
+            continue;
+        }
+        if new.is_empty() {
+            out.missing.push(name.to_owned());
             continue;
         }
         if old.len() != new.len() {
