@@ -79,6 +79,11 @@ pub struct OobStatusReport {
     pub labels: u64,
     /// Interactions this project holds from them.
     pub interactions: u64,
+    /// Interactions of the blind checks' labels of scans that ended
+    /// that no collection has judged yet (pending ones among them):
+    /// `teapot oob poll` judges them.
+    #[serde(default)]
+    pub undecided: u64,
 }
 
 /// `teapot oob status`.
@@ -304,31 +309,100 @@ pub const BLIND_LISTED: usize = 50;
 
 /// The verdicts on the interactions of the blind checks' labels.
 ///
-/// Each interaction is judged once, and only one that arrived after the
-/// first send that carried its label, from an address other than the one
-/// the server saw the mint come from, is a finding.
+/// Each interaction is judged once. Only one that arrived after the first
+/// send that carried its label and within the scan's window, from an
+/// address other than the one the server saw the mint come from, at a
+/// point whose control label nothing called by the time the window closed,
+/// is a finding. Until the window has closed such an interaction is
+/// pending: counted and listed, never a finding, and judged by a later
+/// collection.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct OobBlind {
     /// Interactions judged.
     pub judged: u64,
-    /// Findings recorded (a finding found again is merged, not counted
-    /// twice).
+    /// Distinct findings recorded (a finding found again is merged, not
+    /// counted twice), however many are listed.
     pub findings: u64,
     /// Their ids (the first 50).
     pub finding_ids: Vec<i64>,
     /// Of the findings, those recorded after their scan ended (`late` in
     /// the finding's detail).
     pub late: u64,
-    /// From the address the server saw the mint come from: teapot's own
-    /// egress, never the target's.
-    pub own_egress: u64,
+    /// From an excluded source, the address the server saw the
+    /// mint come from: teapot's own egress, or a target on the same host or
+    /// behind the same NAT. Inconclusive, never a finding (`inconclusive`).
+    pub source_excluded: u64,
     /// Arrived before the first send that carried the label.
     pub before_send: u64,
+    /// Arrived after the scan's window (`--oob-window`) from the
+    /// first send.
+    pub after_window: u64,
     /// The label was never sent.
     pub no_send: u64,
     /// The source address does not read, so it cannot be told from
     /// teapot's own.
     pub unknown_source: u64,
+    /// The point's control label was called too: something on the
+    /// path fetches every URL it sees, so the point cannot be decided.
+    /// Inconclusive, never a finding (`inconclusive`).
+    pub path_fetch: u64,
+    /// Interactions of a control label (the URL sent in a
+    /// parameter the target ignores).
+    pub control: u64,
+    /// The label has no control that was sent with every send
+    /// of it (a label from an older build): it cannot be decided.
+    pub no_control: u64,
+    /// Interactions that would be findings, left undecided because their
+    /// point's window has not closed (or this collection was filtered or
+    /// cut): a later collection judges them (`inconclusive`, `pending`).
+    #[serde(default)]
+    pub pending: u64,
+    /// The latest time (RFC 3339, the engine's clock) after which a
+    /// collection can decide every `pending` interaction; absent when none
+    /// is pending or no pending point has its times.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decide_after: Option<String>,
+    /// At least one interaction came from teapot's own egress
+    /// address: the target shares it (the same host or NAT), so the blind
+    /// checks cannot decide there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub same_egress: bool,
+    /// The points that could not be decided (the first 50), once
+    /// per label and verdict.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inconclusive: Vec<OobInconclusive>,
+    /// Entries past the 50 in `inconclusive`. Absent when none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub inconclusive_omitted: u64,
+}
+
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+const fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// A blind check's point that could not be decided.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OobInconclusive {
+    /// `source-excluded`, `path-fetch`, `no-control` or `pending`.
+    pub verdict: String,
+    /// The check.
+    pub check: String,
+    /// The endpoint: method and `scheme://host:port/template`.
+    pub endpoint: String,
+    /// The point's id.
+    pub point: String,
+    /// The label.
+    pub label: String,
+    /// `pending` only: when (RFC 3339, the engine's clock) a collection
+    /// can decide the point: its window has closed and the server has
+    /// stored every interaction of it. Absent when this collection could
+    /// not decide whatever the time (filtered or cut).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decide_after: Option<String>,
 }
 
 /// `teapot oob poll`.
@@ -353,8 +427,9 @@ impl Command for OobPoll {
          what the project holds that matches, oldest first. The interactions of a blind \
          check's labels (`scan start` with `[oob]`) whose scan has ended are judged once \
          each: one from another address than the server saw the label minted from, after \
-         the first send that carried it, is recorded as that check's finding, marked late \
-         (`blind`). Runs in the engine; the pass decides whether the server may be reached, \
+         the first send that carried it and within the scan's window, at a point whose \
+         control label nothing called, is recorded as that check's finding, marked late \
+         (`blind`); the points that cannot be decided are listed (`blind.inconclusive`). Runs in the engine; the pass decides whether the server may be reached, \
          as for `oob status`.",
     )
     .mutating()

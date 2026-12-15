@@ -79,13 +79,13 @@ use asupersync::channel::oneshot;
 use serde_json::Value;
 use teapot_api::registry::CommandError;
 use teapot_core::decode::{Limits as DecodeLimits, decode_body};
-use teapot_core::edit::{ApplyOptions, Edit, EditList};
+use teapot_core::edit::{ApplyOptions, Edit, EditList, JsonPath, Segment};
 use teapot_core::findings::{
     Confidence, Endpoint, Evidence, EvidenceRole, FindingSource, TestKind,
 };
 use teapot_core::flow::body::Completeness;
 use teapot_core::flow::{Destination, FlowId, Headers, Origin, Request, WireBytes};
-use teapot_core::points::{self, Location, Point, write};
+use teapot_core::points::{self, Address, Location, Point, write};
 use teapot_core::scan::{Profile, READBACK_PER_RUN};
 use teapot_core::session::SessionRef;
 use teapot_core::shape::{Input, Shape};
@@ -324,20 +324,214 @@ impl ActiveTarget {
     /// The unmodified request as a message.
     #[must_use]
     pub fn original(&self) -> Option<Message> {
+        self.edited(&EditList::new()).ok()
+    }
+
+    /// The request with `edits` applied to it as captured; the edit list's
+    /// refusal as text.
+    fn edited(&self, edits: &EditList) -> Result<Message, String> {
         let supplied = self.raw_body.as_deref().or_else(|| {
             let coded = self.request.headers.contains(b"content-encoding");
             (!coded && !self.body.is_empty()).then_some(self.body.as_slice())
         });
-        let edited = EditList::new()
+        let edited = edits
             .apply(&self.request, supplied, &ApplyOptions::default())
-            .ok()?;
+            .map_err(|e| e.to_string())?;
         let body = edited.body().map(<[u8]>::to_vec);
-        Some(Message::Request {
+        Ok(Message::Request {
             request: Box::new(edited.request),
             body,
         })
     }
+
+    /// bn-76hd: a blind run's path-fetch control: the request as captured
+    /// (every point, the run's included, holding its captured value) with
+    /// `control` written as every payload of the run carries it
+    /// ([`with_control`] at `point`).
+    fn path_control(
+        &self,
+        point: &Point,
+        control: &OobResult,
+    ) -> Result<Message, Box<CheckResponse>> {
+        let refused = |why: String| {
+            Box::new(CheckResponse::refused(
+                CONTROL_UNSENT,
+                format!("the path-fetch control could not be written: {why}"),
+            ))
+        };
+        let message = self.edited(&EditList::new()).map_err(refused)?;
+        with_control(message, point, control).map_err(refused)
+    }
 }
+
+/// bn-76hd (review th-366m2l): `message` with the control label's names
+/// ([`crate::oob_blind::control_params`]) written in the carrier of `point`
+/// where no application acts on them, and in the query (`crate::oob_blind`
+/// module docs, "Sends"): one rule per carrier, in this one place. A
+/// carrier with no such place refuses, with why: the payload then does not
+/// go.
+fn with_control(message: Message, point: &Point, control: &OobResult) -> Result<Message, String> {
+    let Message::Request { request, body } = message else {
+        return Err("a raw request has no place for it".to_owned());
+    };
+    let params = crate::oob_blind::control_params(control);
+    let mut edits = EditList::new();
+    let mut push = |edit: Edit| edits.push(edit).map_err(|e| e.to_string());
+    for (name, value) in &params {
+        push(Edit::Query {
+            name: name.clone(),
+            value: value.clone(),
+        })?;
+    }
+    let (location, address) = carrier(point);
+    match location {
+        // The query copy is the slot; a path has no other (docs/oob.md).
+        Location::Query | Location::Path => {}
+        Location::Form => {
+            for (name, value) in &params {
+                push(Edit::Form {
+                    name: name.clone(),
+                    value: value.clone(),
+                })?;
+            }
+        }
+        Location::Cookie => {
+            for (name, value) in &params {
+                push(Edit::Cookie {
+                    name: name.clone(),
+                    value: value.clone(),
+                })?;
+            }
+        }
+        Location::Header => {
+            for (name, value) in &params {
+                push(Edit::Header {
+                    name: crate::oob_blind::control_header(name),
+                    value: Some(value.clone()),
+                })?;
+            }
+        }
+        Location::Json => {
+            let Address::Json { path } = address else {
+                return Err("a JSON point without its path".to_owned());
+            };
+            let object = object_of(path).ok_or("the JSON value is in no object")?;
+            for (name, value) in &params {
+                let mut segments = object.segments().to_vec();
+                segments.push(Segment::Key(name.clone()));
+                push(Edit::JsonAdd {
+                    path: JsonPath::new(segments),
+                    value: Value::String(value.clone()),
+                })?;
+            }
+        }
+        Location::Xml | Location::Multipart => {
+            if request.headers.contains(b"content-encoding") {
+                return Err("the body is coded".to_owned());
+            }
+            let current = body.as_deref().unwrap_or_default();
+            let content = if location == Location::Xml {
+                xml_with_comment(current, &params)?
+            } else {
+                multipart_with_parts(&request, current, &params)?
+            };
+            push(Edit::Body {
+                content: WireBytes::from(content),
+            })?;
+        }
+        // A location with no rule here (a nested value whose outer one is
+        // not known) has no place: refused.
+        other => return Err(format!("a {other} point has no place for it")),
+    }
+    let edited = edits
+        .apply(&request, body.as_deref(), &ApplyOptions::default())
+        .map_err(|e| e.to_string())?;
+    let body = edited.body().map(<[u8]>::to_vec);
+    Ok(Message::Request {
+        request: Box::new(edited.request),
+        body,
+    })
+}
+
+/// bn-76hd: where a point's value travels: its location and address, or
+/// for a value inside another value, the outermost one's.
+fn carrier(point: &Point) -> (Location, &Address) {
+    let (mut location, mut address) = (point.location, &point.address);
+    while let Address::Nested { outer, .. } = address {
+        location = outer.location;
+        address = &outer.address;
+    }
+    (location, address)
+}
+
+/// bn-76hd: the path of the object that holds the JSON value at `path`
+/// (through any arrays it is in); `None` when no object holds it.
+fn object_of(path: &JsonPath) -> Option<JsonPath> {
+    let mut segments = path.segments().to_vec();
+    while let Some(last) = segments.pop() {
+        if matches!(last, Segment::Key(_)) {
+            return Some(JsonPath::new(segments));
+        }
+    }
+    None
+}
+
+/// bn-76hd: an XML document with a comment after it that holds `params`
+/// (`name=value`, space-separated): after the root element, where a parser
+/// keeps it out of every element. A value a comment cannot hold refuses.
+fn xml_with_comment(body: &[u8], params: &[(String, String)]) -> Result<Vec<u8>, String> {
+    let mut text = String::new();
+    for (name, value) in params {
+        if value.contains("--") || value.ends_with('-') || value.chars().any(char::is_control) {
+            return Err(format!("an XML comment cannot hold {name}"));
+        }
+        text.push(' ');
+        text.push_str(name);
+        text.push('=');
+        text.push_str(value);
+    }
+    let mut out = body.to_vec();
+    out.extend_from_slice(format!("\n<!--{text} -->").as_bytes());
+    Ok(out)
+}
+
+/// bn-76hd: a `multipart/form-data` body with one more part per `params`
+/// before its close delimiter. A body whose type or framing is not the
+/// strict one refuses.
+fn multipart_with_parts(
+    request: &Request,
+    body: &[u8],
+    params: &[(String, String)],
+) -> Result<Vec<u8>, String> {
+    let not = || "the multipart body has no strict boundary".to_owned();
+    let content_type = request
+        .headers
+        .get(b"content-type")
+        .and_then(|v| std::str::from_utf8(v).ok())
+        .ok_or_else(not)?;
+    let boundary =
+        teapot_core::multipart::strict_multipart_boundary(content_type).map_err(|_| not())?;
+    let framed = teapot_core::multipart::frame(body, &boundary, usize::MAX);
+    let (Some((close, _)), true) = (framed.close, framed.whole()) else {
+        return Err(not());
+    };
+    let mut parts = Vec::new();
+    for (name, value) in params {
+        parts.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    let mut out = body.to_vec();
+    out.splice(close..close, parts);
+    Ok(out)
+}
+
+/// bn-76hd: a payload that carries a blind run's label is refused when the
+/// run's path-fetch control was not sent and recorded first.
+pub const CONTROL_UNSENT: &str = "oob-control-unsent";
 
 /// The endpoint (shape) of a request to `dest`.
 #[must_use]
@@ -444,8 +638,15 @@ pub struct ActiveOutcome {
 pub struct RunOob {
     /// The label.
     pub label: Option<String>,
+    /// bn-76hd: the label and its path-fetch control.
+    pub labels: Option<Arc<crate::oob_blind::Labels>>,
     /// Why there is none (the run is unevaluated).
     pub refused: Option<String>,
+    /// bn-76hd: the control was sent and recorded.
+    pub control_sent: bool,
+    /// bn-76hd: why the control was not sent: every payload that carries
+    /// the label is then refused.
+    pub control_refused: Option<String>,
     /// Sends that carried it, recorded.
     pub sends: u32,
     /// Sends that carried it and could not be recorded (no flow, or the
@@ -526,8 +727,20 @@ struct RunState {
     unread_reasons: Vec<String>,
     /// bn-283t: `ctx:oob` was called: its label, refusal and sends.
     oob: Option<RunOob>,
-    /// bn-283t: the label the payload being sent carries.
-    carrying: Option<String>,
+    /// bn-283t: the labels the send being made carries (bn-76hd: a
+    /// payload's, its point's label and its control's).
+    carrying: Option<Carried>,
+}
+
+/// bn-76hd: the labels one send carries, recorded as its sends
+/// (`crate::oob_blind::record_send`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Carried {
+    /// A payload's: the point's label and its control label; the run's own
+    /// control request's: the control label.
+    labels: Vec<String>,
+    /// The send is the run's own control request.
+    control: bool,
 }
 
 impl RunState {
@@ -842,15 +1055,40 @@ async fn send(cx: &Cx, engine: &EngineCtx, call: &Active, edit: &PointEdit) -> O
     }
     let label = format!("scan {} at {}", run.check.id, point.id.as_str());
     // bn-283t: a payload that carries the run's label is recorded as a
-    // send of it (`send_message`).
-    {
+    // send of it (`send_message`); bn-76hd: and of its control, which it
+    // carries too (`with_control`).
+    let carried = {
         let mut st = state(call);
-        st.carrying = st
+        let labels = st
             .oob
             .as_ref()
-            .and_then(|o| o.label.clone())
-            .filter(|l| crate::oob_blind::carries(&edit.payload, l));
+            .and_then(|o| o.labels.clone())
+            .filter(|l| crate::oob_blind::carries(&edit.payload, &l.label.label));
+        st.carrying = labels.as_ref().map(|l| Carried {
+            labels: vec![l.label.label.clone(), l.control.label.clone()],
+            control: false,
+        });
+        labels
+    };
+    // bn-76hd: the run's path-fetch control goes before its first payload
+    // that carries the label; without it, none is sent.
+    if let Err(refusal) = Box::pin(control_first(cx, engine, call)).await? {
+        state(call).refused += 1;
+        return response(*refusal);
     }
+    // bn-76hd (review th-366m2l): a payload that carries the label carries
+    // its control in the same carrier.
+    let controlled = |message: Message, at: &Point| match &carried {
+        Some(labels) => with_control(message, at, &labels.control).map_err(|why| {
+            Box::new(CheckResponse::refused(
+                CONTROL_UNSENT,
+                format!(
+                    "the path-fetch control could not be written into the payload's request: {why}"
+                ),
+            ))
+        }),
+        None => Ok(message),
+    };
     if let Some(link) = &run.target.macro_link {
         // bn-3w0b: the request with the current values, the payload written
         // at the point of the same id (it wins over a value there).
@@ -858,7 +1096,7 @@ async fn send(cx: &Cx, engine: &EngineCtx, call: &Active, edit: &PointEdit) -> O
         let key = format!("check:{}:{}", run.check.id, point.id.as_str());
         let make = |target: &ActiveTarget| {
             let at = fresh_point(&run.target, target, point)?;
-            written(target, at, edit, &point.value)
+            controlled(written(target, at, edit, &point.value)?, at)
         };
         let answer = Box::pin(via_link(
             cx,
@@ -873,7 +1111,9 @@ async fn send(cx: &Cx, engine: &EngineCtx, call: &Active, edit: &PointEdit) -> O
         .await;
         return answer.map(|r| OpValue::Check(CheckValue::Response(Box::new(r))));
     }
-    let message = match written(&run.target, point, edit, &point.value) {
+    let message = match written(&run.target, point, edit, &point.value)
+        .and_then(|message| controlled(message, point))
+    {
         Ok(message) => message,
         Err(refusal) => {
             state(call).refused += 1;
@@ -1484,6 +1724,8 @@ const fn profile_word(profile: Profile) -> &'static str {
 #[derive(Clone, Copy)]
 enum Kind {
     Payload,
+    /// bn-76hd: a blind run's path-fetch control (counted as sent).
+    Control,
     Baseline,
     /// bn-bgg0: a `ctx:timing` probe (counted as a payload send).
     Timing,
@@ -1647,7 +1889,7 @@ async fn send_message(
     {
         let mut st = state(call);
         match kind {
-            Kind::Payload | Kind::Timing => st.sent += 1,
+            Kind::Payload | Kind::Control | Kind::Timing => st.sent += 1,
             Kind::Baseline => st.baselines += 1,
             Kind::Readback => st.readbacks += 1,
         }
@@ -1729,7 +1971,7 @@ async fn send_message(
         return Ok(r);
     };
     state(call).own(hop.flow);
-    if matches!(kind, Kind::Payload) {
+    if matches!(kind, Kind::Payload | Kind::Control) {
         Box::pin(record_carried(cx, engine, call, hop.flow, admitted_ns)).await;
     }
     let mut r = hop_response(call, job, hop, blocked.as_ref())?;
@@ -1755,19 +1997,28 @@ async fn record_carried(
     flow: Option<FlowId>,
     admitted_ns: i64,
 ) {
-    let Some(label) = state(call).carrying.clone() else {
+    let Some(carried) = state(call).carrying.clone() else {
         return;
     };
     let job = call.run.job.id().0;
     let recorded = match flow {
-        Some(flow) => crate::oob_blind::record_send(cx, engine, job, &label, flow.0, admitted_ns)
-            .await
-            .map_err(|e| e.reason().to_owned()),
+        Some(flow) => crate::oob_blind::record_send(
+            cx,
+            engine,
+            job,
+            &carried.labels,
+            flow.0,
+            admitted_ns,
+            carried.control,
+        )
+        .await
+        .map_err(|e| e.reason().to_owned()),
         None => Err("not-captured".to_owned()),
     };
     let mut st = state(call);
     let oob = st.oob.get_or_insert_with(RunOob::default);
     match recorded {
+        Ok(()) if carried.control => oob.control_sent = true,
         Ok(()) => oob.sends += 1,
         Err(reason) => {
             tracing::debug!(job, %reason, "a send that carried a blind check's label was not recorded");
@@ -1814,13 +2065,135 @@ async fn oob(cx: &Cx, engine: &EngineCtx, call: &Active) -> OpResult {
         endpoint: &run.target.endpoint,
         point,
     };
-    let r = crate::oob_blind::label_for(cx, engine, &ask).await;
-    if let Some(reason) = &r.refused {
-        let message = r.message.clone().unwrap_or_default();
-        return refused(reason, message);
-    }
-    state(call).oob.get_or_insert_with(RunOob::default).label = Some(r.label.clone());
+    let labels = match crate::oob_blind::label_for(cx, engine, &ask).await {
+        Ok(labels) => labels,
+        Err((reason, message)) => return refused(&reason, message),
+    };
+    let r = labels.label.clone();
+    let mut st = state(call);
+    let oob = st.oob.get_or_insert_with(RunOob::default);
+    oob.label = Some(r.label.clone());
+    oob.labels = Some(labels);
+    drop(st);
     answer(r)
+}
+
+/// bn-76hd: whether the payload about to be sent needs the run's control
+/// first.
+enum ControlDue {
+    /// No: it carries no label, or the control went already.
+    No,
+    /// It cannot go: why.
+    Refused(String),
+    /// Yes: the payload's carrying, the run's labels.
+    Yes(Carried, Arc<crate::oob_blind::Labels>),
+}
+
+fn control_due(call: &Active) -> ControlDue {
+    let (carrying, oob) = {
+        let st = state(call);
+        (st.carrying.clone(), st.oob.clone())
+    };
+    let (Some(payload), Some(oob)) = (carrying, oob) else {
+        return ControlDue::No;
+    };
+    if oob.control_sent {
+        return ControlDue::No;
+    }
+    if let Some(why) = oob.control_refused {
+        return ControlDue::Refused(why);
+    }
+    oob.labels.map_or_else(
+        || ControlDue::Refused("the run has no control label".to_owned()),
+        |labels| ControlDue::Yes(payload, labels),
+    )
+}
+
+/// bn-76hd: sends the run's path-fetch control when the payload about to
+/// be sent carries the run's label and the control has not gone yet
+/// (`crate::oob_blind`, "Sends"). `Ok(Err)` is the payload's refusal: the
+/// control was not sent, or not recorded, so nothing carrying the label
+/// may go. `Err` is the send's own error (the job's end), as for a payload.
+async fn control_first(
+    cx: &Cx,
+    engine: &EngineCtx,
+    call: &Active,
+) -> Result<Result<(), Box<CheckResponse>>, OpError> {
+    let unsent = |why: &str| {
+        Box::new(CheckResponse::refused(
+            CONTROL_UNSENT,
+            format!(
+                "the run's path-fetch control was not sent ({why}); no payload that carries the label is sent without it"
+            ),
+        ))
+    };
+    let (payload, labels) = match control_due(call) {
+        ControlDue::No => return Ok(Ok(())),
+        ControlDue::Refused(why) => return Ok(Err(unsent(&why))),
+        ControlDue::Yes(payload, labels) => (payload, labels),
+    };
+    let run = &call.run;
+    let Some(point) = run.point.as_ref() else {
+        return Ok(Err(unsent("the run has no point")));
+    };
+    let label = format!("scan {} control at {}", run.check.id, point.id.as_str());
+    state(call).carrying = Some(Carried {
+        labels: vec![labels.control.label.clone()],
+        control: true,
+    });
+    let answer = if let Some(link) = &run.target.macro_link {
+        let key = format!("check:{}:control:{}", run.check.id, point.id.as_str());
+        let make = |target: &ActiveTarget| target.path_control(point, &labels.control);
+        Box::pin(via_link(
+            cx,
+            engine,
+            call,
+            link,
+            &key,
+            &make,
+            label,
+            Kind::Control,
+        ))
+        .await
+    } else {
+        match run.target.path_control(point, &labels.control) {
+            Ok(message) => {
+                Box::pin(send_message(
+                    cx,
+                    engine,
+                    call,
+                    &run.target,
+                    message,
+                    label,
+                    Kind::Control,
+                    None,
+                ))
+                .await
+            }
+            Err(refusal) => Ok(*refusal),
+        }
+    };
+    state(call).carrying = Some(payload);
+    let answer = answer?;
+    let unanswered = (answer.class != ResponseClass::Answered).then(|| {
+        answer
+            .refused
+            .clone()
+            .or_else(|| answer.blocked.clone())
+            .unwrap_or_else(|| "no answer".to_owned())
+    });
+    let mut st = state(call);
+    let oob = st.oob.get_or_insert_with(RunOob::default);
+    let why = unanswered.or_else(|| (!oob.control_sent).then(|| "not recorded".to_owned()));
+    if let Some(why) = &why {
+        oob.control_refused = Some(why.clone());
+    }
+    drop(st);
+    if why.is_some() {
+        // The point is not tested: the scan says so.
+        crate::oob_blind::uncontrolled(run.job.id().0);
+    }
+    Ok(why.map_or(Ok(()), |why| Err(unsent(&why))))
 }
 
 /// What the check sees of a sent hop; the job's end when a stop cut it.

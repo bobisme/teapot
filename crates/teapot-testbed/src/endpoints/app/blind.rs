@@ -27,11 +27,16 @@
 //! | Route | Behaviour |
 //! |---|---|
 //! | `GET /app/blind/fetch` | PLANTED SSRF: fetches the query field `url` |
-//! | `GET /app/blind/fetchhex` | Fetches the URL the query field `u` holds as hex (an encoded URL is not the label as sent) |
+//! | `GET /app/blind/fetchhex` | Fetches the URL the query field `u` holds as hex (an encoded URL is not the label as sent), then holds its answer 300 ms, so its callback is certainly before the client's next send |
 //! | `POST /app/blind/xml` | PLANTED XXE: fetches the first `SYSTEM "..."` id of the body |
 //! | `GET /app/blind/lookup` | PLANTED command injection: the query field `host` as `ping -c 1 <host>` would run it, simulated: after a separator only `nslookup NAME` (one DNS query) or `curl -s URL` (one fetch) does anything |
 //! | `GET /app/blind/greet` | PLANTED template injection: an `<esi:include src="...">` or a Smarty `{fetch file="..."}` in the query field `name` is fetched |
 //! | `GET /app/blind/safe` | Control: takes `url` and never calls anything |
+//! | `GET /app/blind/unfurl` | A path that fetches every URL it sees (a proxy or link unfurler in front of the app, bn-76hd): every query field whose value is an `http://` URL is fetched, whatever its name |
+//! | `POST /app/blind/xmlscan` | A proxy that reads XML bodies and not the query (review th-366m2l): every `http://` URL anywhere in the body is fetched; the app behind resolves no entity |
+//! | `POST /app/blind/jsonscan` | The same for JSON bodies: every `http://` URL anywhere in the body is fetched |
+//! | `GET /app/blind/hdrscan` | The same for headers: every `http://` URL in any header's value is fetched, the query never |
+//! | `GET /app/blind/unfurlfirst` | An unfurler whose queue reorders (review th-3jbqc1): the URL of the first query field is fetched at once, the URLs of the other fields are queued until `flush`, whatever `defer` says |
 
 use std::io::{self, Read as _, Write as _};
 use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
@@ -75,6 +80,36 @@ pub const ROUTES: &[AppRoute] = &[
         "PLANTED template injection: an ESI include or Smarty fetch",
     ),
     AppRoute::new("GET", "/app/blind/safe", "safe", "control: never calls out"),
+    AppRoute::new(
+        "GET",
+        "/app/blind/unfurl",
+        "unfurl",
+        "fetches every http:// URL of the query, whatever the field",
+    ),
+    AppRoute::new(
+        "POST",
+        "/app/blind/xmlscan",
+        "xmlscan",
+        "fetches every http:// URL of an XML body, never the query",
+    ),
+    AppRoute::new(
+        "POST",
+        "/app/blind/jsonscan",
+        "jsonscan",
+        "fetches every http:// URL of a JSON body, never the query",
+    ),
+    AppRoute::new(
+        "GET",
+        "/app/blind/hdrscan",
+        "hdrscan",
+        "fetches every http:// URL of a header value, never the query",
+    ),
+    AppRoute::new(
+        "GET",
+        "/app/blind/unfurlfirst",
+        "unfurlfirst",
+        "fetches the first query field's URL, queues the others",
+    ),
 ];
 
 /// Most bytes of a field or body read.
@@ -83,6 +118,12 @@ const MAX_INPUT: usize = 8 * 1024;
 const CALL_TIMEOUT: Duration = Duration::from_secs(2);
 /// Most calls queued with `defer`.
 const MAX_QUEUED: usize = 64;
+/// bn-76hd: most URLs a scanning fixture fetches from one request.
+const MAX_URLS: usize = 16;
+/// bn-76hd: how long `fetchhex` holds its answer after its call: far more
+/// than a mint's round trip, so a test can rely on the callback coming
+/// before the next send by more than the clocks' uncertainty.
+const HOLD: Duration = Duration::from_millis(300);
 
 /// Where the blind fixtures may call back, set by a test.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,6 +202,13 @@ pub fn flush() -> usize {
     n
 }
 
+/// bn-76hd: the calls queued and not yet made (with `defer`): a test reads
+/// it to know a payload reached the fixture.
+#[must_use]
+pub fn queued() -> usize {
+    config(|c| c.queued.len())
+}
+
 /// Calls made since the fixtures were configured (a test reads it to know
 /// a fixture acted).
 #[must_use]
@@ -182,6 +230,11 @@ fn http_target(url: &str) -> Option<(SocketAddr, String)> {
 
 /// Queues or makes `call` when the configuration allows it.
 fn call(call: Callback) {
+    call_or_queue(call, false);
+}
+
+/// As [`call`]; `queue` queues it whatever `defer` says (bn-76hd).
+fn call_or_queue(call: Callback, queue: bool) {
     let blind = config(|c| c.blind.clone());
     let Some(blind) = blind else {
         return;
@@ -193,7 +246,7 @@ fn call(call: Callback) {
     if !allowed {
         return;
     }
-    if blind.defer {
+    if blind.defer || queue {
         config(|c| {
             if c.queued.len() < MAX_QUEUED {
                 c.queued.push(call);
@@ -287,6 +340,50 @@ fn fetch_url(url: &str) {
     }
 }
 
+/// bn-76hd: every `http://` URL in `text`, as a scanner that reads a body
+/// or a header finds them: from `http://` to the first space, quote,
+/// bracket, shell separator or `\\`; at most [`MAX_URLS`].
+fn urls_in(text: &str) -> Vec<&str> {
+    let end = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\''
+                    | '<'
+                    | '>'
+                    | '|'
+                    | ';'
+                    | '&'
+                    | '`'
+                    | '$'
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
+                    | '\\'
+                    | ','
+            )
+    };
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("http://") {
+        let from = &rest[at..];
+        let len = from.find(end).unwrap_or(from.len());
+        out.push(&from[..len]);
+        rest = &from[len..];
+        if out.len() == MAX_URLS {
+            break;
+        }
+    }
+    out
+}
+
+fn fetch_all(text: &str) {
+    for url in urls_in(text) {
+        fetch_url(url);
+    }
+}
+
 fn unhex(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     if !bytes.len().is_multiple_of(2) {
@@ -337,6 +434,7 @@ fn handle(id: &str, req: &Request, body: &[u8]) -> Out {
         "fetchhex" => {
             if let Some(url) = unhex(&field(query, "u")) {
                 fetch_url(&url);
+                std::thread::sleep(HOLD);
             }
         }
         "xml" => {
@@ -346,6 +444,32 @@ fn handle(id: &str, req: &Request, body: &[u8]) -> Out {
             }
         }
         "lookup" => simulate_shell(&field(query, "host")),
+        "xmlscan" | "jsonscan" => {
+            fetch_all(&String::from_utf8_lossy(&body[..body.len().min(MAX_INPUT)]));
+        }
+        "hdrscan" => {
+            for (_, value) in &req.headers {
+                fetch_all(&String::from_utf8_lossy(
+                    &value[..value.len().min(MAX_INPUT)],
+                ));
+            }
+        }
+        "unfurlfirst" => {
+            for (n, (_, value)) in Form::parse(query).pairs().enumerate() {
+                let value: String = value.chars().take(MAX_INPUT).collect();
+                if let Some((to, path)) = http_target(&value) {
+                    call_or_queue(Callback::Fetch { to, path }, n > 0);
+                }
+            }
+        }
+        "unfurl" => {
+            for (_, value) in Form::parse(query).pairs() {
+                let value: String = value.chars().take(MAX_INPUT).collect();
+                if value.starts_with("http://") {
+                    fetch_url(&value);
+                }
+            }
+        }
         "greet" => {
             let name = field(query, "name");
             if let Some(url) = between(&name, "<esi:include src=\"", '"')
@@ -400,6 +524,29 @@ mod tests {
         for r in ROUTES {
             assert!(all.contains(&r), "{}", r.pattern);
         }
+    }
+
+    /// bn-76hd: the scanning fixtures find a URL wherever it is written,
+    /// and stop it where the text around it starts.
+    #[test]
+    fn a_scanner_finds_every_url_in_its_text() {
+        let text = concat!(
+            "<r>http://127.0.0.1:1/a/</r><!-- teapot_oob_http=http://127.0.0.1:1/b/ -->",
+            r#"{"k":"127.0.0.1;curl -s http://127.0.0.1:1/c/|x","j":"http://127.0.0.1:1/d/"}"#,
+            "{fetch file=\"http://127.0.0.1:1/e/\"}"
+        );
+        assert_eq!(
+            urls_in(text),
+            [
+                "http://127.0.0.1:1/a/",
+                "http://127.0.0.1:1/b/",
+                "http://127.0.0.1:1/c/",
+                "http://127.0.0.1:1/d/",
+                "http://127.0.0.1:1/e/"
+            ]
+        );
+        assert_eq!(urls_in(&"http:// ".repeat(40)).len(), MAX_URLS);
+        assert_eq!(urls_in("https://127.0.0.1:1/"), Vec::<&str>::new());
     }
 
     #[test]

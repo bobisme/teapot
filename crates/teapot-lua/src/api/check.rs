@@ -388,6 +388,8 @@ impl CheckReg {
             } else {
                 0
             },
+            // bn-76hd: a blind run's path-fetch control.
+            controls: u32::from(self.oob),
         })
     }
 }

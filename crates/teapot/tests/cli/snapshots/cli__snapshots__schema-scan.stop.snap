@@ -278,13 +278,32 @@ expression: pretty(schema)
         "type": "object"
       },
       "OobBlind": {
-        "description": "The verdicts on the interactions of the blind checks' labels.\n\nEach interaction is judged once, and only one that arrived after the\nfirst send that carried its label, from an address other than the one\nthe server saw the mint come from, is a finding.",
+        "description": "The verdicts on the interactions of the blind checks' labels.\n\nEach interaction is judged once. Only one that arrived after the first\nsend that carried its label and within the scan's window, from an\naddress other than the one the server saw the mint come from, at a\npoint whose control label nothing called by the time the window closed,\nis a finding. Until the window has closed such an interaction is\npending: counted and listed, never a finding, and judged by a later\ncollection.",
         "properties": {
+          "after_window": {
+            "description": "Arrived after the scan's window (`--oob-window`) from the\nfirst send.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "before_send": {
             "description": "Arrived before the first send that carried the label.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "control": {
+            "description": "Interactions of a control label (the URL sent in a\nparameter the target ignores).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "decide_after": {
+            "description": "The latest time (RFC 3339, the engine's clock) after which a\ncollection can decide every `pending` interaction; absent when none\nis pending or no pending point has its times.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "finding_ids": {
             "description": "Their ids (the first 50).",
@@ -295,7 +314,20 @@ expression: pretty(schema)
             "type": "array"
           },
           "findings": {
-            "description": "Findings recorded (a finding found again is merged, not counted\ntwice).",
+            "description": "Distinct findings recorded (a finding found again is merged, not\ncounted twice), however many are listed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "inconclusive": {
+            "description": "The points that could not be decided (the first 50), once\nper label and verdict.",
+            "items": {
+              "$ref": "#/$defs/OobInconclusive"
+            },
+            "type": "array"
+          },
+          "inconclusive_omitted": {
+            "description": "Entries past the 50 in `inconclusive`. Absent when none.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -312,14 +344,37 @@ expression: pretty(schema)
             "minimum": 0,
             "type": "integer"
           },
+          "no_control": {
+            "description": "The label has no control that was sent with every send\nof it (a label from an older build): it cannot be decided.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "no_send": {
             "description": "The label was never sent.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
-          "own_egress": {
-            "description": "From the address the server saw the mint come from: teapot's own\negress, never the target's.",
+          "path_fetch": {
+            "description": "The point's control label was called too: something on the\npath fetches every URL it sees, so the point cannot be decided.\nInconclusive, never a finding (`inconclusive`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pending": {
+            "default": 0,
+            "description": "Interactions that would be findings, left undecided because their\npoint's window has not closed (or this collection was filtered or\ncut): a later collection judges them (`inconclusive`, `pending`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "same_egress": {
+            "description": "At least one interaction came from teapot's own egress\naddress: the target shares it (the same host or NAT), so the blind\nchecks cannot decide there.",
+            "type": "boolean"
+          },
+          "source_excluded": {
+            "description": "From an excluded source, the address the server saw the\nmint come from: teapot's own egress, or a target on the same host or\nbehind the same NAT. Inconclusive, never a finding (`inconclusive`).",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -336,10 +391,54 @@ expression: pretty(schema)
           "findings",
           "finding_ids",
           "late",
-          "own_egress",
+          "source_excluded",
           "before_send",
+          "after_window",
           "no_send",
-          "unknown_source"
+          "unknown_source",
+          "path_fetch",
+          "control",
+          "no_control"
+        ],
+        "type": "object"
+      },
+      "OobInconclusive": {
+        "description": "A blind check's point that could not be decided.",
+        "properties": {
+          "check": {
+            "description": "The check.",
+            "type": "string"
+          },
+          "decide_after": {
+            "description": "`pending` only: when (RFC 3339, the engine's clock) a collection\ncan decide the point: its window has closed and the server has\nstored every interaction of it. Absent when this collection could\nnot decide whatever the time (filtered or cut).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "endpoint": {
+            "description": "The endpoint: method and `scheme://host:port/template`.",
+            "type": "string"
+          },
+          "label": {
+            "description": "The label.",
+            "type": "string"
+          },
+          "point": {
+            "description": "The point's id.",
+            "type": "string"
+          },
+          "verdict": {
+            "description": "`source-excluded`, `path-fetch`, `no-control` or `pending`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "verdict",
+          "check",
+          "endpoint",
+          "point",
+          "label"
         ],
         "type": "object"
       },
@@ -582,8 +681,22 @@ expression: pretty(schema)
             },
             "type": "array"
           },
+          "controls": {
+            "default": 0,
+            "description": "Path-fetch controls sent: one per label, before its first\npayload, carrying a second label where the target does not act on\nit (every payload carries that label too).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "decide_after": {
+            "description": "The latest time (RFC 3339, the engine's clock) after which a poll\ndecides every `undecided` point; absent when none is.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "labels": {
-            "description": "Labels minted (one per point, check and scan).",
+            "description": "Labels minted (one per point, check and scan), controls not\ncounted.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -611,7 +724,7 @@ expression: pretty(schema)
             ]
           },
           "sends": {
-            "description": "Sends that carried a label.",
+            "description": "Payload sends that carried a label.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -620,8 +733,27 @@ expression: pretty(schema)
             "description": "`ready` (the project names an `[oob]` server), `not-configured`\n(it does not: the blind checks were not planned), `unavailable` (a\nlabel could not be minted: the runs after it sent nothing).",
             "type": "string"
           },
+          "uncontrolled": {
+            "description": "Points whose control could not be written or sent: nothing\nthat carries their label was sent, so they were not tested.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "undecided": {
+            "description": "Points (labels, controls not counted) not decided by the scan's\nend: their window and the server's storage delay had not passed when\nit collected, whether or not a callback came. Any makes the scan\nincomplete (`oob-pending`); a later `teapot oob poll` decides them,\nand this count stays as the scan left it.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "wait_secs": {
             "description": "The seconds waited before collecting.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "window_secs": {
+            "default": 0,
+            "description": "The window of a callback, in seconds from the first send\nthat carried its label (`--oob-window`).",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -1048,7 +1180,7 @@ expression: pretty(schema)
             "type": "integer"
           },
           "complete": {
-            "description": "True when the plan ran to its end: every endpoint taken and no stop,\nbudget or pass ended it, at most half the endpoints blocked, and no\npassive check expired in the queue.",
+            "description": "True when the plan ran to its end: every endpoint taken and no stop,\nbudget or pass ended it, at most half the endpoints blocked, no\npassive check expired in the queue, and every blind point was\ndecided.",
             "type": "boolean"
           },
           "ended": {
@@ -1082,7 +1214,7 @@ expression: pretty(schema)
             "description": "The findings it reported."
           },
           "incomplete": {
-            "description": "Why it is not complete: `stopped`, `pass-stop`, `budget`,\n`refused-limit`, `failed`, `interrupted`, `blocked-endpoints`,\n`target-unreachable` (a target stopped answering connects; see\n`unreachable`), `running`, `passive-history`, `passive-unavailable`,\n`passive-queue-overload`; null when complete.",
+            "description": "Why it is not complete: `stopped`, `pass-stop`, `budget`,\n`refused-limit`, `failed`, `interrupted`, `blocked-endpoints`,\n`target-unreachable` (a target stopped answering connects; see\n`unreachable`), `running`, `passive-history`, `passive-unavailable`,\n`passive-queue-overload`, `oob-unpolled` (the blind checks'\ncallbacks were not collected), `oob-pending` (a blind point was not\ndecided yet: its window had not closed; `oob.decide_after`, then\n`teapot oob poll`); null when complete.",
             "type": [
               "string",
               "null"

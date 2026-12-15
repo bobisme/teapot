@@ -68,12 +68,14 @@ expression: body
         "ssti.oob",
         "xxe.oob"
       ],
+      "controls": 0,
       "labels": 0,
       "polled": false,
       "reason": "oob-not-configured",
       "sends": 0,
       "state": "not-configured",
-      "wait_secs": 0
+      "wait_secs": 0,
+      "window_secs": 0
     },
     "passive": null,
     "plan": {

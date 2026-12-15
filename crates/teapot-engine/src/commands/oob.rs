@@ -117,7 +117,7 @@ pub(crate) fn nanos(at: OffsetDateTime) -> i64 {
     i64::try_from(at.unix_timestamp_nanos()).unwrap_or(i64::MAX)
 }
 
-fn api_error(answer: &crate::oob::Answer, what: &str) -> CommandError {
+pub(crate) fn api_error(answer: &crate::oob::Answer, what: &str) -> CommandError {
     if answer.status == wire::STORE_FULL_STATUS {
         return CommandError::system(
             "oob-store-full",
@@ -275,6 +275,7 @@ async fn status(ctx: &EngineCtx) -> Result<Reply<OobStatusReport>, CommandError>
         server_time: None,
         labels: 0,
         interactions: 0,
+        undecided: 0,
     };
     let binding = match crate::oob::binding(&ctx.project) {
         Ok(b) => b,
@@ -284,6 +285,12 @@ async fn status(ctx: &EngineCtx) -> Result<Reply<OobStatusReport>, CommandError>
     report.pin = Some(binding.pin_text());
     report.client = Some(binding.secret_ref());
     (report.labels, report.interactions) = counts(ctx, &binding.origin, &binding.pin_text());
+    // bn-76hd: the blind checks' interactions no collection has judged
+    // (pending ones among them).
+    report.undecided = reader(ctx)
+        .ok()
+        .and_then(|conn| store::undecided(&conn, &binding.origin, &binding.pin_text()).ok())
+        .unwrap_or(0);
     let api = match Api::prepare_with(ctx, binding) {
         Ok(api) => api,
         // The pass refuses: every command refuses, `status` too.
@@ -671,6 +678,7 @@ pub(crate) async fn mint_label(
         egress,
         asked_ns: Some(answer.written_ns),
         server_ns,
+        answered_ns: Some(answer.read_ns),
         blind: ask.blind,
     };
     let stored = row.clone();
@@ -1176,9 +1184,17 @@ async fn poll(ctx: &EngineCtx, args: OobPollArgs) -> Result<Reply<OobPolled>, Co
     let (since_text, until_text) = (as_text(since), as_text(until));
     // The pass is checked even with nothing to collect: under a pass that
     // does not allow the server, every command that reaches it refuses.
+    let (origin, pin) = (binding.origin.clone(), binding.pin_text());
     let api = Api::prepare_with(ctx, binding)?;
     let mut tally = Tally::default();
     let cx = cx()?;
+    // bn-76hd: a poll that lists every interaction decides the blind
+    // points whose window has closed (`crate::oob_blind`, "Deciding"). The
+    // listing time is taken before the listing starts; the server's storage
+    // delay is read only when a blind point waits for its decision, so a
+    // poll with no blind point to decide never needs it.
+    let whole_listing = label.is_none() && since.is_none() && until.is_none();
+    let listed_ns = nanos(ctx.clock.now_utc());
     if !ours.is_empty() {
         let asked = Asked {
             ours: &ours,
@@ -1188,9 +1204,22 @@ async fn poll(ctx: &EngineCtx, args: OobPollArgs) -> Result<Reply<OobPolled>, Co
         };
         collect(&cx, &api, &asked, &mut tally).await?;
     }
+    let waiting = whole_listing
+        && !ours.is_empty()
+        && !tally.pages_cut
+        && store::undecided(&reader(ctx)?, &origin, &pin).map_err(|e| store_error(&e))? > 0;
+    let decide = if waiting {
+        Some(crate::oob_blind::Decide {
+            listed_ns,
+            delay_ns: crate::oob_blind::storage_delay(&cx, &api).await?,
+        })
+    } else {
+        None
+    };
     // bn-283t: the blind checks' labels of scans that ended, judged once
     // each; a match is that check's finding, marked late.
-    let blind = crate::oob_blind::settle(&cx, &api, teapot_store::oob::Jobs::Ended, true).await?;
+    let blind =
+        crate::oob_blind::settle(&cx, &api, teapot_store::oob::Jobs::Ended, true, decide).await?;
     let conn = reader(ctx)?;
     let filter = Filter {
         label,
@@ -1218,9 +1247,13 @@ async fn poll(ctx: &EngineCtx, args: OobPollArgs) -> Result<Reply<OobPolled>, Co
         foreign: tally.foreign,
         matched,
         interactions,
-        blind: (blind.judged > 0).then_some(blind),
+        blind: (blind.judged > 0 || blind.pending > 0).then(|| blind.clone()),
     });
     reply = poll_advice(reply, ours.is_empty(), &tally);
+    // bn-76hd: a target sharing teapot's egress, a path that fetches all.
+    for note in crate::oob_blind::advice(&blind) {
+        reply = reply.advise(note);
+    }
     if tally.changed > 0 {
         // Evidence the project holds is listed differently now: the poll
         // copied what it could and fails its gate, so it cannot pass as

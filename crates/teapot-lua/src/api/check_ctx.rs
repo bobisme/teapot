@@ -200,6 +200,16 @@
 //! itself reports nothing: the scan matches interactions to the label at
 //! its end, and a later `teapot oob poll` matches the late ones.
 //!
+//! bn-76hd: the engine also mints the point's control label and writes its
+//! callback names into every send that carries the label, in the same part
+//! of the request as the point (a query parameter, form field, JSON key,
+//! XML comment, multipart part, cookie or header no application acts on)
+//! and in the query; before the run's first such send it also sends the
+//! endpoint's request as captured with the control written the same way
+//! (`teapot_engine::oob_blind`, "Sends"). The check does nothing for it;
+//! that request counts against no `payloads` ceiling. If the control cannot
+//! be written or sent, the payload is refused (`oob-control-unsent`).
+//!
 //! # Credentials
 //!
 //! Nothing here logs or formats a value: `Debug` of [`PointEdit`],
@@ -360,7 +370,7 @@ pub const REFERENCE: [ApiEntry; 12] = [
         name: "ctx:oob",
         availability: Availability::CheckOnly,
         signature: "local cb = ctx:oob()",
-        summary: "A blind check (oob = true) asks for its run's out-of-band label: the engine mints one on the project's [oob] server through the engine binding (the pinned client, the pass asked before every dial) and records it with the scan's job, the check, the endpoint's flow and the point, the address the server saw the call come from (teapot's own egress) and both clocks; a second call gives the same label. Returns {label, http (a URL to fetch), host (http://<label>.<domain>/ or nil), https (or nil), dns (<label>.<domain> or nil)}, or {refused, message}: oob-not-declared, oob-not-configured, or the binding's word (oob-unreachable, oob-pin-mismatch, oob-credential-refused, a pass refusal, oob-no-egress); after one refusal in a scan the later calls refuse at once with the same word. Sends nothing to the target. A ctx:send whose payload holds the label is recorded as a send that carried it; the check reports nothing itself: an interaction from another address than teapot's own, after the first such send, becomes a finding when the scan's end or a later teapot oob poll collects it.",
+        summary: "A blind check (oob = true) asks for its run's out-of-band label: the engine mints one on the project's [oob] server through the engine binding (the pinned client, the pass asked before every dial) and records it with the scan's job, the check, the endpoint's flow and the point, the address the server saw the call come from (teapot's own egress) and both clocks; a second call gives the same label. Returns {label, http (a URL to fetch), host (http://<label>.<domain>/ or nil), https (or nil), dns (<label>.<domain> or nil)}, or {refused, message}: oob-not-declared, oob-not-configured, or the binding's word (oob-unreachable, oob-pin-mismatch, oob-credential-refused, a pass refusal, oob-no-egress); after one refusal in a scan the later calls refuse at once with the same word. Sends nothing to the target itself; the engine writes a second (control) label into every ctx:send that carries the label, in the same part of the request as the point and in the query, where no application acts on it, sends the endpoint's request as captured with the control before the first such send, and refuses the payload (oob-control-unsent) if it cannot. A ctx:send whose payload holds the label is recorded as a send that carried it; the check reports nothing itself: an interaction from another address than teapot's own, after the first such send and within the scan's --oob-window, becomes a finding at the first collection (the scan's end or a later teapot oob poll) after the window has closed with the control uncalled; until then it is pending.",
     },
 ];
 

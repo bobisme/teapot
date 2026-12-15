@@ -271,20 +271,42 @@ pub struct ScanStartArgs {
     /// Print the plan and the estimate beside the units left; send nothing.
     #[serde(default)]
     pub dry_run: bool,
-    /// Seconds the scan waits at its end for out-of-band callbacks before it
-    /// collects them (default 10, at most 300; 0 collects at once). A
-    /// callback that comes later becomes a late finding at the next
-    /// `teapot oob poll`.
+    /// The most seconds the scan waits at its end for its blind points to be
+    /// decided (at most 300; 0 collects at once). A point is decided once
+    /// its --oob-window and the server's storage delay have passed; the
+    /// wait ends as soon as every point is. Default: the window, the delay
+    /// and 5 s, at most 300. A point still undecided at the end makes the
+    /// scan incomplete (`oob-pending`); a later `teapot oob poll` decides
+    /// it.
     #[serde(default)]
     pub oob_wait: Option<u64>,
+    /// Seconds after the first send that carried a blind check's
+    /// label in which a callback counts (default 60, 1 to 86400). A callback
+    /// after it is `after-window`: no finding. A point becomes a finding
+    /// only after its window has closed with its control label uncalled, so
+    /// a longer window delays every finding.
+    #[serde(default)]
+    pub oob_window: Option<u64>,
 }
 
-/// bn-283t: the seconds a scan with blind checks waits for callbacks at its
-/// end when `--oob-wait` is not given.
-pub const OOB_WAIT_DEFAULT: u64 = 10;
+/// bn-76hd: the margin of the default `--oob-wait`, in seconds.
+///
+/// With no `--oob-wait`, the scan's end waits at most its window, the
+/// server's storage delay and this many seconds (for the clock bounds'
+/// spread and the collection), within [`OOB_WAIT_MAX`]: a default blind
+/// scan ends with every point decided (docs/oob.md, "The wait").
+pub const OOB_WAIT_MARGIN: u64 = 5;
 
 /// bn-283t: the most seconds `--oob-wait` takes.
 pub const OOB_WAIT_MAX: u64 = 300;
+
+/// The window of a blind check's callbacks when `--oob-window` is
+/// not given: 60 seconds from the first send that carried the label
+/// (docs/oob.md, "The window").
+pub const OOB_WINDOW_DEFAULT: u64 = 60;
+
+/// The most seconds `--oob-window` takes (one day).
+pub const OOB_WINDOW_MAX: u64 = 86_400;
 
 /// The blind checks of a scan (`oob = true` in `t.check.active`:
 /// `ssrf.oob`, `xxe.oob`, `cmdi.oob`, `ssti.oob`).
@@ -300,12 +322,37 @@ pub struct ScanOob {
     /// reason word of the engine binding (`oob-unreachable`, ...).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// Labels minted (one per point, check and scan).
+    /// Labels minted (one per point, check and scan), controls not
+    /// counted.
     pub labels: u64,
-    /// Sends that carried a label.
+    /// Payload sends that carried a label.
     pub sends: u64,
+    /// Path-fetch controls sent: one per label, before its first
+    /// payload, carrying a second label where the target does not act on
+    /// it (every payload carries that label too).
+    #[serde(default)]
+    pub controls: u64,
+    /// Points whose control could not be written or sent: nothing
+    /// that carries their label was sent, so they were not tested.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub uncontrolled: u64,
+    /// The window of a callback, in seconds from the first send
+    /// that carried its label (`--oob-window`).
+    #[serde(default)]
+    pub window_secs: u64,
     /// The seconds waited before collecting.
     pub wait_secs: u64,
+    /// Points (labels, controls not counted) not decided by the scan's
+    /// end: their window and the server's storage delay had not passed when
+    /// it collected, whether or not a callback came. Any makes the scan
+    /// incomplete (`oob-pending`); a later `teapot oob poll` decides them,
+    /// and this count stays as the scan left it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub undecided: u64,
+    /// The latest time (RFC 3339, the engine's clock) after which a poll
+    /// decides every `undecided` point; absent when none is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decide_after: Option<String>,
     /// Whether the scan collected its callbacks at its end (false: none
     /// minted, or the poll failed, `reason`).
     pub polled: bool,
@@ -926,14 +973,18 @@ pub struct ScanReport {
     /// (minimised reproductions, bn-zjj3), `done`.
     pub stage: String,
     /// True when the plan ran to its end: every endpoint taken and no stop,
-    /// budget or pass ended it, at most half the endpoints blocked, and no
-    /// passive check expired in the queue.
+    /// budget or pass ended it, at most half the endpoints blocked, no
+    /// passive check expired in the queue, and every blind point was
+    /// decided.
     pub complete: bool,
     /// Why it is not complete: `stopped`, `pass-stop`, `budget`,
     /// `refused-limit`, `failed`, `interrupted`, `blocked-endpoints`,
     /// `target-unreachable` (a target stopped answering connects; see
     /// `unreachable`), `running`, `passive-history`, `passive-unavailable`,
-    /// `passive-queue-overload`; null when complete.
+    /// `passive-queue-overload`, `oob-unpolled` (the blind checks'
+    /// callbacks were not collected), `oob-pending` (a blind point was not
+    /// decided yet: its window had not closed; `oob.decide_after`, then
+    /// `teapot oob poll`); null when complete.
     pub incomplete: Option<String>,
     /// The session it sends as, and where the choice came from.
     pub session: SessionUsed,
@@ -1088,10 +1139,12 @@ impl Command for ScanStart {
          planned and the result's `oob` says why. Each mints one label per point, sends \
          harmless payloads whose only effect on a vulnerable target is a DNS lookup or an \
          HTTP fetch of that label, and records each send. At the end the scan waits \
-         --oob-wait seconds (default 10, at most 300, 0 collects at once), collects the \
-         callbacks and records a finding for each one that came after the first send of its \
-         label from another address than teapot's own; a later `teapot oob poll` records \
-         those that came after, marked late. --profile quick tests query, body and \
+         until every point's window and the server's storage delay have passed, at most \
+         --oob-wait seconds (default: the window, the delay and 5 s, at most 300; 0 collects \
+         at once), collects the callbacks and records a finding for each one that came after \
+         the first send of its label from another address than teapot's own; a point not \
+         decided by then makes the scan incomplete (oob-pending), and a later `teapot oob \
+         poll` decides it, its finding marked late. --profile quick tests query, body and \
          path points; standard every class, ambient points once per host and session; thorough \
          everything everywhere. First a probe stage: the endpoint's request three times as a \
          baseline, then three harmless requests per point (a marker, a marker with quotes and angle \
@@ -1204,6 +1257,8 @@ impl Command for ScanStart {
         ArgHint::flag("stored"),
         // bn-283t: the end's wait for out-of-band callbacks.
         ArgHint::flag("oob_wait").value_name("SECS"),
+        // bn-76hd: the window a callback counts in.
+        ArgHint::flag("oob_window").value_name("SECS"),
         ArgHint::flag("profile").value_name("quick|standard|thorough")
             .words(&["quick", "standard", "thorough"]),
         ArgHint::flag("points").value_name("CLASSES").kept(Kept::WordList(POINT_CLASSES)),

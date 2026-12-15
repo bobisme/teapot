@@ -189,8 +189,13 @@ pub struct ScanJob {
     /// bn-3bhm: the pages its second-order checks read back (`scan start
     /// --stored`); `None` without them.
     pub readback: Option<Arc<super::readback::ReadbackSet>>,
-    /// bn-283t: how long the end waits for the blind checks' callbacks.
-    pub oob_wait: std::time::Duration,
+    /// bn-283t: the most the end waits for the blind checks' points to be
+    /// decided; `None`: the window, the storage delay and a margin
+    /// (bn-76hd, `oob_blind::end_stage`).
+    pub oob_wait: Option<std::time::Duration>,
+    /// bn-76hd: how long after the first send a blind check's callback
+    /// counts (`--oob-window`).
+    pub oob_window: std::time::Duration,
 }
 
 // ---- The live reports ----------------------------------------------------------------
@@ -1236,8 +1241,12 @@ impl Pipeline {
             // that carried it (a refusal or an unrecorded send is counted in
             // `refused` above: not a clean evaluation).
             if let Some(oob) = &outcome.oob {
+                // bn-76hd: its path-fetch control, and why it was not sent.
                 detail["oob"] = json!({
                     "label": oob.label,
+                    "control": oob.labels.as_ref().map(|l| l.control.label.clone()),
+                    "control_sent": oob.control_sent,
+                    "control_refused": oob.control_refused,
                     "refused": oob.refused,
                     "sends": oob.sends,
                     "unrecorded": oob.unrecorded,
@@ -1666,6 +1675,7 @@ pub async fn run_in_job(
         macro_link,
         readback,
         oob_wait,
+        oob_window,
     } = scan;
     let mut p = Progress {
         report,
@@ -1675,6 +1685,11 @@ pub async fn run_in_job(
         over: false,
         link: macro_link.clone(),
     };
+    // bn-76hd: the labels the blind checks mint carry the scan's window.
+    if let Some(oob) = p.report.oob.as_mut() {
+        oob.window_secs = oob_window.as_secs();
+        crate::oob_blind::begin(job.id().0, oob_window);
+    }
     if let Some(filter) = passive {
         "passive".clone_into(&mut p.report.stage);
         live.set(&p.report);
@@ -1838,6 +1853,15 @@ pub fn conclude(report: &mut ScanReport, state: &str) {
                 .is_some_and(|o| o.labels > 0 && !o.polled) =>
         {
             Some(crate::oob_blind::UNPOLLED.to_owned())
+        }
+        // bn-76hd (review cr-34sc1y): a blind point whose window and
+        // storage delay had not passed when the scan collected is not
+        // decided, whether or not a callback came: a finding may still
+        // come, so a gate on the scan must not pass it. A later poll that
+        // decides it does not rewrite this: the stored result keeps its
+        // count.
+        "completed" if report.oob.as_ref().is_some_and(|o| o.undecided > 0) => {
+            Some(crate::oob_blind::PENDING.to_owned())
         }
         "completed" if blocked.saturating_mul(2) > planned && planned > 0 => {
             Some("blocked-endpoints".to_owned())

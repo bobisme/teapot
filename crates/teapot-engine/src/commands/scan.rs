@@ -52,10 +52,10 @@ use asupersync::time::sleep;
 use serde_json::json;
 use teapot_api::commands::crawl::ReasonCount;
 use teapot_api::commands::scan::{
-    LISTED, MethodSkips, OOB_WAIT_DEFAULT, OOB_WAIT_MAX, STALL_AFTER_SECS, ScanFindings, ScanOob,
-    ScanPlanned, ScanProbe, ScanProgress, ScanReadback, ScanReport, ScanSelection, ScanSettings,
-    ScanStart, ScanStartArgs, ScanStatus, ScanStatusArgs, ScanStop, ScanStopArgs, ScanWaiting,
-    ScanWall, reasons,
+    LISTED, MethodSkips, OOB_WAIT_MAX, OOB_WINDOW_DEFAULT, OOB_WINDOW_MAX, STALL_AFTER_SECS,
+    ScanFindings, ScanOob, ScanPlanned, ScanProbe, ScanProgress, ScanReadback, ScanReport,
+    ScanSelection, ScanSettings, ScanStart, ScanStartArgs, ScanStatus, ScanStatusArgs, ScanStop,
+    ScanStopArgs, ScanWaiting, ScanWall, reasons,
 };
 use teapot_api::commands::sessions::{SessionSource, SessionUsed};
 use teapot_api::registry::{
@@ -187,8 +187,10 @@ struct Flags {
     fail_on: Option<FailOn>,
     active: bool,
     passive: bool,
-    /// bn-283t: `--oob-wait`.
-    oob_wait: Duration,
+    /// bn-283t: `--oob-wait`; `None`: the default bound (bn-76hd).
+    oob_wait: Option<Duration>,
+    /// bn-76hd: `--oob-window`.
+    oob_window: Duration,
 }
 
 fn flags(ctx: &EngineCtx, args: &ScanStartArgs) -> Result<Flags, CommandError> {
@@ -223,6 +225,7 @@ fn flags(ctx: &EngineCtx, args: &ScanStartArgs) -> Result<Flags, CommandError> {
     // bn-3ba1:
     baseline_flags(args, fail_on)?;
     let oob_wait = oob_wait(args)?;
+    let oob_window = oob_window(args)?;
     if fail_on.is_some() && !args.wait {
         return Err(usage(
             "fail-on-without-wait",
@@ -284,14 +287,34 @@ fn flags(ctx: &EngineCtx, args: &ScanStartArgs) -> Result<Flags, CommandError> {
         active: args.active || !args.passive,
         passive: args.passive,
         oob_wait,
+        oob_window,
     })
 }
 
-/// bn-283t: `--oob-wait`, the end's wait for out-of-band callbacks, bounded.
-fn oob_wait(args: &ScanStartArgs) -> Result<Duration, CommandError> {
+/// bn-76hd: `--oob-window`, how long after the first send a blind check's
+/// callback counts: 1 second to [`OOB_WINDOW_MAX`]. A wait longer than the
+/// window is allowed: it lets the scan's end decide its points.
+fn oob_window(args: &ScanStartArgs) -> Result<Duration, CommandError> {
+    let secs = args.oob_window.unwrap_or(OOB_WINDOW_DEFAULT);
+    if secs == 0 || secs > OOB_WINDOW_MAX {
+        return Err(usage(
+            "bad-oob-window",
+            format!(
+                "--oob-window takes 1 to {OOB_WINDOW_MAX} seconds, not {secs}: a callback after the window from the first send is no finding"
+            ),
+        ));
+    }
+    Ok(Duration::from_secs(secs))
+}
+
+/// bn-283t: `--oob-wait`, the most the end waits for its blind points to
+/// be decided, bounded. bn-76hd: `None` when not given: the end then
+/// waits at most the window, the server's storage delay and
+/// [`teapot_api::commands::scan::OOB_WAIT_MARGIN`] (`oob_blind::end_stage`).
+fn oob_wait(args: &ScanStartArgs) -> Result<Option<Duration>, CommandError> {
     match args.oob_wait {
-        None => Ok(Duration::from_secs(OOB_WAIT_DEFAULT)),
-        Some(secs) if secs <= OOB_WAIT_MAX => Ok(Duration::from_secs(secs)),
+        None => Ok(None),
+        Some(secs) if secs <= OOB_WAIT_MAX => Ok(Some(Duration::from_secs(secs))),
         Some(secs) => Err(usage(
             "bad-oob-wait",
             format!(
@@ -1505,6 +1528,7 @@ fn finish(
             macro_link: link,
             readback,
             oob_wait: flags.oob_wait,
+            oob_window: flags.oob_window,
         },
         spec,
         advice,
@@ -1671,6 +1695,14 @@ fn silent_advice(report: &ScanReport) -> Option<Advice> {
             ),
         )
     })
+}
+
+/// bn-76hd: what the blind checks' verdicts at the scan's end tell.
+fn oob_advice(report: &ScanReport) -> Vec<Advice> {
+    report
+        .oob
+        .as_ref()
+        .map_or_else(Vec::new, crate::oob_blind::scan_advice)
 }
 
 fn check_error_advice(report: &ScanReport) -> Option<Advice> {
@@ -2137,6 +2169,7 @@ async fn start(ctx: &EngineCtx, args: ScanStartArgs) -> Result<Reply<ScanReport>
     if let Some(note) = check_error_advice(&report) {
         notes.push(note);
     }
+    notes.extend(oob_advice(&report));
     if !args.wait {
         notes.push(Advice::new(
             AdviceLevel::Info,
@@ -2402,6 +2435,9 @@ fn status(
         reply = reply.advise(note);
     }
     if let Some(note) = check_error_advice(&report) {
+        reply = reply.advise(note);
+    }
+    for note in oob_advice(&report) {
         reply = reply.advise(note);
     }
     Ok(scan_reply(

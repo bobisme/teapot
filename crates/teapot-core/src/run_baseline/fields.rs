@@ -73,6 +73,8 @@ pub const INCOMPLETE: &[&str] = &[
     "passive-unavailable",
     "passive-queue-overload",
     "passive-history",
+    "oob-unpolled",
+    "oob-pending",
 ];
 
 const KINDS: &[&str] = &["scan"];

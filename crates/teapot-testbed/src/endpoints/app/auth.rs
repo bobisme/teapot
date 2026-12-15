@@ -742,6 +742,11 @@ impl Form {
             .map(|(_, v)| v.as_str())
     }
 
+    /// bn-76hd: every field kept, in order.
+    pub fn pairs(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0.iter().map(|(n, v)| (n.as_str(), v.as_str()))
+    }
+
     /// How many fields were kept.
     #[must_use]
     pub const fn len(&self) -> usize {

@@ -9,8 +9,15 @@
 -- the interactions the server recorded to the label when it ends (after
 -- `scan start --oob-wait`), and a later `teapot oob poll` matches the ones
 -- that came late. A match becomes a finding only when the interaction
--- arrived after the first send that carried the label, from an address
--- that is not teapot's own (the address the server saw the mint come from).
+-- arrived after the first send that carried the label and within the
+-- scan's `--oob-window`, from an address that is not teapot's own (the
+-- address the server saw the mint come from), and the point's control
+-- label was still uncalled when the window closed (until then the point
+-- is pending). The engine writes that control into every payload, in the
+-- same part of the request where no application acts on it, and sends it
+-- once before them with the captured request. Something on the path that
+-- fetches the URLs it sees calls it, and the point is then not decided
+-- (`path-fetch`). The checks here do nothing for it (bn-76hd).
 --
 -- `ctx:oob()` refuses as data when the project names no `[oob]` server or
 -- the server cannot be used; the run then sends nothing and ends. A scan

@@ -433,11 +433,9 @@ The blind checks, on top of the binding (section 9):
   payloads (`check/bundled_oob_tests.rs`). End to end:
   `crates/teapot/tests/cli/oob_blind.rs` against the testbed's
   `/app/blind/` fixtures and an in-process server with a DNS listener.
-- **Not done.** The scourge ADR's path-fetch control (a second label sent
-  where a fetch of any URL would also call it) is not built, so a target
-  that fetches every URL it is given is reported. A callback is not bounded
-  by a window after the send. Template engines without a fetching
-  construct are left out of `ssti.oob`.
+- **Not done.** The scourge ADR's path-fetch control and a window after
+  the send were not built here; bn-76hd added both (section 13). Template
+  engines without a fetching construct are left out of `ssti.oob`.
 
 ## 11. As built (bn-qmt1)
 
@@ -566,6 +564,242 @@ The four medium follow-ups of review cr-anhhk8 (bn-bze7).
   a UDP callback does not say its source is a claim. That is a follow-up
   for bn-gg3q (crates/teapot-engine and teapot-store were out of scope
   here).
+
+## 13. As built (bn-76hd)
+
+The scourge ADR's controls for the blind checks, and two fixes from review
+cr-3n6czs (bn-3bo7). Numbered after bn-qmt1's section 11.
+
+- **The path-fetch control (ADR flow B, SSRF-02).** `label_for` mints two
+  labels per point: the control first, then the point's label, whose
+  `blind` JSON names it (`control`); the control is marked `is_control`.
+  Before the run's first payload that carries the label, the engine sends
+  the control (`lua::ops::check::control_first`): the endpoint's request
+  as captured, with the control's callback names added as the query
+  parameters `teapot_oob_http`, `_host`, `_https`, `_dns`
+  (`oob_blind::CONTROL_PARAMS`, `Edit::Query`), through the macro link
+  when there is one. Its send is recorded under the control label
+  (`record_send(.., control = true)`). A control not answered, refused or
+  not recorded refuses every payload of the run that carries the label
+  (`oob-control-unsent`): fail closed. `CheckSpec::controls` (1 for an
+  `oob = true` check) adds the send to the plan's payload stage.
+  **Decision:** all four checks get it. Each writes the label's URL or name
+  into the request as text, which is what a fetching path acts on: SSRF as
+  the value, XXE as a system id in the body, cmdi after `curl`/`nslookup`
+  (a path that looks up names it sees is covered by `teapot_oob_dns`), SSTI
+  inside `{fetch}` or an ESI include (an ESI processor that evaluates the
+  include is the flaw; the plain parameter is not an include).
+- **Verdicts (store v17, `sql/v17_oob_controls.sql`).** `oob_verdicts` is
+  made again with the words `control`, `no-control`, `path-fetch`,
+  `after-window`, and `own-egress` renamed `source-excluded` (rows
+  copied). Order: `control` (an interaction of a control label), `no-send`,
+  `no-control` (no control, or its send not recorded), `path-fetch` (the
+  control was called, any source, any time), `unknown-source`,
+  `source-excluded`, `before-send`, `after-window`, `finding`. (Round 1
+  left a finding in place when its control was called later and listed it
+  as untrustworthy; round 2 below replaced that with `pending`.)
+- **Same egress (review th-2zbwp4).** A callback from the mint's address is
+  `source-excluded`: never a finding, but counted, listed in
+  `OobBlind::inconclusive` (the first 50, once per label and verdict) and
+  flagged `same_egress`, with the advice `oob-same-egress` on `scan
+  start --wait`, `scan status` and `oob poll`. `oob-path-fetch` and
+  `oob-no-control` are advised the same way.
+- **Finding counts (review th-1y5eqv).** `settle` counts through
+  `oob_blind::Tally`: a set of every finding id counted, separate from the
+  50 listed, so a callback merged into the 51st finding is not counted
+  again.
+- **The window (SSRF-05).** `scan start --oob-window SECS` (round 1:
+  default 900, at least `--oob-wait`; round 2: default 60, 1 to 86400;
+  `bad-oob-window`). The scan
+  passes it to `oob_blind::begin`; each label keeps it (`Blind::window_ns`),
+  so `oob poll` applies the scan's bound to late callbacks. A label with no
+  window counts nothing.
+- **The clock (the cmdi flake).** bn-283t judged `before-send` with the most
+  the server's clock can run ahead (`server_ns - asked_ns`), which holds the
+  mint's one-way time: a callback that came sooner after the send than that
+  was lost. It flaked under load (`a_callback_from_the_target_after_the_send
+  ...`: DNS callbacks 0.4 to 0.6 ms after the send against a mint of about
+  0.2 ms, more under load), and a 2 ms mint latency made it fail every time:
+  a target next to the collector loses every real callback. v17 adds
+  `oob_labels.answered_ns` (the engine's time just after the mint's answer
+  was read, `oob::Answer::read_ns`). `before-send` now needs the
+  interaction before the send even with the least the server runs ahead
+  (`server_ns - answered_ns`); the window's end uses the most. The cost, in
+  `oob_blind`'s module docs: an interaction within one mint round trip
+  before the first recorded send counts as after it. The testbed's
+  `fetchhex` holds its answer 300 ms after its callback, so the
+  before-send test does not depend on that round trip.
+- **Tests.** `oob_blind::tests` (the order, the clock both ways, the control,
+  the 51-finding count, the inconclusive list, the control's parameters),
+  `teapot-store` (`schema_v17.rs`, `called`),
+  `teapot-core` (the control in the estimate), and end to end in
+  `crates/teapot/tests/cli/oob_blind.rs`: `/app/blind/unfurl` (fetches
+  every URL of the query) gives `path-fetch` and no finding; a deferred
+  callback after `--oob-window 1` is `after-window` at the poll; a callback
+  from teapot's own address is `source-excluded`, listed, with
+  `same_egress` and the advice; the control is sent before the payload.
+
+### Round 2 (review cr-34sc1y)
+
+- **The control in the payload's carrier (th-366m2l).** Round 1 put the
+  control only in the query of its own request, so a proxy that reads XML
+  bodies (or JSON bodies, or headers) and never the query called the XXE
+  payload's label and not the control's: a false finding on a safe app.
+  Now `lua::ops::check::with_control` is the one place with one rule per
+  carrier (`oob_blind` module docs, "Sends"): every payload that carries
+  the label gets the control in its point's carrier (query parameter, form
+  field, JSON key in the object that holds the point, an XML comment after
+  the root element, a multipart part, a cookie, a header
+  `teapot-oob-http`, ...; a nested value uses its outermost carrier) and in
+  the query, and the control's own request (still sent first, for a path
+  that fetches only the first URL it sees) is built the same way. A
+  payload send is recorded under both labels (`record_send` takes a list),
+  and `no-control` now also covers a label send that was not a send of its
+  control (`oob_blind::controlled`). A carrier with no place (a JSON value
+  in no object, a non-strict multipart body, `Content-Encoding`, a name an
+  XML comment cannot hold) refuses the payloads: the point is not tested
+  and the scan counts it (`ScanOob::uncontrolled`, `oob-uncontrolled`).
+  **Decision:** a path segment gets only the query copy; a path-only URL
+  scanner is a documented gap (docs/oob.md, docs/limits.md).
+- **No finding before the control is decided (th-3jbqc1).** Round 1 judged
+  at the first collection, so with `--oob-wait 0` an unfurler that queued
+  the control and fetched the payload at once left a finding that a later
+  control call only flagged. Now an interaction that would be a finding is
+  `pending` (no verdict written; `store::unjudged` takes a cursor so the
+  settle reads past it) until a collection that listed every interaction
+  (no `--label`/`--since`/`--until`, not cut) started after
+  `oob_blind::decide_after`: first send + (most - least) + window + the
+  server's storage delay. The delay (`storage_delay`, from `/v1/health`:
+  `read-timeout-ms`, and with an HTTPS listener `https-handshake-ms` +
+  `idle-timeout-ms`, plus 2 s) bounds how long after an interaction's time
+  the server stores it (a request's time is its first byte; a handshake
+  with no request is stored when its connection ends). A health without
+  those limits fails a collection that has a blind point to decide
+  (`oob-no-delay`): no fallback. `oob poll` reads the health only then
+  (`store::undecided` after the listing), so a project with no blind
+  point waiting polls a server whose health lists no timeouts. The late
+  control listing (`store::controlled_by`, `OobInconclusive::finding`) is
+  gone; a pending entry carries `decide_after` instead, the advice
+  `oob-pending` says when to poll, and `oob status` counts what no
+  collection judged (`undecided`, `store::undecided`).
+- **The window's default.** 60 s (was 900), and `--oob-window` no longer
+  has to be at least `--oob-wait`: a longer wait lets the scan's own end
+  decide. The reasons are in docs/oob.md, "The window".
+- **Tests.** Testbed routes `xmlscan`, `jsonscan`, `hdrscan` (fetch every
+  URL of an XML body, a JSON body, the headers; never the query) and
+  `unfurlfirst` (fetches the first query field's URL, queues the rest).
+  End to end: each scanning intermediary gives `path-fetch` and no finding;
+  `unfurlfirst` with `--oob-wait 0` leaves the point pending at the scan's
+  end and `path-fetch` after the flush, never a finding; `/app/blind/fetch`
+  is pending at the scan's end and at a poll before `decide_after`, and the
+  finding at the first poll after it; a scan with `--oob-wait 6
+  --oob-window 1` decides at its end; every payload send is also a send of
+  its control. The test server runs with 1 s timeouts (a 3 s delay).
+  `oob_blind::tests`: `decide_after`, the delay from the limits, the
+  controlled-sends rule, pending in the tally and the advice.
+
+### Round 3 (review cr-34sc1y, round 2)
+
+The review found that a pending point let a gate pass: a scan with
+`--oob-wait 0 --wait --fail-on high` ended before the window closed, its
+callback stayed pending, and the command exited 0.
+
+- **A pending point makes the scan incomplete** (`oob-pending`,
+  `scan::run::conclude`, right after `oob-unpolled`). No new gate: every
+  reader of the scan's completeness already treats an incomplete scan
+  one way. The readers of the incomplete reasons:
+  - `scan start --wait` (`commands::scan::gated`): fails the `incomplete`
+    gate (exit 3) when no finding failed `--fail-on` first. This holds with
+    or without `--fail-on`, as for every other reason.
+  - `scan start --baseline` (`scan_baseline::judge`): `run-incomplete`.
+  - `baselines save` refuses an incomplete scan without
+    `--allow-incomplete`; the saved baseline keeps the reason, which
+    `run_baseline::INCOMPLETE` must hold. That list did not hold
+    `oob-unpolled` either, so a baseline of an unpolled scan was
+    `baseline-invalid`; both are in it now.
+  - `scan status` and `baselines` run `conclude` again on the stored
+    result, so the stored pending count keeps the scan incomplete.
+  - The findings exports (`incomplete_scans`) list only
+    `target-unreachable` scans, as for every other reason; no change.
+  - `ScanReport.incomplete`'s doc lists the reasons (the scan schemas).
+- **A later poll does not rewrite the scan.** Its reply counts the points
+  it decided and their findings (late); the scan's result keeps its
+  pending count and stays incomplete.
+- **Advice.** At the scan's end the `oob-pending` advice warns, says the
+  scan is incomplete, gives the latest `decide_after` and carries
+  `teapot oob poll` as its command. `OobBlind.decide_after` is the latest
+  time over every pending point, not only the 50 listed ones.
+- **Tests** (`oob_blind.rs`): the reviewer's reproducer exits 3 on the
+  `incomplete` gate, and its baseline needs `--allow-incomplete` and keeps
+  `oob-pending`; with `--oob-window 1 --oob-wait 6` the same scan exits 3
+  on the `findings` gate and is complete; a blind scan with no callback is
+  complete and exits 0; `scan status` after the poll that decides still
+  says `oob-pending`. `World::scan_reply` checks the rule on every blind
+  scan of the file: a pending point gives exit 3, the `incomplete` gate and
+  `oob-pending`; anything else exits 0.
+
+### Round 4 (review cr-34sc1y, round 3; bn-1g3sa folded in)
+
+The review found that round 3 inferred completeness from what came: a
+target that queued its callback past a `--oob-wait 0` scan's collection
+left nothing pending, so the scan was complete, the gate passed, and a
+later poll recorded a high finding.
+
+- **Completeness from window state.** A point is decided once a whole
+  collection started after its decide time (`decide_after`: first send,
+  the clock spread, the window, the storage delay); one with no decide
+  time can never give a finding. One comparison, `oob_blind::decided`,
+  serves `settle` and the scan's end. The end counts its points (controls
+  not counted, `store::job_labels`) that its collection did not decide
+  (`open_points`): `ScanOob::undecided`, and `ScanOob::decide_after` the
+  latest of their decide times. `conclude` has one rule,
+  `undecided > 0` gives `oob-pending`; the round-3 `matched.pending > 0`
+  test is gone (a pending callback is always of an undecided point: the
+  same decide time and listing time decide both). The readers of the
+  reason are those of round 3, unchanged.
+- **The end's wait** (bn-1g3sa). The end reads the storage delay, takes
+  the latest decide time of the job's points, and waits until the
+  engine's clock is past it, `--oob-wait` runs out or the job is ending,
+  then collects once (`wait_for`). A collection before then would decide
+  nothing, so there are no intermediate polls. With no `--oob-wait` the
+  bound is the window, the delay and `OOB_WAIT_MARGIN` (5 s), at most
+  `OOB_WAIT_MAX` (`default_wait`): 77 s with the defaults, 107 s with
+  `--https`. The window's default stays 60 s (docs/oob.md, "The window");
+  a window past about 280 s does not fit and such a scan ends incomplete.
+  `--oob-wait 0` collects at once, so the scan is incomplete while any
+  window is open. The health is now read before the wait, so a server
+  that does not give its timeouts fails the end at once (`oob-no-delay`,
+  the scan unpolled).
+- **Advice.** `scan_advice` drops the poll-side `oob-pending` advice and
+  gives its own from `undecided`: a warning with the latest decide time
+  and `teapot oob poll` as its command.
+- **Tests** (`oob_blind.rs`): the reviewer's reproducer (queued callback,
+  `--oob-wait 0 --oob-window 5 --fail-on high`) exits 3 on the
+  `incomplete` gate with `undecided` 1 and nothing pending, its baseline
+  keeps `oob-pending`, the callback then flushed is the finding at the
+  first poll after `decide_after`, and `scan status` still says
+  `oob-pending`; a default-wait scan whose target queues its callback and
+  sends it 0.5 s after the payload (2 s window) ends complete with the
+  finding, fails on `findings`, and waits at most window + delay; a
+  default-wait scan with no callback (1 s window) ends complete and
+  passes; `--oob-wait 30` with a 1 s window stops once the point is
+  decided. `World::scan_reply` checks the new rule: `undecided > 0` gives
+  exit 3, the `incomplete` gate, `oob-pending` and a `decide_after`;
+  otherwise nothing is pending and the exit is 0. Unit: `open_of`,
+  `default_wait`. The testbed gains `blind::queued`.
+
+### The ADR's controls (SSRF-01..08) and teapot's blind checks
+
+| Control | Teapot |
+| --- | --- |
+| SSRF-01: the probe interaction must arrive (a dead collector) | Not as a round. Teapot only reports positives, so a dead collector loses findings and never makes one. `oob status` checks the listener, and a scan that could not collect is incomplete (`oob-unpolled`). |
+| SSRF-02: no control interaction (a path that fetches every URL) | Yes: the path-fetch control rides in every payload's carrier and in the query, and has its own request; `path-fetch` (this section). A path that fetches URLs only from the path segments is not covered. |
+| SSRF-03: the interaction carries this round's token | Yes: a fresh label per point, check and scan, matched by the server; another project's labels are refused (section 9). |
+| SSRF-04: the source is outside the excluded set | Partly: the mint's address (teapot's egress) is excluded and shown as `source-excluded`. No operator list of other excluded sources. |
+| SSRF-05: after the send and within the window | Yes: `before-send` (certainly before, by the clock bounds) and `after-window` (`--oob-window`, default 60 s); a point is decided only after its window and the server's storage delay, `pending` until then; the scan's end waits for that (at most `--oob-wait`), and a scan that ends with a point not decided yet is incomplete (`oob-pending`). An interaction within one mint round trip before the send counts as after it. |
+| SSRF-06: the session did not drift | No: a blind finding does not claim an authenticated route, and the scan's session handling (logged-out answers) applies to its sends as to any check's. |
+| SSRF-07: an echoed URL is never a finding | Yes: the answer to a payload is never read; only interactions count. |
+| SSRF-08: every interaction's original bytes are kept and named | Yes: raw bytes with their SHA-256 (section 9), named in the finding's detail. A truncated head or body is kept as truncated, not refused. |
 
 ## 14. As built (bn-3fzd)
 

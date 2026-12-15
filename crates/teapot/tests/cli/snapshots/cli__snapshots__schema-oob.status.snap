@@ -343,6 +343,13 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "undecided": {
+            "default": 0,
+            "description": "Interactions of the blind checks' labels of scans that ended\nthat no collection has judged yet (pending ones among them):\n`teapot oob poll` judges them.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "warnings": {
             "description": "What the server's operator should fix.",
             "items": {

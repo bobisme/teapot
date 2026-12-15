@@ -44,6 +44,10 @@
 //! label keeps the caller's egress, the two clocks of the mint and the
 //! finding a match records; `oob_sends` and `oob_verdicts` hold the sends
 //! that carried it and the verdict on each of its interactions.
+//! Version 17 is `sql/v17_oob_controls.sql` (bn-76hd, plan 9.12): the
+//! verdict words of the path-fetch control and the window (`path-fetch`,
+//! `control`, `no-control`, `after-window`), and `own-egress` renamed
+//! `source-excluded`; `oob_verdicts` is made again with its rows.
 //!
 //! Migrations run only under the engine lock (plan 5.1): see
 //! [`crate::project::ProjectDir::acquire`]. Every connection checks the result
@@ -165,6 +169,12 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 16,
         sql: &[include_str!("../sql/v16_oob_blind.sql")],
+    },
+    // bn-76hd (plan 9.12): the controls' and window's verdict words
+    // (tests/schema_v17.rs).
+    Migration {
+        version: 17,
+        sql: &[include_str!("../sql/v17_oob_controls.sql")],
     },
 ];
 

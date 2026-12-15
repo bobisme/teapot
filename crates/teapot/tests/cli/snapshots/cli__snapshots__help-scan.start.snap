@@ -56,10 +56,19 @@ Options:
       --no-solve
           Do not open a contained browser to acquire a challenge clearance.
       --oob-wait <SECS>
-          Seconds the scan waits at its end for out-of-band callbacks before it
-          collects them (default 10, at most 300; 0 collects at once). A
-          callback that comes later becomes a late finding at the next
-          `teapot oob poll`.
+          The most seconds the scan waits at its end for its blind points to be
+          decided (at most 300; 0 collects at once). A point is decided once
+          its --oob-window and the server's storage delay have passed; the
+          wait ends as soon as every point is. Default: the window, the delay
+          and 5 s, at most 300. A point still undecided at the end makes the
+          scan incomplete (`oob-pending`); a later `teapot oob poll` decides
+          it.
+      --oob-window <SECS>
+          Seconds after the first send that carried a blind check's
+          label in which a callback counts (default 60, 1 to 86400). A callback
+          after it is `after-window`: no finding. A point becomes a finding
+          only after its window has closed with its control label uncalled, so
+          a longer window delays every finding.
       --passive
           Run the passive checks over the selected flows (sends nothing).
           Alone, only them.
@@ -159,10 +168,13 @@ Each mints one label per point, sends harmless payloads whose only effect on a
 vulnerable target is a DNS lookup or an HTTP fetch of that label, and records
 each send.
 
-At the end the scan waits --oob-wait seconds (default 10, at most 300, 0
-collects at once), collects the callbacks and records a finding for each one
-that came after the first send of its label from another address than teapot's
-own; a later `teapot oob poll` records those that came after, marked late.
+At the end the scan waits until every point's window and the server's storage
+delay have passed, at most --oob-wait seconds (default: the window, the delay
+and 5 s, at most 300; 0 collects at once), collects the callbacks and records a
+finding for each one that came after the first send of its label from another
+address than teapot's own; a point not decided by then makes the scan incomplete
+(oob-pending), and a later `teapot oob poll` decides it, its finding marked
+late.
 
 --profile quick tests query, body and path points; standard every class, ambient
 points once per host and session; thorough everything everywhere.

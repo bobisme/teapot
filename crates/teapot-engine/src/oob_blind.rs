@@ -14,38 +14,153 @@
 //! refusal in a scan is kept: every later call of that scan refuses with it
 //! at once, so an unreachable server is asked once.
 //!
+//! bn-76hd: each point also gets a control label, minted with it: the
+//! path-fetch control of the scourge ADR (flow B, SSRF-02). The label of
+//! the point names its control (`Blind::control`), the control is marked
+//! (`Blind::is_control`), and both carry the scan's window
+//! (`Blind::window_ns`, `scan start --oob-window`).
+//!
 //! # Sends
 //!
 //! `ctx:send` of a payload that holds the label (in any case) is recorded
 //! with its flow and the engine's time right after the send was admitted,
 //! before anything was written to the target ([`record_send`]).
 //!
+//! bn-76hd (review th-366m2l): the control goes in the same carrier as the
+//! payload. Every request that carries the point's label also carries the
+//! control label's callback names ([`control_params`]), in a part of the
+//! point's carrier no application acts on, and in the query
+//! (`crate::lua::ops::check`, `with_control`):
+//!
+//! | The point's carrier | Where the control goes |
+//! |---|---|
+//! | query, path segment | extra query parameters ([`CONTROL_PARAMS`]) |
+//! | form body | extra form fields |
+//! | JSON body | extra keys in the object that holds the point |
+//! | XML body | a comment after the document's root element |
+//! | multipart body | extra parts |
+//! | cookie | extra cookies |
+//! | header | extra headers ([`control_header`]) |
+//! | a value inside another | the carrier of the outermost value |
+//!
+//! Anything on the path that scans that carrier for URLs or names sees the
+//! control's beside the payload's. Before the run's first payload the
+//! engine also sends the request as captured, the point holding its
+//! captured value, with the control written the same way: a path that
+//! fetches only the first URL it sees, or only in a request new to it,
+//! calls that one. Each of these is recorded as a send of the control label
+//! (a payload also as a send of the point's label). A control that cannot
+//! be written (a JSON point in no object, a multipart body without its
+//! boundary, a callback name an XML comment cannot hold, a coded body) or
+//! sent refuses the payload: nothing that carries the label goes without
+//! it, and the scan counts the point as not tested
+//! (`ScanOob::uncontrolled`).
+//!
 //! # Verdicts
 //!
-//! Each interaction of a check's label is judged once ([`verdict`]):
+//! Each interaction of a check's label is judged once ([`verdict`]), the
+//! first rule that applies deciding:
 //!
-//! 1. `no-send`: no send that carried the label was recorded.
-//! 2. `unknown-source`: its source address does not read, so it cannot be
+//! 1. `control`: it is an interaction of a control label. It decides
+//!    nothing itself; it makes the point's interactions `path-fetch`.
+//! 2. `no-send`: no send that carried the label was recorded.
+//! 3. `no-control`: the label names no control, a send of the label was
+//!    not also a send of the control, or the control's own request was not
+//!    recorded (a label of an older build): undecided.
+//! 4. `path-fetch`: the point's control label was called, from any source,
+//!    by the time the point is judged: something on the path (a proxy,
+//!    scanner or link unfurler) fetches the URLs it sees. Undecided, never
+//!    a finding.
+//! 5. `unknown-source`: its source address does not read, so it cannot be
 //!    told from teapot's own.
-//! 3. `own-egress`: it came from the address the server saw the mint come
-//!    from: teapot itself, not the target.
-//! 4. `before-send`: it arrived before the first send that carried the
-//!    label. The server's clock is read against the engine's with the
-//!    mint's two times: `server_ns - asked_ns` bounds how far the server's
-//!    clock runs ahead, so an interaction counts only when it arrived after
-//!    `first send + that bound`.
-//! 5. Else `finding`: the check's finding at the endpoint and point, its
-//!    evidence the label's sends, its detail the interaction (protocol,
-//!    source, time, raw digest and length). A finding a poll after the
-//!    scan's end records is marked `late`.
+//! 6. `source-excluded`: it came from the address the server saw the mint
+//!    come from: teapot itself, or a target that shares teapot's egress
+//!    (the same host, or the same NAT). Undecided, never a finding, and
+//!    shown (`OobBlind::inconclusive`, `same_egress`).
+//! 7. `before-send`: it certainly arrived before the first send that
+//!    carried the label. The server's clock is read against the engine's
+//!    with the mint's three times ("Clock" below): the interaction is
+//!    before the send only when even the least the server's clock can run
+//!    ahead puts it there (`received + 1 µs <= first send + least`).
+//! 8. `after-window`: it arrived later than the window after the first
+//!    send, read with the most the server's clock can run ahead
+//!    (`received > first send + most + window`).
+//! 9. Else the check's finding at the endpoint and point, once the point
+//!    is decided ("Deciding" below), its evidence the label's sends, its
+//!    detail the interaction (protocol, source, time, raw digest and
+//!    length). A finding a poll after the scan's end records is marked
+//!    `late`. Until the point is decided the interaction is `pending`.
 //!
-//! The scan judges its own labels at its end ([`end_stage`]), after a
-//! bounded wait (`--oob-wait`); `teapot oob poll` judges the labels of every
-//! scan that ended. Nothing here holds or writes the client secret.
+//! # Deciding
+//!
+//! bn-76hd (review th-3jbqc1): the control can be called later than the
+//! payload (an unfurler's queue, a slow DNS path), so no finding is
+//! recorded while a control call that counts could still come, and nothing
+//! is recorded and then retracted. An interaction rule 9 would make a
+//! finding is `pending` until then: counted and listed
+//! (`OobBlind::pending`, `inconclusive`), with no verdict written, so the
+//! next collection judges it again. It is decided by the first collection
+//! that listed every interaction the server holds (no `--label`, `--since`
+//! or `--until`, not cut) and asked for its first page, on the engine's
+//! clock, after `first send + (most - least) + window + delay`
+//! ([`decide_after`]). The server's clock was then past the window's end
+//! (`first send + most + window` on it) by at least the delay, the most
+//! the server takes to store an interaction after its time
+//! ([`storage_delay`]: a request's time is its first byte and it is stored
+//! within the read timeout; an HTTPS connection that sends no request is
+//! stored when the handshake and idle timeouts have run out), so every
+//! interaction of the control label in the window is in the listing. If
+//! the control was called, rule 4 makes the point `path-fetch`; else the
+//! interaction is the finding. A control call after that is past the window
+//! and changes nothing.
+//!
+//! # Clock
+//!
+//! The mint gives three times: the engine's just before the request was
+//! written (`asked_ns`), the server's when it minted (`server_ns`, to the
+//! microsecond, rounded down) and the engine's just after the answer was
+//! read (`answered_ns`). The server read the request after it was written
+//! and answered before the answer was read, so its clock runs ahead of the
+//! engine's by at least `server_ns - answered_ns` ([`least_ahead`]) and at
+//! most `server_ns - asked_ns + 1 µs` ([`most_ahead`]). The two differ by
+//! the mint's round trip.
+//!
+//! bn-76hd: `before-send` uses the least, so a callback the target really
+//! made after the send is never judged before it, however close the
+//! collector is to the target or however slow the mint was. (bn-283t used
+//! the most: a callback that came sooner after the send than the mint's
+//! one-way time was lost, which a target next to the collector does every
+//! time, and the cmdi test did under load.) The cost: an interaction within
+//! one mint round trip before the first recorded send counts as after it.
+//! Only a party that saw the label before that send can make it, and the
+//! label is given out only by the run's own sends: a check that sends it in
+//! a form [`carries`] does not see (encoded) and then as written could make
+//! the encoded send's callback a finding whose evidence is the later send.
+//!
+//! The scan judges its own labels at its end ([`end_stage`]); `teapot oob
+//! poll` judges the labels of every scan that ended. Nothing here holds or
+//! writes the client secret.
+//!
+//! # The scan's end
+//!
+//! bn-76hd (review th-1oib1o): a point is decided by time, not by what came:
+//! once a whole collection that started after its [`decide_after`] has run
+//! (the decide time needs only the label's sends, its window and the
+//! server's storage delay). A point with no decide time (no send, or no
+//! clock bounds) can never give a finding, so it is decided. The end reads
+//! the storage delay, then waits until every point of the scan is past its
+//! decide time, `--oob-wait` runs out or the scan is stopped, whichever is
+//! first, and collects once: a collection before the decide times would
+//! decide nothing. With no `--oob-wait` the bound is the window, the delay
+//! and [`teapot_api::commands::scan::OOB_WAIT_MARGIN`], at most
+//! [`teapot_api::commands::scan::OOB_WAIT_MAX`]. The points still undecided
+//! by that collection ([`ScanOob::undecided`], whether or not a callback
+//! came) make the scan incomplete (`oob-pending`, `scan::run::conclude`);
+//! a later poll decides them and does not change the scan's result.
 //!
 //! Owner: bn-283t.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
@@ -53,9 +168,9 @@ use std::time::Duration;
 use asupersync::Cx;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use teapot_api::commands::oob::{BLIND_LISTED, OobBlind};
-use teapot_api::commands::scan::ScanOob;
-use teapot_api::registry::CommandError;
+use teapot_api::commands::oob::{BLIND_LISTED, OobBlind, OobInconclusive};
+use teapot_api::commands::scan::{OOB_WAIT_MARGIN, OOB_WAIT_MAX, OOB_WINDOW_DEFAULT, ScanOob};
+use teapot_api::registry::{Advice, AdviceLevel, CommandError};
 use teapot_core::findings::{
     Confidence, Endpoint, Evidence, EvidenceRole, FindingSource, PointRef, Severity,
 };
@@ -78,6 +193,15 @@ pub const NO_EGRESS: &str = "oob-no-egress";
 /// The scan's incomplete reason when it minted labels and could not
 /// collect their callbacks at its end.
 pub const UNPOLLED: &str = "oob-unpolled";
+/// bn-76hd: the advice when a callback came from teapot's own egress.
+pub const SAME_EGRESS: &str = "oob-same-egress";
+/// bn-76hd: the advice when a control label was called.
+pub const PATH_FETCH: &str = "oob-path-fetch";
+/// bn-76hd: the advice when points wait for their window to close, and the
+/// incomplete reason of a scan that ended with one (`scan::run::conclude`).
+pub const PENDING: &str = "oob-pending";
+/// bn-76hd: the advice when points were not tested for want of a control.
+pub const UNCONTROLLED: &str = "oob-uncontrolled";
 
 /// Most bytes of a check's description or remediation a label keeps.
 const MAX_TEXT: usize = 4096;
@@ -87,25 +211,54 @@ const BATCH: usize = 200;
 const MAX_ROUNDS: usize = 500;
 /// Most sends a finding's evidence names.
 const MAX_EVIDENCE: usize = 8;
-/// The server writes its times to the microsecond: its mint time may be
-/// up to this much early.
+/// The server writes its times to the microsecond, rounded down: each may
+/// be up to this much early.
 const SERVER_ROUNDING_NS: i64 = 1_000;
 /// The step of the end's wait: a stop ends it within this.
 const WAIT_STEP: Duration = Duration::from_millis(200);
+/// bn-76hd: added to the server's timeouts in its storage delay
+/// ([`storage_delay`]): the store's own write after the timeouts.
+const STORE_SLACK: Duration = Duration::from_secs(2);
+/// Most bytes of the server's health answer read.
+const MAX_HEALTH: usize = 1024 * 1024;
+
+/// bn-76hd: the names a path-fetch control is written under: query
+/// parameters, form fields, JSON keys, multipart parts and cookies, and in
+/// an XML comment (module docs, "Sends").
+///
+/// Each holds one of the control label's callback names (the HTTP URL, the
+/// label host URL, the HTTPS URL, the DNS name), when the server has it. No
+/// application reads them; a path that fetches every URL or looks up every
+/// name it sees in that carrier does.
+pub const CONTROL_PARAMS: [&str; 4] = [
+    "teapot_oob_http",
+    "teapot_oob_host",
+    "teapot_oob_https",
+    "teapot_oob_dns",
+];
 
 /// The verdict on one interaction (`oob_verdicts.verdict`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Verdict {
     /// The check's finding.
     Finding,
-    /// From teapot's own egress.
-    OwnEgress,
+    /// bn-76hd: from an excluded source: the address the server saw the
+    /// mint come from (teapot's own egress, or a target sharing it).
+    SourceExcluded,
     /// Before the first send that carried the label.
     BeforeSend,
+    /// bn-76hd: after the window from the first send.
+    AfterWindow,
     /// The label was never sent.
     NoSend,
     /// The source does not read.
     UnknownSource,
+    /// bn-76hd: the point's control label was called too.
+    PathFetch,
+    /// bn-76hd: an interaction of a control label.
+    Control,
+    /// bn-76hd: the label has no sent control.
+    NoControl,
 }
 
 impl Verdict {
@@ -114,12 +267,40 @@ impl Verdict {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Finding => "finding",
-            Self::OwnEgress => "own-egress",
+            Self::SourceExcluded => "source-excluded",
             Self::BeforeSend => "before-send",
+            Self::AfterWindow => "after-window",
             Self::NoSend => "no-send",
             Self::UnknownSource => "unknown-source",
+            Self::PathFetch => "path-fetch",
+            Self::Control => "control",
+            Self::NoControl => "no-control",
         }
     }
+
+    /// The verdicts that leave a point undecided and are shown as such.
+    #[must_use]
+    pub const fn inconclusive(self) -> bool {
+        matches!(
+            self,
+            Self::SourceExcluded | Self::PathFetch | Self::NoControl
+        )
+    }
+}
+
+/// bn-76hd: what the store says of a label's control when one of the
+/// label's interactions is judged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlState {
+    /// The label is itself a control.
+    IsControl,
+    /// It names no control, a send of it was not also a send of its
+    /// control, or the control's own request was not recorded.
+    Missing,
+    /// The control was sent and nothing called it.
+    Quiet,
+    /// Something called the control.
+    Called,
 }
 
 /// The IP of an interaction's `source` (`ip:port`, or an IP alone).
@@ -132,9 +313,10 @@ fn source_ip(source: &str) -> Option<IpAddr> {
         .map(|ip| ip.to_canonical())
 }
 
-/// How far the server's clock can run ahead of the engine's, from the
-/// mint's two times; `None` when the label does not have them.
-fn skew(label: &LabelRow) -> Option<i64> {
+/// The most the server's clock can run ahead of the engine's, from the
+/// mint's times (module docs, "Clock"); `None` when the label does not have
+/// them.
+fn most_ahead(label: &LabelRow) -> Option<i64> {
     let (asked, server) = (label.asked_ns?, label.server_ns?);
     Some(
         server
@@ -143,13 +325,150 @@ fn skew(label: &LabelRow) -> Option<i64> {
     )
 }
 
-/// The verdict on interaction `i` of `label`, whose recorded sends are
-/// `sends` (module docs, "Verdicts").
+/// bn-76hd: the least the server's clock can run ahead of the engine's
+/// (negative when it runs behind); `None` when the label does not have the
+/// times.
+fn least_ahead(label: &LabelRow) -> Option<i64> {
+    let (server, answered) = (label.server_ns?, label.answered_ns?);
+    Some(server.saturating_sub(answered))
+}
+
+/// bn-76hd: whether a send at `sent_ns` (engine clock) may have come before
+/// an interaction received at `received_ns` (server clock, rounded down to
+/// the microsecond), the server running ahead by at least `least`.
+const fn may_precede(sent_ns: i64, least: i64, received_ns: i64) -> bool {
+    sent_ns.saturating_add(least) < received_ns.saturating_add(SERVER_ROUNDING_NS)
+}
+
+/// bn-76hd: the header a control's name `param` (one of
+/// [`CONTROL_PARAMS`]) is written under at a header point:
+/// `teapot-oob-http`, ... (a proxy may drop a header name with `_`).
 #[must_use]
-pub fn verdict(label: &LabelRow, sends: &[SendRow], i: &InteractionRow) -> Verdict {
+pub fn control_header(param: &str) -> String {
+    param.replace('_', "-")
+}
+
+/// bn-76hd: whether the control's sends `control` cover a label's sends
+/// `sends`: each send of the label was also a send of the control (the
+/// same flow), and the control has one more, its own request (module docs,
+/// "Sends").
+fn controlled(sends: &[SendRow], control: &[SendRow]) -> bool {
+    let flows: HashSet<u64> = control.iter().map(|c| c.flow).collect();
+    let own: HashSet<u64> = sends.iter().map(|s| s.flow).collect();
+    sends.iter().all(|s| flows.contains(&s.flow)) && control.iter().any(|c| !own.contains(&c.flow))
+}
+
+/// bn-76hd: what a collection can decide (module docs, "Deciding").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Decide {
+    /// The engine's time just before the collection asked for its first
+    /// page. Only a collection that listed every interaction decides.
+    pub listed_ns: i64,
+    /// The server's storage delay ([`storage_delay`]), in nanoseconds.
+    pub delay_ns: i64,
+}
+
+/// bn-76hd: whether a whole collection that started at `listed_ns` decides
+/// a point whose decide time is `at` ([`decide_after`]): the one rule for
+/// [`settle`] and the scan's end.
+#[must_use]
+pub const fn decided(listed_ns: i64, at: i64) -> bool {
+    listed_ns > at
+}
+
+/// bn-76hd: the engine's time after which a collection decides a point.
+///
+/// The point's label is `label`, with recorded sends `sends` and window
+/// `window_ns`, on a server whose storage delay is `delay_ns`:
+/// `first send + (most - least) + window + delay` (module docs,
+/// "Deciding"). `None` when the label lacks its times, its window or its
+/// sends (none of its interactions is then a finding).
+#[must_use]
+pub fn decide_after(
+    label: &LabelRow,
+    sends: &[SendRow],
+    window_ns: Option<i64>,
+    delay_ns: i64,
+) -> Option<i64> {
+    let first = sends.iter().map(|s| s.sent_ns).min()?;
+    let spread = most_ahead(label)?.saturating_sub(least_ahead(label)?);
+    Some(
+        first
+            .saturating_add(spread)
+            .saturating_add(window_ns?)
+            .saturating_add(delay_ns),
+    )
+}
+
+/// bn-76hd: the server's storage delay from the limits of its health
+/// answer: the most time after an interaction's own time before the
+/// server has stored it, plus [`STORE_SLACK`] (module docs, "Deciding").
+/// A request is stored within `read-timeout-ms` of its first byte; with an
+/// HTTPS listener (`https-handshake-ms` is listed), a connection that
+/// sends no request is stored once `https-handshake-ms` and
+/// `idle-timeout-ms` have run out. `None` when the read or idle timeout is
+/// not listed.
+fn delay_of(limits: &[teapot_oob::wire::Limit]) -> Option<i64> {
+    let ms = |name: &str| limits.iter().find(|l| l.name == name).map(|l| l.value);
+    let read = ms("read-timeout-ms")?;
+    let idle = ms("idle-timeout-ms")?;
+    let tls = ms("https-handshake-ms").map_or(0, |handshake| handshake.saturating_add(idle));
+    let worst = Duration::from_millis(read.max(tls)).saturating_add(STORE_SLACK);
+    i64::try_from(worst.as_nanos()).ok()
+}
+
+/// bn-76hd: the server's storage delay, in nanoseconds, read from its
+/// health (module docs, "Deciding").
+///
+/// # Errors
+///
+/// The server's refusal or failure; `oob-no-delay` when its health does
+/// not give the timeouts the delay is made of: no point can then be
+/// decided.
+pub async fn storage_delay(cx: &Cx, api: &Api<'_>) -> Result<i64, CommandError> {
+    let (answer, _) = api
+        .call(cx, "GET", teapot_oob::wire::HEALTH, b"", MAX_HEALTH)
+        .await?;
+    if answer.status != 200 {
+        return Err(crate::commands::oob::api_error(
+            &answer,
+            "was asked for its health",
+        ));
+    }
+    serde_json::from_slice::<teapot_oob::wire::Health>(&answer.body)
+        .ok()
+        .and_then(|health| delay_of(&health.limits))
+        .ok_or_else(|| {
+            CommandError::system(
+                "oob-no-delay",
+                "the server's health does not give its read and idle timeouts, so the blind checks cannot know when it has stored every callback of a window: no point was decided",
+            )
+            .with_fix("teapot oob status")
+        })
+}
+
+/// The verdict on interaction `i` of `label`, whose recorded sends are
+/// `sends`, whose control is in `control` and whose window is `window_ns`
+/// (module docs, "Verdicts").
+#[must_use]
+pub fn verdict(
+    label: &LabelRow,
+    sends: &[SendRow],
+    control: ControlState,
+    window_ns: Option<i64>,
+    i: &InteractionRow,
+) -> Verdict {
+    if control == ControlState::IsControl {
+        return Verdict::Control;
+    }
     let Some(first) = sends.iter().map(|s| s.sent_ns).min() else {
         return Verdict::NoSend;
     };
+    match control {
+        ControlState::IsControl | ControlState::Quiet => {}
+        ControlState::Missing => return Verdict::NoControl,
+        ControlState::Called => return Verdict::PathFetch,
+    }
     let Some(source) = source_ip(&i.source) else {
         return Verdict::UnknownSource;
     };
@@ -162,15 +481,19 @@ pub fn verdict(label: &LabelRow, sends: &[SendRow], i: &InteractionRow) -> Verdi
         return Verdict::UnknownSource;
     };
     if source == egress {
-        return Verdict::OwnEgress;
+        return Verdict::SourceExcluded;
     }
-    let Some(skew) = skew(label) else {
+    let (Some(least), Some(most)) = (least_ahead(label), most_ahead(label)) else {
         return Verdict::BeforeSend;
     };
-    if i.received_ns <= first.saturating_add(skew) {
+    if !may_precede(first, least, i.received_ns) {
         return Verdict::BeforeSend;
     }
-    Verdict::Finding
+    let last_counted = first.saturating_add(most);
+    match window_ns {
+        Some(window) if i.received_ns <= last_counted.saturating_add(window) => Verdict::Finding,
+        _ => Verdict::AfterWindow,
+    }
 }
 
 // ---- What a label carries ---------------------------------------------------------
@@ -196,6 +519,17 @@ pub struct Blind {
     pub point: PointRef,
     /// The session the scan ran as, by name.
     pub session: Option<String>,
+    /// bn-76hd: on a point's label, its control label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<String>,
+    /// bn-76hd: this label is a control: it is sent where no application
+    /// reads it, and any interaction of it makes the point's undecided.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_control: bool,
+    /// bn-76hd: the window of a callback, in nanoseconds after the first
+    /// send (`scan start --oob-window`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_ns: Option<i64>,
 }
 
 fn cut(text: &str) -> String {
@@ -214,11 +548,23 @@ impl Blind {
             endpoint: endpoint.clone(),
             point: point_ref(point),
             session: session.map(str::to_owned),
+            control: None,
+            is_control: false,
+            window_ns: None,
         }
     }
 
+    /// The endpoint as one line: method and `scheme://host:port/template`.
+    fn endpoint_line(&self) -> String {
+        let e = &self.endpoint;
+        format!(
+            "{} {}://{}:{}{}",
+            e.method, e.scheme, e.host, e.port, e.template
+        )
+    }
+
     fn info(&self) -> Result<CheckInfo, CommandError> {
-        let bad = || CommandError::system("store-error", "a blind label's finding does not read");
+        let bad = bad_blind;
         Ok(CheckInfo {
             id: self.check.clone(),
             title: self.title.clone(),
@@ -233,15 +579,28 @@ impl Blind {
 
 // ---- One scan's labels --------------------------------------------------------------
 
+/// A point's label and its path-fetch control (module docs, "Labels").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Labels {
+    /// The label the payloads carry.
+    pub label: OobResult,
+    /// The control label, sent where no application reads it.
+    pub control: OobResult,
+}
+
 /// What one scan job minted and sent.
 #[derive(Default)]
 struct JobState {
     /// The first refusal: every later `ctx:oob` of the job gives it.
     refused: Option<(String, String)>,
     /// The labels by check, flow and point.
-    labels: HashMap<(String, u64, String), Arc<OobResult>>,
+    labels: HashMap<(String, u64, String), Arc<Labels>>,
+    /// bn-76hd: `--oob-window`, set when the scan starts ([`begin`]).
+    window: Option<Duration>,
     minted: u64,
     sends: u64,
+    controls: u64,
+    uncontrolled: u64,
 }
 
 static JOBS: LazyLock<Mutex<HashMap<u64, JobState>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -251,13 +610,29 @@ fn with_job<R>(job: u64, f: impl FnOnce(&mut JobState) -> R) -> R {
     f(jobs.entry(job).or_default())
 }
 
+/// bn-76hd: the window of job `job`'s callbacks (`scan start
+/// --oob-window`): the labels it mints carry it.
+pub fn begin(job: u64, window: Duration) {
+    with_job(job, |s| s.window = Some(window));
+}
+
+/// bn-76hd: a point of job `job` whose control could not be written or
+/// sent: nothing carrying its label went (`ScanOob::uncontrolled`).
+pub fn uncontrolled(job: u64) {
+    with_job(job, |s| s.uncontrolled += 1);
+}
+
 /// What one scan job minted, sent and was refused (its end takes it).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JobTally {
-    /// Labels minted.
+    /// Labels minted (controls not counted).
     pub minted: u64,
-    /// Sends that carried a label.
+    /// Payload sends that carried a label.
     pub sends: u64,
+    /// bn-76hd: control sends.
+    pub controls: u64,
+    /// bn-76hd: points not tested for want of a control.
+    pub uncontrolled: u64,
     /// The first refusal's word.
     pub refused: Option<String>,
 }
@@ -272,6 +647,8 @@ pub fn forget(job: u64) -> JobTally {
     JobTally {
         minted: state.minted,
         sends: state.sends,
+        controls: state.controls,
+        uncontrolled: state.uncontrolled,
         refused: state.refused.map(|(reason, _)| reason),
     }
 }
@@ -290,9 +667,18 @@ pub struct Ask<'a> {
     pub point: &'a Point,
 }
 
-/// The label of one check at one point in one scan job, minted the first
-/// time (module docs, "Labels"); a refusal as data.
-pub async fn label_for(cx: &Cx, engine: &EngineCtx, ask: &Ask<'_>) -> OobResult {
+/// The label of one check at one point in one scan job and its control,
+/// minted the first time (module docs, "Labels").
+///
+/// # Errors
+///
+/// The refusal's reason word and message: the job's first refusal, once one
+/// was made.
+pub async fn label_for(
+    cx: &Cx,
+    engine: &EngineCtx,
+    ask: &Ask<'_>,
+) -> Result<Arc<Labels>, (String, String)> {
     let job = ask.job.id().0;
     let key = (
         ask.check.id.clone(),
@@ -300,19 +686,27 @@ pub async fn label_for(cx: &Cx, engine: &EngineCtx, ask: &Ask<'_>) -> OobResult 
         ask.point.id.as_str().to_owned(),
     );
     let known = with_job(job, |s| {
-        if let Some((reason, message)) = &s.refused {
-            return Some(OobResult::refused(reason.clone(), message.clone()));
+        if let Some(refusal) = &s.refused {
+            return Some(Err(refusal.clone()));
         }
-        s.labels.get(&key).map(|l| (**l).clone())
+        s.labels.get(&key).map(|l| Ok(Arc::clone(l)))
     });
     if let Some(known) = known {
         return known;
     }
-    match mint(cx, engine, ask).await {
-        Ok(result) => with_job(job, |s| {
+    let window = with_job(job, |s| s.window).unwrap_or(Duration::from_secs(OOB_WINDOW_DEFAULT));
+    let window_ns = i64::try_from(window.as_nanos()).unwrap_or(i64::MAX);
+    let minted = async {
+        let control = mint(cx, engine, ask, None, window_ns).await?;
+        let label = mint(cx, engine, ask, Some(&control.label), window_ns).await?;
+        Ok::<_, CommandError>(Labels { label, control })
+    };
+    match minted.await {
+        Ok(labels) => with_job(job, |s| {
             s.minted += 1;
-            s.labels.insert(key, Arc::new(result.clone()));
-            result
+            let labels = Arc::new(labels);
+            s.labels.insert(key, Arc::clone(&labels));
+            Ok(labels)
         }),
         Err(error) => {
             let (reason, message) = (error.reason().to_owned(), error.message().to_owned());
@@ -321,17 +715,29 @@ pub async fn label_for(cx: &Cx, engine: &EngineCtx, ask: &Ask<'_>) -> OobResult 
                 s.refused
                     .get_or_insert_with(|| (reason.clone(), message.clone()));
             });
-            OobResult::refused(reason, message)
+            Err((reason, message))
         }
     }
 }
 
-async fn mint(cx: &Cx, engine: &EngineCtx, ask: &Ask<'_>) -> Result<OobResult, CommandError> {
+/// Mints one label for `ask`: the point's (naming its `control`) or, with
+/// no `control`, the control itself.
+async fn mint(
+    cx: &Cx,
+    engine: &EngineCtx,
+    ask: &Ask<'_>,
+    control: Option<&str>,
+    window_ns: i64,
+) -> Result<OobResult, CommandError> {
     let api = Api::prepare(engine)?;
-    let blind = Blind::of(ask.check, ask.endpoint, ask.point, ask.job.session());
+    let mut blind = Blind::of(ask.check, ask.endpoint, ask.point, ask.job.session());
+    blind.control = control.map(str::to_owned);
+    blind.is_control = control.is_none();
+    blind.window_ns = Some(window_ns);
     let blind = serde_json::to_string(&blind)
         .map_err(|e| CommandError::system("internal", e.to_string()))?;
-    let purpose: String = format!("{} {}", ask.check.id, ask.point.id.as_str())
+    let role = if control.is_none() { "control " } else { "" };
+    let purpose: String = format!("{role}{} {}", ask.check.id, ask.point.id.as_str())
         .chars()
         .filter(|c| !c.is_control())
         .collect();
@@ -370,8 +776,11 @@ pub fn carries(payload: &[u8], label: &str) -> bool {
             .any(|w| w.eq_ignore_ascii_case(label))
 }
 
-/// Records that `flow` of job `job` carried `label`, admitted at `sent_ns`
-/// (engine clock).
+/// Records that `flow` of job `job` carried `labels`, in one write.
+///
+/// The send was admitted at `sent_ns` (engine clock). A payload's carries
+/// the point's label and its control's (module docs, "Sends"); `control`
+/// marks the control's own request.
 ///
 /// # Errors
 ///
@@ -380,26 +789,202 @@ pub async fn record_send(
     cx: &Cx,
     engine: &EngineCtx,
     job: u64,
-    label: &str,
+    labels: &[String],
     flow: u64,
     sent_ns: i64,
+    control: bool,
 ) -> Result<(), CommandError> {
-    let label = label.to_owned();
+    let labels = labels.to_vec();
     write_in(cx, engine, move |tx| {
-        store::insert_send(tx, &label, SendRow { flow, sent_ns }).map_err(|e| store_error(&e))
+        for label in &labels {
+            store::insert_send(tx, label, SendRow { flow, sent_ns })
+                .map_err(|e| store_error(&e))?;
+        }
+        Ok(())
     })
     .await?;
-    with_job(job, |s| s.sends += 1);
+    with_job(job, |s| {
+        if control {
+            s.controls += 1;
+        } else {
+            s.sends += 1;
+        }
+    });
     Ok(())
+}
+
+/// bn-76hd: the names and values of `control`'s path-fetch control: each
+/// of its callback names the server has, under [`CONTROL_PARAMS`].
+#[must_use]
+pub fn control_params(control: &OobResult) -> Vec<(String, String)> {
+    [
+        control.http.as_ref(),
+        control.host.as_ref(),
+        control.https.as_ref(),
+        control.dns.as_ref(),
+    ]
+    .into_iter()
+    .zip(CONTROL_PARAMS)
+    .filter_map(|(value, name)| value.map(|v| (name.to_owned(), v.clone())))
+    .collect()
 }
 
 // ---- Judging ----------------------------------------------------------------------
 
+/// What one settle judged (`OobBlind`), counting each finding once
+/// whatever the list holds (review th-1y5eqv) and showing each undecided
+/// point once per label and verdict.
+#[derive(Default)]
+struct Tally {
+    out: OobBlind,
+    /// Every finding counted, not only the listed ones.
+    counted: HashSet<i64>,
+    /// The undecided entries kept or omitted: label and verdict.
+    shown: HashSet<(String, &'static str)>,
+    /// The latest `decide_after` of a pending interaction (engine nanos).
+    latest: Option<i64>,
+}
+
+impl Tally {
+    /// Counts a verdict written.
+    const fn verdict(&mut self, v: Verdict) {
+        let out = &mut self.out;
+        out.judged += 1;
+        match v {
+            Verdict::Finding => {}
+            Verdict::SourceExcluded => {
+                out.source_excluded += 1;
+                out.same_egress = true;
+            }
+            Verdict::BeforeSend => out.before_send += 1,
+            Verdict::AfterWindow => out.after_window += 1,
+            Verdict::NoSend => out.no_send += 1,
+            Verdict::UnknownSource => out.unknown_source += 1,
+            Verdict::PathFetch => out.path_fetch += 1,
+            Verdict::Control => out.control += 1,
+            Verdict::NoControl => out.no_control += 1,
+        }
+    }
+
+    /// Counts finding `id`, once.
+    fn finding(&mut self, id: i64, late: bool) {
+        if !self.counted.insert(id) {
+            return;
+        }
+        let out = &mut self.out;
+        out.findings += 1;
+        if late {
+            out.late += 1;
+        }
+        if out.finding_ids.len() < BLIND_LISTED {
+            out.finding_ids.push(id);
+        }
+    }
+
+    /// Shows the point of `label` as undecided by `v`, once.
+    fn inconclusive(&mut self, label: &str, blind: &Blind, v: Verdict) {
+        self.show(label, blind, v.as_str(), None);
+    }
+
+    /// bn-76hd: counts an interaction left pending and shows its point,
+    /// once; `after` is when a collection can decide it (engine nanos).
+    fn pending(&mut self, label: &str, blind: &Blind, after: Option<i64>) {
+        self.out.pending += 1;
+        if after > self.latest {
+            self.latest = after;
+            self.out.decide_after = after.and_then(rfc3339);
+        }
+        let after = after.and_then(rfc3339);
+        self.show(label, blind, PENDING_WORD, after);
+    }
+
+    fn show(
+        &mut self,
+        label: &str,
+        blind: &Blind,
+        word: &'static str,
+        decide_after: Option<String>,
+    ) {
+        if !self.shown.insert((label.to_owned(), word)) {
+            return;
+        }
+        let out = &mut self.out;
+        if out.inconclusive.len() >= BLIND_LISTED {
+            out.inconclusive_omitted += 1;
+            return;
+        }
+        out.inconclusive.push(OobInconclusive {
+            verdict: word.to_owned(),
+            check: blind.check.clone(),
+            endpoint: cut(&blind.endpoint_line()),
+            point: cut(&blind.point.id),
+            label: label.to_owned(),
+            decide_after,
+        });
+    }
+}
+
+/// bn-76hd: the word of a pending point in `OobBlind::inconclusive`. Not a
+/// verdict: nothing is stored for it.
+const PENDING_WORD: &str = "pending";
+
+/// Engine nanos as RFC 3339 (UTC).
+fn rfc3339(ns: i64) -> Option<String> {
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ns))
+        .ok()
+        .and_then(|t| {
+            t.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+}
+
+fn bad_blind() -> CommandError {
+    CommandError::system("store-error", "a blind label's finding does not read")
+}
+
+/// The finding a blind label records on a match, as stored.
+fn blind_of(label: &LabelRow) -> Result<Blind, CommandError> {
+    label
+        .blind
+        .as_deref()
+        .and_then(|b| serde_json::from_str(b).ok())
+        .ok_or_else(bad_blind)
+}
+
+/// What the store says of `blind`'s control, the label's own sends being
+/// `sends` (module docs, "Verdicts").
+fn control_state(
+    conn: &teapot_store::annotate::Connection,
+    blind: &Blind,
+    sends: &[SendRow],
+) -> Result<ControlState, CommandError> {
+    if blind.is_control {
+        return Ok(ControlState::IsControl);
+    }
+    let Some(control) = &blind.control else {
+        return Ok(ControlState::Missing);
+    };
+    let control_sends = store::sends(conn, control).map_err(|e| store_error(&e))?;
+    if !controlled(sends, &control_sends) {
+        return Ok(ControlState::Missing);
+    }
+    Ok(
+        if store::called(conn, control).map_err(|e| store_error(&e))? {
+            ControlState::Called
+        } else {
+            ControlState::Quiet
+        },
+    )
+}
+
 /// Judges each interaction of the check labels `jobs` names, once.
 ///
 /// Oldest first, only those with no verdict yet, recording a finding for
-/// each match; `late` marks a poll after the scan's end. The interactions
-/// must have been collected first.
+/// each match the collection `decide` can decide and leaving the others
+/// pending (module docs, "Deciding"); `decide` is `None` for a collection
+/// that did not list every interaction, which decides no finding. `late`
+/// marks a poll after the scan's end. The interactions must have been
+/// collected first, the control labels' with them.
 ///
 /// # Errors
 ///
@@ -409,26 +994,46 @@ pub async fn settle(
     api: &Api<'_>,
     jobs: Jobs,
     late: bool,
+    decide: Option<Decide>,
 ) -> Result<OobBlind, CommandError> {
     let ctx = api.ctx();
     let (origin, pin) = (api.binding.origin.clone(), api.binding.pin_text());
-    let mut out = OobBlind::default();
+    let mut tally = Tally::default();
+    // Past the last interaction read: a pending one stays unjudged.
+    let mut after: Option<(i64, String)> = None;
     for _ in 0..MAX_ROUNDS {
         let batch = {
             let conn = reader(ctx)?;
-            store::unjudged(&conn, &origin, &pin, jobs, BATCH).map_err(|e| store_error(&e))?
+            let after = after.as_ref().map(|(ns, id)| (*ns, id.as_str()));
+            store::unjudged(&conn, &origin, &pin, jobs, after, BATCH)
+                .map_err(|e| store_error(&e))?
         };
-        if batch.is_empty() {
+        let Some((_, last)) = batch.last() else {
             break;
-        }
+        };
+        after = Some((last.received_ns, last.id.clone()));
         for (label, interaction) in batch {
-            let sends = {
+            let blind = blind_of(&label)?;
+            let (sends, control) = {
                 let conn = reader(ctx)?;
-                store::sends(&conn, &label.label).map_err(|e| store_error(&e))?
+                let sends = store::sends(&conn, &label.label).map_err(|e| store_error(&e))?;
+                let control = control_state(&conn, &blind, &sends)?;
+                (sends, control)
             };
-            let v = verdict(&label, &sends, &interaction);
+            let v = verdict(&label, &sends, control, blind.window_ns, &interaction);
             let finding = if v == Verdict::Finding {
-                Some(record(cx, ctx, &label, &sends, &interaction, late).await?)
+                let at = decide.and_then(|d| {
+                    decide_after(&label, &sends, blind.window_ns, d.delay_ns)
+                        .map(|at| (d.listed_ns, at))
+                });
+                match at {
+                    Some((listed, at)) if decided(listed, at) => {}
+                    _ => {
+                        tally.pending(&label.label, &blind, at.map(|(_, at)| at));
+                        continue;
+                    }
+                }
+                Some(record(cx, ctx, &label, &blind, &sends, &interaction, late).await?)
             } else {
                 None
             };
@@ -448,29 +1053,16 @@ pub async fn settle(
                 // Judged by another poll in the meantime.
                 continue;
             }
-            out.judged += 1;
-            match v {
-                Verdict::Finding => {
-                    if let Some(id) = finding
-                        && !out.finding_ids.contains(&id)
-                    {
-                        out.findings += 1;
-                        if late {
-                            out.late += 1;
-                        }
-                        if out.finding_ids.len() < BLIND_LISTED {
-                            out.finding_ids.push(id);
-                        }
-                    }
-                }
-                Verdict::OwnEgress => out.own_egress += 1,
-                Verdict::BeforeSend => out.before_send += 1,
-                Verdict::NoSend => out.no_send += 1,
-                Verdict::UnknownSource => out.unknown_source += 1,
+            tally.verdict(v);
+            if let Some(id) = finding {
+                tally.finding(id, late);
+            }
+            if v.inconclusive() {
+                tally.inconclusive(&label.label, &blind, v);
             }
         }
     }
-    Ok(out)
+    Ok(tally.out)
 }
 
 /// Records the finding of a matched interaction; its id.
@@ -478,22 +1070,17 @@ async fn record(
     cx: &Cx,
     ctx: &EngineCtx,
     label: &LabelRow,
+    blind: &Blind,
     sends: &[SendRow],
     i: &InteractionRow,
     late: bool,
 ) -> Result<i64, CommandError> {
-    let blind: Blind = label
-        .blind
-        .as_deref()
-        .and_then(|b| serde_json::from_str(b).ok())
-        .ok_or_else(|| {
-            CommandError::system("store-error", "a blind label's finding does not read")
-        })?;
     let info = blind.info()?;
-    let skew = skew(label).unwrap_or(0);
+    // A finding's label has its times (`verdict`).
+    let least = least_ahead(label).unwrap_or(i64::MAX);
     let mut before: Vec<&SendRow> = sends
         .iter()
-        .filter(|s| s.sent_ns.saturating_add(skew) < i.received_ns)
+        .filter(|s| may_precede(s.sent_ns, least, i.received_ns))
         .collect();
     before.sort_by_key(|s| (s.sent_ns, s.flow));
     let first = before.first().copied();
@@ -536,7 +1123,9 @@ async fn record(
         },
         "egress": label.egress,
         "late": late,
-        "matched_by": "an interaction with the label, from an address other than teapot's own, after the first send that carried it",
+        "control": blind.control,
+        "window_secs": blind.window_ns.map(|w| w / 1_000_000_000),
+        "matched_by": "an interaction with the label, from an address other than teapot's own, after the first send that carried it and within the window, the point's control label (sent with every payload, in the same carrier) uncalled when the window had closed",
     });
     let outcome = ctx
         .findings
@@ -546,21 +1135,220 @@ async fn record(
     Ok(outcome.recorded.id)
 }
 
+/// bn-76hd: what a scan's or a poll's verdicts tell the operator.
+///
+/// A target that shares teapot's egress (`oob-same-egress`), a path that
+/// fetches the URLs it sees (`oob-path-fetch`), labels with no control
+/// (`oob-no-control`), points still waiting for their window
+/// (`oob-pending`).
+#[must_use]
+pub fn advice(blind: &OobBlind) -> Vec<Advice> {
+    let mut out = Vec::new();
+    if blind.same_egress {
+        out.push(Advice::new(
+            AdviceLevel::Warn,
+            SAME_EGRESS,
+            format!(
+                "{} callback(s) came from the address the out-of-band server sees teapot's own requests come from: the target shares teapot's egress (the same host, or the same NAT), so the blind checks cannot tell its callbacks from teapot's and recorded no finding for them (source-excluded, listed in inconclusive). Scan from a host with another egress address to decide",
+                blind.source_excluded
+            ),
+        ));
+    }
+    if blind.path_fetch > 0 || blind.control > 0 {
+        out.push(Advice::new(
+            AdviceLevel::Warn,
+            PATH_FETCH,
+            format!(
+                "{} interaction(s) came to a control label, sent with each payload in the same part of the request but where no application acts on it: something on the path (a proxy, a scanner, a link unfurler) fetches the URLs it sees, so {} callback(s) of those points cannot be decided and no finding was recorded for them (path-fetch, listed in inconclusive)",
+                blind.control, blind.path_fetch
+            ),
+        ));
+    }
+    if blind.no_control > 0 {
+        out.push(Advice::new(
+            AdviceLevel::Info,
+            "oob-no-control",
+            format!(
+                "{} callback(s) came to labels whose sends did not all carry their path-fetch control (minted by an older teapot): they were not judged findings",
+                blind.no_control
+            ),
+        ));
+    }
+    if blind.pending > 0 {
+        let when = blind.decide_after.as_deref().map_or_else(
+            || {
+                "run `teapot oob poll` with no --label, --since or --until to decide them"
+                    .to_owned()
+            },
+            |at| format!("run `teapot oob poll` after {at} to decide them"),
+        );
+        out.push(Advice::new(
+            AdviceLevel::Info,
+            PENDING,
+            format!(
+                "{} callback(s) would be findings, but a point is decided only once its window has closed and the server has stored every callback of it, so the control label can still be seen: no verdict was written (pending, listed in inconclusive); {when}",
+                blind.pending
+            ),
+        )
+        .with_command("teapot oob poll"));
+    }
+    out
+}
+
+/// bn-76hd: what a scan's blind checks tell the operator.
+///
+/// [`advice`] on what its end judged, the points it did not decide
+/// (`oob-pending`: they make the scan incomplete, so it warns, with the
+/// latest decide time), and the points it did not test
+/// (`oob-uncontrolled`).
+#[must_use]
+pub fn scan_advice(oob: &ScanOob) -> Vec<Advice> {
+    let mut out: Vec<Advice> = oob
+        .matched
+        .as_ref()
+        .map_or_else(Vec::new, advice)
+        .into_iter()
+        .filter(|a| a.kind != PENDING)
+        .collect();
+    if oob.undecided > 0 {
+        let when = oob.decide_after.as_deref().map_or_else(
+            || "run `teapot oob poll`".to_owned(),
+            |at| format!("run `teapot oob poll` after {at}"),
+        );
+        let came = oob.matched.as_ref().map_or(0, |m| m.pending);
+        out.push(
+            Advice::new(
+                AdviceLevel::Warn,
+                PENDING,
+                format!(
+                    "{} blind point(s) were not decided by the scan's end, whose window and the server's storage delay had not passed, so a callback may still make a finding; {came} callback(s) already wait as pending. The scan is incomplete: {when} to decide them, and its reply gives their findings; this scan's result stays incomplete. A longer --oob-wait decides them within the scan ({PENDING})",
+                    oob.undecided
+                ),
+            )
+            .with_command("teapot oob poll"),
+        );
+    }
+    if oob.uncontrolled > 0 {
+        out.push(Advice::new(
+            AdviceLevel::Warn,
+            UNCONTROLLED,
+            format!(
+                "{} point(s) were not tested by the blind checks: the path-fetch control could not be written into the point's part of the request (a JSON value in no object, a multipart body without its boundary, a coded body) or was not sent, and no payload goes without it",
+                oob.uncontrolled
+            ),
+        ));
+    }
+    out
+}
+
 // ---- The scan's end -----------------------------------------------------------------
 
-/// The scan's last stage: waits up to `wait` (a stop ends it), collects the
-/// callbacks and judges the job's labels. Fills `oob` (labels, sends,
-/// `polled`, `matched`, `reason`).
+/// bn-76hd: the points of a scan not decided by a collection: how many,
+/// and the latest decide time among them (engine nanos).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Open {
+    count: u64,
+    latest: Option<i64>,
+}
+
+/// bn-76hd: of points whose decide times are `times` ([`decide_after`];
+/// `None`: it can never give a finding, so it is decided), those a whole
+/// collection that started at `listed_ns` does not decide.
+fn open_of(times: impl IntoIterator<Item = Option<i64>>, listed_ns: i64) -> Open {
+    let mut open = Open::default();
+    for at in times.into_iter().flatten() {
+        if !decided(listed_ns, at) {
+            open.count += 1;
+            open.latest = open.latest.max(Some(at));
+        }
+    }
+    open
+}
+
+/// bn-76hd: the points (controls not counted) of job `job` that a whole
+/// collection started at `listed_ns` does not decide, on a server whose
+/// storage delay is `delay_ns` (module docs, "The scan's end").
+fn open_points(
+    api: &Api<'_>,
+    job: u64,
+    delay_ns: i64,
+    listed_ns: i64,
+) -> Result<Open, CommandError> {
+    let conn = reader(api.ctx())?;
+    let (origin, pin) = (&api.binding.origin, api.binding.pin_text());
+    let labels = store::job_labels(&conn, origin, &pin, job).map_err(|e| store_error(&e))?;
+    let mut times = Vec::with_capacity(labels.len());
+    for label in &labels {
+        let blind = blind_of(label)?;
+        if blind.is_control {
+            continue;
+        }
+        let sends = store::sends(&conn, &label.label).map_err(|e| store_error(&e))?;
+        times.push(decide_after(label, &sends, blind.window_ns, delay_ns));
+    }
+    Ok(open_of(times, listed_ns))
+}
+
+/// bn-76hd: the most the end waits with no `--oob-wait`: the window, the
+/// storage delay and the margin, within the flag's maximum.
+fn default_wait(window: Duration, delay_ns: i64) -> Duration {
+    let delay = Duration::from_nanos(u64::try_from(delay_ns).unwrap_or(0));
+    window
+        .saturating_add(delay)
+        .saturating_add(Duration::from_secs(OOB_WAIT_MARGIN))
+        .min(Duration::from_secs(OOB_WAIT_MAX))
+}
+
+/// bn-76hd: waits until the engine's clock is past `latest` (every point
+/// can then be decided), `bound` has passed or the job is ending, whichever
+/// is first; the time waited.
+async fn wait_for(
+    cx: &Cx,
+    engine: &EngineCtx,
+    job: &JobRef,
+    bound: Duration,
+    latest: Option<i64>,
+) -> Duration {
+    let mut waited = Duration::ZERO;
+    let Some(at) = latest else {
+        return waited;
+    };
+    while waited < bound && job.ending().is_none() {
+        let now = nanos(engine.clock.now_utc());
+        if decided(now, at) {
+            break;
+        }
+        let left = u64::try_from(at.saturating_sub(now))
+            .unwrap_or(0)
+            .saturating_add(1);
+        let step = WAIT_STEP
+            .min(bound.saturating_sub(waited))
+            .min(Duration::from_nanos(left));
+        asupersync::time::sleep(cx.now(), step).await;
+        waited += step;
+    }
+    waited
+}
+
+/// The scan's last stage: waits, collects once and judges the job's labels.
+///
+/// It waits for its points to be decidable (module docs, "The scan's
+/// end"). Fills `oob` (labels, sends, `wait_secs`, `polled`, `matched`,
+/// `undecided`, `decide_after`, `reason`).
+///
+/// `wait`: `--oob-wait`; `None`: the default bound ([`default_wait`]).
 pub async fn end_stage(
     cx: &Cx,
     engine: &EngineCtx,
     job: &JobRef,
-    wait: Duration,
+    wait: Option<Duration>,
     oob: &mut ScanOob,
 ) {
     let tally = forget(job.id().0);
     oob.labels = tally.minted;
     oob.sends = tally.sends;
+    oob.controls = tally.controls;
+    oob.uncontrolled = tally.uncontrolled;
     if let Some(reason) = tally.refused {
         "unavailable".clone_into(&mut oob.state);
         oob.reason = Some(reason);
@@ -568,29 +1356,43 @@ pub async fn end_stage(
     if tally.minted == 0 {
         return;
     }
+    let id = job.id().0;
+    let window = Duration::from_secs(oob.window_secs);
     let mut waited = Duration::ZERO;
-    while waited < wait && job.ending().is_none() {
-        let step = WAIT_STEP.min(wait.saturating_sub(waited));
-        asupersync::time::sleep(cx.now(), step).await;
-        waited += step;
-    }
-    oob.wait_secs = waited.as_secs();
     let settled = async {
         let api = Api::prepare(engine)?;
+        let delay_ns = storage_delay(cx, &api).await?;
+        let bound = wait.unwrap_or_else(|| default_wait(window, delay_ns));
+        let latest = open_points(&api, id, delay_ns, i64::MIN)?.latest;
+        waited = wait_for(cx, engine, job, bound, latest).await;
+        let listed_ns = nanos(engine.clock.now_utc());
         let (_, whole) = collect_ours(cx, &api).await?;
-        let matched = settle(cx, &api, Jobs::Only(job.id().0), false).await?;
-        Ok::<_, CommandError>((matched, whole))
-    };
-    match settled.await {
-        Ok((matched, whole)) => {
+        let decide = whole.then_some(Decide {
+            listed_ns,
+            delay_ns,
+        });
+        let matched = settle(cx, &api, Jobs::Only(id), false, decide).await?;
+        let open = if whole {
+            open_points(&api, id, delay_ns, listed_ns)?
+        } else {
+            Open::default()
+        };
+        Ok::<_, CommandError>((matched, whole, open))
+    }
+    .await;
+    oob.wait_secs = waited.as_secs();
+    match settled {
+        Ok((matched, whole, open)) => {
             oob.polled = whole;
             if !whole {
                 oob.reason = Some("oob-poll-cut".to_owned());
             }
+            oob.undecided = open.count;
+            oob.decide_after = open.latest.and_then(rfc3339);
             oob.matched = Some(matched);
         }
         Err(error) => {
-            tracing::debug!(job = job.id().0, reason = %error.reason(), "the scan could not collect its callbacks");
+            tracing::debug!(job = id, reason = %error.reason(), "the scan could not collect its callbacks");
             oob.polled = false;
             oob.reason = Some(error.reason().to_owned());
         }
@@ -601,7 +1403,7 @@ pub async fn end_stage(
 mod tests {
     use super::*;
 
-    fn label(egress: &str, asked: i64, server: i64) -> LabelRow {
+    fn label(egress: &str, asked: i64, server: i64, answered: i64) -> LabelRow {
         LabelRow {
             label: "a".repeat(26),
             server: "https://oob.test:8443".to_owned(),
@@ -617,6 +1419,7 @@ mod tests {
             egress: Some(egress.to_owned()),
             asked_ns: Some(asked),
             server_ns: Some(server),
+            answered_ns: Some(answered),
             blind: None,
         }
     }
@@ -645,12 +1448,29 @@ mod tests {
     }
 
     const SECOND: i64 = 1_000_000_000;
+    const WINDOW: Option<i64> = Some(60 * SECOND);
+
+    const MS: i64 = 1_000_000;
+    const US: i64 = 1_000;
+
+    /// The server's clock runs 5 s ahead and the mint's round trip is 2 ms:
+    /// asked at engine 100 s, minted at server 105.001 s, answered at
+    /// engine 100.002 s. The server runs ahead by at least 4.999 s and at
+    /// most 5.001001 s.
+    fn mint5() -> LabelRow {
+        label(
+            "10.0.0.1",
+            100 * SECOND,
+            105 * SECOND + MS,
+            100 * SECOND + 2 * MS,
+        )
+    }
 
     /// The order of the rules, and each one alone deciding.
     #[test]
     fn an_interaction_is_a_finding_only_from_another_address_after_the_first_send() {
-        // The server's clock runs 5 s ahead: minted at engine 100 s, server 105 s.
-        let l = label("10.0.0.1", 100 * SECOND, 105 * SECOND);
+        let quiet = ControlState::Quiet;
+        let l = mint5();
         let sends = [
             SendRow {
                 flow: 7,
@@ -661,53 +1481,372 @@ mod tests {
                 sent_ns: 300 * SECOND,
             },
         ];
-        // After the first send (200 s engine = 205 s server).
+        let v = |control, window, source: &str, at| {
+            verdict(&l, &sends, control, window, &hit(source, at))
+        };
+        // After the first send (200 s engine = about 205 s server).
         assert_eq!(
-            verdict(&l, &sends, &hit("10.0.0.9:4000", 206 * SECOND)),
+            v(quiet, WINDOW, "10.0.0.9:4000", 206 * SECOND),
             Verdict::Finding
         );
-        // The same moment from teapot's own address, with any port.
+        // The same moment from teapot's own address, with any port: an
+        // excluded source, shown, never a finding.
         assert_eq!(
-            verdict(&l, &sends, &hit("10.0.0.1:4000", 206 * SECOND)),
-            Verdict::OwnEgress
+            v(quiet, WINDOW, "10.0.0.1:4000", 206 * SECOND),
+            Verdict::SourceExcluded
         );
         assert_eq!(
-            verdict(&l, &sends, &hit("[::ffff:10.0.0.1]:53", 206 * SECOND)),
-            Verdict::OwnEgress
+            v(quiet, WINDOW, "[::ffff:10.0.0.1]:53", 206 * SECOND),
+            Verdict::SourceExcluded
         );
-        // After the send on the server's clock as read, before it once the
-        // skew is counted.
+        assert!(Verdict::SourceExcluded.inconclusive());
+        // Before the send even with the least the server can run ahead
+        // (200 s + 4.999 s): certainly before. The server's time is rounded
+        // down to the microsecond, so its last microsecond is not certain.
         assert_eq!(
-            verdict(&l, &sends, &hit("10.0.0.9:4000", 204 * SECOND)),
+            v(quiet, WINDOW, "10.0.0.9:4000", 204 * SECOND),
             Verdict::BeforeSend
         );
         assert_eq!(
-            verdict(&l, &sends, &hit("10.0.0.9:4000", 205 * SECOND)),
+            v(quiet, WINDOW, "10.0.0.9:4000", 204 * SECOND + 999 * MS - US),
             Verdict::BeforeSend
+        );
+        assert_eq!(
+            v(quiet, WINDOW, "10.0.0.9:4000", 204 * SECOND + 999 * MS),
+            Verdict::Finding
+        );
+        // bn-76hd (the cmdi flake): a callback 0.5 ms after the send is
+        // within the mint's round trip. bn-283t's rule (the most the server
+        // can run ahead) judged it before the send and lost it.
+        assert_eq!(
+            v(quiet, WINDOW, "10.0.0.9:4000", 205 * SECOND + MS / 2),
+            Verdict::Finding
+        );
+        // The window runs from the first send, read with the most the
+        // server can run ahead (205.001001 s): its last nanosecond counts,
+        // the next does not, whatever later sends there were.
+        assert_eq!(
+            v(quiet, WINDOW, "10.0.0.9:4000", 265 * SECOND + MS + US),
+            Verdict::Finding
+        );
+        assert_eq!(
+            v(quiet, WINDOW, "10.0.0.9:4000", 265 * SECOND + MS + US + 1),
+            Verdict::AfterWindow
+        );
+        // A label with no window counts nothing.
+        assert_eq!(
+            v(quiet, None, "10.0.0.9:4000", 206 * SECOND),
+            Verdict::AfterWindow
         );
         // A source that does not read.
         assert_eq!(
-            verdict(&l, &sends, &hit("somewhere", 206 * SECOND)),
+            v(quiet, WINDOW, "somewhere", 206 * SECOND),
             Verdict::UnknownSource
         );
         // No send recorded: nothing the scan did can have caused it.
         assert_eq!(
-            verdict(&l, &[], &hit("10.0.0.9:4000", 206 * SECOND)),
+            verdict(&l, &[], quiet, WINDOW, &hit("10.0.0.9:4000", 206 * SECOND)),
             Verdict::NoSend
         );
         // A label without its mint times cannot place anything after a send.
-        let mut no_clock = l.clone();
-        no_clock.asked_ns = None;
-        assert_eq!(
-            verdict(&no_clock, &sends, &hit("10.0.0.9:4000", 900 * SECOND)),
-            Verdict::BeforeSend
-        );
+        for drop in [0, 1, 2] {
+            let mut no_clock = l.clone();
+            match drop {
+                0 => no_clock.asked_ns = None,
+                1 => no_clock.server_ns = None,
+                _ => no_clock.answered_ns = None,
+            }
+            assert_eq!(
+                verdict(
+                    &no_clock,
+                    &sends,
+                    quiet,
+                    WINDOW,
+                    &hit("10.0.0.9:4000", 206 * SECOND)
+                ),
+                Verdict::BeforeSend,
+                "{drop}"
+            );
+        }
         // Nor one without an egress tell a source from teapot's own.
-        let mut no_egress = l;
+        let mut no_egress = l.clone();
         no_egress.egress = None;
         assert_eq!(
-            verdict(&no_egress, &sends, &hit("10.0.0.9:4000", 206 * SECOND)),
+            verdict(
+                &no_egress,
+                &sends,
+                quiet,
+                WINDOW,
+                &hit("10.0.0.9:4000", 206 * SECOND)
+            ),
             Verdict::UnknownSource
+        );
+    }
+
+    /// bn-76hd: a server clock that runs behind the engine's bounds the same
+    /// way: the least ahead is negative.
+    #[test]
+    fn a_server_clock_behind_the_engines_is_read_the_same_way() {
+        // 3 s behind, a 2 ms round trip: minted at server 97.001 s.
+        let l = label(
+            "10.0.0.1",
+            100 * SECOND,
+            97 * SECOND + MS,
+            100 * SECOND + 2 * MS,
+        );
+        let sends = [SendRow {
+            flow: 7,
+            sent_ns: 200 * SECOND,
+        }];
+        let v = |at| {
+            verdict(
+                &l,
+                &sends,
+                ControlState::Quiet,
+                WINDOW,
+                &hit("10.0.0.9:1", at),
+            )
+        };
+        assert_eq!(v(196 * SECOND + 990 * MS), Verdict::BeforeSend);
+        assert_eq!(v(197 * SECOND), Verdict::Finding);
+    }
+
+    /// bn-76hd: the control decides before the source and the clock: a
+    /// called control makes even a perfect callback undecided, a missing
+    /// one too, and a control's own interaction is only that.
+    #[test]
+    fn the_control_decides_first() {
+        let l = mint5();
+        let sends = [SendRow {
+            flow: 7,
+            sent_ns: 200 * SECOND,
+        }];
+        let good = hit("10.0.0.9:4000", 206 * SECOND);
+        let v = |control| verdict(&l, &sends, control, WINDOW, &good);
+        assert_eq!(v(ControlState::Quiet), Verdict::Finding);
+        assert_eq!(v(ControlState::Called), Verdict::PathFetch);
+        assert_eq!(v(ControlState::Missing), Verdict::NoControl);
+        assert_eq!(v(ControlState::IsControl), Verdict::Control);
+        // Before the send or from teapot's own address, a control still
+        // counts as one.
+        assert_eq!(
+            verdict(
+                &l,
+                &[],
+                ControlState::IsControl,
+                WINDOW,
+                &hit("10.0.0.1:1", 1)
+            ),
+            Verdict::Control
+        );
+        // A path that fetches everything is said before the source.
+        assert_eq!(
+            verdict(
+                &l,
+                &sends,
+                ControlState::Called,
+                WINDOW,
+                &hit("10.0.0.1:1", 206 * SECOND)
+            ),
+            Verdict::PathFetch
+        );
+        for undecided in [Verdict::PathFetch, Verdict::NoControl] {
+            assert!(undecided.inconclusive());
+        }
+        for decided in [Verdict::Finding, Verdict::Control, Verdict::BeforeSend] {
+            assert!(!decided.inconclusive());
+        }
+    }
+
+    fn blind() -> Blind {
+        Blind {
+            check: "ssrf.oob".to_owned(),
+            title: String::new(),
+            description: String::new(),
+            remediation: String::new(),
+            severity: "high".to_owned(),
+            confidence: "firm".to_owned(),
+            endpoint: Endpoint {
+                shape_key: String::new(),
+                scheme: "http".to_owned(),
+                host: "app.test".to_owned(),
+                port: 80,
+                method: "GET".to_owned(),
+                template: "/fetch".to_owned(),
+            },
+            point: PointRef {
+                id: "q:url".to_owned(),
+                point: serde_json::Value::Null,
+            },
+            session: None,
+            control: None,
+            is_control: false,
+            window_ns: None,
+        }
+    }
+
+    /// Review th-1y5eqv: 51 distinct findings, then a second interaction
+    /// merged into the 51st: 51 counted, 50 listed. The list's cap does not
+    /// decide what is counted.
+    #[test]
+    fn findings_are_counted_once_each_past_the_listed_ids() {
+        let mut t = Tally::default();
+        for id in 1..=51 {
+            t.verdict(Verdict::Finding);
+            t.finding(id, id % 2 == 0);
+        }
+        t.verdict(Verdict::Finding);
+        t.finding(51, false);
+        t.verdict(Verdict::Finding);
+        t.finding(3, false);
+        assert_eq!(t.out.judged, 53);
+        assert_eq!(t.out.findings, 51);
+        assert_eq!(t.out.late, 25);
+        assert_eq!(t.out.finding_ids.len(), BLIND_LISTED);
+        assert_eq!(t.out.finding_ids, (1..=50).collect::<Vec<i64>>());
+    }
+
+    /// The undecided points: once per label and verdict, the first 50, an
+    /// excluded source setting `same_egress`; a pending one counted each
+    /// time and shown once, with when it can be decided.
+    #[test]
+    fn undecided_points_are_shown_once_each() {
+        let mut t = Tally::default();
+        let b = blind();
+        t.verdict(Verdict::SourceExcluded);
+        t.inconclusive("l1", &b, Verdict::SourceExcluded);
+        t.inconclusive("l1", &b, Verdict::SourceExcluded);
+        t.inconclusive("l1", &b, Verdict::PathFetch);
+        t.pending("l2", &b, Some(1_797_000_000 * SECOND));
+        t.pending("l2", &b, Some(1_797_000_000 * SECOND));
+        t.pending("l3", &b, None);
+        assert!(t.out.same_egress);
+        assert_eq!(t.out.source_excluded, 1);
+        assert_eq!(t.out.pending, 3);
+        assert_eq!(t.out.judged, 1, "a pending interaction is not judged");
+        assert_eq!(t.out.inconclusive.len(), 4);
+        assert_eq!(
+            t.out.inconclusive[0].endpoint,
+            "GET http://app.test:80/fetch"
+        );
+        assert_eq!(t.out.inconclusive[0].point, "q:url");
+        assert_eq!(t.out.inconclusive[2].verdict, "pending");
+        assert_eq!(
+            t.out.inconclusive[2].decide_after.as_deref(),
+            Some("2026-12-11T14:40:00Z")
+        );
+        assert_eq!(t.out.inconclusive[3].decide_after, None);
+        let advice = advice(&t.out);
+        let pending = advice.iter().find(|a| a.kind == PENDING).expect("pending");
+        assert!(
+            pending.message.contains("after 2026-12-11T14:40:00Z"),
+            "{}",
+            pending.message
+        );
+        for n in 0..60 {
+            t.inconclusive(&format!("m{n}"), &b, Verdict::NoControl);
+        }
+        assert_eq!(t.out.inconclusive.len(), BLIND_LISTED);
+        assert_eq!(t.out.inconclusive_omitted, 14);
+    }
+
+    /// bn-76hd (review th-3jbqc1): a point is decided after its first send,
+    /// the spread of the clock bounds, its window and the server's storage
+    /// delay; a label without one of them never.
+    #[test]
+    fn a_point_is_decided_once_its_window_and_the_storage_delay_have_passed() {
+        let l = mint5();
+        let sends = [
+            SendRow {
+                flow: 8,
+                sent_ns: 300 * SECOND,
+            },
+            SendRow {
+                flow: 7,
+                sent_ns: 200 * SECOND,
+            },
+        ];
+        // most - least = 5.001001 s - 4.999 s.
+        assert_eq!(
+            decide_after(&l, &sends, WINDOW, 3 * SECOND),
+            Some(200 * SECOND + 2 * MS + US + 60 * SECOND + 3 * SECOND)
+        );
+        assert_eq!(decide_after(&l, &sends, None, 3 * SECOND), None);
+        assert_eq!(decide_after(&l, &[], WINDOW, 3 * SECOND), None);
+        let mut no_clock = l;
+        no_clock.answered_ns = None;
+        assert_eq!(decide_after(&no_clock, &sends, WINDOW, 3 * SECOND), None);
+    }
+
+    /// bn-76hd: the storage delay is the worse of a request's read and an
+    /// HTTPS connection's handshake and idle time, plus the slack; without
+    /// the read or idle timeout there is none.
+    #[test]
+    fn the_storage_delay_is_read_from_the_servers_limits() {
+        let limit = |name: &str, value: u64| teapot_oob::wire::Limit {
+            name: name.to_owned(),
+            value,
+            reached: 0,
+        };
+        let plain = [
+            limit("read-timeout-ms", 10_000),
+            limit("idle-timeout-ms", 30_000),
+        ];
+        assert_eq!(delay_of(&plain), Some(12 * SECOND));
+        let tls = [
+            limit("read-timeout-ms", 10_000),
+            limit("idle-timeout-ms", 30_000),
+            limit("https-handshake-ms", 10_000),
+        ];
+        assert_eq!(delay_of(&tls), Some(42 * SECOND));
+        assert_eq!(delay_of(&plain[..1]), None);
+        assert_eq!(delay_of(&plain[1..]), None);
+    }
+
+    /// bn-76hd: a label's sends are controlled when each was also a send of
+    /// its control and the control had its own request too.
+    #[test]
+    fn every_send_of_a_label_carries_its_control() {
+        let send = |flow| SendRow { flow, sent_ns: 1 };
+        assert!(controlled(
+            &[send(2), send(3)],
+            &[send(1), send(2), send(3)]
+        ));
+        assert!(
+            !controlled(&[send(2), send(3)], &[send(1), send(2)]),
+            "flow 3 went without it"
+        );
+        assert!(!controlled(&[send(2)], &[send(2)]), "no request of its own");
+        assert!(!controlled(&[send(2)], &[]));
+        assert_eq!(control_header("teapot_oob_http"), "teapot-oob-http");
+    }
+
+    /// bn-76hd: a control's parameters hold each callback name the server
+    /// has, under its own name.
+    #[test]
+    fn a_control_carries_each_callback_name_in_its_own_parameter() {
+        let control = OobResult {
+            label: "c".repeat(26),
+            http: Some("http://oob.test/cc/".to_owned()),
+            host: None,
+            https: Some("https://cc.oob.test/".to_owned()),
+            dns: Some("cc.oob.test".to_owned()),
+            refused: None,
+            message: None,
+        };
+        assert_eq!(
+            control_params(&control),
+            [
+                (
+                    "teapot_oob_http".to_owned(),
+                    "http://oob.test/cc/".to_owned()
+                ),
+                (
+                    "teapot_oob_https".to_owned(),
+                    "https://cc.oob.test/".to_owned()
+                ),
+                ("teapot_oob_dns".to_owned(), "cc.oob.test".to_owned()),
+            ]
         );
     }
 
@@ -721,5 +1860,44 @@ mod tests {
         assert!(carries(label.as_bytes(), label));
         assert!(!carries(b"abcdefghijklmnopqrstuvwxy", label));
         assert!(!carries(b"anything", ""));
+    }
+
+    /// bn-76hd (review th-1oib1o): a point is open until a whole collection
+    /// starts after its decide time, whether or not a callback came; one
+    /// with no decide time can never give a finding, so it is decided.
+    #[test]
+    fn a_point_is_open_until_a_collection_starts_after_its_decide_time() {
+        let times = [None, Some(10), Some(20)];
+        let open = |listed| open_of(times, listed);
+        assert_eq!(
+            open(10),
+            Open {
+                count: 2,
+                latest: Some(20)
+            }
+        );
+        assert_eq!(
+            open(15),
+            Open {
+                count: 1,
+                latest: Some(20)
+            }
+        );
+        assert_eq!(open(20).count, 1);
+        assert_eq!(open(21), Open::default());
+        assert_eq!(open_of([None, None], i64::MIN), Open::default());
+    }
+
+    /// bn-76hd: with no `--oob-wait`, the end waits at most the window, the
+    /// storage delay and the margin, within the flag's maximum.
+    #[test]
+    fn the_default_wait_is_the_window_and_the_delay_within_the_maximum() {
+        let s = Duration::from_secs;
+        assert_eq!(
+            default_wait(s(60), 12 * SECOND),
+            s(60 + 12 + OOB_WAIT_MARGIN)
+        );
+        assert_eq!(default_wait(s(1), 3 * SECOND), s(1 + 3 + OOB_WAIT_MARGIN));
+        assert_eq!(default_wait(s(600), 12 * SECOND), s(OOB_WAIT_MAX));
     }
 }

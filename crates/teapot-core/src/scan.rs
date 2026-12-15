@@ -370,6 +370,12 @@ pub struct CheckSpec {
     /// starts.
     #[serde(default)]
     pub readback: u32,
+    /// bn-76hd: a blind check's path-fetch control sends per run (1 for a
+    /// check that declares `oob = true`, else 0): the endpoint's request as
+    /// captured, with a second label in parameters the target ignores, sent
+    /// before the run's first payload. Counted with the payloads.
+    #[serde(default)]
+    pub controls: u32,
 }
 
 impl CheckSpec {
@@ -388,6 +394,7 @@ impl CheckSpec {
             last_segment: false,
             per_directory: false,
             readback: 0,
+            controls: 0,
         }
     }
 
@@ -1204,7 +1211,9 @@ fn gated(check: &CheckSpec, profile: Profile, endpoint: &PlannedEndpoint) -> boo
 
 /// The requests of one run of `check` at `endpoint`.
 fn run_cost(check: &CheckSpec, options: &Options, endpoint: &PlannedEndpoint) -> Stages {
-    let payloads = u64::from(check.payloads.of(options.profile));
+    // bn-76hd: a blind check's control goes with its payloads.
+    let payloads =
+        u64::from(check.payloads.of(options.profile)).saturating_add(u64::from(check.controls));
     // bn-8gw9: a check's own baselines are sent only when the scan has no
     // baseline to give it (the probe stage gives every planned endpoint
     // one), so they are an upper bound only.

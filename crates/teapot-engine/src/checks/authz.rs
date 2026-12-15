@@ -236,6 +236,7 @@ pub fn spec(sessions: u32) -> CheckSpec {
         last_segment: false,
         per_directory: false,
         readback: 0,
+        controls: 0,
     }
 }
 

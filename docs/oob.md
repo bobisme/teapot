@@ -141,7 +141,7 @@ what `poll` copied into the project, with or without an engine.
 | --- | --- |
 | `teapot oob status` | Checks, in order: `config`, `resolve` (a pinned host first, as for any upstream), `connect`, `pin`, `credential`, `listener` and `delegation` (both from `/v1/health`). Each is its own result with a fix. The first that fails ends the run with exit 3; the ones after it are `skipped`. `delegation` is the server's NS delegation check: `ok` when the domain is delegated, `warn` with the NS names found and the server's fix when it is not delegated or unresolvable (DNS callbacks will not arrive; HTTP ones still do), and `not-applicable` on a server with no DNS listener. |
 | `teapot oob mint [--purpose TEXT] [--job N] [--check ID] [--flow FLOW] [--point ID]` | Mints a label and records it with what it is for. `--flow` takes an ID, `@last`, `@-n` or `@sel`. Returns the label and the callback URL. |
-| `teapot oob poll [--label L] [--since T] [--until T]` | Copies this project's new interactions into the project and lists what it holds that matches, oldest first. It then judges the blind checks' labels of every scan that ended (see [Blind checks](#blind-checks)); `blind` counts the verdicts. |
+| `teapot oob poll [--label L] [--since T] [--until T]` | Copies this project's new interactions into the project and lists what it holds that matches, oldest first. It then judges the blind checks' labels of every scan that ended (see [Blind checks](#blind-checks)); `blind` counts the verdicts and lists the points it could not decide, the pending ones with when a poll can. Only a poll with no `--label`, `--since` or `--until` decides a pending point. |
 | `teapot oob show ID` | One stored interaction and the label it came to. |
 | `teapot oob export ID [--output FILE]` | The exact bytes: to `FILE` (mode 0600), or in base64 as `raw` without `--output`. Their SHA-256 is checked again before they are written. |
 
@@ -211,7 +211,7 @@ Each check mints one label per insertion point, check and scan
 (`ctx:oob()`), through the same pinned client and pass gate as `teapot oob
 mint`. The label is recorded with the job, the check, the endpoint's flow,
 the point, the address the server saw the mint come from (teapot's own
-egress) and the mint's two times. A send whose payload holds the label is
+egress) and the mint's three times. A send whose payload holds the label is
 recorded with its flow and the time it was admitted, before anything of it
 was written. If a label cannot be minted (the server is unreachable, the
 pin or the secret is refused, the pass does not allow it), the run sends
@@ -219,31 +219,240 @@ nothing and is unevaluated; every later run of that scan refuses at once
 with the same reason, and the result's `oob` is `state: unavailable` with
 it.
 
-At its end the scan waits `--oob-wait` seconds (default 10, at most 300; 0
-collects at once, and a stop ends the wait), collects the callbacks and
-judges each interaction of its labels once:
+### The path-fetch control
 
-1. `no-send`: no send that carried the label was recorded.
-2. `unknown-source`: the source address does not read.
-3. `own-egress`: it came from the address the server saw the mint come
-   from: teapot itself.
-4. `before-send`: it arrived before the first send that carried the label.
-   The server's clock is read against the engine's with the mint: the
-   server's mint time minus the engine's time just before the mint request
-   was written bounds how far the server's clock runs ahead, and the
-   interaction must arrive later than the first send by more than that.
-5. Otherwise it is the check's finding at the endpoint and point. Its
-   evidence is the sends that carried the label before the interaction; its
-   detail names the label, the first send's flow and time, the interaction
+A proxy, a scanner or a link unfurler on the path can fetch the URLs it
+sees, or look up the names. It would fetch the payload's URL too, and that
+would look like the target's callback. So each point also gets a second
+label, its control, and the control goes where such a path looks: in the
+same part of the request as the payload, where no application acts on it.
+Every request that carries the point's label carries the control too, under
+`teapot_oob_http`, `teapot_oob_host`, `teapot_oob_https` and
+`teapot_oob_dns` (each when the server has that name), and always also in
+the query:
+
+| The point is in | The control goes |
+| --- | --- |
+| the query | in extra query parameters |
+| a path segment | in extra query parameters only |
+| a form body | in extra form fields |
+| a JSON body | in extra keys of the object that holds the point (through any arrays) |
+| an XML body | in a comment after the document's root element (`<!-- teapot_oob_http=... -->`) |
+| a multipart body | in extra parts, before the close delimiter |
+| a cookie | in extra cookies |
+| a header | in extra headers `teapot-oob-http`, ... |
+| a value inside another (base64, JWT, ...) | where the outermost value is |
+
+So anything that scans that part of the request for URLs or names sees
+the control's beside the payload's. Before the run's first payload, the
+engine also sends the endpoint's request as captured (the point holds its
+captured value) with the control written the same way. A path that fetches
+only the first URL it sees, or only one in a request new to it, calls that
+one.
+
+Every send of the control is recorded under the control label, a payload's
+also under the point's label. If the control cannot be written, no payload
+that carries the label is sent (`oob-control-unsent`), and the point is not
+tested: the result counts it (`oob.uncontrolled`, advice
+`oob-uncontrolled`). That happens for a JSON value that no object holds (a
+document that is a bare array or value), a multipart body whose type or
+framing is not the strict one, a body with `Content-Encoding`, and a
+callback name an XML comment cannot hold. The same holds when the
+control's own request is not answered or not recorded.
+
+A path segment has no part that no application acts on (any segment can
+route), so its control is only in the query. A path that fetches URLs it
+finds in the path and never reads the query is not covered: a callback
+there can be such a path's, not the target's.
+
+All four checks get the control, because each one writes the label's URL
+or host name into the request as text, which is what such a path acts on:
+
+- `ssrf.oob` sends the URL or the name as the value.
+- `xxe.oob` sends it as an entity's system id. A path that extracts URLs
+  from the body sees it there, and the control in the comment beside it.
+- `cmdi.oob` sends it after `curl -s` and `nslookup`. A path that fetches
+  URLs, or looks up names it sees (some intrusion detection does), sees it.
+- `ssti.oob` sends it inside a Smarty `{fetch}` or an ESI include. An ESI
+  processor that evaluates the include is the flaw itself; the control is
+  not an include, so it does not fetch it.
+
+The control's own request is one more send per point, counted with the
+payloads in the plan (`plan.stages.payloads`) and in the result
+(`oob.controls`).
+
+If anything calls the control label (from any source) by the time the
+point is decided, the path fetches what it sees. The point's interactions
+are then `path-fetch`: no finding, and shown in `inconclusive`.
+
+### Verdicts
+
+At its end the scan waits until its points can be decided, at most
+`--oob-wait` seconds ("The wait"; 0 collects at once, and a stop ends the
+wait), collects the callbacks and judges each interaction of its labels
+once. The first rule that applies
+decides:
+
+1. `control`: an interaction of a control label. It makes the point's
+   interactions `path-fetch`.
+2. `no-send`: no send that carried the label was recorded.
+3. `no-control`: a send of the label did not carry its control, or the
+   control's own request was not recorded (a label minted by an older
+   teapot). Inconclusive.
+4. `path-fetch`: the point's control label was called. Inconclusive.
+5. `unknown-source`: the source address does not read.
+6. `source-excluded`: it came from the address the server saw the mint
+   come from. That is teapot itself, or a target that shares teapot's
+   egress: one on the same host, or behind the same NAT. Teapot cannot
+   tell the two apart, so this is never a finding. It is inconclusive, and
+   the result says the target shares teapot's egress (`same_egress`, advice
+   `oob-same-egress`). To decide, scan from a host with another egress
+   address.
+7. `before-send`: it came certainly before the first send that carried the
+   label (see [The clock](#the-clock)).
+8. `after-window`: it came more than `--oob-window` seconds after the
+   first send that carried the label (see [The window](#the-window)). The
+   window is kept with the label, so a later `teapot oob poll` applies the
+   same bound.
+9. Otherwise it is the check's finding at the endpoint and point, once the
+   point is decided (see [Deciding](#deciding)); until then it is
+   `pending`. Its evidence is the sends that carried the label and can
+   have come before the interaction. Its detail names the label, its
+   control, the window, the first send's flow and time, the interaction
    (id, protocol, source, time, method, target, host, raw SHA-256 and
    length) and the egress. The client secret is never in it.
 
-A callback that comes after the scan becomes a finding at the next `teapot
-oob poll`, judged by the same rules and marked `late` in its detail. A
-running scan's labels are judged only by its own end. Each verdict is kept
-(`oob_verdicts`), so an interaction is judged once. When the scan minted
-labels and could not collect their callbacks, it is incomplete
-(`oob-unpolled`); a later poll still judges them.
+`oob.matched` counts each verdict. `findings` counts distinct findings: a
+callback that merges into a finding already counted is not counted again,
+however many ids `finding_ids` lists (at most 50). `inconclusive` lists the
+first 50 points that could not be decided, once per label and verdict,
+with the check, the endpoint, the point and the label; a pending point's
+entry also says when a poll can decide it (`decide_after`).
+
+A finding recorded by a `teapot oob poll` after its scan ended is marked
+`late` in its detail. A running scan's labels are judged only by its own
+end. Each verdict is kept (`oob_verdicts`), so an interaction is judged
+once. When the scan minted labels and could not collect their callbacks,
+it is incomplete (`oob-unpolled`); a later poll still judges them.
+
+A scan that ends with a point not decided yet is incomplete too
+(`oob-pending`): the point's window and the storage delay had not passed
+when the scan collected ("Deciding"), whether or not a callback had come
+(`oob.undecided` counts them). A finding may still come from it, so every
+gate that reads the scan's completeness treats it as it treats any
+incomplete scan. `--fail-on`
+fails its gate with reason `incomplete` (exit 3, not 0), a `--baseline` gate counts it
+`run-incomplete`, and `baselines save` needs `--allow-incomplete`. The
+advice gives the latest decide time (`oob.decide_after`) and `teapot oob
+poll`. A later poll that decides the points does not rewrite the scan's
+result: the scan stays incomplete, and the poll's reply counts the points
+it decided and their findings (late). The default wait decides every
+point within the scan ("The wait").
+
+### Deciding
+
+A path can call the control later than the payload: an unfurler with a
+queue, a slower DNS path. So no finding is recorded while a call of the
+control that counts could still come, and nothing is recorded and then
+taken back. An interaction that would be a finding is `pending`: counted
+(`pending`), listed in `inconclusive` with `decide_after`, never in the
+findings, and with no verdict kept, so the next collection judges it again.
+The advice (`oob-pending`) says when to poll.
+
+The point is decided by the first collection, the scan's end or a `teapot
+oob poll`, that
+
+- lists every interaction the server holds: no `--label`, `--since` or
+  `--until`, and not cut (`oob-poll-cut`), and
+- starts after `decide_after`: the first send, plus the spread of the
+  clock bounds (the mint's round trip), plus the window, plus the server's
+  storage delay.
+
+The storage delay is how long after an interaction's time the server may
+store it. A request's time is its first byte, and it is stored once it has
+been read, within the server's read timeout. An HTTPS connection that sends
+no request is stored when its handshake and idle timeouts have run out.
+The engine reads these timeouts from the server's health and adds 2 s for
+the write itself: with the server's defaults, 12 s without `--https` and
+42 s with it. A server whose health does not list them decides nothing:
+a collection that has a blind point to decide fails with `oob-no-delay`
+(one with none never reads the timeouts). When the window has closed and
+the delay has passed, every call of the control in the window is in the
+listing. If there is one, the point is `path-fetch`; otherwise the
+interaction is the finding. A control called after that is past the
+window and changes nothing.
+
+`teapot oob status` counts the interactions of ended scans that no
+collection has judged yet (`undecided`); a poll judges them.
+
+### The window
+
+`--oob-window` (default 60 s, 1 to 86400) bounds how long after the first
+send a callback counts. A point becomes a finding only after its window
+has closed, so the window also delays every finding: with the default,
+about 72 s after the point's first send (60 s, the round trip and the
+12 s delay). With the default wait the scan's end waits for that, so a
+default blind scan ends with every point decided; a shorter `--oob-wait`
+leaves the last points undecided, and a `teapot oob poll` after their
+`decide_after` decides them.
+
+60 s is the default because the four checks' callbacks are made while the
+target handles the request (a fetch, a parse, a command, a render) and
+arrive within a second or two; a target that queues the work (a webhook
+worker, a background job) usually reaches it within a minute. A longer
+window would delay every finding for the rare later callback, and the
+later a callback comes, the weaker its link to the send. For a target known
+to work later, give a longer window, up to a day.
+
+### The wait
+
+A point is decided by time, not by what came: once a collection that
+listed every interaction started after its decide time (first send, the
+clock bounds' spread, the window and the storage delay). A point with no
+send can never give a finding, so it is decided. At its end the scan reads
+the storage delay, works out the latest decide time of its points, and
+waits until then, until `--oob-wait` runs out or until it is stopped,
+whichever is first; then it collects once. Collecting earlier would
+decide nothing, so the wait ends as soon as every point can be decided.
+
+With no `--oob-wait` the most it waits is the window, the storage delay
+and 5 s, at most 300 s. A point's decide time is at most that long after
+the end begins (its first send was before the end), so a default blind
+scan ends complete: with the defaults, at most 77 s (60 + 12 + 5) without
+`--https` and 107 s with it, less the time since the last point's first
+send. That is the trade-off: scan time against completeness.
+
+- To keep a scan short, give a shorter `--oob-wait` (0 collects at once).
+  The points whose window is still open are undecided, and the scan is
+  incomplete (`oob-pending`): `--wait` fails its `incomplete` gate (exit 3),
+  even if nothing would have come. A later `teapot oob poll` decides them;
+  the scan's result stays incomplete.
+- A shorter `--oob-window` shortens the wait, at the cost of the callbacks
+  of a target that works later.
+- A window past about 280 s cannot fit in the 300 s bound: such a scan
+  ends incomplete, and a poll decides its points.
+
+### The clock
+
+The server's clock and the engine's are not the same clock. The mint gives
+three times: the engine's just before the request was written, the
+server's when it minted (to the microsecond), and the engine's just after
+the answer was read. The server read the request after it was written and
+answered before the answer was read. So its clock runs ahead of the
+engine's by at least (server's time minus the answer's time) and at most
+(server's time minus the request's time). The two bounds differ by the
+mint's round trip.
+
+- An interaction is `before-send` only when it is before the first send
+  even with the least the server's clock can run ahead. A callback the
+  target made after the send is never judged before it, however close the
+  target is to the server.
+- The window ends at the first send plus the window, read with the most the
+  server's clock can run ahead.
+
+The cost: an interaction less than one mint round trip before the first
+recorded send counts as after it. Only a party that saw the label before
+that send can make one, and only the run's own sends give the label out.
 
 ## The pin
 

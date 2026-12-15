@@ -1073,28 +1073,28 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
           {
             "id": "ssrf.oob",
             "kind": "active",
-            "line": 84,
+            "line": 91,
             "severity": "high",
             "state": "enabled"
           },
           {
             "id": "xxe.oob",
             "kind": "active",
-            "line": 117,
+            "line": 124,
             "severity": "high",
             "state": "enabled"
           },
           {
             "id": "cmdi.oob",
             "kind": "active",
-            "line": 146,
+            "line": 153,
             "severity": "high",
             "state": "enabled"
           },
           {
             "id": "ssti.oob",
             "kind": "active",
-            "line": 171,
+            "line": 178,
             "severity": "high",
             "state": "enabled"
           }

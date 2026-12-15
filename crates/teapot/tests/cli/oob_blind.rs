@@ -16,7 +16,25 @@
 //! callback after the scan is a late finding at the next `teapot oob poll`,
 //! and that without `[oob]` the blind checks are not planned and the result
 //! says why.
+//!
+//! bn-76hd: that each run sends its path-fetch control before its first
+//! payload and every payload carries it too, that a path that fetches every
+//! URL (`/app/blind/unfurl`) makes the point `path-fetch` with no finding,
+//! that an intermediary that reads only an XML body, only a JSON body or
+//! only the headers sees the control there and gives no finding (review
+//! th-366m2l), that a control called after the payload keeps the point
+//! pending and then makes it `path-fetch` (review th-3jbqc1), that a genuine
+//! callback becomes a finding at the first collection after its window, that
+//! a callback from teapot's own address is shown as `source-excluded` and the
+//! result says the target shares teapot's egress, and that a callback after
+//! `--oob-window` is no finding.
+//!
+//! The server runs with 1 s read, idle and handshake timeouts, so its
+//! storage delay (`teapot_engine::oob_blind`, "Deciding") is 3 s and a
+//! point with a 5 s window is decided about 8 s after its first send: long
+//! after a scan here ends, so its points are pending at its end.
 
+use std::fmt::Write as _;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt as _;
@@ -75,12 +93,18 @@ impl Oob {
             .expect("store")
             .add_client("blind", OffsetDateTime::now_utc())
             .expect("client");
+        // Short timeouts: a short storage delay, so a point is decided
+        // seconds after its window.
+        let mut limits = Limits::default();
+        limits.http.read_timeout = std::time::Duration::from_secs(1);
+        limits.http.idle_timeout = std::time::Duration::from_secs(1);
+        limits.handshake_timeout = std::time::Duration::from_secs(1);
         let config = Config {
             data,
             http: "127.0.0.1:0".parse().expect("addr"),
             api: "127.0.0.1:0".parse().expect("addr"),
             public_http: None,
-            limits: Limits::default(),
+            limits,
         };
         let domain = DomainConfig {
             dns: Some("127.0.0.1:0".parse().expect("addr")),
@@ -252,18 +276,37 @@ impl World {
     /// A flow imported from a HAR (nothing sent): `GET path`, or `POST path`
     /// with an XML body.
     fn import(&self, method: &str, path: &str, xml: Option<&str>) -> String {
+        self.import_with(method, path, xml.map(|x| ("application/xml", x)), &[])
+    }
+
+    /// As [`World::import`], with a body of any type and more headers.
+    fn import_with(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<(&str, &str)>,
+        headers: &[(&str, &str)],
+    ) -> String {
         let port = self.port();
-        let xml_body = xml.map_or_else(String::new, |x| {
+        let xml_body = body.map_or_else(String::new, |(mime, text)| {
             format!(
-                r#","postData":{{"mimeType":"application/xml","text":{}}}"#,
-                Value::from(x)
+                r#","postData":{{"mimeType":{},"text":{}}}"#,
+                Value::from(mime),
+                Value::from(text)
             )
         });
-        let content_type = if xml.is_some() {
-            r#",{"name":"Content-Type","value":"application/xml"}"#
-        } else {
-            ""
-        };
+        let content_type = body.map(|(mime, _)| ("Content-Type", mime));
+        let mut rows = String::new();
+        for (name, value) in content_type.iter().chain(headers) {
+            write!(
+                rows,
+                r#",{{"name":{},"value":{}}}"#,
+                Value::from(*name),
+                Value::from(*value)
+            )
+            .expect("a String takes every write");
+        }
+        let content_type = rows;
         let har = format!(
             r#"{{"log":{{"version":"1.2","creator":{{"name":"t"}},"entries":[
 {{"startedDateTime":"2026-12-15T10:00:00Z","request":{{"method":"{method}","url":"http://127.0.0.1:{port}{path}","httpVersion":"HTTP/1.1","headers":[{{"name":"Host","value":"127.0.0.1:{port}"}}{content_type}],"bodySize":0{xml_body}}},
@@ -280,12 +323,110 @@ impl World {
 
     /// `scan start FLOW --checks CHECKS ...`, waited for: its result.
     fn scan(&self, flow: &str, checks: &str, extra: &[&str]) -> Value {
-        let mut args = vec!["scan", "start", flow, "--checks", checks, "--oob-wait", "0"];
+        self.scan_reply(flow, checks, extra)["scan"].clone()
+    }
+
+    /// As [`World::scan`], the whole reply (its advice too), with
+    /// `--oob-wait 0` unless `extra` gives a wait. A scan that ends with a
+    /// point not decided yet (its window and the storage delay had not
+    /// passed, whether or not a callback came) is incomplete
+    /// (`oob-pending`), so its `--wait` fails the `incomplete` gate (exit
+    /// 3); any other exits 0. A pending callback is always of such a point.
+    fn scan_reply(&self, flow: &str, checks: &str, extra: &[&str]) -> Value {
+        let mut args = extra.to_vec();
+        if !extra.contains(&"--oob-wait") {
+            args.extend_from_slice(&["--oob-wait", "0"]);
+        }
+        let (exit, value) = self.scan_exit(flow, checks, &args);
+        let scan = &value["scan"];
+        let undecided = scan["oob"]["undecided"].as_u64().unwrap_or(0);
+        if undecided > 0 {
+            assert_eq!(exit, 3, "{value:#}");
+            assert_eq!(gates(&value), ["incomplete"], "{value:#}");
+            assert_eq!(scan["complete"], false, "{value:#}");
+            assert_eq!(scan["incomplete"], "oob-pending", "{value:#}");
+            assert!(scan["oob"]["decide_after"].is_string(), "{value:#}");
+        } else {
+            assert_eq!(
+                scan["oob"]["matched"]["pending"].as_u64().unwrap_or(0),
+                0,
+                "{value:#}"
+            );
+            assert_eq!(exit, 0, "{value:#}");
+        }
+        value
+    }
+
+    /// `scan start FLOW --checks CHECKS EXTRA --wait --yes`, as given (the
+    /// default `--oob-wait` when `extra` has none): the exit, which a gate
+    /// makes 3, and the reply.
+    fn scan_exit(&self, flow: &str, checks: &str, extra: &[&str]) -> (i32, Value) {
+        let mut args = vec!["scan", "start", flow, "--checks", checks];
         args.extend_from_slice(extra);
         args.extend_from_slice(&["--wait", "--yes"]);
-        let (exit, value) = self.json(&args);
-        assert_eq!(exit, 0, "{value:#}");
-        value["scan"].clone()
+        self.json(&args)
+    }
+
+    /// bn-76hd: each control label's first send, and the first send of the
+    /// label it is the control of (engine nanos).
+    fn control_order(&self) -> Vec<(i64, i64)> {
+        let conn = self.store();
+        let mut stmt = conn
+            .prepare(
+                "SELECT (SELECT min(sent_ns) FROM oob_sends WHERE label = c.label), \
+                        (SELECT min(sent_ns) FROM oob_sends WHERE label = p.label) \
+                 FROM oob_labels c JOIN oob_labels p \
+                   ON json_extract(p.blind, '$.control') = c.label \
+                 WHERE json_extract(c.blind, '$.is_control') = 1 ORDER BY c.label",
+            )
+            .expect("prepare");
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("query")
+            .map(|r| r.expect("row"))
+            .collect()
+    }
+
+    /// bn-76hd: the sends of each point's label that were not also sends of
+    /// its control (the payload went without it): none.
+    fn uncontrolled_sends(&self) -> i64 {
+        self.store()
+            .query_row(
+                "SELECT count(*) FROM oob_sends s JOIN oob_labels p ON p.label = s.label \
+                 WHERE json_extract(p.blind, '$.control') IS NOT NULL \
+                 AND NOT EXISTS (SELECT 1 FROM oob_sends c WHERE c.flow = s.flow \
+                   AND c.label = json_extract(p.blind, '$.control'))",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count")
+    }
+
+    /// bn-76hd: `teapot oob poll` once every pending point the tallies
+    /// `blinds` list can be decided (its `decide_after` has passed): the
+    /// poll's tally.
+    fn poll_after(&self, blinds: &[&Value]) -> Value {
+        let latest = blinds
+            .iter()
+            .filter_map(|b| b["inconclusive"].as_array())
+            .flatten()
+            .filter(|i| i["verdict"] == "pending")
+            .map(|i| i["decide_after"].as_str().expect("decide_after"))
+            .max_by_key(|at| OffsetDateTime::parse(at, &Rfc3339).expect("a time"))
+            .expect("a pending point");
+        self.poll_after_time(latest)
+    }
+
+    /// bn-76hd: `teapot oob poll` once the engine's clock is past `at`
+    /// (RFC 3339): the poll's tally.
+    fn poll_after_time(&self, at: &str) -> Value {
+        let latest = OffsetDateTime::parse(at, &Rfc3339).expect("a time");
+        let wait = latest - OffsetDateTime::now_utc() + time::Duration::milliseconds(100);
+        if wait.is_positive() {
+            std::thread::sleep(wait.unsigned_abs());
+        }
+        let (exit, polled) = self.json(&["oob", "poll"]);
+        assert_eq!(exit, 0, "{polled:#}");
+        polled["polled"]["blind"].clone()
     }
 
     fn store(&self) -> teapot_store::annotate::Connection {
@@ -395,6 +536,20 @@ fn assert_blind_finding(w: &World, oob: &Oob, check_id: &str, protocol: Option<&
 }
 
 /// The blind checks' result of a scan: (labels, sends, findings judged).
+/// The `gate-failed` entries' reason words, in order.
+fn gates(value: &Value) -> Vec<String> {
+    value["advice"]
+        .as_array()
+        .expect("advice")
+        .iter()
+        .filter(|a| a["type"] == "gate-failed")
+        .map(|a| {
+            let m = a["message"].as_str().expect("a message");
+            m.split(':').next().unwrap_or(m).to_owned()
+        })
+        .collect()
+}
+
 fn oob_of(scan: &Value) -> (u64, u64, u64) {
     let oob = &scan["oob"];
     assert_eq!(oob["state"], "ready", "{scan:#}");
@@ -407,11 +562,32 @@ fn oob_of(scan: &Value) -> (u64, u64, u64) {
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one scan followed from its sends to the poll that decides it"
+)]
 fn a_callback_from_the_target_after_the_send_is_the_blind_checks_finding_and_the_control_has_none()
 {
     let oob = Oob::start();
     oob.callbacks_from(TARGET, false);
     let w = World::new(Some(&oob), "");
+    // bn-76hd (review th-3jbqc1): a point is decided only once its window
+    // has closed; the scans end at once, so their points are pending.
+    let pending = |scan: &Value| {
+        let matched = &scan["oob"]["matched"];
+        assert_eq!(matched["findings"], 0, "{scan:#}");
+        assert!(
+            matched["pending"].as_u64().is_some_and(|n| n >= 1),
+            "{scan:#}"
+        );
+        assert!(
+            matched["inconclusive"].as_array().is_some_and(|i| i
+                .iter()
+                .any(|i| i["verdict"] == "pending" && i["decide_after"].is_string())),
+            "{scan:#}"
+        );
+        matched.clone()
+    };
 
     // SSRF: a URL in the query is fetched.
     let flow = w.import(
@@ -419,11 +595,30 @@ fn a_callback_from_the_target_after_the_send_is_the_blind_checks_finding_and_the
         "/app/blind/fetch?url=https%3A%2F%2Fexample.test%2F",
         None,
     );
-    let scan = w.scan(&flow, "ssrf.oob", &["--points", "query"]);
-    let (labels, sends, findings) = oob_of(&scan);
-    assert_eq!((labels, findings), (1, 1), "{scan:#}");
+    let scan = w.scan(
+        &flow,
+        "ssrf.oob",
+        &["--points", "query", "--oob-window", "5"],
+    );
+    let (labels, sends, _) = oob_of(&scan);
+    assert_eq!(labels, 1, "{scan:#}");
     assert!(sends >= 1, "{scan:#}");
-    assert_blind_finding(&w, &oob, "ssrf.oob", Some("http"), false);
+    let ssrf = pending(&scan);
+    // bn-76hd: one control, sent and recorded before the first payload,
+    // never called by this target; the plan counted it with the payloads.
+    assert_eq!(scan["oob"]["controls"], 1, "{scan:#}");
+    assert_eq!(scan["oob"]["window_secs"], 5, "{scan:#}");
+    assert_eq!(scan["oob"]["matched"]["control"], 0, "{scan:#}");
+    assert_eq!(
+        scan["plan"]["stages"]["payloads"]["exact_if_silent"], 5,
+        "{scan:#}"
+    );
+    let order = w.control_order();
+    assert_eq!(order.len(), 1, "{order:?}");
+    assert!(
+        order.iter().all(|(control, payload)| control < payload),
+        "{order:?}"
+    );
 
     // XXE: the external entity of the document is fetched.
     let flow = w.import(
@@ -431,20 +626,68 @@ fn a_callback_from_the_target_after_the_send_is_the_blind_checks_finding_and_the
         "/app/blind/xml",
         Some("<order><item>1</item></order>"),
     );
-    let scan = w.scan(&flow, "xxe.oob", &["--methods", "all", "--points", "body"]);
-    let (labels, _, findings) = oob_of(&scan);
-    assert!(labels >= 1 && findings >= 1, "{scan:#}");
-    let found = w.findings("xxe.oob");
-    assert_ne!(found.len(), 0);
-    assert_blind_finding_each(&w, &oob, "xxe.oob");
+    let scan = w.scan(
+        &flow,
+        "xxe.oob",
+        &["--methods", "all", "--points", "body", "--oob-window", "5"],
+    );
+    let (labels, _, _) = oob_of(&scan);
+    assert!(labels >= 1, "{scan:#}");
+    let xxe = pending(&scan);
 
     // Command injection: the lookup of the label's name, and the fetch of
-    // its URL, each judged a finding.
+    // its URL.
     let flow = w.import("GET", "/app/blind/lookup?host=example.test", None);
-    let scan = w.scan(&flow, "cmdi.oob", &["--points", "query"]);
-    let (labels, _, findings) = oob_of(&scan);
-    assert_eq!((labels, findings), (1, 1), "{scan:#}");
-    assert_blind_finding(&w, &oob, "cmdi.oob", None, false);
+    let scan = w.scan(
+        &flow,
+        "cmdi.oob",
+        &["--points", "query", "--oob-window", "5"],
+    );
+    let (labels, _, _) = oob_of(&scan);
+    assert_eq!(labels, 1, "{scan:#}");
+    let cmdi = pending(&scan);
+
+    // Template injection: the ESI include is fetched.
+    let flow = w.import("GET", "/app/blind/greet?name=ana", None);
+    let scan = w.scan(
+        &flow,
+        "ssti.oob",
+        &["--points", "query", "--oob-window", "5"],
+    );
+    let ssti = pending(&scan);
+
+    // The control takes the same payloads and calls nothing: labels and
+    // sends, no interaction. The default window is 60 s.
+    let made = blind::made();
+    let flow = w.import(
+        "GET",
+        "/app/blind/safe?url=https%3A%2F%2Fexample.test%2F",
+        None,
+    );
+    let scan = w.scan(&flow, "ssrf.oob,cmdi.oob,ssti.oob", &["--points", "query"]);
+    let (labels, sends, findings) = oob_of(&scan);
+    assert!(labels >= 3 && sends >= 3, "{scan:#}");
+    assert_eq!(findings, 0, "{scan:#}");
+    assert_eq!(scan["oob"]["window_secs"], 60, "{scan:#}");
+    assert_eq!(scan["oob"]["matched"]["judged"], 0, "{scan:#}");
+    assert_eq!(scan["oob"]["matched"]["pending"], 0, "{scan:#}");
+    assert_eq!(blind::made(), made);
+
+    // bn-76hd (review th-366m2l): every payload carried its control.
+    assert_eq!(w.uncontrolled_sends(), 0);
+
+    // The first poll after their windows closed decides them: each check's
+    // finding, recorded after its scan ended (late).
+    let tally = w.poll_after(&[&ssrf, &xxe, &cmdi, &ssti]);
+    assert!(
+        tally["findings"].as_u64().is_some_and(|n| n >= 4),
+        "{tally:#}"
+    );
+    assert_eq!(tally["pending"], 0, "{tally:#}");
+    assert_blind_finding(&w, &oob, "ssrf.oob", Some("http"), true);
+    assert_ne!(w.findings("xxe.oob").len(), 0);
+    assert_blind_finding_each(&w, &oob, "xxe.oob", true);
+    assert_blind_finding(&w, &oob, "cmdi.oob", None, true);
     let cmdi: Vec<_> = w
         .verdicts()
         .into_iter()
@@ -456,38 +699,12 @@ fn a_callback_from_the_target_after_the_send_is_the_blind_checks_finding_and_the
             "{protocol}: {cmdi:?}"
         );
     }
-
-    // Template injection: the ESI include is fetched.
-    let flow = w.import("GET", "/app/blind/greet?name=ana", None);
-    let scan = w.scan(&flow, "ssti.oob", &["--points", "query"]);
-    let (_, _, findings) = oob_of(&scan);
-    assert_eq!(findings, 1, "{scan:#}");
-    assert_blind_finding(&w, &oob, "ssti.oob", Some("http"), false);
-
-    // The control takes the same payloads and calls nothing: labels and
-    // sends, no interaction, no finding.
-    let before =
-        w.findings("ssrf.oob").len() + w.findings("cmdi.oob").len() + w.findings("ssti.oob").len();
-    let made = blind::made();
-    let flow = w.import(
-        "GET",
-        "/app/blind/safe?url=https%3A%2F%2Fexample.test%2F",
-        None,
-    );
-    let scan = w.scan(&flow, "ssrf.oob,cmdi.oob,ssti.oob", &["--points", "query"]);
-    let (labels, sends, findings) = oob_of(&scan);
-    assert!(labels >= 3 && sends >= 3, "{scan:#}");
-    assert_eq!(findings, 0, "{scan:#}");
-    assert_eq!(scan["oob"]["matched"]["judged"], 0, "{scan:#}");
-    assert_eq!(blind::made(), made);
-    let after =
-        w.findings("ssrf.oob").len() + w.findings("cmdi.oob").len() + w.findings("ssti.oob").len();
-    assert_eq!(before, after);
+    assert_blind_finding(&w, &oob, "ssti.oob", Some("http"), true);
 }
 
 /// Each finding of `check_id` is a blind one (an XML body has a point per
 /// element, each with its own label).
-fn assert_blind_finding_each(w: &World, oob: &Oob, check_id: &str) {
+fn assert_blind_finding_each(w: &World, oob: &Oob, check_id: &str, late: bool) {
     for (detail, evidence) in w.findings(check_id) {
         let sent = detail["sent"]["flow"].as_u64().expect("the send's flow");
         assert!(evidence.contains(&sent), "{detail:#}");
@@ -498,7 +715,7 @@ fn assert_blind_finding_each(w: &World, oob: &Oob, check_id: &str) {
                 .is_some_and(|s| s.starts_with("127.0.0.2:")),
             "{detail:#}"
         );
-        assert_eq!(detail["late"], false);
+        assert_eq!(detail["late"], late);
         assert!(!detail.to_string().contains(&oob.secret));
     }
 }
@@ -536,24 +753,48 @@ fn a_callback_from_teapots_own_address_or_before_the_send_is_no_finding() {
     let oob = Oob::start();
     let w = World::new(Some(&oob), EARLY);
 
-    // From the engine's own address: own egress.
+    // From the engine's own address: a target on teapot's host (or behind
+    // its NAT) is an excluded source. No finding, but shown: the point is
+    // inconclusive, and the result says the target shares teapot's egress.
     oob.callbacks_from(ENGINE, false);
     let flow = w.import(
         "GET",
         "/app/blind/fetch?url=https%3A%2F%2Fexample.test%2F",
         None,
     );
-    let scan = w.scan(&flow, "ssrf.oob", &["--points", "query"]);
-    let (labels, sends, findings) = oob_of(&scan);
+    let reply = w.scan_reply(&flow, "ssrf.oob", &["--points", "query"]);
+    let scan = &reply["scan"];
+    let (labels, sends, findings) = oob_of(scan);
     assert_eq!((labels, findings), (1, 0), "{scan:#}");
     assert!(sends >= 1);
+    let matched = &scan["oob"]["matched"];
     assert!(
-        scan["oob"]["matched"]["own_egress"]
-            .as_u64()
-            .is_some_and(|n| n >= 1),
+        matched["source_excluded"].as_u64().is_some_and(|n| n >= 1),
         "{scan:#}"
     );
+    assert_eq!(matched["same_egress"], true, "{scan:#}");
+    let shown = matched["inconclusive"].as_array().expect("inconclusive");
+    assert_eq!(shown.len(), 1, "{scan:#}");
+    assert_eq!(shown[0]["verdict"], "source-excluded", "{scan:#}");
+    assert_eq!(shown[0]["check"], "ssrf.oob", "{scan:#}");
+    assert!(
+        shown[0]["endpoint"].as_str().is_some_and(
+            |e| e.starts_with("GET http://127.0.0.1:") && e.ends_with("/app/blind/fetch")
+        ),
+        "{scan:#}"
+    );
+    assert_eq!(shown[0]["point"].as_str().map(str::is_empty), Some(false));
+    let advice = reply["advice"].as_array().expect("advice");
+    assert!(
+        advice.iter().any(|a| a["type"] == "oob-same-egress"),
+        "{advice:#?}"
+    );
     assert_eq!(w.findings("ssrf.oob").len(), 0);
+    let verdicts = w.verdicts();
+    assert!(
+        verdicts.iter().any(|v| v.2 == "source-excluded"),
+        "{verdicts:?}"
+    );
 
     // From the target, before the first send that carried the label as
     // recorded: before the send.
@@ -578,19 +819,28 @@ fn a_callback_after_the_scan_is_a_late_finding_at_the_next_poll() {
         "/app/blind/fetch?url=https%3A%2F%2Fexample.test%2F",
         None,
     );
-    let scan = w.scan(&flow, "ssrf.oob", &["--points", "query"]);
+    // A window long enough for the callback that comes after the scan.
+    let scan = w.scan(
+        &flow,
+        "ssrf.oob",
+        &["--points", "query", "--oob-window", "5"],
+    );
     let (labels, _, findings) = oob_of(&scan);
     assert_eq!((labels, findings), (1, 0), "{scan:#}");
     assert_eq!(scan["oob"]["matched"]["judged"], 0, "{scan:#}");
     assert_eq!(w.findings("ssrf.oob").len(), 0);
 
-    // The target calls back now, after the scan ended.
+    // The target calls back now, after the scan ended: pending at the poll
+    // that collects it, the finding at the first poll after its window.
     assert!(blind::flush() >= 1);
     let (exit, polled) = w.json(&["oob", "poll"]);
     assert_eq!(exit, 0, "{polled:#}");
-    let blind_tally = &polled["polled"]["blind"];
-    assert_eq!(blind_tally["findings"], 1, "{polled:#}");
-    assert_eq!(blind_tally["late"], 1, "{polled:#}");
+    let first = &polled["polled"]["blind"];
+    assert_eq!(first["findings"], 0, "{polled:#}");
+    assert_eq!(first["pending"], 1, "{polled:#}");
+    let blind_tally = w.poll_after(&[first]);
+    assert_eq!(blind_tally["findings"], 1, "{blind_tally:#}");
+    assert_eq!(blind_tally["late"], 1, "{blind_tally:#}");
     assert_blind_finding(&w, &oob, "ssrf.oob", Some("http"), true);
 
     // Judged once: another poll records nothing more.
@@ -598,6 +848,552 @@ fn a_callback_after_the_scan_is_a_late_finding_at_the_next_poll() {
     assert_eq!(exit, 0, "{again:#}");
     assert!(again["polled"]["blind"].is_null(), "{again:#}");
     assert_eq!(w.findings("ssrf.oob").len(), 1);
+}
+
+/// bn-76hd (scourge ADR flow B, SSRF-02): a path that fetches every URL it
+/// sees calls the payload's URL and the control's alike. The point is
+/// `path-fetch`: no finding, shown as inconclusive, and the result says
+/// why.
+#[test]
+fn a_path_that_fetches_every_url_calls_the_control_and_gives_no_finding() {
+    let oob = Oob::start();
+    oob.callbacks_from(TARGET, false);
+    let w = World::new(Some(&oob), "");
+    let flow = w.import(
+        "GET",
+        "/app/blind/unfurl?url=https%3A%2F%2Fexample.test%2F",
+        None,
+    );
+    let reply = w.scan_reply(&flow, "ssrf.oob", &["--points", "query"]);
+    let scan = &reply["scan"];
+    let (labels, sends, findings) = oob_of(scan);
+    assert_eq!((labels, findings), (1, 0), "{scan:#}");
+    assert!(sends >= 1, "{scan:#}");
+    assert_eq!(scan["oob"]["controls"], 1, "{scan:#}");
+    let matched = &scan["oob"]["matched"];
+    // The control's own request and each payload, which carries it too.
+    assert!(
+        matched["control"].as_u64().is_some_and(|n| n >= 2),
+        "{scan:#}"
+    );
+    assert_eq!(matched["pending"], 0, "{scan:#}");
+    assert!(
+        matched["path_fetch"].as_u64().is_some_and(|n| n >= 1),
+        "{scan:#}"
+    );
+    let shown = matched["inconclusive"].as_array().expect("inconclusive");
+    assert!(
+        shown
+            .iter()
+            .any(|i| i["verdict"] == "path-fetch" && i["check"] == "ssrf.oob"),
+        "{scan:#}"
+    );
+    let advice = reply["advice"].as_array().expect("advice");
+    assert!(
+        advice.iter().any(|a| a["type"] == "oob-path-fetch"),
+        "{advice:#?}"
+    );
+    assert_eq!(w.findings("ssrf.oob").len(), 0);
+    let verdicts = w.verdicts();
+    assert!(verdicts.iter().all(|v| v.2 != "finding"), "{verdicts:?}");
+    assert!(verdicts.iter().any(|v| v.2 == "control"), "{verdicts:?}");
+}
+
+/// bn-76hd (scourge ADR SSRF-05): a callback that comes after the scan's
+/// window from the first send is no finding, even at a later poll.
+#[test]
+fn a_callback_after_the_window_is_no_finding() {
+    let oob = Oob::start();
+    oob.callbacks_from(TARGET, true);
+    let w = World::new(Some(&oob), "");
+    let flow = w.import(
+        "GET",
+        "/app/blind/fetch?url=https%3A%2F%2Fexample.test%2F",
+        None,
+    );
+    // The window is 1 s to a day.
+    for bad in ["0", "86401"] {
+        let (exit, value) = w.json(&[
+            "scan",
+            "start",
+            &flow,
+            "--checks",
+            "ssrf.oob",
+            "--oob-window",
+            bad,
+            "--wait",
+            "--yes",
+        ]);
+        assert_eq!(exit, 1, "{value:#}");
+        assert_eq!(value["error"]["reason"], "bad-oob-window", "{value:#}");
+    }
+    let scan = w.scan(
+        &flow,
+        "ssrf.oob",
+        &["--points", "query", "--oob-window", "1"],
+    );
+    let (labels, _, findings) = oob_of(&scan);
+    assert_eq!((labels, findings), (1, 0), "{scan:#}");
+    assert_eq!(scan["oob"]["window_secs"], 1, "{scan:#}");
+    // The target calls back two seconds after the scan's sends.
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(blind::flush() >= 1);
+    let (exit, polled) = w.json(&["oob", "poll"]);
+    assert_eq!(exit, 0, "{polled:#}");
+    let tally = &polled["polled"]["blind"];
+    assert_eq!(tally["findings"], 0, "{polled:#}");
+    assert!(
+        tally["after_window"].as_u64().is_some_and(|n| n >= 1),
+        "{polled:#}"
+    );
+    assert_eq!(w.findings("ssrf.oob").len(), 0);
+    let verdicts = w.verdicts();
+    assert!(verdicts.iter().all(|v| v.2 != "finding"), "{verdicts:?}");
+}
+
+/// bn-76hd (review th-366m2l): what an intermediary that scans one part of
+/// the request did to a scan of `checks`: it saw the control there beside
+/// each payload, so every callback is `path-fetch`, decided at the scan's
+/// end, and none is a finding.
+fn assert_path_fetch_only(w: &World, scan: &Value, checks: &[&str]) {
+    let (labels, _, findings) = oob_of(scan);
+    assert!(labels >= 1, "{scan:#}");
+    assert_eq!(findings, 0, "{scan:#}");
+    let matched = &scan["oob"]["matched"];
+    assert!(
+        matched["control"].as_u64().is_some_and(|n| n >= 1),
+        "{scan:#}"
+    );
+    assert!(
+        matched["path_fetch"].as_u64().is_some_and(|n| n >= 1),
+        "{scan:#}"
+    );
+    assert_eq!(matched["pending"], 0, "{scan:#}");
+    assert_eq!(w.uncontrolled_sends(), 0);
+    let verdicts = w.verdicts();
+    assert!(verdicts.iter().all(|v| v.2 != "finding"), "{verdicts:?}");
+    for check in checks {
+        assert!(
+            verdicts
+                .iter()
+                .any(|v| v.0 == *check && v.2 == "path-fetch"),
+            "{check}: {verdicts:?}"
+        );
+        assert_eq!(w.findings(check).len(), 0, "{check}");
+    }
+}
+
+/// bn-76hd (review th-366m2l): a proxy that fetches every URL in XML bodies
+/// and never reads the query, in front of an app that resolves no entity.
+/// The document that carries the entity carries the control as a comment:
+/// the proxy calls both, and there is no XXE finding.
+#[test]
+fn an_intermediary_that_reads_only_xml_bodies_sees_the_control_and_gives_no_xxe_finding() {
+    let oob = Oob::start();
+    oob.callbacks_from(TARGET, false);
+    let w = World::new(Some(&oob), "");
+    let flow = w.import(
+        "POST",
+        "/app/blind/xmlscan",
+        Some("<order><item>1</item></order>"),
+    );
+    let scan = w.scan(&flow, "xxe.oob", &["--methods", "all", "--points", "body"]);
+    assert_path_fetch_only(&w, &scan, &["xxe.oob"]);
+}
+
+/// bn-76hd (review th-366m2l): the same for a proxy that reads JSON bodies:
+/// the control is a key of the object that holds the point.
+#[test]
+fn an_intermediary_that_reads_only_json_bodies_sees_the_control_and_gives_no_finding() {
+    let oob = Oob::start();
+    oob.callbacks_from(TARGET, false);
+    let w = World::new(Some(&oob), "");
+    let flow = w.import_with(
+        "POST",
+        "/app/blind/jsonscan",
+        Some((
+            "application/json",
+            r#"{"url":"https://example.test/","order":{"name":"ana"}}"#,
+        )),
+        &[],
+    );
+    let scan = w.scan(
+        &flow,
+        "ssrf.oob,cmdi.oob,ssti.oob",
+        &["--methods", "all", "--points", "body"],
+    );
+    assert_path_fetch_only(&w, &scan, &["ssrf.oob", "cmdi.oob", "ssti.oob"]);
+}
+
+/// bn-76hd (review th-366m2l): the same for a proxy that reads the headers:
+/// the control is a header of its own.
+#[test]
+fn an_intermediary_that_reads_only_headers_sees_the_control_and_gives_no_finding() {
+    let oob = Oob::start();
+    oob.callbacks_from(TARGET, false);
+    let w = World::new(Some(&oob), "");
+    let flow = w.import_with(
+        "GET",
+        "/app/blind/hdrscan",
+        None,
+        &[("Referer", "https://example.test/")],
+    );
+    let scan = w.scan(&flow, "ssrf.oob", &["--points", "header"]);
+    assert_path_fetch_only(&w, &scan, &["ssrf.oob"]);
+}
+
+/// bn-76hd (review th-3jbqc1): an unfurler that fetches the payload's URL
+/// at once and queues the control's, with `--oob-wait 0`. The point is
+/// pending at the scan's end, never a finding, and `path-fetch` once the
+/// control has been called: nothing is recorded and then retracted.
+#[test]
+fn a_control_called_after_the_payload_keeps_the_point_pending_and_never_gives_a_finding() {
+    let oob = Oob::start();
+    oob.callbacks_from(TARGET, false);
+    let w = World::new(Some(&oob), "");
+    let flow = w.import(
+        "GET",
+        "/app/blind/unfurlfirst?url=https%3A%2F%2Fexample.test%2F",
+        None,
+    );
+    let scan = w.scan(
+        &flow,
+        "ssrf.oob",
+        &["--points", "query", "--oob-window", "5"],
+    );
+    let matched = &scan["oob"]["matched"];
+    assert_eq!(matched["findings"], 0, "{scan:#}");
+    assert_eq!(matched["control"], 0, "{scan:#}");
+    assert!(
+        matched["pending"].as_u64().is_some_and(|n| n >= 1),
+        "{scan:#}"
+    );
+    assert_eq!(w.findings("ssrf.oob").len(), 0);
+    // The queue gets to the control's URLs now.
+    assert!(blind::flush() >= 1);
+    let tally = w.poll_after(&[matched]);
+    assert_eq!(tally["findings"], 0, "{tally:#}");
+    assert_eq!(tally["pending"], 0, "{tally:#}");
+    assert!(
+        tally["path_fetch"].as_u64().is_some_and(|n| n >= 1),
+        "{tally:#}"
+    );
+    assert!(
+        tally["control"].as_u64().is_some_and(|n| n >= 1),
+        "{tally:#}"
+    );
+    assert_eq!(w.findings("ssrf.oob").len(), 0);
+    let verdicts = w.verdicts();
+    assert!(verdicts.iter().all(|v| v.2 != "finding"), "{verdicts:?}");
+    assert!(verdicts.iter().any(|v| v.2 == "path-fetch"), "{verdicts:?}");
+}
+
+/// bn-76hd (review th-3jbqc1): a genuine callback, the control uncalled, is
+/// pending until its window has closed and the server's storage delay has
+/// passed, and is the finding at the first poll after that. A scan whose
+/// wait outlasts the window and the delay decides at its own end.
+#[test]
+fn a_genuine_callback_is_the_finding_at_the_first_poll_after_its_window() {
+    let oob = Oob::start();
+    oob.callbacks_from(TARGET, false);
+    let w = World::new(Some(&oob), "");
+    let flow = w.import(
+        "GET",
+        "/app/blind/fetch?url=https%3A%2F%2Fexample.test%2F",
+        None,
+    );
+    let scan = w.scan(
+        &flow,
+        "ssrf.oob",
+        &["--points", "query", "--oob-window", "5"],
+    );
+    let matched = scan["oob"]["matched"].clone();
+    assert_eq!(matched["findings"], 0, "{scan:#}");
+    assert_eq!(matched["pending"], 1, "{scan:#}");
+    let after = matched["inconclusive"][0]["decide_after"]
+        .as_str()
+        .map(|at| OffsetDateTime::parse(at, &Rfc3339).expect("a time"))
+        .expect("decide_after");
+    // A poll before then decides nothing.
+    assert!(OffsetDateTime::now_utc() < after, "{scan:#}");
+    let (exit, early) = w.json(&["oob", "poll"]);
+    assert_eq!(exit, 0, "{early:#}");
+    let early = &early["polled"]["blind"];
+    assert_eq!(early["findings"], 0, "{early:#}");
+    assert_eq!(early["pending"], 1, "{early:#}");
+    assert_eq!(w.findings("ssrf.oob").len(), 0);
+    let (exit, status) = w.json(&["oob", "status"]);
+    assert_eq!(exit, 0, "{status:#}");
+    assert_eq!(status["status"]["undecided"], 1, "{status:#}");
+    // The first poll after it: the finding, late.
+    let tally = w.poll_after(&[&matched]);
+    assert_eq!(tally["findings"], 1, "{tally:#}");
+    assert_eq!(tally["late"], 1, "{tally:#}");
+    assert_eq!(tally["pending"], 0, "{tally:#}");
+    assert_blind_finding(&w, &oob, "ssrf.oob", Some("http"), true);
+    // The scan's stored result is what it was: incomplete, pending.
+    let job = scan["job"].as_u64().expect("job").to_string();
+    let (exit, status) = w.json(&["scan", "status", &job]);
+    assert_eq!(exit, 0, "{status:#}");
+    assert_eq!(status["scan"]["complete"], false, "{status:#}");
+    assert_eq!(status["scan"]["incomplete"], "oob-pending", "{status:#}");
+    assert_eq!(status["scan"]["oob"]["matched"]["pending"], 1, "{status:#}");
+
+    // A wait longer than the window and the delay (1 s + 3 s): the scan's
+    // end decides.
+    let scan = w.scan(
+        &flow,
+        "ssrf.oob",
+        &["--points", "query", "--oob-window", "1", "--oob-wait", "6"],
+    );
+    let matched = &scan["oob"]["matched"];
+    assert_eq!(matched["findings"], 1, "{scan:#}");
+    assert_eq!(matched["late"], 0, "{scan:#}");
+    assert_eq!(matched["pending"], 0, "{scan:#}");
+}
+
+/// bn-76hd (review cr-34sc1y th-1oib1o): the reviewer's reproducer. The
+/// target queues its callback, so the scan (`--oob-wait 0 --oob-window 5
+/// --fail-on high`) collects before any came. Its point is not decided
+/// yet (its window is open), so the scan is incomplete (`oob-pending`) and
+/// the gate fails on that (`incomplete`, exit 3), never passes. The
+/// callback that then comes is the finding at the first poll after the
+/// decide time; the scan's own result stays incomplete.
+#[test]
+fn a_scan_that_ends_before_its_window_closes_is_incomplete_and_its_gate_fails() {
+    let oob = Oob::start();
+    oob.callbacks_from(TARGET, true);
+    let w = World::new(Some(&oob), "");
+    let flow = w.import(
+        "GET",
+        "/app/blind/fetch?url=https%3A%2F%2Fexample.test%2F",
+        None,
+    );
+    let (exit, reply) = w.scan_exit(
+        &flow,
+        "ssrf.oob",
+        &[
+            "--points",
+            "query",
+            "--oob-wait",
+            "0",
+            "--oob-window",
+            "5",
+            "--fail-on",
+            "high",
+        ],
+    );
+    assert_eq!(exit, 3, "{reply:#}");
+    assert_eq!(gates(&reply), ["incomplete"], "{reply:#}");
+    let scan = &reply["scan"];
+    assert_eq!(scan["complete"], false, "{scan:#}");
+    assert_eq!(scan["incomplete"], "oob-pending", "{scan:#}");
+    let oob_part = &scan["oob"];
+    assert_eq!(oob_part["undecided"], 1, "{scan:#}");
+    assert_eq!(oob_part["matched"]["pending"], 0, "{scan:#}");
+    assert_eq!(oob_part["matched"]["findings"], 0, "{scan:#}");
+    // The advice says when to poll, and the command.
+    let at = oob_part["decide_after"].as_str().expect("decide_after");
+    let advice = reply["advice"].as_array().expect("advice");
+    let pending = advice
+        .iter()
+        .find(|a| a["type"] == "oob-pending")
+        .expect("the pending advice");
+    assert_eq!(pending["level"], "warn", "{pending:#}");
+    let message = pending["message"].as_str().expect("message");
+    assert!(message.contains(at), "{message}");
+    assert!(message.contains("incomplete"), "{message}");
+    assert!(
+        pending["command"].to_string().contains("teapot oob poll"),
+        "{pending:#}"
+    );
+    // A baseline from it is a baseline of an incomplete scan.
+    let job = scan["job"].as_u64().expect("job").to_string();
+    let (exit, refused) = w.json(&["baselines", "save", "pend", "--job", &job]);
+    assert_ne!(exit, 0, "{refused:#}");
+    assert_eq!(refused["error"]["reason"], "run-incomplete", "{refused:#}");
+    let (exit, saved) = w.json(&[
+        "baselines",
+        "save",
+        "pend",
+        "--job",
+        &job,
+        "--allow-incomplete",
+    ]);
+    assert_eq!(exit, 0, "{saved:#}");
+    assert_eq!(
+        saved["baseline"]["baseline"]["complete"], false,
+        "{saved:#}"
+    );
+    assert_eq!(
+        saved["baseline"]["baseline"]["incomplete"], "oob-pending",
+        "{saved:#}"
+    );
+    // The callback comes within the window; the poll after the decide
+    // time records the finding.
+    assert!(blind::flush() >= 1);
+    let tally = w.poll_after_time(at);
+    assert_eq!(tally["findings"], 1, "{tally:#}");
+    assert_eq!(tally["late"], 1, "{tally:#}");
+    assert_eq!(tally["pending"], 0, "{tally:#}");
+    assert_blind_finding(&w, &oob, "ssrf.oob", Some("http"), true);
+    // The scan's stored result is what it was.
+    let (exit, status) = w.json(&["scan", "status", &job]);
+    assert_eq!(exit, 0, "{status:#}");
+    assert_eq!(status["scan"]["complete"], false, "{status:#}");
+    assert_eq!(status["scan"]["incomplete"], "oob-pending", "{status:#}");
+    assert_eq!(status["scan"]["oob"]["undecided"], 1, "{status:#}");
+}
+
+/// bn-76hd (review cr-34sc1y th-1oib1o): with the default `--oob-wait` the
+/// end waits until the point can be decided. The target queues its
+/// callback and sends it half a second after the payload, inside the 2 s
+/// window: the scan ends complete with its finding, and the gate fails on
+/// the finding (`findings`, exit 3).
+#[test]
+fn a_default_wait_scan_waits_for_its_window_and_fails_its_gate_on_the_finding() {
+    let oob = Oob::start();
+    oob.callbacks_from(TARGET, true);
+    let w = World::new(Some(&oob), "");
+    let flow = w.import(
+        "GET",
+        "/app/blind/fetch?url=https%3A%2F%2Fexample.test%2F",
+        None,
+    );
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flusher = {
+        let done = Arc::clone(&done);
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + std::time::Duration::from_secs(60);
+            while !done.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < deadline {
+                if blind::queued() > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    return blind::flush();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            0
+        })
+    };
+    let started = Instant::now();
+    let (exit, reply) = w.scan_exit(
+        &flow,
+        "ssrf.oob",
+        &[
+            "--points",
+            "query",
+            "--oob-window",
+            "2",
+            "--fail-on",
+            "high",
+        ],
+    );
+    let took = started.elapsed();
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(flusher.join().expect("the flusher") >= 1, "{reply:#}");
+    assert_eq!(exit, 3, "{reply:#}");
+    assert_eq!(gates(&reply), ["findings"], "{reply:#}");
+    let scan = &reply["scan"];
+    assert_eq!(scan["complete"], true, "{scan:#}");
+    assert_eq!(scan["incomplete"], Value::Null, "{scan:#}");
+    let oob_part = &scan["oob"];
+    assert_eq!(oob_part["undecided"].as_u64().unwrap_or(0), 0, "{scan:#}");
+    assert_eq!(oob_part["matched"]["findings"], 1, "{scan:#}");
+    assert_eq!(oob_part["matched"]["late"], 0, "{scan:#}");
+    assert_eq!(oob_part["matched"]["pending"], 0, "{scan:#}");
+    // It stopped once the point could be decided: at most the window and
+    // the delay (2 s + 3 s) after the end began, never the old fixed 10 s.
+    assert!(
+        oob_part["wait_secs"].as_u64().expect("wait") <= 6,
+        "{scan:#}"
+    );
+    assert!(took < std::time::Duration::from_secs(30), "{took:?}");
+    assert_blind_finding(&w, &oob, "ssrf.oob", Some("http"), false);
+}
+
+/// bn-76hd (review cr-34sc1y th-1oib1o): a default-wait blind scan with no
+/// callback ends once its window and the delay have passed (1 s + 3 s),
+/// complete, and its gate passes.
+#[test]
+fn a_default_wait_scan_with_no_callback_ends_complete_after_its_window() {
+    let oob = Oob::start();
+    let w = World::new(Some(&oob), "");
+    let flow = w.import(
+        "GET",
+        "/app/blind/fetch?url=https%3A%2F%2Fexample.test%2F",
+        None,
+    );
+    let (exit, reply) = w.scan_exit(
+        &flow,
+        "ssrf.oob",
+        &[
+            "--points",
+            "query",
+            "--oob-window",
+            "1",
+            "--fail-on",
+            "high",
+        ],
+    );
+    assert_eq!(exit, 0, "{reply:#}");
+    let scan = &reply["scan"];
+    assert_eq!(scan["complete"], true, "{scan:#}");
+    assert_eq!(scan["incomplete"], Value::Null, "{scan:#}");
+    assert_eq!(scan["oob"]["polled"], true, "{scan:#}");
+    assert_eq!(
+        scan["oob"]["undecided"].as_u64().unwrap_or(0),
+        0,
+        "{scan:#}"
+    );
+    // At most the window and the delay (1 s + 3 s) after the end began.
+    assert!(
+        scan["oob"]["wait_secs"].as_u64().expect("wait") <= 5,
+        "{scan:#}"
+    );
+    assert!(
+        !reply["advice"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|a| a["type"] == "oob-pending")),
+        "{reply:#}"
+    );
+}
+
+/// bn-76hd: an explicit `--oob-wait` longer than the window and the delay
+/// (1 s + 3 s) decides the point at the end and stops waiting then: the
+/// finding fails the gate (`findings`, exit 3) and the scan is complete.
+#[test]
+fn a_wait_that_outlasts_the_window_stops_once_the_point_is_decided() {
+    let oob = Oob::start();
+    oob.callbacks_from(TARGET, false);
+    let w = World::new(Some(&oob), "");
+    let flow = w.import(
+        "GET",
+        "/app/blind/fetch?url=https%3A%2F%2Fexample.test%2F",
+        None,
+    );
+    let (exit, reply) = w.scan_exit(
+        &flow,
+        "ssrf.oob",
+        &[
+            "--points",
+            "query",
+            "--oob-window",
+            "1",
+            "--oob-wait",
+            "30",
+            "--fail-on",
+            "high",
+        ],
+    );
+    assert_eq!(exit, 3, "{reply:#}");
+    assert_eq!(gates(&reply), ["findings"], "{reply:#}");
+    let scan = &reply["scan"];
+    assert_eq!(scan["complete"], true, "{scan:#}");
+    assert_eq!(scan["oob"]["matched"]["findings"], 1, "{scan:#}");
+    assert!(
+        scan["oob"]["wait_secs"].as_u64().expect("wait") < 10,
+        "{scan:#}"
+    );
 }
 
 #[test]

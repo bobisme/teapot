@@ -339,6 +339,28 @@ fn scan_quick_skips_ambient_unless_points_ask() {
     assert_eq!(plan.classes, vec![PointClass::Query, PointClass::Ambient]);
 }
 
+// bn-76hd: a blind check's path-fetch control is one more exact send per
+// run, counted with the payloads.
+#[test]
+fn scan_estimate_counts_a_blind_checks_control_with_its_payloads() {
+    let blind = |controls| CheckSpec {
+        classes: vec![PointClass::Query],
+        controls,
+        ..CheckSpec::new("ssrf.oob", Payloads::flat(4))
+    };
+    let flows = [flow(9, "GET", "/fetch?url=a&b=c")];
+    let without = ScanPlan::build(&flows, &[blind(0)], &standard());
+    let with = ScanPlan::build(&flows, &[blind(1)], &standard());
+    let points = with.endpoints[0]
+        .points
+        .iter()
+        .filter(|p| p.checks.iter().any(|c| c == "ssrf.oob"))
+        .count() as u64;
+    assert_eq!(points, 2, "both query points");
+    assert_eq!(without.estimate.stages.payloads, Bound::exact(points * 4));
+    assert_eq!(with.estimate.stages.payloads, Bound::exact(points * 5));
+}
+
 // bn-3bhm: a second-order check's read-back is an upper bound of its own
 // stage, READBACK_PER_RUN per work item; a check with none adds nothing.
 #[test]

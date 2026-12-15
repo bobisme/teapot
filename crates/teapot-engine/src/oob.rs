@@ -511,6 +511,9 @@ pub struct Answer {
     /// bn-283t: the engine's time just before the request was written,
     /// after the TLS handshake (the earliest the server can have read it).
     pub written_ns: i64,
+    /// bn-76hd: the engine's time just after the whole answer was read (the
+    /// latest the server can have written it).
+    pub read_ns: i64,
 }
 
 impl Answer {
@@ -701,13 +704,16 @@ impl<'a> Api<'a> {
             .as_bytes(),
         );
         request.extend_from_slice(body);
-        let mut written_ns = 0_i64;
+        let now_ns =
+            || i64::try_from(self.ctx.clock.now_utc().unix_timestamp_nanos()).unwrap_or(i64::MAX);
+        let (mut written_ns, mut read_ns) = (0_i64, 0_i64);
         let exchange = async {
-            written_ns =
-                i64::try_from(self.ctx.clock.now_utc().unix_timestamp_nanos()).unwrap_or(i64::MAX);
+            written_ns = now_ns();
             tls.write_all(&request).await?;
             tls.flush().await?;
-            read_answer(&mut tls, max_success).await
+            let answer = read_answer(&mut tls, max_success).await;
+            read_ns = now_ns();
+            answer
         };
         let answer = asupersync::time::timeout(cx.now(), EXCHANGE, Box::pin(exchange)).await;
         zeroize_vec(&mut request);
@@ -736,6 +742,7 @@ impl<'a> Api<'a> {
             return Err(Failure::new("credential", self.credential_refused()));
         }
         answer.written_ns = written_ns;
+        answer.read_ns = read_ns;
         Ok((answer, addr))
     }
 
@@ -881,5 +888,6 @@ where
         headers,
         body: buf.split_off(start),
         written_ns: 0,
+        read_ns: 0,
     })
 }
