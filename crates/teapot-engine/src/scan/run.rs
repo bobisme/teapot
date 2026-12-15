@@ -144,6 +144,10 @@ pub const SKIP_CHECK_METHOD: &str = "check-method";
 pub const SKIP_UNREACHABLE: &str = "unreachable";
 /// Work not run because the job ended first.
 pub const SKIP_ENDED: &str = "ended";
+/// bn-wgw2: work not run because the macro step's fresh build goes to
+/// another endpoint than the planned one, so not even the baseline could be
+/// sent (`crate::scan::fresh::same_route`).
+pub const SKIP_ENDPOINT_CHANGED: &str = "endpoint-changed";
 /// bn-1899: work not run because the macro step's latest build has no
 /// point that is the planned field (`crate::scan::fresh::same_point`: the
 /// endpoint changed, the point is missing or it is another field).
@@ -982,6 +986,15 @@ impl Pipeline {
         // bn-3m6r: a target that does not answer a connect is not a blocked
         // one: see `target_lost`.
         let never_connected = target_lost(&probes);
+        // bn-wgw2: the baseline itself went to another endpoint than the
+        // planned one (`MacroLink::target`): nothing was sent, and nothing
+        // here is a challenge.
+        let drifted = probes.base.is_none()
+            && matches!(
+                &probes.interrupted,
+                Some(probe::Interrupted::Refused { reason })
+                    if reason == crate::scan::fresh::ENDPOINT_CHANGED
+            );
         let unreachable = !stage_over
             && (never_connected
                 || job
@@ -992,7 +1005,7 @@ impl Pipeline {
             s.counts = counts;
             s.over = stage_over;
             s.unreachable = unreachable;
-            s.blocked = !stage_over && !unreachable && (base_blocked || all_blocked);
+            s.blocked = !stage_over && !unreachable && !drifted && (base_blocked || all_blocked);
         }
         // bn-3w0b: the checks start from the step as last built, its base
         // flow the first baseline sample (`ctx.flow`, each send's parent).
@@ -1030,6 +1043,10 @@ impl Pipeline {
             if job.host_stopped(&endpoint.host) {
                 locked(&slot).host_blocked = true;
                 skip(&slot, SKIP_BLOCKED, 1);
+                continue;
+            }
+            if drifted {
+                skip(&slot, SKIP_ENDPOINT_CHANGED, 1);
                 continue;
             }
             let point_probe = item.point.as_ref().and_then(|id| probes.probe(id));

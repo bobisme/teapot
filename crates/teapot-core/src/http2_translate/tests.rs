@@ -116,3 +116,101 @@ fn projects_absolute_target_and_joins_h2_cookie_crumbs_in_place() {
     assert_eq!(translated.position(b"cookie"), Some(2));
     assert_eq!(translated.position(b"x-after"), Some(3));
 }
+
+fn line(target: &str) -> RequestLine {
+    RequestLine {
+        method: WireBytes::from("GET"),
+        target: WireBytes::from(target),
+        version: HttpVersion::Http11,
+    }
+}
+
+fn hosts(values: &[&str]) -> Headers {
+    let mut headers = Headers::default();
+    for value in values {
+        headers.push("Host", *value);
+    }
+    headers.push("X-Other", "1");
+    headers
+}
+
+/// bn-wgw2: the `:authority` HTTP/2 sends is the authority the scan's
+/// endpoint check compares: one function (`wire_authority`) gives both, for
+/// every request shape, so they cannot disagree.
+#[test]
+fn the_h2_authority_is_the_one_the_endpoint_check_reads() {
+    for values in [
+        &["shop.example"][..],
+        &["  Shop.Example:80\t"],
+        &["[::1]:8080"],
+        &["tenant.example.test"],
+        &[],
+        &["a.test", "b.test"],
+        &["bad host"],
+        &[""],
+    ] {
+        let headers = hosts(values);
+        let l = line("/item?qty=1");
+        let h2 = prepared_request(&l, &headers).map(|f| f.authority);
+        assert_eq!(h2, wire_authority(&l, &headers), "{values:?}");
+    }
+    // bn-wgw2: URL text in an origin-form target names no authority: Host
+    // is the authority, whatever the path or query says.
+    for target in [
+        "/fetch?url=https://other.test/x",
+        "/a://b",
+        "/?u=http://shop.test/",
+    ] {
+        let headers = hosts(&["shop.test"]);
+        let l = line(target);
+        assert_eq!(
+            wire_authority(&l, &headers),
+            Ok("shop.test".to_owned()),
+            "{target}"
+        );
+        let fields = prepared_request(&l, &headers).expect(target);
+        assert_eq!(fields.authority, "shop.test", "{target}");
+        assert_eq!(fields.path, target);
+    }
+    // Trimmed, and the value HTTP/2 puts on the wire.
+    let fields = prepared_request(&line("/"), &hosts(&["  Shop.Example:80\t"])).expect("fields");
+    assert_eq!(fields.authority, "Shop.Example:80");
+    // No Host header: HTTP/2 needs one; an absolute-form target supplies it
+    // to the comparison.
+    assert!(prepared_request(&line("/"), &hosts(&[])).is_err());
+    assert_eq!(
+        wire_authority(&line("http://Shop.example/x"), &hosts(&[])),
+        Ok("Shop.example".to_owned())
+    );
+    // A Host that names another authority than the target refuses.
+    assert!(wire_authority(&line("http://shop.example/x"), &hosts(&["tenant.test"])).is_err());
+    assert_eq!(
+        wire_authority(&line("http://shop.example/x"), &hosts(&["SHOP.example:80"])),
+        Ok("SHOP.example:80".to_owned())
+    );
+    assert!(
+        wire_authority(
+            &line("https://shop.example/x"),
+            &hosts(&["shop.example:80"])
+        )
+        .is_err()
+    );
+}
+
+/// bn-wgw2: case, the default port and an address's spelling are not
+/// another authority; another name, port or scheme default is.
+#[test]
+fn authorities_are_one_up_to_case_and_the_default_port() {
+    use crate::flow::Scheme::{Http, Https};
+    let same = |a: &str, b: &str, scheme| same_authority(a.as_bytes(), b.as_bytes(), scheme);
+    assert!(same("shop.example", "SHOP.Example:80", Http));
+    assert!(same("shop.example:443", "shop.example", Https));
+    assert!(same("[::1]:80", "[0:0:0:0:0:0:0:1]", Http));
+    assert!(!same("shop.example", "shop.example:443", Http));
+    assert!(!same("shop.example", "tenant.example", Http));
+    assert!(!same("shop.example", "shop.example.evil", Http));
+    assert!(!same("shop.example:8080", "shop.example", Http));
+    // Neither a plain authority: the same bytes up to case.
+    assert!(same("a b", "A B", Http));
+    assert!(!same("a b", "shop.example", Http));
+}

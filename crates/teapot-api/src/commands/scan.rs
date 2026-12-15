@@ -468,7 +468,9 @@ pub struct ScanProgress {
     /// and the check needs one), `blocked`, `unreachable` (the target stopped answering connects), `check-method` (the check does
     /// not take the endpoint's method), `ended` (the job ended first),
     /// `point-changed` (a macro step's latest build has no point that is
-    /// the planned field, bn-1899).
+    /// the planned field, bn-1899), `endpoint-changed` (a macro step's
+    /// build goes to another endpoint than the planned one, so not even the
+    /// baseline was sent, bn-wgw2).
     pub work_skipped: Vec<ReasonCount>,
     /// Active check runs that ended with an uncaught error or refusal (the scan goes on).
     pub check_errors: u64,

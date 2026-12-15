@@ -894,6 +894,13 @@ async fn via_link(
             .await
         {
             Ok(target) => target,
+            // bn-wgw2: the build is not the planned endpoint: the send
+            // (the payload, the control, the baseline) is refused as data,
+            // nothing sent, and the check goes on.
+            Err(crate::scan::fresh::LinkStop::Drifted(drift)) => {
+                state(call).refused += 1;
+                return Ok(CheckResponse::refused(drift.reason, drift.message));
+            }
             Err(stop) => return Err(link_stopped(call, stop)),
         };
         let (message, kind) = match turn.phase() {
@@ -960,6 +967,14 @@ fn link_stopped(call: &Active, stop: crate::scan::fresh::LinkStop) -> OpError {
             code: 4,
             reason: e.reason().to_owned(),
             message: e.message().to_owned(),
+            fix: None,
+        },
+        // bn-wgw2: callers that can refuse as data do so before this;
+        // here it is an error with the same word.
+        crate::scan::fresh::LinkStop::Drifted(drift) => OpError {
+            code: 4,
+            reason: drift.reason.to_owned(),
+            message: drift.message,
             fix: None,
         },
     }
@@ -1224,7 +1239,13 @@ async fn timing_target(
     }
     link.target(cx, engine, &run.job, run.session.as_ref())
         .await
-        .map_err(|stop| Err(link_stopped(call, stop)))
+        .map_err(|stop| match stop {
+            // bn-wgw2: not the planned endpoint: refused as data, nothing held.
+            crate::scan::fresh::LinkStop::Drifted(drift) => {
+                timing_refused(call, drift.reason, drift.message)
+            }
+            stop => Err(link_stopped(call, stop)),
+        })
 }
 
 /// bn-bgg0: `ctx:timing{...}` (module doc; the measurement is
@@ -2208,7 +2229,12 @@ mod tests {
                 target: target.into(),
                 version: HttpVersion::Http11,
             }),
-            headers: Headers::default(),
+            // bn-wgw2: a macro build always carries its authority.
+            headers: {
+                let mut headers = Headers::default();
+                headers.push("Host", "shop.example");
+                headers
+            },
             body: Some(Body::complete_bytes(Vec::new())),
             trailers: None,
             raw_head: WireBytes::default(),
@@ -2481,6 +2507,118 @@ mod tests {
         let refused =
             same_point(&Route::default(), planned.side(), point, fresh.side()).expect_err("strict");
         assert_eq!(refused.reason, ENDPOINT_CHANGED);
+    }
+
+    /// bn-wgw2: a send with no point to carry (a baseline sample, a
+    /// control) is held to the planned endpoint by the shared
+    /// `same_route`: the destination, the method and every path segment no
+    /// macro value is bound to. `/users/x` built again as `/orders/x` is
+    /// another endpoint, with no point named; a bound segment may change
+    /// (the route says which), but not into something that moves the path.
+    #[test]
+    fn a_send_with_no_point_is_held_to_the_planned_endpoint() {
+        use crate::scan::fresh::{Route, same_route};
+        let held = |route: &Route, planned: &ActiveTarget, fresh: &ActiveTarget| {
+            same_route(route, planned.side(), fresh.side(), None, "the endpoint")
+                .map_err(|r| r.reason)
+        };
+        let planned = step("/users/x?q=1");
+        let strict = Route::default();
+        assert_eq!(held(&strict, &planned, &step("/users/x?q=2")), Ok(()));
+        for moved in ["/orders/x?q=1", "/users/x/y", "/users", "/x/users/x"] {
+            assert_eq!(
+                held(&strict, &planned, &step(moved)),
+                Err(ENDPOINT_CHANGED),
+                "{moved}"
+            );
+        }
+        let mut elsewhere = step("/users/x?q=1");
+        elsewhere.destination.host = "other.example".to_owned();
+        assert_eq!(held(&strict, &planned, &elsewhere), Err(ENDPOINT_CHANGED));
+        // bn-wgw2: the wire authority is part of the endpoint: another
+        // virtual host, however it is spelled, is another endpoint; case
+        // and the default port are not.
+        let with_host = |host: &[&str]| {
+            let mut t = step("/users/x?q=1");
+            t.request.headers.remove_all(b"host");
+            for h in host {
+                t.request.headers.push("Host", *h);
+            }
+            t
+        };
+        for same in ["SHOP.example", "shop.example:80", " shop.example "] {
+            assert_eq!(
+                held(&strict, &planned, &with_host(&[same])),
+                Ok(()),
+                "{same}"
+            );
+        }
+        for moved in [
+            "tenant.example",
+            "shop.example:8080",
+            "shop.example.evil",
+            "",
+        ] {
+            assert_eq!(
+                held(&strict, &planned, &with_host(&[moved])),
+                Err(ENDPOINT_CHANGED),
+                "{moved}"
+            );
+        }
+        // No Host, or two, is not an endpoint either.
+        assert_eq!(
+            held(&strict, &planned, &with_host(&[])),
+            Err(ENDPOINT_CHANGED)
+        );
+        assert_eq!(
+            held(
+                &strict,
+                &planned,
+                &with_host(&["shop.example", "shop.example"])
+            ),
+            Err(ENDPOINT_CHANGED)
+        );
+        // An absolute-form target is read by the same function: its
+        // authority is the Host when there is none, and a Host that
+        // disagrees with it refuses.
+        let mut absolute = with_host(&[]);
+        absolute.request.line.as_mut().expect("line").target =
+            "http://shop.example/users/x?q=1".into();
+        // (only the authority is under test here)
+        assert!(
+            teapot_core::http2_translate::wire_authority(
+                absolute.request.line.as_ref().expect("line"),
+                &absolute.request.headers
+            )
+            .is_ok()
+        );
+        absolute.request.headers.push("Host", "tenant.example");
+        assert!(
+            teapot_core::http2_translate::wire_authority(
+                absolute.request.line.as_ref().expect("line"),
+                &absolute.request.headers
+            )
+            .is_err()
+        );
+        let mut posted = step("/users/x?q=1");
+        if let Some(line) = posted.request.line.as_mut() {
+            line.method = "POST".into();
+        }
+        assert_eq!(held(&strict, &planned, &posted), Err(ENDPOINT_CHANGED));
+        // Where a macro value is bound the segment may change, but not into
+        // a segment that moves the rest of the path.
+        let (x, y) = (step("/users/x"), step("/users/y"));
+        let route = Route::of(
+            &points::Parts::of(&x.request, &x.body),
+            &points::Parts::of(&y.request, &y.body),
+        );
+        assert_eq!(held(&route, &x, &step("/users/t-9")), Ok(()));
+        assert_eq!(held(&route, &x, &step("/orders/x")), Err(ENDPOINT_CHANGED));
+        assert_eq!(held(&route, &x, &step("/users/..")), Err(ENDPOINT_CHANGED));
+        assert_eq!(
+            held(&route, &x, &step("/users/a%2Fb")),
+            Err(ENDPOINT_CHANGED)
+        );
     }
 
     /// `route` for `template` with `x` and `y` for `{{route}}`, and

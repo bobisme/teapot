@@ -61,6 +61,7 @@ use asupersync::Cx;
 use teapot_api::commands::flows_replay::FlowsReplayArgs;
 use teapot_api::commands::sessions::{CsrfEditUsed, CsrfUsed};
 use teapot_api::registry::{CommandError, ErrorClass, Failure as _};
+use teapot_core::codec::head::TargetForm;
 use teapot_core::cookie::request_jar::{Refusal, RequestJar};
 use teapot_core::cookie::{CookieRequest, MAX_COOKIE_HEADER_LEN};
 use teapot_core::decode::{Limits as DecodeLimits, Status, decode_body};
@@ -187,8 +188,10 @@ fn canonical(destination: &Destination) -> Option<Destination> {
 pub fn logical_origin(request: &Request, physical: &Destination) -> Option<Destination> {
     let physical = canonical(physical)?;
     let mut named: Vec<Destination> = Vec::new();
+    // bn-wgw2: only an absolute-form target names an origin; URL text in an
+    // origin-form path or query does not.
     if let Some(target) = request.line.as_ref().map(|l| l.target.as_bytes())
-        && target.windows(3).any(|w| w == b"://")
+        && TargetForm::of(target) == TargetForm::Absolute
     {
         named.push(Destination::of_absolute_target(target)?);
     }
@@ -1126,6 +1129,10 @@ mod tests {
             origin(&request("http://app.test:80/p", &["app.test"])),
             Some(phys.clone())
         );
+        // bn-wgw2: URL text in an origin-form path or query names no origin.
+        for target in ["/fetch?url=https://other.test/x", "/a://b"] {
+            assert_eq!(origin(&request(target, &["app.test"])), Some(phys.clone()));
+        }
         // Another Host: another origin.
         assert_eq!(
             origin(&request("/p", &["other.test"])),

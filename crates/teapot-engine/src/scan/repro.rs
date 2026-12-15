@@ -626,8 +626,11 @@ async fn fresh_target(
     let fresh = match fresh {
         Ok(fresh) => fresh,
         Err(stop) => {
-            let reason = stop.reason();
-            return Err((reason, json!({"earlier_sent": spent}), spent, true));
+            // bn-wgw2: a build that is not the planned endpoint keeps this
+            // finding whole (nothing sent to it, `endpoint-changed`); the
+            // stage goes on. Any other stop ends it.
+            let ends = !matches!(stop, crate::scan::fresh::LinkStop::Drifted(_));
+            return Err((stop.reason(), json!({"earlier_sent": spent}), spent, ends));
         }
     };
     let (request, body) = match &row.point {

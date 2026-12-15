@@ -37,8 +37,19 @@ use teapot_store::project::ProjectDir;
 
 const CHILD_VAR: &str = "TEAPOT_OBS_TEST_CHILD";
 
+/// The paths the hostile user-information requests log as (bn-wgw2).
+const WITHHELD_PATHS: [&str; 7] = [
+    "/relay/https://[redacted]@example.test/private",
+    "/relay/1http://[redacted]@example.test/private",
+    "/relay//[redacted]@example.test/private",
+    "/relay///[redacted]@example.test/private",
+    "/relay////[redacted]@example.test/private",
+    "/relay/https:%2F%2F[redacted]%40example.test/private",
+    "/relay/https://example.test/plain?[redacted]",
+];
+
 // Planted secrets: none may reach the log.
-const MARKERS: [&str; 9] = [
+const MARKERS: [&str; 12] = [
     "MARKER-AUTHZ-7f3a",
     "MARKER-COOKIE-91bc",
     "MARKER-QUERY-22de",
@@ -48,6 +59,10 @@ const MARKERS: [&str; 9] = [
     "MARKER-PROXYAUTH-c3c3",
     "MARKER-USERINFO-0d0d",
     "MARKER-CMDARG-6b6b",
+    // bn-wgw2: URL user information inside an origin-form path or query.
+    "MARKER-PATHUSER-1e1e",
+    "MARKER-PATHPASS-2f2f",
+    "MARKER-QUERYUSER-3a3a",
 ];
 
 struct Scratch {
@@ -702,6 +717,27 @@ fn child_hostile_session() {
         )
         .into_bytes(),
     ];
+    // bn-wgw2: user information in a URL that an origin-form path carries,
+    // in a malformed target, after a bare `//`, and in a query: none of it
+    // reaches the log, and the path is otherwise logged as it came.
+    for target in [
+        format!("/relay/https://{}:{}@example.test/private", m[9], m[10]),
+        format!("/relay/1http://{}:{}@example.test/private", m[9], m[10]),
+        format!("/relay//{}:{}@example.test/private", m[9], m[10]),
+        // Three and four slashes, and a percent-encoded form (th-53o16j).
+        format!("/relay///{}:{}@example.test/private", m[9], m[10]),
+        format!("/relay////{}:{}@example.test/private", m[9], m[10]),
+        format!(
+            "/relay/https:%2F%2F{}:{}%40example.test/private",
+            m[9], m[10]
+        ),
+        format!("/relay/https://example.test/plain?u=https://{}:x@h/", m[11]),
+    ] {
+        hostile.push(
+            format!("GET {target} HTTP/1.1\r\nhost: {up}\r\nconnection: close\r\n\r\n")
+                .into_bytes(),
+        );
+    }
     // Hosts and paths with C1 CSI, a bidirectional override, DEL, an escape
     // and a forged line.
     let mut evil_host = b"GET /evil\xc2\x9b31m\xe2\x80\xaepath?q=".to_vec();
@@ -810,6 +846,10 @@ fn the_log_carries_no_secret_and_no_control_byte_and_stays_under_its_cap() {
     );
     assert!(paths.iter().any(|p| p == "/login?[redacted]"), "{paths:?}");
     assert!(paths.iter().any(|p| p == "/submit?[redacted]"), "{paths:?}");
+    // bn-wgw2: the user information is withheld, the rest of the path is not.
+    for shown in WITHHELD_PATHS {
+        assert!(paths.iter().any(|p| p == shown), "{shown}: {paths:?}");
+    }
     assert!(
         paths.iter().any(|p| p.starts_with("/evil\\xc2\\x9b31m")),
         "{paths:?}"

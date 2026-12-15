@@ -842,7 +842,7 @@ fn explore_gated(
         return (page, None);
     }
     tracing::warn!(
-        url = %item.shown_url(),
+        url = %item.recorded_url(),
         "the browser sandbox gate closed while the page ran; it is not counted as explored"
     );
     let cut = SandboxCutPage {

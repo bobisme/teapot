@@ -566,3 +566,40 @@ proptest! {
         }
     }
 }
+
+/// bn-wgw2: only an absolute-form target has an authority, and the form is
+/// decided before anything is searched for `://`.
+#[test]
+fn only_an_absolute_form_target_has_an_authority() {
+    let parts = |t: &str| {
+        TargetForm::absolute_parts(t.as_bytes()).map(|(s, a)| {
+            (
+                String::from_utf8_lossy(s).into_owned(),
+                String::from_utf8_lossy(a).into_owned(),
+            )
+        })
+    };
+    assert_eq!(
+        parts("https://shop.test:8443/x?y=1"),
+        Some(("https".to_owned(), "shop.test:8443".to_owned()))
+    );
+    assert_eq!(
+        parts("HTTP://u@shop.test?x"),
+        Some(("HTTP".to_owned(), "u@shop.test".to_owned()))
+    );
+    // URL text inside an origin-form or asterisk-form target, or anywhere
+    // that is not a leading scheme, is no authority.
+    for target in [
+        "/fetch?url=https://other.test/x",
+        "/a://b",
+        "//other.test/x",
+        "*",
+        "shop.test:8080",
+        "urn:x://y",
+        "not a scheme://x",
+        "urn:x",
+        "",
+    ] {
+        assert_eq!(parts(target), None, "{target}");
+    }
+}

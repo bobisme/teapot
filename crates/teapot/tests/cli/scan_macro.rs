@@ -110,6 +110,11 @@ url = "http://ORIGIN_A/item?qty=1"
 headers = [["X-Token", "{{tok}}"]]
 "#;
 
+/// bn-wgw2: the second virtual host of the token origin, and a credential
+/// the macro's step 2 carries (it must never reach that host).
+const TENANT: &str = "tenant.example.test";
+const CREDENTIAL: &str = "cred-4f8a1c";
+
 /// What the token origin saw and how it answers.
 #[derive(Default)]
 struct Origin {
@@ -131,6 +136,14 @@ struct Origin {
     distinct_empty_body: bool,
     /// The `X-Token` of every `/item` request, in order.
     tokens: Vec<String>,
+    /// bn-wgw2: the tokens issued from this number on are `..`: bound to a
+    /// path segment, a value that moves the route (`/item/..`).
+    dots_from: Option<u64>,
+    /// bn-wgw2: the `Host` of every request, in order (the origin is one
+    /// socket; the virtual host is only this header).
+    hosts: Vec<String>,
+    /// bn-wgw2: the `Host` of every request that carried the credential.
+    credential_hosts: Vec<String>,
 }
 
 impl Origin {
@@ -153,11 +166,29 @@ fn respond(origin: &mut Origin, head: &str) -> String {
     origin
         .seen
         .push(line.split(' ').take(2).collect::<Vec<_>>().join(" "));
+    let host = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("host").then(|| v.trim().to_owned())
+        })
+        .unwrap_or_default();
+    if head.contains(CREDENTIAL) {
+        origin.credential_hosts.push(host.clone());
+    }
+    origin.hosts.push(host);
     if target == "/token" {
         origin.issued += 1;
-        let token = format!("t-{}", origin.issued);
+        let token = if origin.dots_from.is_some_and(|n| origin.issued >= n) {
+            "..".to_owned()
+        } else {
+            format!("t-{}", origin.issued)
+        };
         origin.valid = Some(token.clone());
-        return answer(200, &format!("{{\"token\":\"{token}\"}}"));
+        return answer(
+            200,
+            &format!("{{\"token\":\"{token}\",\"host\":\"{TENANT}\"}}"),
+        );
     }
     origin.items += 1;
     if origin.expire_at == Some(origin.items) {
@@ -857,6 +888,271 @@ fn an_expiry_retry_writes_at_the_proved_point_of_the_new_build() {
     );
     drop(o);
     assert_eq!(count(macro_of(&value), "expired"), 1, "{value:#}");
+}
+
+/// The token macro with the token as the path's second segment.
+fn token_in_path(world: &World) {
+    let mac = TOKEN
+        .replace("item?qty=1", "item/{{tok}}?qty=1")
+        .replace("headers = [[\"X-Token\", \"{{tok}}\"]]", "");
+    world.macro_file("tok", &mac);
+}
+
+/// What the scan reported as not run, by reason.
+fn skipped(value: &Value, reason: &str) -> u64 {
+    value["scan"]["progress"]["work_skipped"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["reason"] == reason))
+        .and_then(|row| row["count"].as_u64())
+        .unwrap_or(0)
+}
+
+/// bn-wgw2: a baseline sample has no point to prove, so only the endpoint
+/// check guards it. The first token is `..`: bound to the path's second
+/// segment it moves the route (`/item/..?qty=1` is `/?qty=1`), which the
+/// route allows a bound segment never to do. Nothing is sent to it: the
+/// peer sees the token request and no `/item` request at all, and the
+/// checks are skipped as `endpoint-changed` (not as `blocked`).
+#[test]
+fn a_baseline_is_not_sent_to_another_endpoint() {
+    let world = token_world();
+    token_in_path(&world);
+    let origin = token_origin_with(
+        &world.a,
+        Origin {
+            dots_from: Some(1),
+            ..Origin::default()
+        },
+    );
+    let (exit, value) = scan_token(&world, &["--checks", "lab.zero", "--wait"]);
+    let o = seen(&origin);
+    assert_eq!(o.count("GET /token"), 1, "{:?}", o.seen);
+    assert_eq!(
+        o.seen
+            .iter()
+            .filter(|s| !s.starts_with("GET /token"))
+            .count(),
+        0,
+        "nothing went to the moved route: {:?}",
+        o.seen
+    );
+    drop(o);
+    assert_eq!(skipped(&value, "endpoint-changed"), 1, "{exit} {value:#}");
+    assert_eq!(skipped(&value, "blocked"), 0, "{exit} {value:#}");
+    assert_eq!(count(&value["scan"], "sent"), 1, "{value:#}");
+}
+
+/// bn-wgw2: the baseline's own control and retry. The token expires at the
+/// second baseline sample; the control (the same build) differs too, so the
+/// earlier steps run again, and the new token is `..`. The sample is not
+/// sent again to the moved route: the peer saw the two samples and the
+/// control, all at `/item/t-1`, and the second token request.
+#[test]
+fn a_baseline_retry_is_not_sent_to_another_endpoint() {
+    let world = token_world();
+    token_in_path(&world);
+    let origin = token_origin_with(
+        &world.a,
+        Origin {
+            expire_at: Some(2),
+            dots_from: Some(2),
+            ..Origin::default()
+        },
+    );
+    let (exit, value) = scan_token(&world, &["--checks", "lab.zero", "--wait"]);
+    let o = seen(&origin);
+    assert_eq!(o.count("GET /token"), 2, "{:?}", o.seen);
+    assert_eq!(
+        o.seen,
+        [
+            "GET /token",
+            "GET /item/t-1?qty=1",
+            "GET /item/t-1?qty=1",
+            "GET /item/t-1?qty=1",
+            "GET /token",
+        ],
+        "nothing went to the moved route"
+    );
+    drop(o);
+    assert_eq!(skipped(&value, "endpoint-changed"), 1, "{exit} {value:#}");
+    assert_eq!(skipped(&value, "blocked"), 0, "{exit} {value:#}");
+}
+
+/// bn-wgw2: the reproduction at scan end builds the endpoint again; a
+/// build that goes to another endpoint (the second token is `..`) keeps the
+/// finding's full request, `endpoint-changed`, and sends nothing to it. The
+/// scan's own requests were fine (the first token was).
+#[test]
+fn a_reproduction_is_not_sent_to_another_endpoint() {
+    let world = token_world();
+    token_in_path(&world);
+    let origin = token_origin_with(
+        &world.a,
+        Origin {
+            dots_from: Some(2),
+            ..Origin::default()
+        },
+    );
+    let (exit, value) = scan_token(&world, &["--checks", "lab.nine", "--wait"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let o = seen(&origin);
+    assert_eq!(o.count("GET /token"), 2, "{:?}", o.seen);
+    assert!(
+        o.seen.iter().all(|s| !s.contains("/item/..")),
+        "nothing went to the moved route: {:?}",
+        o.seen
+    );
+    drop(o);
+    let scan = &value["scan"];
+    assert_eq!(count(&scan["findings"], "new"), 1, "{scan:#}");
+    let repro = &scan["reproductions"];
+    assert_eq!(count(repro, "minimised"), 0, "{repro:#}");
+    assert_eq!(count(repro, "full"), 1, "{repro:#}");
+    assert_eq!(
+        repro["full_by_reason"][0]["reason"], "endpoint-changed",
+        "{repro:#}"
+    );
+}
+
+/// The token macro whose step 2 names its virtual host: step 1 also
+/// extracts `vhost` (`tenant.example.test`), and step 2 carries a credential.
+fn vhost_macro(step_two: &str) -> String {
+    format!(
+        r#"format = 1
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://ORIGIN_A/token"
+
+[[steps.extract]]
+name = "tok"
+from = "json_pointer"
+expr = "/token"
+
+[[steps.extract]]
+name = "vhost"
+from = "json_pointer"
+expr = "/host"
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://ORIGIN_A/item?qty=1"
+{step_two}
+"#
+    )
+}
+
+/// bn-wgw2: scope allows the names the macro's `Host` can take: the
+/// placeholder the plan is built with, and the second virtual host. The pass
+/// is of the physical origin (the destination), as the Host is not dialled.
+fn allow_vhosts(world: &World) {
+    for name in ["x", TENANT] {
+        let (exit, value) = world.json(&["scope", "add", name]);
+        assert_eq!(exit, 0, "{value:#}");
+    }
+}
+
+/// bn-wgw2: a macro whose step 2 gets its `Host` from a response value
+/// (here, as a header, and as a `header:Host` substitution) reaches another
+/// virtual host of the same origin: the destination, method and path are
+/// the planned ones. The wire authority is part of the endpoint: nothing
+/// goes to the second host, and the credential never reaches the peer.
+#[test]
+fn a_host_taken_from_a_value_is_another_endpoint() {
+    let forms = [
+        format!("headers = [[\"Host\", \"{{{{vhost}}}}\"], [\"X-Cred\", \"{CREDENTIAL}\"]]"),
+        format!(
+            "headers = [[\"X-Cred\", \"{CREDENTIAL}\"]]\n\n[[steps.substitute]]\nat = \"header:Host\"\nvalue = \"{{{{vhost}}}}\""
+        ),
+    ];
+    for step_two in forms {
+        let world = token_world();
+        world.macro_file("tok", &vhost_macro(&step_two));
+        allow_vhosts(&world);
+        let origin = token_origin(&world.a, None);
+        let (exit, value) = scan_token(&world, &["--checks", "lab.zero", "--wait"]);
+        let o = seen(&origin);
+        assert_eq!(o.count("GET /token"), 1, "{step_two}: {:?}", o.seen);
+        assert_eq!(
+            o.seen
+                .iter()
+                .filter(|s| !s.starts_with("GET /token"))
+                .count(),
+            0,
+            "{step_two}: nothing went to step 2: {:?}",
+            o.seen
+        );
+        assert!(
+            o.hosts.iter().all(|h| h != TENANT),
+            "{step_two}: {:?}",
+            o.hosts
+        );
+        assert!(o.credential_hosts.is_empty(), "{:?}", o.credential_hosts);
+        drop(o);
+        assert!(
+            skipped(&value, "endpoint-changed") >= 1,
+            "{step_two}: {exit} {value:#}"
+        );
+        assert_eq!(skipped(&value, "blocked"), 0, "{exit} {value:#}");
+    }
+}
+
+/// bn-wgw2: the same virtual host written out in the macro is the planned
+/// endpoint (the peer sees the requests, with that `Host`), so the guard is
+/// not a refusal of every `Host` header: it refuses a change.
+#[test]
+fn a_literal_host_is_the_planned_endpoint() {
+    let world = token_world();
+    let step_two = format!("headers = [[\"Host\", \"{TENANT}\"], [\"X-Cred\", \"{CREDENTIAL}\"]]");
+    world.macro_file("tok", &vhost_macro(&step_two));
+    allow_vhosts(&world);
+    let origin = token_origin(&world.a, None);
+    let (exit, value) = scan_token(&world, &["--checks", "lab.zero", "--wait"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let o = seen(&origin);
+    assert!(o.count("GET /item") >= 3, "{:?}", o.seen);
+    assert!(
+        o.seen
+            .iter()
+            .zip(&o.hosts)
+            .filter(|(s, _)| s.starts_with("GET /item"))
+            .all(|(_, h)| h == TENANT),
+        "{:?}",
+        o.hosts
+    );
+    drop(o);
+    assert_eq!(skipped(&value, "endpoint-changed"), 0, "{value:#}");
+}
+
+/// bn-wgw2 (review th-3utbid): a step whose literal URL carries URL text in
+/// its query is an origin-form request: its authority is its `Host`, not
+/// the embedded URL's host. The scan runs normally (nothing is refused as
+/// `endpoint-changed`), every request carries the origin's own `Host`, and
+/// nothing is sent to the embedded host.
+#[test]
+fn a_url_in_the_query_of_a_step_is_not_another_endpoint() {
+    let world = token_world();
+    let mac = TOKEN.replace("item?qty=1", "item?qty=1&u=https://other.test/x");
+    world.macro_file("tok", &mac);
+    let origin = token_origin(&world.a, None);
+    let (exit, value) = scan_token(&world, &["--checks", "lab.zero", "--wait"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let o = seen(&origin);
+    assert!(o.count("GET /item") >= 4, "{:?}", o.seen);
+    assert!(o.hosts.iter().all(|h| h != "other.test"), "{:?}", o.hosts);
+    drop(o);
+    assert_eq!(skipped(&value, "endpoint-changed"), 0, "{value:#}");
+    assert_eq!(scan_state(&value), "completed", "{value:#}");
+}
+
+fn scan_state(value: &Value) -> &str {
+    value["scan"]["state"].as_str().unwrap_or_default()
 }
 
 /// bn-1899: an append edit on a macro step's endpoint is written into the

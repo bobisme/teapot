@@ -22,6 +22,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use super::bytes::WireBytes;
 use super::id::ConnectionId;
 use super::message::Request;
+use crate::codec::head::TargetForm;
 use crate::names::canonical::{WireHost, canonicalize_authority};
 
 name_enum! {
@@ -91,7 +92,7 @@ impl Destination {
     /// that is not a plain host.
     #[must_use]
     pub fn of_absolute_target(target: &[u8]) -> Option<Self> {
-        let (scheme, authority) = absolute_parts(target)?;
+        let (scheme, authority) = TargetForm::absolute_parts(target)?;
         let scheme = match scheme {
             s if s.eq_ignore_ascii_case(b"http") => Scheme::Http,
             s if s.eq_ignore_ascii_case(b"https") => Scheme::Https,
@@ -153,26 +154,13 @@ impl Destination {
     #[must_use]
     pub fn retargeted(before: Option<&[u8]>, after: Option<&[u8]>) -> Option<Self> {
         let after = after?;
-        let parts = absolute_parts(after)?;
-        if before.and_then(absolute_parts) == Some(parts) {
+        let parts = TargetForm::absolute_parts(after)?;
+        if before.and_then(TargetForm::absolute_parts) == Some(parts) {
             return None;
         }
         let to = Self::of_absolute_target(after)?;
         (before.and_then(Self::of_absolute_target).as_ref() != Some(&to)).then_some(to)
     }
-}
-
-/// The scheme and authority bytes of an absolute-form target, as written:
-/// everything [`Destination::of_absolute_target`] reads. `None` when the
-/// target has no `://`.
-fn absolute_parts(target: &[u8]) -> Option<(&[u8], &[u8])> {
-    let at = target.windows(3).position(|w| w == b"://")?;
-    let rest = &target[at + 3..];
-    let end = rest
-        .iter()
-        .position(|b| matches!(b, b'/' | b'?' | b'#'))
-        .unwrap_or(rest.len());
-    Some((&target[..at], &rest[..end]))
 }
 
 /// Whether an edited `Host` header moves the request ([`Destination::edited`]).
@@ -475,6 +463,12 @@ mod tests {
             Some(d(Scheme::Http, "127.0.0.2", 18483))
         );
         assert_eq!(Destination::of_absolute_target(b"/x"), None);
+        // bn-wgw2: URL text in an origin-form target names no destination,
+        // and editing such a target never retargets the request.
+        for t in [&b"/fetch?url=https://other.test/x"[..], b"/a://b"] {
+            assert_eq!(Destination::of_absolute_target(t), None);
+            assert_eq!(Destination::retargeted(Some(b"/x"), Some(t)), None);
+        }
         assert_eq!(Destination::of_absolute_target(b"ftp://a.test/"), None);
         assert_eq!(Destination::of_absolute_target(b"http://u@a.test/"), None);
     }

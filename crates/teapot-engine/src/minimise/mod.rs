@@ -585,11 +585,16 @@ async fn send_fresh<R: Resolve + 'static, D: Dial>(
                 .await;
             *written += fresh.link.counts().earlier_sent.saturating_sub(before);
             got.map_err(|e| {
+                // bn-wgw2: a build that is not the planned endpoint says so.
+                let message = match &e {
+                    crate::scan::fresh::LinkStop::Drifted(drift) => drift.message.clone(),
+                    _ => "the macro could not build the next request".to_owned(),
+                };
                 Stop::Refused(CommandError::with_reason(
                     ErrorClass::Refused,
                     e.reason(),
                     "earlier-step-failed",
-                    "the macro could not build the next request",
+                    message,
                 ))
             })?
         };

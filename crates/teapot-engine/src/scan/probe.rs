@@ -105,7 +105,7 @@ use teapot_core::session::SessionRef;
 
 pub use context::{Context, ERROR_SIGNS};
 
-use super::fresh::{MacroLink, Next, Phase, class_of};
+use super::fresh::{LinkStop, MacroLink, Next, Phase, class_of};
 use crate::engine::EngineCtx;
 use crate::jobs::{AdmitError, JobRef, RequestTarget};
 use crate::lua::ops::check::ActiveTarget;
@@ -675,8 +675,16 @@ async fn send_fresh<R: Resolve + 'static, D: Dial, X>(
             .link
             .target(cx, fresh.engine, job, env.session.as_ref())
             .await
-            .map_err(|stop| Interrupted::Ended {
-                reason: stop.reason(),
+            .map_err(|stop| match stop {
+                // bn-wgw2: the build is not the planned endpoint (a
+                // baseline sample, a probe or a control alike): nothing is
+                // sent, and it is refused as any send is.
+                LinkStop::Drifted(drift) => Interrupted::Refused {
+                    reason: drift.reason.to_owned(),
+                },
+                stop => Interrupted::Ended {
+                    reason: stop.reason(),
+                },
             })?;
         match turn.phase() {
             Phase::Send => {

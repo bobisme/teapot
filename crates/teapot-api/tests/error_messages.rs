@@ -417,12 +417,8 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
         "cookie_name",
         COMPARE,
     ),
-    (
-        "teapot-core/src/flow/connection.rs",
-        "absolute_parts",
-        SLICE,
-    ),
     ("teapot-core/src/flow/headers.rs", "bytes", SLICE),
+    ("teapot-core/src/codec/head.rs", "absolute_parts", SLICE),
     ("teapot-core/src/codec/head.rs", "scheme_len", SLICE),
     ("teapot-core/src/codec/head.rs", "is_authority", SLICE),
     ("teapot-core/src/codec/head.rs", "feed", SLICE),

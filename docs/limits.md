@@ -513,7 +513,20 @@ first challenge prints the command that does. See
   occurrence and position.
   Otherwise the edit is refused with `endpoint-changed`, `point-missing` or
   `point-changed` and nothing is sent; a check run whose point is already
-  gone in the latest build is skipped as `point-changed`. An append edit is
+  gone in the latest build is skipped as `point-changed`. The endpoint half
+  of that proof (`bn-wgw2`) holds for every build the scan sends, with no
+  point to prove too: a baseline sample, a control, a reproduction of the
+  whole endpoint. A build that goes to another endpoint is not sent, and the
+  work it was for is skipped as `endpoint-changed`. The endpoint includes
+  the wire authority, the one `Host` header that HTTP/2 sends as
+  `:authority` (read by one function for both), compared without case and
+  with the default port folded. A build that names another virtual host
+  (a `Host` header or a `header:Host` substitution taken from a value), has
+  two `Host` headers, or has one that disagrees with an absolute-form
+  target is refused, and nothing, credentials included, is sent to it. A
+  macro whose `Host` comes from a value is compared with the planned
+  build's placeholder, so its scan is refused as `endpoint-changed`: write
+  the `Host` out in the macro to scan it. An append edit is
   also refused (`value-changed`) when the macro bound a value at the point
   other than the one the check read, as with `--macro-each request` on a
   point the macro fills. A nested point whose inner name was read lossily

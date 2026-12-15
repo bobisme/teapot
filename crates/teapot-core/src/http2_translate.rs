@@ -3,7 +3,7 @@
 
 use crate::codec::head::TargetForm;
 use crate::codec::serialize::{Forwarding, Message, NextHop, Start, write_head};
-use crate::flow::{Headers, HttpVersion, Request, RequestLine, WireBytes};
+use crate::flow::{Destination, Headers, HttpVersion, Request, RequestLine, Scheme, WireBytes};
 
 /// Request control data and ordered fields of an outbound HEADERS block.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,21 +64,81 @@ pub fn prepared_request(
     if !valid_target(method.as_bytes(), path.as_bytes()) {
         return Err("HTTP/2 requests need an origin-form path or OPTIONS *");
     }
-    let mut hosts = headers.get_all(b"host");
-    let authority = trim_ows(hosts.next().ok_or("HTTP/2 requires an authority")?);
-    if hosts.next().is_some() || authority.is_empty() || !authority.iter().all(u8::is_ascii_graphic)
-    {
-        return Err("invalid HTTP/2 authority");
-    }
-    let authority = std::str::from_utf8(authority).map_err(|_| "invalid HTTP/2 authority")?;
+    let authority = wire_authority(line, headers)?;
     let mut regular = http1_fields(headers, false)?;
     regular.remove_all(b"host");
     Ok(RequestFields {
         method: method.to_owned(),
         path: path.to_owned(),
-        authority: authority.to_owned(),
+        authority,
         regular,
     })
+}
+
+/// The authority a request carries on the wire (bn-wgw2).
+///
+/// It is its one `Host` header, trimmed, or the authority of an
+/// absolute-form target when there is no `Host`. HTTP/1 writes it as
+/// `Host`, and HTTP/2 sends it as `:authority` ([`prepared_request`] takes
+/// it from here), and the scan's endpoint check compares it
+/// ([`same_authority`]), so the three cannot disagree.
+///
+/// # Errors
+///
+/// No authority, more than one `Host` header, an authority that is empty
+/// or holds a byte that is not printable ASCII, or a `Host` that names
+/// another authority than the absolute-form target does.
+pub fn wire_authority(line: &RequestLine, headers: &Headers) -> Result<String, &'static str> {
+    let mut hosts = headers.get_all(b"host");
+    let host = hosts.next().map(trim_ows);
+    if hosts.next().is_some() {
+        return Err("invalid HTTP/2 authority");
+    }
+    let target = TargetForm::absolute_parts(line.target.as_bytes());
+    let authority = match (host, target) {
+        (Some(host), Some((scheme, url))) => {
+            if !same_authority(host, url, scheme_of(scheme)) {
+                return Err("the Host header names another authority than the target");
+            }
+            host
+        }
+        (Some(host), None) => host,
+        (None, Some((_, url))) => trim_ows(url),
+        (None, None) => return Err("HTTP/2 requires an authority"),
+    };
+    if authority.is_empty() || !authority.iter().all(u8::is_ascii_graphic) {
+        return Err("invalid HTTP/2 authority");
+    }
+    std::str::from_utf8(authority)
+        .map(str::to_owned)
+        .map_err(|_| "invalid HTTP/2 authority")
+}
+
+const fn scheme_of(scheme: &[u8]) -> Scheme {
+    if scheme.eq_ignore_ascii_case(b"https") {
+        Scheme::Https
+    } else {
+        Scheme::Http
+    }
+}
+
+/// Whether two authorities of a `scheme` request are one (bn-wgw2).
+///
+/// The host is read without case, an IP in its canonical form, the
+/// scheme's default port written or not ([`Destination::of_authority`]).
+/// Two that are not plain authorities are one only when they are the same
+/// bytes up to ASCII case.
+#[must_use]
+pub fn same_authority(one: &[u8], other: &[u8], scheme: Scheme) -> bool {
+    let (one, other) = (trim_ows(one), trim_ows(other));
+    match (
+        Destination::of_authority(one, scheme),
+        Destination::of_authority(other, scheme),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => one.eq_ignore_ascii_case(other),
+        _ => false,
+    }
 }
 
 /// Builds an HTTP/1 request from validated HTTP/2 control data and fields.

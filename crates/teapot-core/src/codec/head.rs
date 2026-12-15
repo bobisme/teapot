@@ -99,6 +99,30 @@ impl TargetForm {
         Self::Unrecognised
     }
 
+    /// The scheme and the authority bytes of an absolute-form target, as
+    /// written, or `None` when the target is not one (bn-wgw2).
+    ///
+    /// The form is decided first ([`TargetForm::of`]), so text that looks
+    /// like a URL inside an origin-form or asterisk-form target (`/fetch?
+    /// url=https://other.test/x`, `/a://b`) never names an authority, and
+    /// an absolute-form target that has no `://` (`urn:x`) names none.
+    /// Every reader of a request target's authority goes through here
+    /// ([`crate::flow::Destination::of_absolute_target`], the scan's wire
+    /// authority); none searches a target for `://` itself.
+    #[must_use]
+    pub fn absolute_parts(target: &[u8]) -> Option<(&[u8], &[u8])> {
+        if Self::of(target) != Self::Absolute {
+            return None;
+        }
+        let scheme = scheme_len(target)?;
+        let rest = target[scheme..].strip_prefix(b"://")?;
+        let end = rest
+            .iter()
+            .position(|b| matches!(b, b'/' | b'?' | b'#'))
+            .unwrap_or(rest.len());
+        Some((&target[..scheme], &rest[..end]))
+    }
+
     /// True when this form is the expected one for `method` (exact case):
     /// authority-form for `CONNECT` and only for it, asterisk-form only for
     /// `OPTIONS`, origin or absolute form for everything else.

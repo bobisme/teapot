@@ -54,6 +54,19 @@
 //! Anything else refuses the edit with a reason ([`ENDPOINT_CHANGED`],
 //! [`POINT_MISSING`], [`POINT_CHANGED`]) and nothing is sent.
 //!
+//! # The same endpoint (bn-wgw2)
+//!
+//! A send that has no point to carry (a baseline sample, a control, a
+//! reproduction of the whole endpoint) must go to the planned endpoint too.
+//! The endpoint half of [`same_point`] is [`same_route`], and
+//! [`MacroLink::target`] runs it on every fresh build before it hands the
+//! build out or keeps it: a build that goes to another destination, method
+//! or wire authority (its one `Host`, which HTTP/2 sends as `:authority`: a
+//! virtual host on the same origin), or to another route in the segments no
+//! macro value is bound to, is [`LinkStop::Drifted`]. No send seam can skip it, because none can get
+//! a build without `target`. The seam skips what it was to send, with
+//! [`ENDPOINT_CHANGED`], and the scan goes on.
+//!
 //! This is the fallback the lead's design named: values are not written into
 //! the planned target's points, because a value can sit where no insertion
 //! point is (a header that `[scan] headers` does not list, a path segment):
@@ -88,6 +101,7 @@ use teapot_api::registry::CommandError;
 use teapot_core::flow::{
     ConnectionFacts, Destination, Flow, FlowId, FlowState, Origin, Provenance, Request,
 };
+use teapot_core::http2_translate;
 use teapot_core::macros::Macro;
 use teapot_core::points::{self, Parts, Point, provenance};
 use teapot_core::session::SessionRef;
@@ -108,6 +122,10 @@ pub enum LinkStop {
     Ended(JobEnded),
     /// An earlier step did not complete: the scan stops (never retried).
     Failed(CommandError),
+    /// bn-wgw2: step N's fresh build goes to another endpoint than the
+    /// planned one ([`same_route`]). Nothing is sent, and only what would
+    /// have gone to it is skipped (`endpoint-changed`): the scan goes on.
+    Drifted(Rebind),
 }
 
 impl LinkStop {
@@ -118,6 +136,7 @@ impl LinkStop {
             Self::Budget => "stage-budget".to_owned(),
             Self::Ended(e) => e.reason.clone(),
             Self::Failed(_) => teapot_api::commands::scan::reasons::EARLIER_STEP_FAILED.to_owned(),
+            Self::Drifted(r) => r.reason.to_owned(),
         }
     }
 }
@@ -152,6 +171,15 @@ pub struct Turn<'a> {
     key: String,
     phase: Phase,
     retried: bool,
+}
+
+impl State {
+    /// The values expired: the next build runs the earlier steps again.
+    fn expire(&mut self) {
+        self.vars = None;
+        self.current = None;
+        self.drift = None;
+    }
 }
 
 impl Turn<'_> {
@@ -197,8 +225,7 @@ impl Turn<'_> {
                 }
                 st.counts.expired += 1;
                 // The next target() runs the earlier steps again.
-                st.vars = None;
-                st.current = None;
+                st.expire();
                 drop(st);
                 self.retried = true;
                 self.phase = Phase::Send;
@@ -220,6 +247,10 @@ struct State {
     vars: Option<Variables>,
     /// Step N built with `vars`.
     current: Option<Arc<ActiveTarget>>,
+    /// bn-wgw2: why the build with `vars` is not the planned endpoint: it
+    /// is not kept in `current`, and every [`MacroLink::target`] until the
+    /// values expire answers with it.
+    drift: Option<Rebind>,
     /// The first baseline sample's flow (`ctx.flow`, each send's parent).
     base: Option<Arc<FlowSnapshot>>,
     /// The first baseline sample's class.
@@ -325,26 +356,63 @@ impl Route {
     }
 }
 
-/// bn-1899: the one check (module docs, "The same point"): the point of
-/// `fresh` that is `point` of `planned`, or why there is none.
+/// No route known: every path segment is compared.
+static STRICT: Route = Route { bound: None };
+
+/// bn-wgw2: the one endpoint check (module docs, "The same endpoint").
+///
+/// Whether the request `fresh` goes to the endpoint `planned` is. A send
+/// with no point (a baseline sample, a control) and a point's edit
+/// ([`same_point`]) both pass through it.
+///
+/// `own` is the point being written, if there is one: a path point's own
+/// segment is the one written, so it is not compared. `what` names what was
+/// planned in the reason (`point p1:path:2`, `the endpoint`).
 ///
 /// # Errors
 ///
-/// [`Rebind`]: the endpoint changed, the point is missing, or it is
-/// another field.
-pub fn same_point<'f>(
+/// [`Rebind`] with [`ENDPOINT_CHANGED`]: another destination or method,
+/// another number of path segments, or another route in a segment no macro
+/// value is bound to (or a bound one that moves the rest of the path).
+pub fn same_route(
     route: &Route,
     planned: Side<'_>,
-    point: &Point,
-    fresh: Side<'f>,
-) -> Result<&'f Point, Rebind> {
-    let id = point.id.as_str();
+    fresh: Side<'_>,
+    own: Option<&Point>,
+    what: &str,
+) -> Result<(), Rebind> {
     let method = |s: &Side<'_>| s.request.line.as_ref().map(|l| l.method.0.clone());
     if planned.destination != fresh.destination || method(&planned) != method(&fresh) {
         return Err(Rebind::new(
             ENDPOINT_CHANGED,
             &format!(
-                "the request the macro built goes to another destination or method than the one point {id} was planned on"
+                "the request the macro built goes to another destination or method than the one {what} was planned on"
+            ),
+        ));
+    }
+    // bn-wgw2: the authority the request carries on the wire (its `Host`,
+    // which HTTP/2 sends as `:authority`) names the virtual host that
+    // answers; a macro can render it from a value. The same function
+    // HTTP/2's translation takes it from; case and the default port do not
+    // matter. A build with no readable authority (two `Host` headers, one
+    // that disagrees with an absolute-form target) is not the endpoint.
+    let authority = |s: &Side<'_>| {
+        let line = s.request.line.as_ref().ok_or("no request line")?;
+        http2_translate::wire_authority(line, &s.request.headers)
+    };
+    let same = match (authority(&planned), authority(&fresh)) {
+        (Ok(was), Ok(now)) => http2_translate::same_authority(
+            was.as_bytes(),
+            now.as_bytes(),
+            planned.destination.scheme,
+        ),
+        _ => false,
+    };
+    if !same {
+        return Err(Rebind::new(
+            ENDPOINT_CHANGED,
+            &format!(
+                "the request the macro built carries another Host (:authority) than the one {what} was planned on, or none that can be read"
             ),
         ));
     }
@@ -354,8 +422,8 @@ pub fn same_point<'f>(
     );
     // The point's own segment is the one written: its place in the whole
     // raw path, not its number in the extraction's capped one.
-    let own = match (&point.address, point.span) {
-        (points::Address::Segment { .. }, Some(span)) => {
+    let own = match own.map(|p| (&p.address, p.span)) {
+        Some((points::Address::Segment { .. }, Some(span))) => {
             was.iter().position(|s| s.start == span.start)
         }
         _ => None,
@@ -365,7 +433,7 @@ pub fn same_point<'f>(
         return Err(Rebind::new(
             ENDPOINT_CHANGED,
             &format!(
-                "the request the macro built has {} path segments where point {id} was planned on {}",
+                "the request the macro built has {} path segments where {what} was planned on {}",
                 now.len(),
                 was.len()
             ),
@@ -385,11 +453,29 @@ pub fn same_point<'f>(
         return Err(Rebind::new(
             ENDPOINT_CHANGED,
             &format!(
-                "path segment {} of the request the macro built is not the route point {id} was planned on",
+                "path segment {} of the request the macro built is not the route {what} was planned on",
                 n + 1
             ),
         ));
     }
+    Ok(())
+}
+
+/// bn-1899: the one check (module docs, "The same point"): the point of
+/// `fresh` that is `point` of `planned`, or why there is none.
+///
+/// # Errors
+///
+/// [`Rebind`]: the endpoint changed, the point is missing, or it is
+/// another field.
+pub fn same_point<'f>(
+    route: &Route,
+    planned: Side<'_>,
+    point: &Point,
+    fresh: Side<'f>,
+) -> Result<&'f Point, Rebind> {
+    let id = point.id.as_str();
+    same_route(route, planned, fresh, Some(point), &format!("point {id}"))?;
     let at = fresh
         .points
         .iter()
@@ -431,6 +517,9 @@ pub struct MacroLink {
     options: points::Options,
     /// bn-1899: set by [`Self::planned`].
     route: OnceLock<Route>,
+    /// bn-wgw2: the planned target, set by [`Self::planned`]: what every
+    /// fresh build is compared with ([`same_route`]).
+    planned: OnceLock<ActiveTarget>,
     state: Mutex<State>,
 }
 
@@ -469,6 +558,7 @@ impl MacroLink {
             each,
             options,
             route: OnceLock::new(),
+            planned: OnceLock::new(),
             state: Mutex::new(State {
                 counts,
                 ..State::default()
@@ -571,11 +661,7 @@ impl MacroLink {
         job: &JobRef,
         session: Option<&SessionRef>,
     ) -> Result<Arc<ActiveTarget>, LinkStop> {
-        {
-            let mut st = self.state();
-            st.vars = None;
-            st.current = None;
-        }
+        self.state().expire();
         self.target(cx, engine, job, session).await
     }
 
@@ -598,11 +684,13 @@ impl MacroLink {
             if let Some(e) = &st.failure {
                 return Err(LinkStop::Failed(e.clone()));
             }
-            if self.each == MacroEach::Once
-                && st.vars.is_some()
-                && let Some(current) = &st.current
-            {
-                return Ok(Arc::clone(current));
+            if self.each == MacroEach::Once && st.vars.is_some() {
+                if let Some(drift) = &st.drift {
+                    return Err(LinkStop::Drifted(drift.clone()));
+                }
+                if let Some(current) = &st.current {
+                    return Ok(Arc::clone(current));
+                }
             }
             if self.each == MacroEach::Request {
                 None
@@ -646,8 +734,17 @@ impl MacroLink {
         let base = st.base.clone();
         match self.build(built, base) {
             Ok(target) => {
+                // bn-wgw2: the one place every send's build passes: a build
+                // that is not the planned endpoint is never handed out.
+                if let Err(drift) = self.on_route(&target) {
+                    st.vars = vars;
+                    st.current = None;
+                    st.drift = Some(drift.clone());
+                    return Err(LinkStop::Drifted(drift));
+                }
                 let target = Arc::new(target);
                 st.vars = vars;
+                st.drift = None;
                 st.current = Some(Arc::clone(&target));
                 Ok(target)
             }
@@ -729,7 +826,24 @@ impl MacroLink {
             &Parts::of(&alt.request, alt.body.as_ref().unwrap_or(&empty)),
         );
         let _ = self.route.set(route);
-        self.build(built, None)
+        let target = self.build(built, None)?;
+        let _ = self.planned.set(target.clone());
+        Ok(target)
+    }
+
+    /// bn-wgw2: `fresh` is the planned endpoint ([`same_route`], the
+    /// planned target's destination, method and unbound path segments).
+    /// A link that was never planned has nothing to compare with: it
+    /// refuses (fails closed) rather than send.
+    fn on_route(&self, fresh: &ActiveTarget) -> Result<(), Rebind> {
+        let Some(planned) = self.planned.get() else {
+            return Err(Rebind::new(
+                ENDPOINT_CHANGED,
+                "the macro link has no planned endpoint to compare the request with",
+            ));
+        };
+        let route = self.route.get().unwrap_or(&STRICT);
+        same_route(route, planned.side(), fresh.side(), None, "the endpoint")
     }
 
     /// bn-1899: [`same_point`] with this step's [`Route`].
@@ -743,7 +857,6 @@ impl MacroLink {
         point: &Point,
         fresh: Side<'f>,
     ) -> Result<&'f Point, Rebind> {
-        static STRICT: Route = Route { bound: None };
         same_point(self.route.get().unwrap_or(&STRICT), planned, point, fresh)
     }
 }
