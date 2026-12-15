@@ -343,6 +343,12 @@ impl Lab {
         conn.query_row(sql, [], |r| r.get::<_, i64>(0)).expect(sql)
     }
 
+    fn text(&self, sql: &str) -> String {
+        let conn = open_read(&ProjectDir::new(&self.project)).expect("reader");
+        conn.query_row(sql, [], |r| r.get::<_, String>(0))
+            .expect(sql)
+    }
+
     /// Waits until `done` holds, under the hang guard.
     fn until(what: &str, mut done: impl FnMut() -> bool) {
         let deadline = Instant::now() + GUARD;
@@ -1092,15 +1098,33 @@ fn a_revoked_pass_leaves_no_new_bytes_from_a_running_job() {
 // ---- findings repro --verify ---------------------------------------------------------------------
 
 impl Lab {
-    /// A finding of `lab.verify` on `flow` (the scan's own sends, and its
-    /// reproductions, are not counted by the caller: it reads the peer after).
-    fn finding_on(&self, flow: u64, methods: &str) -> i64 {
+    /// The finding of `lab.verify` on `flow` (a `method` request: the finding
+    /// row's own method column), by its check, never by being the newest row.
+    /// The passive checks of the imported flows run on their own thread and
+    /// store findings (`headers.*-missing`) whenever they get to them, under
+    /// load after the scan's: the newest row is then a passive one, which has
+    /// no recorded condition, and `--verify` of it compares the imported
+    /// flow's made-up answer ("ok") with the real one (bn-1uolv).
+    ///
+    /// The scan's own sends, and its reproductions, are not counted by the
+    /// caller: it reads the peer after.
+    fn finding_on(&self, flow: u64, method: &str, methods: &str) -> i64 {
         self.ok(
             "scan.start",
             &json!({"target": flow.to_string(), "checks": "lab.verify",
                     "methods": methods, "wait": true}),
         );
-        self.query("SELECT max(id) FROM findings")
+        let id = self.query(&format!(
+            "SELECT max(id) FROM findings WHERE check_id = 'lab.verify' AND method = '{method}'"
+        ));
+        assert_eq!(
+            self.text(&format!(
+                "SELECT json_extract(detail, '$.verify') FROM findings WHERE id = {id}"
+            )),
+            "status:200",
+            "finding {id} is the lab check's, with its recorded condition"
+        );
+        id
     }
 }
 
@@ -1114,8 +1138,8 @@ fn repro_verify_sends_once_and_never_out_of_scope_or_revoked_or_unconfirmed() {
         ..Opts::default()
     };
     let lab = Lab::start(&opts);
-    let get = lab.finding_on(lab.get(PAGE), "get");
-    let post = lab.finding_on(lab.post(PAGE), "all");
+    let get = lab.finding_on(lab.get(PAGE), "GET", "get");
+    let post = lab.finding_on(lab.post(PAGE), "POST", "all");
     assert_ne!(get, post);
 
     // One request, at the peer.
