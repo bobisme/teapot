@@ -248,6 +248,9 @@ pub struct Peer {
     /// The accept thread. A peer that died hands back the port it holds
     /// (bn-2wsm), so the port stays held until the peer is dropped.
     accept: Option<JoinHandle<Option<RefusedPort>>>,
+    /// The port a dead peer holds, taken from the accept thread by
+    /// `wait_dead`. Kept here so it is held until the peer is dropped.
+    held: Option<RefusedPort>,
 }
 
 impl Peer {
@@ -359,7 +362,27 @@ impl Peer {
             log,
             done,
             accept: Some(accept),
+            held: None,
         }
+    }
+
+    /// Waits until a peer made by `start_dying` is dead: its accept thread
+    /// has taken its last connection and closed the listener (bn-2nws8).
+    ///
+    /// A connect that races the close can be reset instead of refused: it
+    /// completed its handshake in the listener's backlog, and closing the
+    /// listener resets what is queued there. Only after this returns is the
+    /// listener closed, so every connect after it is refused, and nothing
+    /// else.
+    ///
+    /// # Panics
+    ///
+    /// When the peer was not made by `start_dying`, or its accept thread
+    /// panicked.
+    pub fn wait_dead(&mut self) {
+        let accept = self.accept.take().expect("the peer is still alive");
+        let held = accept.join().expect("the accept thread");
+        self.held = Some(held.expect("a peer made by start_dying"));
     }
 
     /// The address a request goes to (the scan's endpoint host).
@@ -1575,22 +1598,18 @@ fn answers_that_vary_in_time_never_confirm_a_delay_the_peer_does_not_hold() {
 /// connect, and its port is held, not freed: nothing else can bind it while
 /// the peer lives (a dropped listener gave the port back to the next process
 /// that bound one, which then answered the "refused" connect).
+///
+/// The test waits for the peer's death (the listener closed) before it
+/// connects again (bn-2nws8). A connect made while the listener closes can
+/// be reset, not refused: its handshake finished in the backlog, and the
+/// close resets what is queued. After the close there is no backlog, so
+/// the kernel answers every connect with a refusal, and only a refusal.
 #[test]
 fn a_dead_peers_port_refuses_and_nothing_else_can_take_it() {
-    let peer = Peer::start_dying(1);
+    let mut peer = Peer::start_dying(1);
     let addr = peer.addr();
     drop(TcpStream::connect(addr).expect("the one connection it accepts"));
-    let deadline = Instant::now() + GUARD;
-    loop {
-        match TcpStream::connect(addr) {
-            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => break,
-            Err(e) => panic!("not a refusal: {e}"),
-            Ok(_) => {
-                assert!(Instant::now() < deadline, "the peer never died");
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-    }
+    peer.wait_dead();
     for _ in 0..50 {
         let taken = TcpListener::bind(addr).expect_err("the dead peer's port is held");
         assert_eq!(taken.kind(), std::io::ErrorKind::AddrInUse, "{taken}");
