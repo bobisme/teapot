@@ -236,11 +236,15 @@ pub struct Run {
     /// writes it; an absent key stays absent through import, seal and
     /// export, so an older file keeps its bytes and digest. `null` is
     /// refused.
+    // The schema says what the reader takes: the key may be absent, and when
+    // it is there it is a boolean, never `null`. `with` stops schemars from
+    // making the `Option` nullable (bn-1wmp).
     #[serde(
         default,
         deserialize_with = "read::present_bool",
         skip_serializing_if = "Option::is_none"
     )]
+    #[schemars(with = "bool")]
     pub checks_partial: Option<bool>,
     /// The point classes tested, sorted.
     #[serde(deserialize_with = "read::short_list")]
@@ -691,9 +695,21 @@ struct Content<'a> {
 }
 
 /// The whole file, in file order: `format` and `version` first.
-#[derive(Serialize)]
+///
+/// Also the root of the file's JSON schema ([`file_schema`]), so the schema
+/// is generated from the types the writer serializes and the reader fills.
+#[derive(Serialize, JsonSchema)]
+#[schemars(
+    title = "teapot-baseline",
+    description = "A run baseline file, format `teapot-baseline` version 1.",
+    deny_unknown_fields
+)]
 struct Wire<'a> {
+    /// Always `teapot-baseline`; it must be the first key.
+    #[schemars(extend("const" = "teapot-baseline"))]
     format: &'static str,
+    /// Always 1; it must be the second key.
+    #[schemars(extend("const" = 1))]
     version: u32,
     name: &'a str,
     saved: &'a str,
@@ -704,6 +720,20 @@ struct Wire<'a> {
     run: &'a Run,
     endpoints: &'a [Endpoint],
     findings: &'a [Finding],
+}
+
+/// The JSON schema of the baseline file, generated from the types the
+/// writer serializes.
+///
+/// It says what [`read`] accepts, key by key: which keys may be absent,
+/// which may be `null`, and that no key is unknown. It cannot say the key
+/// order (`format`, then `version`, first), the string bounds
+/// ([`Limits`]) or the rules of [`RunBaseline::validate`]; a test holds
+/// the schema and the reader to the same answer on `null` and absent keys
+/// (bn-1wmp).
+#[must_use]
+pub fn file_schema() -> schemars::Schema {
+    schemars::schema_for!(Wire<'static>)
 }
 
 impl RunBaseline {

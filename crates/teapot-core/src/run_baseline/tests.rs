@@ -668,3 +668,70 @@ fn a_baseline_whose_file_would_not_read_back_is_refused() {
         "{err:?}"
     );
 }
+
+// ---- The published schema says what the reader takes (bn-1wmp) ---------------------
+
+fn schema_json() -> serde_json::Value {
+    serde_json::to_value(file_schema()).expect("a schema is JSON")
+}
+
+/// The whole schema of the file, so a change to what a field may be is seen
+/// in review. `tests/cli/m6_5_baselines.rs` holds it to the reader.
+#[test]
+fn the_file_schema_is_pinned() {
+    insta::assert_json_snapshot!("file_schema", schema_json());
+}
+
+/// `checks_partial` may be absent (an older file) and is a boolean when it is
+/// there; the reader refuses `null`, so the schema does not offer it.
+#[test]
+fn the_schema_of_checks_partial_is_an_optional_boolean_and_not_nullable() {
+    let schema = schema_json();
+    let run = &schema["$defs"]["Run"];
+    assert_eq!(
+        run["properties"]["checks_partial"]["type"], "boolean",
+        "{run:#}"
+    );
+    assert!(run["properties"]["checks_partial"]["anyOf"].is_null());
+    let required = run["required"].as_array().expect("required keys");
+    assert!(
+        !required.iter().any(|k| k == "checks_partial"),
+        "an older file has no checks_partial: {required:?}"
+    );
+}
+
+/// The file the schema's own constants name: `format` and `version`.
+#[test]
+fn the_schema_names_the_format_and_version_the_reader_takes() {
+    let schema = schema_json();
+    assert_eq!(schema["properties"]["format"]["const"], FORMAT);
+    assert_eq!(schema["properties"]["version"]["const"], VERSION);
+    assert_eq!(schema["additionalProperties"], false);
+}
+
+#[test]
+fn a_null_checks_partial_is_refused_and_an_absent_one_is_not() {
+    let b = built("main");
+    let file = String::from_utf8(b.to_bytes()).expect("utf-8");
+    assert!(file.contains("\"checks_partial\":false"), "{file}");
+    let nulled = file.replacen("\"checks_partial\":false", "\"checks_partial\":null", 1);
+    let err = read(nulled.as_bytes(), &Limits::DEFAULT).expect_err("null is refused");
+    assert!(
+        matches!(
+            err,
+            FileError::Malformed {
+                problem: Problem::Structure,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    // Absent: read as unknown, and the digest of the content changes with
+    // the key, so the reader gets as far as the digest.
+    let absent = file.replacen("\"checks_partial\":false,", "", 1);
+    assert!(!absent.contains("checks_partial"));
+    assert_eq!(
+        read(absent.as_bytes(), &Limits::DEFAULT).expect_err("digest"),
+        FileError::DigestMismatch
+    );
+}

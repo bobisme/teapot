@@ -1264,3 +1264,160 @@ fn a_refused_file_never_shows_its_text_in_text_or_json() {
     }
     assert!(!w.rows().contains("AKIA"));
 }
+
+// ---- bn-1wmp: the published file schema and the reader agree ------------------------
+
+/// Every mutation of `value` that removes one object key or sets one value
+/// (an object member or a list element) to `null`, with where it was made.
+fn mutants(value: &Value, at: &str) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                let here = format!("{at}.{key}");
+                let mut removed = map.clone();
+                removed.remove(key);
+                out.push((format!("{here} removed"), Value::Object(removed)));
+                let mut nulled = map.clone();
+                nulled.insert(key.clone(), Value::Null);
+                out.push((format!("{here} = null"), Value::Object(nulled)));
+                for (what, changed) in mutants(child, &here) {
+                    let mut whole = map.clone();
+                    whole.insert(key.clone(), changed);
+                    out.push((what, Value::Object(whole)));
+                }
+            }
+        }
+        Value::Array(items) => {
+            for (i, child) in items.iter().enumerate() {
+                let here = format!("{at}[{i}]");
+                let mut nulled = items.clone();
+                nulled[i] = Value::Null;
+                out.push((format!("{here} = null"), Value::Array(nulled)));
+                for (what, changed) in mutants(child, &here) {
+                    let mut whole = items.clone();
+                    whole[i] = changed;
+                    out.push((what, Value::Array(whole)));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// `value` as a file: the reader wants `format` and `version` first, and
+/// `serde_json` sorts the keys of a `Value`.
+fn file_bytes(value: &Value) -> Vec<u8> {
+    let map = value.as_object().expect("the file is an object");
+    let mut keys = vec!["format", "version"];
+    keys.extend(
+        map.keys()
+            .map(String::as_str)
+            .filter(|k| !matches!(*k, "format" | "version")),
+    );
+    let members: Vec<String> = keys
+        .into_iter()
+        .filter_map(|k| map.get(k).map(|v| format!("\"{k}\":{v}")))
+        .collect();
+    format!("{{{}}}\n", members.join(",")).into_bytes()
+}
+
+/// A baseline with every optional field set, so each key is in the file.
+fn full() -> teapot_core::run_baseline::RunBaseline {
+    let mut b = base();
+    b.source.accounting_run = Some("nightly".to_owned());
+    b.source.started = Some("2026-12-14T00:00:00Z".to_owned());
+    b.source.ended = Some("2026-12-14T00:01:00Z".to_owned());
+    b.run.end_reason = Some("stopped".to_owned());
+    "stopped".clone_into(&mut b.run.state);
+    b.run.complete = false;
+    b.run.incomplete = Some("stopped".to_owned());
+    b.run.checks_partial = Some(false);
+    b.run.session = Some("alice".to_owned());
+    b.run.challenged.hosts = vec!["blocked.example.test".to_owned()];
+    b.run.challenged.partial = true;
+    b.endpoints[0].unfinished = vec!["lab.report".to_owned()];
+    b.endpoints[0].points[0].unfinished = vec!["lab.report".to_owned()];
+    b.digest = b.content_digest();
+    b
+}
+
+/// Whether the reader takes the file's structure: it reads it, or goes on
+/// to refuse a rule of the format or the digest, rather than refusing the
+/// shape.
+fn reader_takes(bytes: &[u8]) -> bool {
+    use teapot_core::run_baseline::{FileError, read};
+    match read(bytes, &Limits::DEFAULT) {
+        Ok(_) | Err(FileError::DigestMismatch | FileError::Invalid { .. }) => true,
+        Err(
+            FileError::Malformed { .. }
+            | FileError::NotABaseline
+            | FileError::UnsupportedVersion { .. },
+        ) => false,
+        Err(other) => panic!("a refusal this test does not expect: {other:?}"),
+    }
+}
+
+/// The schema `teapot_core::run_baseline::file_schema` publishes accepts a
+/// file exactly when the reader takes its shape: for every key of a file
+/// with every field set, removing it or setting it to `null` gets the same
+/// answer from both. A key the schema calls nullable but the reader refuses
+/// (the `checks_partial` of bn-1wmp), required but the reader defaults, or
+/// the reverse, shows here.
+#[test]
+fn the_file_schema_and_the_reader_take_the_same_files() {
+    let schema = serde_json::to_value(teapot_core::run_baseline::file_schema()).expect("schema");
+    let bytes = full().to_bytes();
+    let file: Value = serde_json::from_slice(&bytes).expect("json");
+    assert!(
+        check(&schema, &file).is_empty(),
+        "the file this build writes: {:?}",
+        check(&schema, &file)
+    );
+    assert!(reader_takes(&bytes), "the file this build writes");
+    let all = mutants(&file, "$");
+    assert!(all.len() > 100, "{} mutations", all.len());
+    let mut drift = Vec::new();
+    for (what, value) in &all {
+        let text = file_bytes(value);
+        let schema_takes = check(&schema, value).is_empty();
+        if schema_takes != reader_takes(&text) {
+            drift.push(format!(
+                "{what}: schema {} it, reader {} it",
+                if schema_takes { "takes" } else { "refuses" },
+                if schema_takes { "refuses" } else { "takes" },
+            ));
+        }
+    }
+    assert!(drift.is_empty(), "{}", drift.join("\n"));
+}
+
+/// The case of bn-1wmp by name: `checks_partial` absent and boolean are in
+/// the schema and the reader, `null` is in neither.
+#[test]
+fn a_null_checks_partial_is_refused_by_the_schema_and_the_reader() {
+    let schema = serde_json::to_value(teapot_core::run_baseline::file_schema()).expect("schema");
+    let file: Value = serde_json::from_slice(&full().to_bytes()).expect("json");
+    for (shown, edit, takes) in [
+        ("false", Some(Value::Bool(false)), true),
+        ("true", Some(Value::Bool(true)), true),
+        ("absent", None, true),
+        ("null", Some(Value::Null), false),
+        ("\"yes\"", Some(Value::from("yes")), false),
+    ] {
+        let mut value = file.clone();
+        let run = value["run"].as_object_mut().expect("run");
+        match edit {
+            Some(v) => {
+                run.insert("checks_partial".to_owned(), v);
+            }
+            None => {
+                run.remove("checks_partial");
+            }
+        }
+        let bytes = file_bytes(&value);
+        assert_eq!(check(&schema, &value).is_empty(), takes, "schema: {shown}");
+        assert_eq!(reader_takes(&bytes), takes, "reader: {shown}");
+    }
+}

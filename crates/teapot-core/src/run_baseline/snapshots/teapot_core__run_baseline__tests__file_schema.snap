@@ -1,0 +1,538 @@
+---
+source: crates/teapot-core/src/run_baseline/tests.rs
+expression: schema_json()
+---
+{
+  "$defs": {
+    "Challenged": {
+      "additionalProperties": false,
+      "description": "The hosts a run saw challenged or blocked and did not clear.\n\nThey are the scan report's `challenged_not_cleared` (bn-dmw5) and\n`blocked_hosts`. What the run says of an endpoint on one of them is not\nan evaluation, clean or not: a check there may have been answered by the\nchallenge ([`diff`](self::diff)).",
+      "properties": {
+        "hosts": {
+          "description": "The hosts, lower case, without brackets, sorted.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "partial": {
+          "description": "The scan listed only some of them, so no host is known to be clear.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "Confidence": {
+      "description": "How sure the check is. Ordered: `Tentative` is the least.",
+      "oneOf": [
+        {
+          "const": "tentative",
+          "description": "It may be a false positive.",
+          "type": "string"
+        },
+        {
+          "const": "firm",
+          "description": "Probably real.",
+          "type": "string"
+        },
+        {
+          "const": "certain",
+          "description": "Shown beyond doubt (a reproduction confirmed it).",
+          "type": "string"
+        }
+      ]
+    },
+    "Endpoint": {
+      "additionalProperties": false,
+      "description": "One evaluated endpoint.",
+      "properties": {
+        "checks": {
+          "description": "The checks evaluated at the endpoint as a whole, sorted.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "key": {
+          "description": "Its shape key: the identity.",
+          "type": "string"
+        },
+        "method": {
+          "description": "`GET`, `POST`, ...",
+          "type": "string"
+        },
+        "origin": {
+          "description": "`scheme://host[:port]` ([`parse_origin`]).",
+          "type": "string"
+        },
+        "points": {
+          "description": "Its insertion points, by ID.",
+          "items": {
+            "$ref": "#/$defs/Point"
+          },
+          "type": "array"
+        },
+        "template": {
+          "description": "The path template (redacted).",
+          "type": "string"
+        },
+        "unfinished": {
+          "description": "The checks run at the endpoint as a whole that did not finish\ncleanly (an error, a stop, a refused request), sorted.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "key",
+        "method",
+        "origin",
+        "template"
+      ],
+      "type": "object"
+    },
+    "Finding": {
+      "additionalProperties": false,
+      "description": "One finding of the run.",
+      "properties": {
+        "check": {
+          "description": "The check's ID.",
+          "type": "string"
+        },
+        "confidence": {
+          "$ref": "#/$defs/Confidence",
+          "description": "How sure."
+        },
+        "endpoint": {
+          "description": "The endpoint's shape key.",
+          "type": "string"
+        },
+        "fingerprint": {
+          "description": "Its versioned fingerprint: the identity.",
+          "type": "string"
+        },
+        "point": {
+          "default": null,
+          "description": "The point's ID; null for the endpoint as a whole.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "severity": {
+          "$ref": "#/$defs/Severity",
+          "description": "How bad."
+        },
+        "state": {
+          "$ref": "#/$defs/FindingState",
+          "description": "Its state when the baseline was saved."
+        },
+        "title": {
+          "description": "One line (redacted).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "fingerprint",
+        "check",
+        "endpoint",
+        "severity",
+        "confidence",
+        "state",
+        "title"
+      ],
+      "type": "object"
+    },
+    "FindingState": {
+      "description": "Where a finding is in its life (`findings.state`).",
+      "oneOf": [
+        {
+          "const": "open",
+          "description": "Found and not dealt with.",
+          "type": "string"
+        },
+        {
+          "const": "dismissed",
+          "description": "A person said it is not a problem (with a reason). A dismissed\nfinding found again stays dismissed.",
+          "type": "string"
+        },
+        {
+          "const": "fixed",
+          "description": "Marked fixed (a `--verify` that no longer reproduces). Found\nagain, it is open again.",
+          "type": "string"
+        }
+      ]
+    },
+    "Identities": {
+      "additionalProperties": false,
+      "description": "The versions of the identities a baseline uses.",
+      "properties": {
+        "fingerprint": {
+          "description": "Finding fingerprints (`f1-`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "point_id": {
+          "description": "Insertion point IDs (`p1:`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "shape_key": {
+          "description": "Endpoint shape keys (`s1-`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "shape_key",
+        "point_id",
+        "fingerprint"
+      ],
+      "type": "object"
+    },
+    "Planned": {
+      "additionalProperties": false,
+      "description": "What a run planned.",
+      "properties": {
+        "endpoints": {
+          "description": "Endpoints.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "points": {
+          "description": "Insertion points.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "work": {
+          "description": "Work items: (point, check) pairs and endpoint checks.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "endpoints",
+        "points",
+        "work"
+      ],
+      "type": "object"
+    },
+    "Point": {
+      "additionalProperties": false,
+      "description": "One evaluated insertion point (a parameter) of an endpoint.",
+      "properties": {
+        "checks": {
+          "description": "The checks evaluated here, sorted.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "description": "The point ID (`p1:query:q` is the query parameter `q`).",
+          "type": "string"
+        },
+        "unfinished": {
+          "description": "The checks run here that did not finish cleanly, sorted.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "Progress": {
+      "additionalProperties": false,
+      "description": "How far a run got.",
+      "properties": {
+        "endpoints_blocked": {
+          "description": "Endpoints whose baseline, or every probed point, was blocked.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "endpoints_done": {
+          "description": "Endpoints all of whose work was taken.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "endpoints_unreachable": {
+          "description": "Endpoints left untested because their target stopped answering.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "work_ran": {
+          "description": "Work items run.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "endpoints_done",
+        "endpoints_blocked",
+        "endpoints_unreachable",
+        "work_ran"
+      ],
+      "type": "object"
+    },
+    "Run": {
+      "additionalProperties": false,
+      "description": "How the run ended and what it was asked to do.",
+      "properties": {
+        "active": {
+          "description": "The active checks ran.",
+          "type": "boolean"
+        },
+        "challenged": {
+          "$ref": "#/$defs/Challenged",
+          "description": "The hosts it saw challenged or blocked and did not clear (bn-3rkk);\nabsent when none."
+        },
+        "checks": {
+          "description": "The check set: the active checks planned, by ID, sorted.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "checks_partial": {
+          "description": "Whether `checks` is only part of the check set (the module docs, \"The check set\"):\n`false` when the save read the job's whole set, `true` when the job\nrecorded only part of it, absent (`None`) in a file written before\nteapot recorded it. Only `false` makes the set whole. A save always\nwrites it; an absent key stays absent through import, seal and\nexport, so an older file keeps its bytes and digest. `null` is\nrefused.",
+          "type": "boolean"
+        },
+        "classes": {
+          "description": "The point classes tested, sorted.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "complete": {
+          "description": "The scan's own verdict: the plan ran to its end.",
+          "type": "boolean"
+        },
+        "end_reason": {
+          "default": null,
+          "description": "Why it ended, when it did not complete.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "incomplete": {
+          "default": null,
+          "description": "Why it is not complete; null when it is.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "description": "The job's kind: `scan`.",
+          "type": "string"
+        },
+        "methods": {
+          "description": "`get` or `all`.",
+          "type": "string"
+        },
+        "passive": {
+          "description": "The passive checks ran over the selection.",
+          "type": "boolean"
+        },
+        "planned": {
+          "$ref": "#/$defs/Planned",
+          "description": "What it planned."
+        },
+        "profile": {
+          "description": "`quick`, `standard` or `thorough`.",
+          "type": "string"
+        },
+        "progress": {
+          "$ref": "#/$defs/Progress",
+          "description": "How far it got."
+        },
+        "scope": {
+          "description": "The scope it ran under, one entry each, as `scope list` shows them.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "session": {
+          "default": null,
+          "description": "The session it sent as, by name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "description": "Its end state: `completed`, `stopped`, `budget`, `pass-stop`, ...",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "state",
+        "complete",
+        "profile",
+        "active",
+        "passive",
+        "checks",
+        "classes",
+        "methods",
+        "scope",
+        "planned",
+        "progress"
+      ],
+      "type": "object"
+    },
+    "Severity": {
+      "description": "How bad a finding is. Ordered: `Info` is the least.",
+      "oneOf": [
+        {
+          "const": "info",
+          "description": "Informational.",
+          "type": "string"
+        },
+        {
+          "const": "low",
+          "description": "Low.",
+          "type": "string"
+        },
+        {
+          "const": "medium",
+          "description": "Medium.",
+          "type": "string"
+        },
+        {
+          "const": "high",
+          "description": "High.",
+          "type": "string"
+        },
+        {
+          "const": "critical",
+          "description": "Critical.",
+          "type": "string"
+        }
+      ]
+    },
+    "Source": {
+      "additionalProperties": false,
+      "description": "What is local to the project that saved a baseline: informational, never\ncompared, outside the digest.",
+      "properties": {
+        "accounting_run": {
+          "default": null,
+          "description": "The job's `--run` grouping key (bn-u4h5), if it had one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ended": {
+          "default": null,
+          "description": "When it ended.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "job": {
+          "description": "The scan job's ID in that project.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "started": {
+          "default": null,
+          "description": "When the job started (RFC 3339).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "job"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A run baseline file, format `teapot-baseline` version 1.",
+  "properties": {
+    "digest": {
+      "type": "string"
+    },
+    "endpoints": {
+      "items": {
+        "$ref": "#/$defs/Endpoint"
+      },
+      "type": "array"
+    },
+    "findings": {
+      "items": {
+        "$ref": "#/$defs/Finding"
+      },
+      "type": "array"
+    },
+    "format": {
+      "const": "teapot-baseline",
+      "description": "Always `teapot-baseline`; it must be the first key.",
+      "type": "string"
+    },
+    "identities": {
+      "$ref": "#/$defs/Identities"
+    },
+    "name": {
+      "type": "string"
+    },
+    "run": {
+      "$ref": "#/$defs/Run"
+    },
+    "saved": {
+      "type": "string"
+    },
+    "source": {
+      "$ref": "#/$defs/Source"
+    },
+    "teapot": {
+      "type": "string"
+    },
+    "version": {
+      "const": 1,
+      "description": "Always 1; it must be the second key.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "format",
+    "version",
+    "name",
+    "saved",
+    "teapot",
+    "digest",
+    "source",
+    "identities",
+    "run",
+    "endpoints",
+    "findings"
+  ],
+  "title": "teapot-baseline",
+  "type": "object"
+}
