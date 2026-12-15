@@ -115,9 +115,13 @@ pub use raw::HOST_NONCANONICAL_TAG;
 /// ([`teapot_core::session::strip_clearance_identity`]). Those were a
 /// previous send's credentials, not input for a new one: a revoked or
 /// expired record must not travel again, and the live session and clearance
-/// managers rebuild them for each send. Every command that builds a send
-/// from a stored flow's parsed request starts here (`flows replay`,
-/// `params discover`).
+/// managers rebuild them for each send. Every send built from a stored
+/// flow starts here (bn-2phr): `flows replay` (and through it `authz
+/// compare` and `findings repro --verify`), `params discover`, `flows race`,
+/// `flows minimise`, `fuzz start`, the scanner's targets
+/// (`ActiveTarget::from_snapshot`, also the scan-end reproductions)
+/// and the steps `macros record` writes. `source_guard_tests` refuses a by-value
+/// use of a stored flow's request anywhere else in the engine.
 #[must_use]
 pub fn replay_source(flow: &teapot_core::flow::Flow) -> Request {
     let mut source = flow.request.clone();
@@ -1559,3 +1563,6 @@ pub(crate) fn prepare_request(
         raw: false,
     })
 }
+
+#[cfg(test)]
+mod source_guard_tests;

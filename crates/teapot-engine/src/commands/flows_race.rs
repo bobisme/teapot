@@ -65,7 +65,7 @@ use crate::race::{
     ItemState, MAX_RACE, MIN_RACE, RaceEnd, RaceError, RaceResult, RaceSpec, race, race_reserved,
     require_supported_transport,
 };
-use crate::replay::{Message, Send};
+use crate::replay::{Message, Send, replay_source};
 use crate::sessions::{SendOptions, SessionRequest};
 use teapot_store::findings::Repro;
 
@@ -239,13 +239,16 @@ async fn plan_flows(
     });
     let mut state_changing = 0;
     let endpoint = endpoint_of(&main_destination, &main.request);
+    // bn-2phr: every copy is a new send from a stored flow, so each starts
+    // from its replay source.
+    let main_source = replay_source(&main);
     for _ in 0..times {
         if !is_safe_method(&method) {
             state_changing += 1;
         }
         sends.push(send_of(
             Some(id),
-            main.request.clone(),
+            main_source.clone(),
             main_body.clone(),
             main_destination.clone(),
             session,
@@ -260,7 +263,13 @@ async fn plan_flows(
             state_changing += 1;
         }
         with.push(wid);
-        sends.push(send_of(Some(wid), flow.request, body, dest, session));
+        sends.push(send_of(
+            Some(wid),
+            replay_source(&flow),
+            body,
+            dest,
+            session,
+        ));
     }
     drop(reader);
     let units = requested as u64;

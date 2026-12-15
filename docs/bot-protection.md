@@ -87,6 +87,14 @@ stored before teapot recorded the offer. `teapot clearances show HOST` shows
 one host, with the same `alpn` field and its times. Neither shows a cookie,
 the User-Agent or a client hint.
 
+A flow sent with a clearance keeps the identity it carried in the store, but
+a new send built from that flow never uses it again. `flows replay`, `flows
+race`, `flows minimise`, `fuzz start`, `scan start`, `params discover`,
+`authz compare`, `findings repro --verify` and a macro made with `macros
+create --from` start from the flow's request without its `Cookie` field,
+`User-Agent` and `Sec-CH-UA` hints. If the host has a current clearance,
+teapot adds it to each send. `flows replay --as-sent` refuses such a flow.
+
 A browser earns an `h2` clearance on the main listener when `proxy.http2` is
 on and the site selects `h2`. The challenge and the cookie request can share
 one kept-alive client connection. The relay sends a response from an `h2`

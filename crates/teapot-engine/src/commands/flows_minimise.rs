@@ -173,11 +173,14 @@ async fn plan(ctx: &EngineCtx, args: &FlowsMinimiseArgs) -> Result<Planned, Comm
         .with_fix(CommandLine::with_ids("teapot flows minimise {} --methods all --yes", &[&id])));
     }
     let chosen = choose(ctx.sessions.sessions(), args.session.as_deref(), false)?;
+    // bn-2phr: every sample and candidate is a new send from the stored
+    // flow; the items are read from the request they are removed from.
+    let source = crate::replay::replay_source(&flow);
     let decoded_body = body
         .as_deref()
-        .map_or_else(Vec::new, |b| decoded(&flow.request.headers, b));
+        .map_or_else(Vec::new, |b| decoded(&source.headers, b));
     let items = items(
-        &flow.request,
+        &source,
         &decoded_body,
         &item_options(ctx, chosen.reference.as_ref()),
     );
@@ -209,7 +212,7 @@ async fn plan(ctx: &EngineCtx, args: &FlowsMinimiseArgs) -> Result<Planned, Comm
         id,
         target: Target {
             flow: id,
-            request: flow.request,
+            request: source,
             body,
             destination,
             listed,

@@ -137,7 +137,8 @@ pub const TIMING_NOT_DECLARED: &str = "timing-not-declared";
 pub struct ActiveTarget {
     /// The base flow, with its bodies (`ctx.flow`).
     pub flow: Arc<FlowSnapshot>,
-    /// Its request as captured.
+    /// Its request as a new send starts from it
+    /// ([`crate::replay::replay_source`]).
     pub request: Request,
     /// The request body, content-decoded: what the points were read from.
     pub body: Vec<u8>,
@@ -208,7 +209,10 @@ impl ActiveTarget {
             BodyState::Buffered { decoded, raw } => (decoded.clone(), raw.clone()),
             _ => return Err(TargetError::BodyNotKept),
         };
-        let request = flow.flow.request.clone();
+        // bn-2phr: every probe is a new send from the stored flow, so it
+        // starts from the replay source (a clearance flow's captured
+        // identity is not sent again).
+        let request = crate::replay::replay_source(&flow.flow);
         let endpoint = endpoint_of(&destination, &request).ok_or(TargetError::NoShape)?;
         let points: Arc<[Point]> = points::points(&request, &body, options).into();
         let parent = Some(flow.flow.id);

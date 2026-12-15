@@ -83,6 +83,7 @@ mod relative_paths;
 mod replay;
 mod replay_csrf;
 mod replay_macro;
+mod replay_source_clearance;
 mod requests;
 mod requests_accounting;
 mod requests_ref;

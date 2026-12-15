@@ -41,6 +41,9 @@ pub struct ConnRecord {
     pub requests: u64,
     /// `METHOD target` of the first [`MAX_TARGETS`] requests.
     pub targets: Vec<String>,
+    /// The heads of the first [`MAX_TARGETS`] requests, exactly as received
+    /// (bn-2phr: a test reads what a header said at the origin).
+    pub heads: Vec<Vec<u8>>,
     /// The peer closed its side: a read returned end of stream or a reset, or a
     /// write found the connection gone.
     pub peer_closed: bool,
@@ -102,6 +105,7 @@ impl Recorder {
             bytes_out: 0,
             requests: 0,
             targets: Vec::new(),
+            heads: Vec::new(),
             peer_closed: false,
             ended: false,
             alpn: None,
@@ -169,6 +173,7 @@ impl ConnHandle {
             r.requests += 1;
             if r.targets.len() < MAX_TARGETS {
                 r.targets.push(target.clone());
+                r.heads.push(req.raw.clone());
             }
         }
 

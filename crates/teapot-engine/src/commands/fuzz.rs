@@ -84,6 +84,7 @@ use crate::fuzz::{
 use crate::jobs::JobCounters;
 use crate::jobs::{JobSpec, StartError};
 use crate::macros::run::StoreSecrets;
+use crate::replay::replay_source;
 use crate::stop::JobId;
 
 /// How often `--wait` and `fuzz stop` look whether the job ended.
@@ -801,10 +802,13 @@ async fn prepare(ctx: &EngineCtx, args: &FuzzStartArgs) -> Result<Prepared, Comm
             },
         );
         let destination = destination(id, &flow)?;
+        // bn-2phr: every payload is a new send from the stored flow; the
+        // points are read from the same request the sends are built from.
+        let source = replay_source(&flow);
         let positions = if let Some(template) = template {
             Positions::Template(template)
         } else {
-            let mut set = PointSet::of(&flow.request, body.as_deref(), point_options(&args.at));
+            let mut set = PointSet::of(&source, body.as_deref(), point_options(&args.at));
             set.write.raw = args.raw_payloads;
             set.choose(&specs).map_err(|e| {
                 usage(reasons::BAD_AT, format!("--at: {e}")).with_fix(CommandLine::with_classed(
@@ -823,7 +827,7 @@ async fn prepare(ctx: &EngineCtx, args: &FuzzStartArgs) -> Result<Prepared, Comm
         (
             Target {
                 flow: Some(id),
-                request: flow.request,
+                request: source,
                 body,
                 destination,
                 listed,
