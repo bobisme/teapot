@@ -155,7 +155,7 @@ fn payloads_file_with_one_endless_line_stops_at_the_scan_limit() {
     };
     let mut p = Payloads::from_reader(Box::new(reader), None);
     assert_eq!(p.by_ref().count(), 0);
-    assert!(p.bytes_read() <= MAX_SCAN_BYTES + READ_BUFFER as u64);
+    assert!(p.bytes_read() <= MAX_SCAN_BYTES);
     let notes = p.notes();
     assert!(
         notes.iter().any(|n| n.contains("stopped reading after")),
@@ -575,4 +575,196 @@ fn payloads_tricky_input_never_panics() {
             b"last".to_vec()
         ]
     );
+}
+
+// ---- bn-1ikr: the byte cap bounds the reads ---------------------------------
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use proptest::prelude::*;
+
+/// What a [`Counting`] reader saw, shared with the test.
+#[derive(Default)]
+struct Seen {
+    /// Bytes given back.
+    given: AtomicU64,
+    /// The furthest byte any request could have filled: the bytes given
+    /// before it plus the size of its buffer.
+    reach: AtomicU64,
+}
+
+/// A reader over `stream` (or, when `endless`, `stream` repeated) that gives
+/// at most `chunk` bytes a call and records how far every request reached.
+struct Counting {
+    stream: Vec<u8>,
+    endless: bool,
+    at: usize,
+    chunk: usize,
+    seen: Arc<Seen>,
+}
+
+impl Counting {
+    fn new(stream: Vec<u8>, endless: bool, chunk: usize) -> (Self, Arc<Seen>) {
+        let seen = Arc::new(Seen::default());
+        let reader = Self {
+            stream,
+            endless,
+            at: 0,
+            chunk,
+            seen: Arc::clone(&seen),
+        };
+        (reader, seen)
+    }
+}
+
+impl Read for Counting {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let given = self.seen.given.load(Ordering::SeqCst);
+        self.seen
+            .reach
+            .fetch_max(given + out.len() as u64, Ordering::SeqCst);
+        let want = out.len().min(self.chunk);
+        let mut n = 0;
+        while n < want {
+            if self.at == self.stream.len() {
+                if !self.endless {
+                    break;
+                }
+                self.at = 0;
+            }
+            let k = (want - n).min(self.stream.len() - self.at);
+            out[n..n + k].copy_from_slice(&self.stream[self.at..self.at + k]);
+            self.at += k;
+            n += k;
+        }
+        self.seen.given.fetch_add(n as u64, Ordering::SeqCst);
+        Ok(n)
+    }
+}
+
+#[test]
+fn payloads_the_scan_cap_bounds_every_read_not_just_the_next_one() {
+    // 1000 bytes a call does not divide 64 MiB, so the last whole-buffer
+    // request would have reached past the cap.
+    // Blank lines are no payloads, so only the byte cap ends the read.
+    let (reader, seen) = Counting::new(b"\n".to_vec(), true, 1000);
+    let mut p = Payloads::from_reader(Box::new(reader), None);
+    assert_eq!(p.by_ref().count(), 0);
+    let reach = seen.reach.load(Ordering::SeqCst);
+    assert!(reach <= MAX_SCAN_BYTES, "a read reached {reach}");
+    assert!(p.bytes_read() <= MAX_SCAN_BYTES);
+}
+
+#[test]
+fn payloads_a_line_the_scan_cap_cuts_is_not_a_payload() {
+    // "abcd\nefgh\nij": a cap of 12 ends inside the last line, a cap of 10
+    // ends exactly after "efgh\n".
+    let data = b"abcd\nefgh\nijkl\n";
+    for (cap, want) in [
+        (12, vec!["abcd", "efgh"]),
+        (10, vec!["abcd", "efgh"]),
+        (9, vec!["abcd"]),
+        (15, vec!["abcd", "efgh", "ijkl"]),
+    ] {
+        let mut p = Payloads::from_reader_capped(Box::new(Cursor::new(data.to_vec())), None, cap);
+        let got: Vec<String> = p.by_ref().map(|b| String::from_utf8(b).unwrap()).collect();
+        assert_eq!(got, want, "cap {cap}");
+        assert!(p.bytes_read() <= cap, "cap {cap}: {}", p.bytes_read());
+    }
+}
+
+/// The reviewer's reproducer (th-3fcyh2): the cap is chosen before the first
+/// read, so a byte past it is never buffered, let alone yielded.
+#[test]
+fn payloads_a_byte_past_the_chosen_scan_cap_is_never_read_or_yielded() {
+    let mut p =
+        Payloads::from_reader_capped(Box::new(Cursor::new(b"a\nSECRET\n".to_vec())), None, 2);
+    assert_eq!(p.next(), Some(b"a".to_vec()));
+    assert_eq!(p.next(), None);
+    assert_eq!(p.bytes_read(), 2);
+    // A cap above the maximum is the maximum.
+    let (reader, seen) = Counting::new(b"\n".to_vec(), true, 1000);
+    let mut p = Payloads::from_reader_capped(Box::new(reader), None, u64::MAX);
+    assert_eq!(p.by_ref().count(), 0);
+    assert!(seen.reach.load(Ordering::SeqCst) <= MAX_SCAN_BYTES);
+}
+
+/// th-1sejn1: the note names the cap that was in force.
+#[test]
+fn payloads_the_scan_limit_note_names_the_cap_in_force() {
+    let mut p = Payloads::from_reader_capped(Box::new(Cursor::new(b"abc\n".to_vec())), None, 2);
+    assert_eq!(p.by_ref().count(), 0);
+    assert_eq!(p.bytes_read(), 2);
+    assert_eq!(
+        p.notes(),
+        ["stopped reading after 2 bytes; the source has more"]
+    );
+    let mut p = Payloads::from_reader(
+        Box::new(Endless {
+            unit: vec![b'q'],
+            at: 0,
+        }),
+        None,
+    );
+    assert_eq!(p.by_ref().count(), 0);
+    assert_eq!(
+        p.notes(),
+        [format!(
+            "stopped reading after {MAX_SCAN_BYTES} bytes; the source has more"
+        )]
+    );
+}
+
+/// The payloads a reader must give for `stream` under a scan cap of `cap`:
+/// the lines of the first `cap` bytes, a line the cap cut left out.
+fn model(stream: &[u8], cap: usize) -> Vec<Payload> {
+    let seen = &stream[..stream.len().min(cap)];
+    let mut lines: Vec<&[u8]> = seen.split(|b| *b == b'\n').collect();
+    let cut = stream.len() >= cap && seen.last() != Some(&b'\n');
+    if cut || seen.last() == Some(&b'\n') {
+        // The last piece is the part after the final newline: a cut line, or
+        // nothing.
+        lines.pop();
+    }
+    lines
+        .into_iter()
+        // The length bound counts a `\r` before the newline.
+        .filter(|l| l.len() <= MAX_LINE_BYTES)
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+        .filter(|l| !l.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+proptest! {
+    /// However long the lines and however the reader splits its answers, no
+    /// request reaches past the scan cap and no payload holds a byte past it.
+    #[test]
+    fn payloads_no_read_request_and_no_payload_goes_past_the_scan_cap(
+        lines in proptest::collection::vec((0usize..6000, any::<bool>()), 0..24),
+        last_ends in any::<bool>(),
+        cap in 1u64..40_000,
+        chunk in 1usize..9000,
+    ) {
+        let mut stream = Vec::new();
+        for (i, (len, crlf)) in lines.iter().enumerate() {
+            stream.extend((0..*len).map(|j| b'a' + u8::try_from((i + j) % 26).unwrap()));
+            if i + 1 < lines.len() || last_ends {
+                if *crlf {
+                    stream.push(b'\r');
+                }
+                stream.push(b'\n');
+            }
+        }
+        let want = model(&stream, usize::try_from(cap).unwrap());
+        let (reader, seen) = Counting::new(stream, false, chunk);
+        let mut p = Payloads::from_reader_capped(Box::new(reader), None, cap);
+        let got: Vec<Payload> = p.by_ref().collect();
+        let reach = seen.reach.load(Ordering::SeqCst);
+        prop_assert!(reach <= cap, "a read reached {} of {}", reach, cap);
+        prop_assert!(p.bytes_read() <= cap);
+        prop_assert_eq!(p.bytes_read(), seen.given.load(Ordering::SeqCst));
+        prop_assert_eq!(got, want);
+    }
 }

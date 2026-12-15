@@ -17,6 +17,8 @@ pub mod api_doc;
 pub mod api_infer;
 pub mod authz;
 pub mod baseline;
+// bn-1ikr: the one capped line reader (`token crack`, `fuzz --payloads`).
+pub mod capped_lines;
 pub mod challenge;
 pub mod codec;
 pub mod codec_text;

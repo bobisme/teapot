@@ -657,7 +657,9 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ("teapot-core/src/html/sink.rs", "add_attrs_if_missing", LIST),
     ("teapot-core/src/fuzz/rules.rs", "apply", CAP),
     ("teapot-core/src/fuzz/rules.rs", "cut", SLICE),
-    ("teapot-core/src/fuzz/payloads.rs", "next_line", SLICE),
+    // bn-1ikr: the one capped line reader (and so the payload reader) reads
+    // into its buffer up to the length it was given; no line is ever quoted.
+    ("teapot-core/src/capped_lines.rs", "refill", SLICE),
     ("teapot-core/src/points/write/direct.rs", "splice", SLICE),
     (
         "teapot-core/src/points/write/encode.rs",

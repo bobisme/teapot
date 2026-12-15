@@ -62,12 +62,12 @@
 
 use std::io::{self, Read};
 
-use memchr::memchr;
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::sign::{self, Alg, AlgError, Family};
 use super::{Part, TokenError};
+use crate::capped_lines::{Capped, Refill};
 use crate::codec_text::jwt::Jwt;
 
 /// The longest word tried, in bytes (its line end aside). A longer line is
@@ -329,8 +329,9 @@ pub fn crack(
 /// The only bytes of the list a run holds: the read buffer and the line
 /// being read, both of fixed size.
 struct Buffers {
-    /// What the last read returned; at most [`BUFFER`] bytes.
-    read: Vec<u8>,
+    /// What the last read returned (at most [`BUFFER`] bytes) and the byte
+    /// cap: the one reader every read goes through (bn-1ikr).
+    chunks: Capped,
     /// The line read so far; room for [`MAX_WORD`] bytes and a `\r`.
     word: Vec<u8>,
 }
@@ -338,14 +339,14 @@ struct Buffers {
 impl Buffers {
     fn new() -> Self {
         Self {
-            read: vec![0; BUFFER],
+            chunks: Capped::new(BUFFER, 0),
             word: vec![0; MAX_WORD + 1],
         }
     }
 
     /// Sets every byte of both to 0 (their sizes stay).
     fn wipe(&mut self) {
-        self.read.as_mut_slice().zeroize();
+        self.chunks.wipe();
         self.word.as_mut_slice().zeroize();
     }
 }
@@ -369,12 +370,11 @@ fn scan(
     buffers: &mut Buffers,
 ) -> Result<Report, io::ErrorKind> {
     let wipe = Wipe(buffers);
+    wipe.0.chunks.start(limits.max_bytes);
     Run {
         target,
         limits,
         buffers: &mut *wipe.0,
-        pos: 0,
-        end: 0,
         word_len: 0,
         long: false,
         report: Report::empty(),
@@ -386,9 +386,6 @@ struct Run<'a> {
     target: &'a Target,
     limits: Limits,
     buffers: &'a mut Buffers,
-    /// The unread part of `buffers.read` is `pos..end`.
-    pos: usize,
-    end: usize,
     /// The bytes of `buffers.word` in use.
     word_len: usize,
     /// Whether the line read so far is already too long.
@@ -403,41 +400,32 @@ impl Run<'_> {
         stop: &mut dyn FnMut() -> Option<Stop>,
     ) -> Result<Report, io::ErrorKind> {
         loop {
-            if self.pos == self.end {
+            if self.buffers.chunks.is_drained() {
                 if let Some(by) = stop() {
                     return Ok(self.take_stopped(by));
                 }
-                // The read asks for no more than the cap leaves, so no byte
-                // past it crosses into the process. At the cap the run ends:
-                // it never reads on to learn whether the list ends there.
-                let room = self.limits.max_bytes - self.report.bytes_read;
-                if room == 0 {
-                    return Ok(self.take_stopped(Stop::Bytes));
-                }
-                let want = BUFFER.min(usize::try_from(room).unwrap_or(BUFFER));
-                let n = loop {
-                    match reader.read(&mut self.buffers.read[..want]) {
-                        Ok(n) => break n.min(want),
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                        Err(e) => return Err(e.kind()),
+                // The refill asks for no more than the cap leaves, so no
+                // byte past it crosses into the process. At the cap the run
+                // ends: it never reads on to learn whether the list ends
+                // there.
+                let refill = self.buffers.chunks.refill(&mut reader)?;
+                self.report.bytes_read = self.buffers.chunks.bytes_read();
+                match refill {
+                    Refill::Data => {}
+                    Refill::Cap => return Ok(self.take_stopped(Stop::Bytes)),
+                    Refill::End => {
+                        // A last line without a newline is a word too.
+                        if (self.word_len > 0 || self.long)
+                            && let Some(done) = self.end_line(stop)
+                        {
+                            return Ok(done);
+                        }
+                        return Ok(self.take_report());
                     }
-                };
-                if n == 0 {
-                    // A last line without a newline is a word too.
-                    if (self.word_len > 0 || self.long)
-                        && let Some(done) = self.end_line(stop)
-                    {
-                        return Ok(done);
-                    }
-                    return Ok(self.take_report());
                 }
-                self.report.bytes_read += n as u64;
-                (self.pos, self.end) = (0, n);
             }
-            let Buffers { read, word } = &mut *self.buffers;
-            let chunk = &read[self.pos..self.end];
-            let (part, ended) =
-                memchr(b'\n', chunk).map_or((chunk, false), |i| (&chunk[..i], true));
+            let Buffers { chunks, word } = &mut *self.buffers;
+            let (part, ended) = chunks.next_piece();
             if !self.long {
                 let len = self.word_len + part.len();
                 if len > word.len() {
@@ -449,7 +437,6 @@ impl Run<'_> {
                     self.word_len = len;
                 }
             }
-            self.pos += part.len() + usize::from(ended);
             if ended && let Some(done) = self.end_line(stop) {
                 return Ok(done);
             }

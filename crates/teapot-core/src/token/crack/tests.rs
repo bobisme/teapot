@@ -575,8 +575,11 @@ fn the_buffers_are_wiped_on_every_way_out() {
     let t = hs("HS256", hmac::HMAC_SHA256, secret);
     let list = b"PUBLIC-TEST-a\nPUBLIC-TEST-wipe\nPUBLIC-TEST-after\nPUBLIC-TEST-cut";
     let wiped = |b: &Buffers| {
-        assert_eq!((b.read.len(), b.word.len()), (BUFFER, MAX_WORD + 1));
-        assert!(b.read.iter().chain(&b.word).all(|&x| x == 0));
+        assert_eq!(
+            (b.chunks.buffer_len(), b.word.len()),
+            (BUFFER, MAX_WORD + 1)
+        );
+        assert!(b.chunks.buffer().iter().chain(&b.word).all(|&x| x == 0));
     };
     let absent = hs("HS256", hmac::HMAC_SHA256, b"PUBLIC-TEST-absent");
     let words = |max_words| Limits {

@@ -13,8 +13,9 @@
 //!   [`MAX_LINE_BYTES`] is skipped with a note (cutting it would send a
 //!   payload nobody wrote). The file is read through a small buffer and only
 //!   as far as the payload cap needs; at most [`MAX_SCAN_BYTES`] are read in
-//!   all, so a 1 GB file, a file of one endless line or a device never costs
-//!   more than that. A relative path is relative to the current directory,
+//!   all (no read asks for more than the cap leaves, and a line the cap cuts
+//!   is not a payload), so a 1 GB file, a file of one endless line or a
+//!   device never costs more than that. A relative path is relative to the current directory,
 //!   like every other file argument. A path with a `.teapot` component is
 //!   refused ([`is_project_secret_path`]): the project's secrets live there.
 //! - **range**: `range:1-1000` or `range:0-100:5`; decimal numbers, `A <= B`,
@@ -39,8 +40,9 @@ use std::fmt;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
-use memchr::memchr;
 use thiserror::Error;
+
+use crate::capped_lines::{Capped, Refill};
 
 /// The most payloads any source yields (notes/m5-plan-fixes.md question 14).
 pub const MAX_PAYLOADS: usize = 100_000;
@@ -446,13 +448,13 @@ impl BundledList {
     }
 }
 
-/// Reads lines from a reader through a fixed buffer, with every bound.
+/// Reads lines from a reader through a fixed buffer, with every bound. The
+/// reads go through the shared capped reader ([`Capped`], bn-1ikr): none
+/// asks for a byte past [`MAX_SCAN_BYTES`] and a line the cap cuts is not
+/// a payload.
 struct LineReader<'a> {
     reader: Box<dyn Read + Send + 'a>,
-    buf: Box<[u8]>,
-    pos: usize,
-    end: usize,
-    read: u64,
+    chunks: Capped,
     eof: bool,
     skipped_long: u64,
     hit_scan_limit: bool,
@@ -460,13 +462,12 @@ struct LineReader<'a> {
 }
 
 impl<'a> LineReader<'a> {
-    fn new(reader: Box<dyn Read + Send + 'a>) -> Self {
+    /// A reader that reads at most `scan_cap` bytes (never above
+    /// [`MAX_SCAN_BYTES`]). The cap is fixed here, before any read.
+    fn new(reader: Box<dyn Read + Send + 'a>, scan_cap: u64) -> Self {
         Self {
             reader,
-            buf: vec![0; READ_BUFFER].into_boxed_slice(),
-            pos: 0,
-            end: 0,
-            read: 0,
+            chunks: Capped::new(READ_BUFFER, scan_cap.min(MAX_SCAN_BYTES)),
             eof: false,
             skipped_long: 0,
             hit_scan_limit: false,
@@ -479,31 +480,14 @@ impl<'a> LineReader<'a> {
         if self.eof {
             return false;
         }
-        if self.read >= MAX_SCAN_BYTES {
-            self.hit_scan_limit = true;
-            self.eof = true;
-            return false;
+        match self.chunks.refill(&mut self.reader) {
+            Ok(Refill::Data) => return true,
+            Ok(Refill::End) => {}
+            Ok(Refill::Cap) => self.hit_scan_limit = true,
+            Err(kind) => self.failed = Some(kind),
         }
-        loop {
-            match self.reader.read(&mut self.buf) {
-                Ok(0) => {
-                    self.eof = true;
-                    return false;
-                }
-                Ok(n) => {
-                    self.pos = 0;
-                    self.end = n;
-                    self.read += n as u64;
-                    return true;
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => {
-                    self.failed = Some(e.kind());
-                    self.eof = true;
-                    return false;
-                }
-            }
-        }
+        self.eof = true;
+        false
     }
 
     /// The next non-empty line that fits, or `None` at the end.
@@ -513,7 +497,7 @@ impl<'a> LineReader<'a> {
             let mut too_long = false;
             let mut any = false;
             loop {
-                if self.pos == self.end && !self.fill() {
+                if self.chunks.is_drained() && !self.fill() {
                     // A last line without a newline still counts, unless a
                     // limit or a read error cut it short.
                     if !any || self.hit_scan_limit || self.failed.is_some() {
@@ -521,10 +505,8 @@ impl<'a> LineReader<'a> {
                     }
                     break;
                 }
-                let chunk = &self.buf[self.pos..self.end];
                 any = true;
-                let (part, ended) =
-                    memchr(b'\n', chunk).map_or((chunk, false), |i| (&chunk[..i], true));
+                let (part, ended) = self.chunks.next_piece();
                 if !too_long {
                     if line.len() + part.len() > MAX_LINE_BYTES {
                         too_long = true;
@@ -533,7 +515,6 @@ impl<'a> LineReader<'a> {
                         line.extend_from_slice(part);
                     }
                 }
-                self.pos += part.len() + usize::from(ended);
                 if ended {
                     break;
                 }
@@ -583,13 +564,26 @@ impl<'a> Payloads<'a> {
     /// `len` is the size in bytes when known.
     #[must_use]
     pub fn from_reader(reader: Box<dyn Read + Send + 'a>, len: Option<u64>) -> Self {
+        Self::from_reader_capped(reader, len, MAX_SCAN_BYTES)
+    }
+
+    /// [`Self::from_reader`] with a byte cap of `scan_cap` (never above
+    /// [`MAX_SCAN_BYTES`]) instead of the default. The cap is chosen here,
+    /// before the first read, because a cap lowered later could not take
+    /// back the bytes already buffered.
+    #[must_use]
+    pub fn from_reader_capped(
+        reader: Box<dyn Read + Send + 'a>,
+        len: Option<u64>,
+        scan_cap: u64,
+    ) -> Self {
         // Each payload is a non-empty line and lines are split by a newline,
         // so a file of `len` bytes has at most (len + 1) / 2 of them.
         let upper = len.map_or(usize::MAX, |l| {
             usize::try_from(l / 2 + l % 2).unwrap_or(usize::MAX)
         });
         Self::new(
-            Inner::Lines(LineReader::new(reader)),
+            Inner::Lines(LineReader::new(reader, scan_cap)),
             Count {
                 n: upper,
                 exact: false,
@@ -693,7 +687,8 @@ impl<'a> Payloads<'a> {
             }
             if l.hit_scan_limit {
                 notes.push(format!(
-                    "stopped reading after {MAX_SCAN_BYTES} bytes; the source has more"
+                    "stopped reading after {} bytes; the source has more",
+                    l.chunks.cap()
                 ));
             }
             if let Some(kind) = l.failed {
@@ -713,7 +708,7 @@ impl<'a> Payloads<'a> {
     #[must_use]
     pub const fn bytes_read(&self) -> u64 {
         match &self.inner {
-            Inner::Lines(l) => l.read,
+            Inner::Lines(l) => l.chunks.bytes_read(),
             Inner::Items(_) => 0,
         }
     }

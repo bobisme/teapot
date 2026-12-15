@@ -76,7 +76,7 @@ fn payloads_file_sparse_gigabyte_is_never_read_whole() {
         .unwrap();
     assert_eq!(p.by_ref().count(), 0);
     assert!(p.bytes_read() < (1 << 30), "{}", p.bytes_read());
-    assert!(p.bytes_read() <= MAX_SCAN_BYTES + 8192);
+    assert!(p.bytes_read() <= MAX_SCAN_BYTES);
     assert!(
         p.notes()
             .iter()
