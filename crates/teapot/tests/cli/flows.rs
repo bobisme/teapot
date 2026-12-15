@@ -1268,6 +1268,79 @@ fn show_decodes_header_and_cookie_jwts_and_marks_them_unverified() {
     assert!(v["flow"].get("jwts").is_none(), "{}", v["flow"]);
 }
 
+/// bn-1yzh: a header JWT with a key twice (in the claims or the header) is
+/// listed as refused, with `token decode`'s reason and words and a warning
+/// line, never decoded and never dropped. Before, the last key won.
+#[test]
+fn show_lists_a_jwt_with_a_duplicate_key_as_refused() {
+    use base64::Engine as _;
+    let e = |t: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(t);
+    let marker = "TESTMARKER1yzh";
+    let dup_claims = format!(
+        "{}.{}.c2ln",
+        e(r#"{"alg":"HS256"}"#),
+        e(&format!(
+            r#"{{"m":"{marker}","sub":"alice","sub":"admin"}}"#
+        ))
+    );
+    let dup_header = format!(
+        "{}.{}.c2ln",
+        e(r#"{"alg":"none","alg":"HS256"}"#),
+        e(&format!(r#"{{"m":"{marker}"}}"#))
+    );
+    let (_tmp, root) = store_flows(&[post(
+        "/graphql",
+        b"{}",
+        &[
+            ("authorization", format!("Bearer {dup_claims}")),
+            ("cookie", format!("session={dup_header}; ok={TOKEN}")),
+        ],
+    )]);
+    let v = json(&run(&root, &["flows", "show", "1", "--json"]));
+    let flow = &v["flow"];
+    // The good token is decoded as before.
+    let at: Vec<&str> = flow["jwts"]
+        .as_array()
+        .expect("jwts")
+        .iter()
+        .map(|j| j["at"].as_str().expect("at"))
+        .collect();
+    assert_eq!(at, vec!["request cookie ok"]);
+    assert_eq!(
+        flow["refused_jwts"],
+        serde_json::json!([
+            {
+                "at": "request header authorization",
+                "reason": "duplicate-key",
+                "message": "the token's payload has a duplicate key in an object",
+            },
+            {
+                "at": "request cookie session",
+                "reason": "duplicate-key",
+                "message": "the token's header has a duplicate key in an object",
+            },
+        ])
+    );
+    let refused: Vec<&Value> = v["advice"]
+        .as_array()
+        .expect("advice")
+        .iter()
+        .filter(|a| a["type"] == "jwt-refused")
+        .collect();
+    assert_eq!(refused.len(), 2, "{}", v["advice"]);
+    assert_eq!(refused[0]["level"], "warn", "{}", refused[0]);
+    // No value of a refused token is shown.
+    assert!(!flow["refused_jwts"].to_string().contains(marker));
+    assert!(!v["advice"].to_string().contains(marker), "{}", v["advice"]);
+    let text = stdout(&run(&root, &["flows", "show", "1"]));
+    assert!(
+        text.contains(
+            "request header authorization: JWT not decoded: the token's payload has a duplicate key in an object (duplicate-key)"
+        ),
+        "{text}"
+    );
+}
+
 #[test]
 fn show_decodes_a_jwt_set_by_the_response_and_ignores_look_alikes() {
     let mut f = flow(spec("/login"));

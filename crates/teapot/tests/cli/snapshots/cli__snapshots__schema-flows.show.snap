@@ -460,6 +460,13 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "refused_jwts": {
+            "description": "JWTs found in the same places whose header or claims the token\nreader refuses (a key twice, nesting too deep; the refusal of `token\ndecode`): listed with the reason, never decoded, never dropped.\nAbsent when there are none.",
+            "items": {
+              "$ref": "#/$defs/RefusedJwt"
+            },
+            "type": "array"
+          },
           "request_body": {
             "description": "The request body as text, when it is text and included.",
             "type": [
@@ -794,6 +801,29 @@ expression: pretty(schema)
         "required": [
           "signature_bytes",
           "verified"
+        ],
+        "type": "object"
+      },
+      "RefusedJwt": {
+        "description": "A JWT found in a header or cookie of a flow that is not decoded: the\ntoken reader refuses its header or claims. No value of it is shown.",
+        "properties": {
+          "at": {
+            "description": "Where it was: `request header authorization`,\n`request cookie session`, `response set-cookie sid`.",
+            "type": "string"
+          },
+          "message": {
+            "description": "What is wrong, in `token decode`'s words: `the token's payload has a\nduplicate key in an object`.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "The reason `token decode` gives: `duplicate-key`, `too-deep`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "at",
+          "reason",
+          "message"
         ],
         "type": "object"
       },

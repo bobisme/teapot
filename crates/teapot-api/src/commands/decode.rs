@@ -34,6 +34,9 @@ pub const ENCODE: &str = "encode";
 pub mod reasons {
     /// The input is not valid in the format asked for.
     pub const UNDECODABLE: &str = "undecodable";
+    /// A JWT whose header or claims have a key twice: the reason `token
+    /// decode` gives (bn-1yzh).
+    pub use super::super::token::reasons::DUPLICATE_KEY;
     /// The output would pass the 20 MB limit.
     pub const OUTPUT_TOO_LARGE: &str = "output-too-large";
     /// The format cannot do this (a JWT is never made here).
@@ -195,7 +198,9 @@ impl Command for Decode {
          readings, most likely first, each with a confidence from 0 to 100; a reading is \
          followed through up to three nested layers (base64 of base64 of JSON). Output is \
          limited to 20 MB and 100 times the input; a result cut short by a limit says so in \
-         `stopped`. A JWT is shown, never verified. Bytes that are not UTF-8 are written \
+         `stopped`. A JWT is shown, never verified; one whose header or claims have a key \
+         twice is refused as `token decode` refuses it (`duplicate-key`), and no value of it \
+         is shown. Bytes that are not UTF-8 are written \
          `\\xNN` (and given exactly as `hex` in JSON); other control characters are escaped at \
          a terminal unless --raw. The text may be `-` for standard input or `@FILE`. Read-only; \
          works with no engine running.",
@@ -273,6 +278,21 @@ fn failure(error: &CodecError) -> CommandError {
             CommandError::usage(reasons::NOT_SUPPORTED, error.to_string())
                 .with_fix("teapot decode <token> --as jwt")
         }
+        // bn-1yzh: the refusal `token decode` makes, in its words and with
+        // its reason for a key twice.
+        CodecError::Refused(refusal) => {
+            CommandError::usage(refused_reason(*refusal), error.to_string())
+                .with_fix("teapot guide tokens")
+        }
+    }
+}
+
+/// The reason for a JWT the shared token reader refuses: `duplicate-key`,
+/// the reason of `token decode`, for a key twice; `undecodable` otherwise.
+const fn refused_reason(refusal: codec_text::jwt::Refusal) -> &'static str {
+    match refusal.error {
+        teapot_core::token::sign::json::JsonError::Duplicate => reasons::DUPLICATE_KEY,
+        _ => reasons::UNDECODABLE,
     }
 }
 
@@ -368,7 +388,16 @@ pub fn decode(args: &DecodeArgs) -> Result<Reply<Vec<Decoding>>, CommandError> {
             })
             .collect::<Vec<_>>(),
     );
-    if reply.value.is_empty() {
+    // bn-1yzh: a token the shared reader refuses is said, never left out
+    // without a word.
+    if let Some(refusal) = found.refused {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            refused_reason(refusal),
+            format!("not read as a JWT: {refusal}; no value of it is shown"),
+        ));
+    }
+    if reply.value.is_empty() && found.refused.is_none() {
         reply = reply.advise(Advice::new(
             AdviceLevel::Info,
             "nothing-detected",

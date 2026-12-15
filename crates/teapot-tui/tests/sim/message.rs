@@ -621,6 +621,36 @@ fn a_missing_response_representation_is_unknown_not_physical() {
     assert!(!text.contains("physical upstream"), "{text}");
 }
 
+/// bn-1yzh: a JWT `flows show` refused (a key twice) gets one line under
+/// the head with the reason, on its side only; no claim of it is shown.
+#[test]
+fn a_refused_jwt_is_shown_with_its_reason() {
+    let client = FakeClient::new();
+    let mut d = detail(7, "json", "application/json", "{}");
+    d["refused_jwts"] = json!([{
+        "at": "request header authorization",
+        "reason": "duplicate-key",
+        "message": "the token's payload has a duplicate key in an object",
+    }]);
+    client.reply(Ok(reply(d)));
+    let (mut sim, _feed) = app_with_rows(&client, vec![row(7, "/v1/orders/7")]);
+    let text = sim.screen(LARGE.0, LARGE.1).text();
+    // The line wraps in the detail pane: read it joined.
+    let joined: String = text
+        .lines()
+        .filter_map(|l| l.split_once('│').map(|(_, right)| right.trim_end()))
+        .collect();
+    assert!(
+        joined.contains(
+            "jwt · request header authorization · not decoded: the token's payload has a duplicate key in an object (duplicate-key)"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("NOT verified"), "{text}");
+    sim.key(Key::new(KeyCode::Tab));
+    assert!(!sim.screen(LARGE.0, LARGE.1).contains("not decoded"));
+}
+
 /// `{"alg":"HS256","typ":"JWT"}.{"sub":"42","exp":1700000000}.<"signature">`
 const TOKEN: &str =
     "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI0MiIsImV4cCI6MTcwMDAwMDAwMH0.c2lnbmF0dXJl";

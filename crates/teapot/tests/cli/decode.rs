@@ -107,6 +107,76 @@ fn a_jwt_is_detected_and_shown_unverified() {
     insta::assert_snapshot!("decode_text_jwt", stdout(&out));
 }
 
+/// bn-1yzh: `decode --as jwt` refuses a key twice in the header or the
+/// claims as `token decode` does: reason `duplicate-key`, the same words,
+/// exit 1, no value shown. Detection says the same as a warning and lists
+/// no JWT. Before, the last of two keys won.
+#[test]
+fn a_jwt_with_a_duplicate_key_is_refused_as_token_decode_refuses_it() {
+    let marker = "TESTMARKER1yzh";
+    let claims = format!(r#"{{"m":"{marker}","sub":"alice"}}"#);
+    let twice = format!(r#"{{"m":"{marker}","sub":"alice","sub":"admin"}}"#);
+    for (what, header, claims, part) in [
+        ("claim", r#"{"alg":"HS256"}"#, twice.as_str(), "payload"),
+        (
+            "header",
+            r#"{"alg":"none","alg":"HS256"}"#,
+            claims.as_str(),
+            "header",
+        ),
+    ] {
+        let text = format!(
+            "{}.{}.{}",
+            base64url(header),
+            base64url(claims),
+            base64url("sig")
+        );
+        let words = format!("the token's {part} has a duplicate key in an object");
+        // `token decode`'s refusal, for comparison.
+        let token = teapot(&["token", "decode", &text, "--json"]);
+        let token: Value = serde_json::from_str(stderr(&token).trim()).expect("JSON error");
+        assert_eq!(token["error"]["reason"], "duplicate-key", "{what}: {token}");
+        assert_eq!(token["error"]["message"], words.as_str(), "{what}: {token}");
+        let out = teapot(&["decode", &text, "--as", "jwt", "--json"]);
+        assert_eq!(code(&out), 1, "{what}: {}", stdout(&out));
+        let e: Value = serde_json::from_str(stderr(&out).trim()).expect("JSON error");
+        assert_eq!(
+            e["error"]["reason"], token["error"]["reason"],
+            "{what}: {e}"
+        );
+        assert_eq!(
+            e["error"]["message"], token["error"]["message"],
+            "{what}: {e}"
+        );
+        assert!(!stderr(&out).contains(marker), "{what}: {}", stderr(&out));
+        // Text output says the same.
+        let out = teapot(&["decode", &text, "--as", "jwt"]);
+        assert_eq!(code(&out), 1);
+        assert!(stderr(&out).contains(&words), "{what}: {}", stderr(&out));
+        // Detection lists no JWT and says why.
+        let v = json(&["decode", &text]);
+        let decoded = v["decoded"].as_array().expect("list");
+        assert!(
+            decoded.iter().all(|d| d["chain"][0] != "jwt"),
+            "{what}: {v}"
+        );
+        assert!(!v.to_string().contains(marker), "{what}: {v}");
+        let advice = &v["advice"][0];
+        assert_eq!(advice["type"], "duplicate-key", "{what}: {v}");
+        assert!(
+            advice["message"]
+                .as_str()
+                .is_some_and(|m| m.contains(&words)),
+            "{what}: {v}"
+        );
+    }
+}
+
+fn base64url(text: &str) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text)
+}
+
 #[test]
 fn nested_layers_are_peeled_and_a_bomb_stops_at_three() {
     let v = json(&["decode", "ZXlKaElqb3hmUT09"]);

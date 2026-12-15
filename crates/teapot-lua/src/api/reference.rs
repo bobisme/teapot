@@ -627,7 +627,7 @@ pub const REFERENCE: &[ApiEntry] = &[
         name: "t.util.jwt.parse",
         availability: Availability::Both,
         signature: "t.util.jwt.parse(token)",
-        summary: "header, payload, alg, typ, exp and signature_len of a JWT; structure only, nothing is verified",
+        summary: "header, payload, alg, typ, exp and signature_len of a JWT; structure only, nothing is verified; raises for a header or claims with a key twice or nested past 32 levels, as token decode refuses them",
     },
     ApiEntry {
         name: "t.util.re.find",

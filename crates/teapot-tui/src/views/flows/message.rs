@@ -45,7 +45,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use teapot_api::commands::flows::{
-    BodyInfo, FlowDetail, HeaderJwt, RequestRepresentation, ResponseRepresentation,
+    BodyInfo, FlowDetail, HeaderJwt, RefusedJwt, RequestRepresentation, ResponseRepresentation,
 };
 use teapot_api::registry::CommandError;
 use teapot_core::flow::FlowProtocol;
@@ -265,7 +265,7 @@ pub fn prepare(detail: FlowDetail) -> Prepared {
         d.request_body.as_deref(),
         d.request_body_info.as_ref(),
     );
-    request.tokens = jwt_lines(&d.jwts, "request");
+    request.tokens = jwt_lines(&d.jwts, &d.refused_jwts, "request");
     let request_sent = sent(
         &request,
         d.request_sent_head.as_deref(),
@@ -293,7 +293,7 @@ pub fn prepare(detail: FlowDetail) -> Prepared {
             )]),
         }
     }
-    response.tokens = jwt_lines(&d.jwts, "response");
+    response.tokens = jwt_lines(&d.jwts, &d.refused_jwts, "response");
     let response_sent = sent(
         &response,
         d.response_sent_head.as_deref(),
@@ -312,7 +312,9 @@ pub fn prepare(detail: FlowDetail) -> Prepared {
 /// bn-drg4: the lines that show the JWTs `flows show` decoded from one
 /// side's headers. Each says it is not verified, shows the header and the
 /// claims and when the token expires; the signature is never shown.
-fn jwt_lines(jwts: &[HeaderJwt], side: &str) -> Vec<Pieces> {
+/// bn-1yzh: then one line for each token the token reader refused, with
+/// its reason; nothing of such a token is shown.
+fn jwt_lines(jwts: &[HeaderJwt], refused: &[RefusedJwt], side: &str) -> Vec<Pieces> {
     let mut out = Vec::new();
     for jwt in jwts.iter().filter(|j| j.at.starts_with(side)) {
         out.push(vec![
@@ -343,6 +345,16 @@ fn jwt_lines(jwts: &[HeaderJwt], side: &str) -> Vec<Pieces> {
             format!("{} bytes, not checked", jwt.summary.signature_bytes),
             Class::Muted,
         ));
+    }
+    for jwt in refused.iter().filter(|j| j.at.starts_with(side)) {
+        out.push(vec![
+            Piece::new("jwt · ", Class::Key),
+            Piece::new(jwt.at.clone(), Class::Plain),
+            Piece::new(
+                format!(" · not decoded: {} ({})", jwt.message, jwt.reason),
+                Class::Error,
+            ),
+        ]);
     }
     out
 }

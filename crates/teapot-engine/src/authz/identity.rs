@@ -60,6 +60,11 @@
 //! - a usable value past the value cap (from a token, a macro field or a
 //!   "who am I" answer; the declared values come first and always fit);
 //! - a token whose segment is past [`MAX_TOKEN`];
+//! - a token the shared token reader refuses (a key twice, as
+//!   `{"sub":"alice","sub":"admin"}`, or nesting too deep; the refusal of
+//!   `token decode`, bn-1yzh): it gives no value, never one of the two, and
+//!   the run says why ([`Live::refused`], `authz compare`'s
+//!   `identity-token-refused` notice);
 //! - an object past [`MAX_DEPTH`] (in a token, a "who am I" answer or a
 //!   login macro's JSON body) that holds a value the walk would take and
 //!   the identity lacks ([`unread_value`]). An unread object with no such
@@ -117,12 +122,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Map, Value};
 use teapot_core::authz::{Added, Identity};
-use teapot_core::codec_text::jwt;
+use teapot_core::codec_text::CodecError;
+use teapot_core::codec_text::jwt::{self, Refusal};
 use teapot_core::filter::Filter;
 use teapot_core::flow::FlowId;
 use teapot_core::macros::{Body, Macro};
 use teapot_core::session::login::{Role, bearer_rest, role_of};
 use teapot_core::session::{Secret, Session, SessionName, SessionRef};
+use teapot_core::token::sign::json::JsonError;
 use teapot_store::export::redact::Redactor;
 use teapot_store::macros::MacroDir;
 use teapot_store::project::ProjectDir;
@@ -394,19 +401,45 @@ fn from_object(map: &Map<String, Value>, depth: usize, into: &mut Identity) -> b
 /// decode limit was dropped at a size bound and makes it truncated (a
 /// claim it holds may be the one that names the user: review cr-2htawl of
 /// bn-28z2).
-fn from_token(value: &str, into: &mut Identity) -> bool {
+///
+/// bn-1yzh: the header and claims are read by the shared token reader
+/// (`jwt::parse`, as `token decode` reads them). A token it refuses (a key
+/// twice: a server reading the first `sub` names another user than one
+/// reading the last; or nesting too deep) gives no value at all, never one
+/// of the two. The identity is then truncated, and the refusal goes to
+/// `refused` so the run can say why ([`Live::refused`]).
+fn from_token(value: &str, into: &mut Identity, refused: &mut Option<Refusal>) -> bool {
     let token = token_of(value);
     if !jwt::looks_like(token) {
         return true;
     }
     match jwt::parse(token, MAX_TOKEN) {
         Ok(decoded) => from_object(&decoded.payload, 0, into),
-        Err(teapot_core::codec_text::CodecError::TooLarge { .. }) => {
+        Err(CodecError::TooLarge { .. }) => {
             into.mark_truncated();
+            true
+        }
+        Err(CodecError::Refused(refusal)) => {
+            into.mark_truncated();
+            note_refused(refused, refusal);
             true
         }
         // Not a token after all: nothing in it.
         Err(_) => true,
+    }
+}
+
+/// Keeps one refusal per session: a duplicate key outranks a depth bound,
+/// for it is the one to fix first (as `token decode --from` ranks them).
+const fn note_refused(kept: &mut Option<Refusal>, refusal: Refusal) {
+    if !matches!(
+        kept,
+        Some(Refusal {
+            error: JsonError::Duplicate,
+            ..
+        })
+    ) {
+        *kept = Some(refusal);
     }
 }
 
@@ -434,9 +467,9 @@ pub(crate) fn token_values(session: &Session) -> Vec<Secret> {
 }
 
 /// Source 1 over the values one token version held ([`token_values`]).
-fn from_values(values: &[Secret], into: &mut Identity) {
+fn from_values(values: &[Secret], into: &mut Identity, refused: &mut Option<Refusal>) {
     for value in values {
-        if !from_token(value.expose_secret(), into) {
+        if !from_token(value.expose_secret(), into, refused) {
             return;
         }
     }
@@ -445,14 +478,14 @@ fn from_values(values: &[Secret], into: &mut Identity) {
 /// Source 1: the tokens the session sends, every header then every cookie,
 /// until the identity is full (it is then truncated, and the rest would
 /// add nothing).
-fn from_session(session: &Session, into: &mut Identity) {
+fn from_session(session: &Session, into: &mut Identity, refused: &mut Option<Refusal>) {
     for header in session.headers() {
-        if !from_token(header.value().expose_secret(), into) {
+        if !from_token(header.value().expose_secret(), into, refused) {
             return;
         }
     }
     for cookie in &session.jar {
-        if !from_token(cookie.value.expose_secret(), into) {
+        if !from_token(cookie.value.expose_secret(), into, refused) {
             return;
         }
     }
@@ -685,6 +718,7 @@ pub fn derive(
         .unwrap_or_default();
     let rules = Redactor::standard();
     let mut versions = BTreeMap::new();
+    let mut refusals = BTreeMap::new();
     for session in sessions {
         let SessionRef::Named(name) = session else {
             continue;
@@ -702,15 +736,19 @@ pub fn derive(
             }
         }
         let mut derived = Identity::default();
+        let mut refused = None;
         // The tokens, bound to the token version they were read at.
         let login = registry.with_token_version(name, |s| {
-            from_session(s, &mut derived);
+            from_session(s, &mut derived, &mut refused);
             s.login.clone()
         });
         let Some((login, version)) = login else {
             continue;
         };
         versions.insert(name.as_str().to_owned(), version);
+        if let Some(refusal) = refused {
+            refusals.insert(name.as_str().to_owned(), refusal);
+        }
         if let Some(login) = login
             && let Ok(loaded) = macros.load(login.as_str(), &rules)
         {
@@ -736,6 +774,14 @@ pub fn derive(
             .filter_map(|(name, id)| Some((name.clone(), (id.clone(), *versions.get(name)?))))
             .collect(),
     );
+    {
+        let mut kept = live.lock();
+        for (name, refusal) in refusals {
+            if let Some(entry) = kept.get_mut(&name) {
+                entry.refused = Some(refusal);
+            }
+        }
+    }
     Derived {
         identities: Arc::new(out),
         live: Arc::new(live),
@@ -755,7 +801,7 @@ pub(crate) fn derived_from_token_for_test(claims: &Value) -> Identity {
         part(claims)
     );
     let mut id = Identity::default();
-    let room = from_token(&token, &mut id);
+    let room = from_token(&token, &mut id, &mut None);
     assert!(room || id.truncated(), "a refused value truncates");
     id
 }
@@ -801,6 +847,9 @@ struct Kept {
     version: u64,
     /// The session was not in memory at its last refresh.
     unread: bool,
+    /// bn-1yzh: a token of the session the shared token reader refused, at
+    /// any version read: it gave no value, and the identity is truncated.
+    refused: Option<Refusal>,
 }
 
 impl Live {
@@ -819,6 +868,7 @@ impl Live {
                                 identity,
                                 version,
                                 unread: false,
+                                refused: None,
                             },
                         )
                     })
@@ -849,8 +899,9 @@ impl Live {
         };
         let read = sessions.tokens_since(&session, since);
         let mut fresh = Identity::default();
+        let mut refused = None;
         for values in &read.tokens {
-            from_values(values, &mut fresh);
+            from_values(values, &mut fresh, &mut refused);
         }
         if read.lost {
             fresh.mark_truncated();
@@ -859,6 +910,9 @@ impl Live {
             match entry.identity.extend_derived(&fresh) {
                 // Past the cap: the union is truncated already.
                 Added::Capped | Added::New | Added::Skipped => {}
+            }
+            if let Some(refusal) = refused {
+                note_refused(&mut entry.refused, refusal);
             }
             entry.version = entry.version.max(read.version);
             entry.unread = !read.present;
@@ -889,6 +943,18 @@ impl Live {
                 })
                 .collect(),
         )
+    }
+
+    /// bn-1yzh: each session with a token the shared token reader refused
+    /// (a key twice, nesting too deep), by session name, with the refusal:
+    /// such a token gave no value, and the session's identity is truncated.
+    /// No byte of the token.
+    #[must_use]
+    pub fn refused(&self) -> BTreeMap<String, Refusal> {
+        self.lock()
+            .iter()
+            .filter_map(|(name, kept)| Some((name.clone(), kept.refused?)))
+            .collect()
     }
 
     /// The identities as known now, nothing read again.
@@ -929,10 +995,10 @@ mod tests {
             "data": {"id": 2, "email": "jim@juice-sh.op", "password": "0192023a7bbd73250516f069df18b500", "role": "customer"},
             "iat": 1_700_000_000
         });
-        from_token(&format!("Bearer {}", token(&claims)), &mut id);
+        from_token(&format!("Bearer {}", token(&claims)), &mut id, &mut None);
         assert_eq!(id, Identity::new(["jim@juice-sh.op"]), "{id:?}");
         // Not a token: nothing.
-        from_token("sess-0001", &mut id);
+        from_token("sess-0001", &mut id, &mut None);
         assert_eq!(id.len(), 1);
         // An unverified token is the target's word: derived, never declared.
         assert_eq!(id.declared(), 0);
@@ -955,7 +1021,7 @@ mod tests {
             jwt.clone(),
         ] {
             let mut id = Identity::default();
-            from_token(&value, &mut id);
+            from_token(&value, &mut id, &mut None);
             assert_eq!(id, Identity::new(["jim@juice-sh.op"]), "{}", value.len());
         }
         let basic = URL_SAFE_NO_PAD.encode("jim@juice-sh.op:secret");
@@ -966,7 +1032,7 @@ mod tests {
             "Bearer".to_owned(),
         ] {
             let mut id = Identity::default();
-            from_token(&value, &mut id);
+            from_token(&value, &mut id, &mut None);
             assert!(id.is_empty(), "{}", value.len());
         }
     }
@@ -981,7 +1047,7 @@ mod tests {
             |pad: usize| token(&json!({"email": "jim@juice-sh.op", "pad": "x".repeat(pad)}));
         let derive = |value: &str| {
             let mut id = Identity::default();
-            from_token(value, &mut id);
+            from_token(value, &mut id, &mut None);
             id
         };
         let mid = sized(9 * 1024);
@@ -1027,7 +1093,11 @@ mod tests {
             "zz": {"email": "real.user@shop.test"},
         });
         let mut id = Identity::default();
-        assert!(!from_token(&format!("BEARER {}", token(&claims)), &mut id));
+        assert!(!from_token(
+            &format!("BEARER {}", token(&claims)),
+            &mut id,
+            &mut None
+        ));
         assert_eq!(id.len(), teapot_core::authz::identity::MAX_VALUES);
         assert!(id.truncated(), "{id:?}");
         assert!(!id.holds("real.user@shop.test"));
@@ -1060,13 +1130,17 @@ mod tests {
                 .expect("cookie");
         }
         let mut id = Identity::default();
-        from_session(&session, &mut id);
+        from_session(&session, &mut id, &mut None);
         assert_eq!(id.len(), teapot_core::authz::identity::MAX_VALUES);
         assert!(id.truncated(), "{id:?}");
         // Four cookies fit: not truncated.
         let mut fits = Identity::default();
         for cookie in session.jar.iter().take(4) {
-            assert!(from_token(cookie.value.expose_secret(), &mut fits));
+            assert!(from_token(
+                cookie.value.expose_secret(),
+                &mut fits,
+                &mut None
+            ));
         }
         assert!(!fits.truncated() && fits.len() == 16, "{fits:?}");
     }
@@ -1081,7 +1155,7 @@ mod tests {
             "a": {"email": "a@decoy.test", "username": "a-user", "login": "a-login", "upn": "a-upn"},
             "b": {"email": "b@decoy.test", "username": "b-user", "login": "b-login", "upn": "b-upn"},
         });
-        assert!(from_token(&token(&claims), &mut derived));
+        assert!(from_token(&token(&claims), &mut derived, &mut None));
         let mut fields = MacroFields::default();
         from_macro(
             &text(
@@ -1114,7 +1188,7 @@ mod tests {
     fn a_value_one_level_past_the_depth_limit_truncates_the_identity() {
         let read = |claims: &Value| {
             let mut id = Identity::default();
-            assert!(from_token(&token(claims), &mut id));
+            assert!(from_token(&token(claims), &mut id, &mut None));
             id
         };
         let at = read(&json!({"a": {"b": {"email": "deep@shop.test"}}}));
@@ -1268,7 +1342,7 @@ mod tests {
             let mut first = Identity::of(["alice@shop.test"], Vec::<&str>::new());
             let ((), version) = self
                 .sessions
-                .with_token_version(&self.name, |s| from_session(s, &mut first))
+                .with_token_version(&self.name, |s| from_session(s, &mut first, &mut None))
                 .expect("alice");
             Live::new(BTreeMap::from([("alice".to_owned(), (first, version))]))
         }
@@ -1309,6 +1383,67 @@ mod tests {
 
     fn pass(sub: &str) -> String {
         format!("t={}; Path=/", token(&json!({ "sub": sub })))
+    }
+
+    /// A token whose header and claims are the JSON text given, as written
+    /// (a key twice stays twice).
+    fn raw_token(header: &str, claims: &str) -> String {
+        format!(
+            "{}.{}.{}",
+            URL_SAFE_NO_PAD.encode(header),
+            URL_SAFE_NO_PAD.encode(claims),
+            URL_SAFE_NO_PAD.encode(b"sig")
+        )
+    }
+
+    /// bn-1yzh: a token with a key twice (a claim, or a header key) gives
+    /// no identity value, never the first or the last of the two, and
+    /// leaves the identity truncated with the refusal kept, read at the
+    /// start or after a send. Before, the last `sub` was taken.
+    #[test]
+    fn a_token_with_a_duplicate_key_gives_no_identity_and_says_why() {
+        let dup_claim = raw_token(
+            r#"{"alg":"HS256"}"#,
+            r#"{"sub":"alice","email":"alice@shop.test","sub":"admin"}"#,
+        );
+        let dup_header = raw_token(
+            r#"{"alg":"HS256","alg":"none"}"#,
+            r#"{"sub":"alice","email":"alice@shop.test"}"#,
+        );
+        for (what, text, part) in [
+            ("claim", &dup_claim, teapot_core::token::Part::Payload),
+            ("header", &dup_header, teapot_core::token::Part::Header),
+        ] {
+            let mut id = Identity::default();
+            let mut refused = None;
+            assert!(from_token(&format!("Bearer {text}"), &mut id, &mut refused));
+            assert!(id.is_empty(), "{what}: {id:?}");
+            assert!(id.truncated(), "{what}: {id:?}");
+            let refusal = refused.expect("refused");
+            assert_eq!(refusal.part, part, "{what}");
+            assert_eq!(refusal.kind(), "duplicate-key");
+            // `token decode`'s words.
+            assert_eq!(
+                refusal.to_string(),
+                teapot_core::token::decode(text)
+                    .expect_err("refused")
+                    .to_string()
+            );
+        }
+        // Read after a send: the same, and `refused` says so for the run.
+        let alice = Alice::new();
+        let live = alice.live();
+        assert!(live.refused().is_empty());
+        alice.learn(&format!("t={dup_claim}; Path=/"));
+        let now = live.current(&alice.sessions, ["alice"]);
+        let id = &now["alice"];
+        // Only the declared value (`Alice::live`); nothing of the token.
+        assert!(!id.holds("alice") && !id.holds("admin"), "{id:?}");
+        assert_eq!(id.len(), 1, "{id:?}");
+        assert!(id.truncated(), "{id:?}");
+        let refused = live.refused();
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused["alice"].kind(), "duplicate-key");
     }
 
     /// Review cr-2htawl of bn-28z2 (round 20, decision 2): one endpoint's

@@ -705,6 +705,26 @@ pub struct FlowDetail {
     /// token.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jwts: Vec<HeaderJwt>,
+    /// JWTs found in the same places whose header or claims the token
+    /// reader refuses (a key twice, nesting too deep; the refusal of `token
+    /// decode`): listed with the reason, never decoded, never dropped.
+    /// Absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_jwts: Vec<RefusedJwt>,
+}
+
+/// A JWT found in a header or cookie of a flow that is not decoded: the
+/// token reader refuses its header or claims. No value of it is shown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RefusedJwt {
+    /// Where it was: `request header authorization`,
+    /// `request cookie session`, `response set-cookie sid`.
+    pub at: String,
+    /// The reason `token decode` gives: `duplicate-key`, `too-deep`.
+    pub reason: String,
+    /// What is wrong, in `token decode`'s words: `the token's payload has a
+    /// duplicate key in an object`.
+    pub message: String,
 }
 
 /// A JWT found in a header or cookie of a flow, decoded and not verified.

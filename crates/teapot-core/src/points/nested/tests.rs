@@ -320,6 +320,49 @@ fn no_guessing_without_evidence() {
     }
 }
 
+/// bn-1yzh: a JWT whose claims or header have a key twice gives no JWT
+/// point (a server may read either value) and a `jwt-refused` note, also
+/// inside another encoding. The same token with each key once gives its
+/// points and no note.
+#[test]
+fn a_jwt_with_a_duplicate_key_gives_no_point_and_a_note() {
+    let header = |h: &str, claims: &str| {
+        format!(
+            "{}.{}.{}",
+            URL_SAFE_NO_PAD.encode(h),
+            URL_SAFE_NO_PAD.encode(claims),
+            URL_SAFE_NO_PAD.encode(b"sig")
+        )
+    };
+    let dup_claims = jwt(r#"{"sub":"alice","sub":"admin"}"#);
+    let dup_header = header(r#"{"alg":"HS256","alg":"none"}"#, r#"{"sub":"alice"}"#);
+    let wrapped = STANDARD.encode(json!({ "t": dup_claims }).to_string());
+    for (what, value) in [
+        ("duplicate claim", dup_claims.as_str()),
+        ("duplicate header key", dup_header.as_str()),
+    ] {
+        let out = Req::cookie("d", value).extract();
+        assert!(
+            nested_ids(&out).is_empty(),
+            "{what}: {:?}",
+            nested_ids(&out)
+        );
+        assert_eq!(out.notes, [Note::JwtRefused], "{what}");
+        assert_eq!(Note::JwtRefused.as_str(), "jwt-refused");
+    }
+    // Inside base64 JSON: the outer point stays, the JWT gives none.
+    let out = Req::cookie("d", &wrapped).extract();
+    assert_eq!(nested_ids(&out), ["p1:cookie:d>base64>json:$.t"]);
+    assert_eq!(out.notes, [Note::JwtRefused]);
+    // Each key once: the points, and no note.
+    let out = Req::cookie("d", &jwt(r#"{"sub":"alice","role":"admin"}"#)).extract();
+    assert_eq!(
+        nested_ids(&out),
+        ["p1:cookie:d>jwt>json:$.role", "p1:cookie:d>jwt>json:$.sub"]
+    );
+    assert!(out.notes.is_empty(), "{:?}", out.notes);
+}
+
 /// bn-1cea criterion 2: four layers stop at three.
 #[test]
 fn four_layers_stop_at_three() {

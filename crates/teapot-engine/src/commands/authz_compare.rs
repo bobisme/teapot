@@ -615,6 +615,28 @@ fn undeclared_notice(
     reply
 }
 
+/// bn-1yzh: once per session one of whose tokens the shared token reader
+/// refused (a key twice, nesting too deep; the refusal of `token decode`):
+/// that token gave no identity value, never one of two keys, and every
+/// cell judged with the session is `identity_partial`. Session names and
+/// the refusal only, never a byte of the token.
+fn refused_notice(
+    mut reply: Reply<AuthzCompared>,
+    refused: &BTreeMap<String, teapot_core::codec_text::jwt::Refusal>,
+) -> Reply<AuthzCompared> {
+    for (name, refusal) in refused {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            "identity-token-refused",
+            format!(
+                "the identity of {name} is partial: a token it sends is not read: {refusal} ({}); no value of it is taken, so every cell with {name} is identity_partial",
+                refusal.kind()
+            ),
+        ));
+    }
+    reply
+}
+
 /// Past this many, the notice's count reads `many`.
 const MAX_SHOWN_COUNT: usize = 999;
 
@@ -723,6 +745,9 @@ async fn compare(
         .filter(|(_, id)| id.declared() == 0)
         .map(|(name, _)| name.clone())
         .collect();
+    // bn-1yzh: kept to say which sessions' tokens were refused, at the
+    // start and (with --wait) after every send's re-read.
+    let kept = std::sync::Arc::clone(&live);
     let (completion, mut finished_run) = oneshot::channel();
     let id = in_background(
         ctx,
@@ -769,12 +794,13 @@ async fn compare(
                 || read_rows(ctx, id, run.stored),
                 [late, notice],
             )
-            .map(|reply| undeclared_notice(reply, &undeclared, &macro_user_fields)),
+            .map(|reply| undeclared_notice(reply, &undeclared, &macro_user_fields))
+            .map(|reply| refused_notice(reply, &kept.refused())),
         );
     }
     out.job = Some(id);
     "running".clone_into(&mut out.state);
-    challenge_result(ctx, id, Ok(Reply::new(out)
+    challenge_result(ctx, id, Ok(refused_notice(Reply::new(out), &kept.refused())
         .advise(Advice::new(
             AdviceLevel::Info,
             "running",

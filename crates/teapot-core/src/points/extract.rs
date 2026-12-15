@@ -104,8 +104,12 @@ pub fn run(parts: &Parts<'_>, options: &Options) -> Extraction {
     body(&mut out, &analysis.params, &input);
     // bn-1cea: nested points are added here, from the points above, within
     // MAX_POINTS (`out.room()`), with `Point::nested`.
-    if super::nested::add(&mut out.points) {
+    let nested = super::nested::add(&mut out.points);
+    if nested.cut {
         out.notes.insert(Note::Cap);
+    }
+    if nested.jwt_refused {
+        out.notes.insert(Note::JwtRefused);
     }
     if out.cut {
         out.notes.insert(Note::ValueCut);

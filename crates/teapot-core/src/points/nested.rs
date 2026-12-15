@@ -21,7 +21,7 @@
 //!
 //! | Encoding (id name) | Evidence | Inner structures |
 //! |---|---|---|
-//! | `jwt` | three dot-separated base64url segments, the first two decode to JSON objects (`core::codec_text::jwt::parse`), no space around the token, and the payload segment is the unpadded base64url of its bytes | JSON (the payload) |
+//! | `jwt` | three dot-separated base64url segments, the first two decode to JSON objects the token reader accepts (`core::codec_text::jwt::parse`: no key twice, at most 32 levels; a refused token gives no point and the note `jwt-refused`, bn-1yzh), no space around the token, and the payload segment is the unpadded base64url of its bytes | JSON (the payload) |
 //! | `text` | the value itself is a JSON object or array (JSON in a JSON string, a query value, a cookie) | JSON |
 //! | `text` | otherwise: at least one `%XX` escape, and the decoded text percent-encodes back to the same bytes (below) | JSON, XML, form of two or more pairs |
 //! | `base64` | standard or URL-safe base64 with no whitespace that encodes back to the same text (below) and decodes to UTF-8; percent-encoded base64 (`eyJ...%3D`) is decoded first on the same round-trip rule | JSON, XML, form |
@@ -416,14 +416,23 @@ pub fn rewrite<'a>(
     })
 }
 
+/// What [`add`] left out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Added {
+    /// The cap or [`MAX_NESTED_WORK`] left nested points out.
+    pub(super) cut: bool,
+    /// A value is a JWT the shared token reader refuses
+    /// ([`super::Note::JwtRefused`]): no point was read inside it.
+    pub(super) jwt_refused: bool,
+}
+
 /// Adds the nested points of `points` (breadth first, after them) while
-/// there is room under [`MAX_POINTS`]. True when the cap or
-/// [`MAX_NESTED_WORK`] left nested points out.
-pub(super) fn add(points: &mut Vec<Point>) -> bool {
+/// there is room under [`MAX_POINTS`], and says what was left out.
+pub(super) fn add(points: &mut Vec<Point>) -> Added {
     let mut work = Work {
         left: MAX_NESTED_WORK,
     };
-    let mut cut = false;
+    let mut out = Added::default();
     let mut at = 0;
     while at < points.len() {
         let parent = &points[at];
@@ -433,17 +442,19 @@ pub(super) fn add(points: &mut Vec<Point>) -> bool {
         }
         let room = MAX_POINTS.saturating_sub(points.len());
         // With no room, still look (for one leaf) so the cut is noted.
-        let Some(found) = decode(&parent.value, room.max(1), &mut work) else {
+        let Some(found) = decode(&parent.value, room.max(1), &mut work, &mut out.jwt_refused)
+        else {
             if work.left == 0 {
-                return true;
+                out.cut = true;
+                return out;
             }
             continue;
         };
         if room == 0 {
-            cut = true;
+            out.cut = true;
             continue;
         }
-        cut |= found.more;
+        out.cut |= found.more;
         let parent = parent.clone();
         let encoding = found.encoding.as_str();
         for leaf in found.leaves {
@@ -453,10 +464,11 @@ pub(super) fn add(points: &mut Vec<Point>) -> bool {
             }
         }
         if work.left == 0 {
-            return true;
+            out.cut = true;
+            return out;
         }
     }
-    cut
+    out
 }
 
 /// The budget of [`MAX_NESTED_WORK`].
@@ -500,7 +512,9 @@ struct Structures {
     form: usize,
 }
 
-fn decode(value: &str, room: usize, work: &mut Work) -> Option<Found> {
+/// The points of `value` under its first encoding that gives any;
+/// `jwt_refused` is set when it is a JWT the shared reader refuses.
+fn decode(value: &str, room: usize, work: &mut Work, jwt_refused: &mut bool) -> Option<Found> {
     if value.is_empty() || value.len() > MAX_POINT_VALUE.saturating_sub(4) {
         return None;
     }
@@ -509,6 +523,9 @@ fn decode(value: &str, room: usize, work: &mut Work) -> Option<Found> {
             return None;
         }
         let Some((doc, wrapped)) = unwrap(encoding, value) else {
+            if encoding == Encoding::Jwt && is_refused_jwt(value) {
+                *jwt_refused = true;
+            }
             continue;
         };
         let (leaves, more) = structure(&doc, wrapped.structures(), room, work);
@@ -621,6 +638,20 @@ fn wrap(wrapped: &Wrapped, doc: &str) -> String {
     }
 }
 
+/// Whether `value` has a JWT's shape and the shared reader refuses its
+/// header or claims (bn-1yzh). Asked only when [`jwt_payload`] gave nothing.
+fn is_refused_jwt(value: &str) -> bool {
+    value.trim() == value
+        && jwt::looks_like(value)
+        && matches!(
+            jwt::parse(value, MAX_POINT_VALUE),
+            Err(crate::codec_text::CodecError::Refused(_))
+        )
+}
+
+/// The payload of a JWT and how to wrap a new one. The header and claims
+/// are read by the shared token reader (`jwt::parse`): a key twice, or
+/// nesting too deep, gives `None`, never the last of two keys.
 fn jwt_payload(value: &str) -> Option<(String, Wrapped)> {
     if value.trim() != value || !jwt::looks_like(value) {
         return None;
@@ -944,7 +975,8 @@ fn keeps_siblings(old: &str, new: &str, encoding: Encoding, exempt: Option<&Step
         let mut work = Work {
             left: MAX_NESTED_WORK,
         };
-        decode(value, MAX_POINTS, &mut work)
+        // A refused JWT gives no leaves; only the leaves count here.
+        decode(value, MAX_POINTS, &mut work, &mut false)
     };
     // Extraction read `old` under `encoding` (the first that gave a leaf);
     // when it does not now, the points are of another value and the write

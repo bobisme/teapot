@@ -1,7 +1,9 @@
 //! `t.util.jwt.parse(token)`: the structure of a JSON Web Token, never its
 //! trust. Reuses the codec of `teapot decode` (`codec_text::jwt`), so the
 //! two agree on what a token is. Nothing is verified or signed: any party
-//! can write any claim.
+//! can write any claim. The header and claims are read by the token
+//! reader of `token decode`: a key twice, or nesting past 32 levels, raises
+//! with `token decode`'s words, never gives the last of two keys (bn-1yzh).
 
 use mlua::{Lua, LuaSerdeExt, Table};
 use teapot_core::codec_text::{Limits, jwt};
@@ -70,5 +72,29 @@ mod tests {
             assert!(!ok, "{bad}");
             assert!(e.contains("t.util.jwt.parse"), "{e}");
         }
+    }
+
+    /// bn-1yzh: a claim twice raises with `token decode`'s words.
+    #[test]
+    fn a_duplicate_claim_raises() {
+        let e = |t: &str| {
+            teapot_core::codec_text::b64::encode(t.as_bytes(), true, 1 << 10).expect("small")
+        };
+        let token = format!(
+            "{}.{}.c2ln",
+            e(r#"{"alg":"HS256"}"#),
+            e(r#"{"sub":"alice","sub":"admin"}"#)
+        );
+        let lua = test_lua();
+        lua.globals().set("token", token).expect("set");
+        let (ok, e): (bool, String) = lua
+            .load("local ok, e = pcall(t.util.jwt.parse, token) return ok, tostring(e)")
+            .eval()
+            .expect("runs");
+        assert!(!ok);
+        assert!(
+            e.contains("the token's payload has a duplicate key in an object"),
+            "{e}"
+        );
     }
 }

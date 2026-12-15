@@ -174,6 +174,11 @@ pub enum CodecError {
         /// Why.
         reason: &'static str,
     },
+    /// A JWT whose header or claims the token workbench's JSON reader
+    /// refuses (a key twice, nesting too deep), in the words `token decode`
+    /// uses (`jwt` module doc, "One JSON reader").
+    #[error("{0}")]
+    Refused(jwt::Refusal),
 }
 
 /// One decoding.

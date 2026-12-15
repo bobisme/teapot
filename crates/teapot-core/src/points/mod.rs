@@ -650,6 +650,11 @@ pub enum Note {
     /// `Host`, so the writer writes no point of it
     /// ([`write::SkipReason::HostFromTarget`], bn-2j4o).
     HostFromTarget,
+    /// A value is a JWT whose header or claims the shared token reader
+    /// refuses (a key twice, nesting too deep: `codec_text::jwt::Refusal`),
+    /// so no nested point is read inside it (bn-1yzh). Which of two keys
+    /// a server reads is unknown, so no point is offered for either.
+    JwtRefused,
 }
 
 impl Note {
@@ -665,6 +670,7 @@ impl Note {
             Self::XmlLimit => "xml-limit",
             Self::ValueCut => "value-cut",
             Self::HostFromTarget => "host-from-target",
+            Self::JwtRefused => "jwt-refused",
         }
     }
 }

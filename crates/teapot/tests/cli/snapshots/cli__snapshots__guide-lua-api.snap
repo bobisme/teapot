@@ -473,7 +473,7 @@ t.util.hmac  [both]
 
 t.util.jwt.parse  [both]
   t.util.jwt.parse(token)
-  header, payload, alg, typ, exp and signature_len of a JWT; structure only, nothing is verified
+  header, payload, alg, typ, exp and signature_len of a JWT; structure only, nothing is verified; raises for a header or claims with a key twice or nested past 32 levels, as token decode refuses them
 
 t.util.re.find  [both]
   t.util.re.find(pattern, s, init)

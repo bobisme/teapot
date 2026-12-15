@@ -69,6 +69,10 @@ pub struct Detection {
     /// Set when a format accepted the input but its output passed the size
     /// limit, so it is missing from `candidates`.
     pub limited: Option<Stop>,
+    /// Set when the input is a JWT whose header or claims the shared token
+    /// reader refuses (a key twice, nesting too deep), so it is missing
+    /// from `candidates` (bn-1yzh).
+    pub refused: Option<jwt::Refusal>,
 }
 
 struct Layer {
@@ -221,9 +225,18 @@ pub fn detect(input: &str, limits: &Limits) -> Detection {
         .map(|l| follow(l, input.len(), limits))
         .collect();
     candidates.sort_by_key(|c| std::cmp::Reverse(c.confidence));
+    let refused = if jwt::looks_like(input) {
+        match jwt::parse(input, limits.bound(input.len())) {
+            Err(CodecError::Refused(refusal)) => Some(refusal),
+            _ => None,
+        }
+    } else {
+        None
+    };
     Detection {
         candidates,
         limited: too_large.then_some(Stop::Size),
+        refused,
     }
 }
 

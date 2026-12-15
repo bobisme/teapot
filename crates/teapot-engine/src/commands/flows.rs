@@ -70,8 +70,9 @@ use teapot_api::commands::flows::{
     BodyInfo, DEFAULT_EXPORT_LIMIT, DEFAULT_MAX_BODY, ExportFormat, ExportPart, ExportResult,
     FlowCount, FlowDetail, FlowRow, FlowsExport, FlowsExportArgs, FlowsList, FlowsListArgs,
     FlowsListed, FlowsShow, FlowsShowArgs, FlowsTail, FlowsTailArgs, HeaderJwt, MAX_CHANGE_BATCH,
-    MAX_EXPORT_LIMIT, MAX_LIST_LIMIT, MAX_SHOW_BODY, Order, Part, RequestRepresentation,
-    ResponseRepresentation, SortBy, TailEnd, TailGap, TailIntercept, TailItem, TailLead,
+    MAX_EXPORT_LIMIT, MAX_LIST_LIMIT, MAX_SHOW_BODY, Order, Part, RefusedJwt,
+    RequestRepresentation, ResponseRepresentation, SortBy, TailEnd, TailGap, TailIntercept,
+    TailItem, TailLead,
 };
 use teapot_api::registry::{
     Advice, AdviceLevel, CommandError, Handler, Items, Reply, StreamHandler, reason,
@@ -1366,17 +1367,20 @@ fn summary_detail(flow: &Flow, id: FlowId, selector: Selector) -> FlowDetail {
         response_sent_body_info: None,
         login: None,
         jwts: Vec::new(),
+        refused_jwts: Vec::new(),
     }
 }
 
 /// bn-drg4: the JWTs in the request and response headers of `flow`, decoded
 /// from the stored heads, with one `jwt` advice line each for the text form.
+/// bn-1yzh: then the tokens the shared reader refuses, each with its
+/// reason and a warning line, never dropped.
 fn header_jwts(
     flow: &Flow,
     want_request: bool,
     want_response: bool,
     advice: &mut Vec<Advice>,
-) -> Vec<HeaderJwt> {
+) -> (Vec<HeaderJwt>, Vec<RefusedJwt>) {
     let started = flow.request.timing.start.unix_timestamp();
     let mut found = Vec::new();
     if want_request {
@@ -1392,8 +1396,28 @@ fn header_jwts(
         ));
     }
     let mut out = Vec::with_capacity(found.len());
+    let mut refused = Vec::new();
     for f in found {
-        let t = &f.token;
+        let t = match &f.token {
+            Ok(t) => t,
+            Err(refusal) => {
+                advice.push(Advice::new(
+                    AdviceLevel::Warn,
+                    "jwt-refused",
+                    format!(
+                        "{}: JWT not decoded: {refusal} ({}); no value of it is shown",
+                        f.at,
+                        refusal.kind()
+                    ),
+                ));
+                refused.push(RefusedJwt {
+                    at: f.at,
+                    reason: refusal.kind().to_owned(),
+                    message: refusal.to_string(),
+                });
+                continue;
+            }
+        };
         let expired = t.exp().map(|exp| exp < started);
         let summary = JwtSummary {
             alg: t.alg().map(str::to_owned),
@@ -1433,7 +1457,7 @@ fn header_jwts(
             note: "decoded only; the signature was not checked, so no claim is trusted".to_owned(),
         });
     }
-    out
+    (out, refused)
 }
 
 /// The warning for a head shown in part.
@@ -1728,7 +1752,8 @@ fn show(
         advice.extend(v.advice);
     }
     if heads {
-        detail.jwts = header_jwts(&flow, want_request, want_response, &mut advice);
+        (detail.jwts, detail.refused_jwts) =
+            header_jwts(&flow, want_request, want_response, &mut advice);
     }
     // bn-2un: what went upstream (or back to the client), where it differs.
     head_cut |= sent_forms(&reader, &flow, id, args, &mut detail, &mut advice)?;

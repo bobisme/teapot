@@ -1828,6 +1828,87 @@ fn a_session_token_value_past_the_depth_limit_makes_its_cells_identity_partial()
     }
 }
 
+/// bn-1yzh: a session whose token has a key twice (two `email` claims, or
+/// two `alg` header keys) gives no identity value from it, never the first
+/// or the last: its cells are `identity_partial`, and the compare says why
+/// in `token decode`'s words. Before, the last `email` was taken as the
+/// session's own.
+#[test]
+fn a_session_token_with_a_duplicate_key_gives_no_identity_and_the_compare_says_why() {
+    use base64::Engine as _;
+    let e = |t: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(t);
+    let w = World::new();
+    let flow = w.record("alice", "/app/me/wallet");
+    for (name, header, claims, part) in [
+        (
+            "dupclaim",
+            r#"{"alg":"none"}"#,
+            r#"{"email":"real.bob@shop.test","email":"other@shop.test"}"#,
+            "payload",
+        ),
+        (
+            "dupheader",
+            r#"{"alg":"none","alg":"HS256"}"#,
+            r#"{"email":"real.bob@shop.test"}"#,
+            "header",
+        ),
+    ] {
+        let token = format!("{}.{}.", e(header), e(claims));
+        let sid_file = w.root().join(format!("{name}-sid.txt"));
+        fs::write(&sid_file, format!("{}\n", w.sids[2])).expect("sid file");
+        fs::set_permissions(&sid_file, fs::Permissions::from_mode(0o600)).expect("chmod");
+        let cookie = format!("sid=@{}", sid_file.display());
+        let origin = w.origin();
+        let out = w.run_with(
+            &[
+                "sessions",
+                "create",
+                name,
+                "--origin",
+                &origin,
+                "--domain",
+                "127.0.0.1",
+                "--cookie",
+                &cookie,
+                "--header",
+                "X-Token: -",
+                "--json",
+            ],
+            Some(&format!("Bearer {token}\n")),
+        );
+        assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+        let (exit, value) =
+            w.compare(&["path:/app/me/wallet", "--all", "--sessions", name, "--wait"]);
+        assert_eq!(exit, 0, "{value:#}");
+        let got = rows(&value);
+        let row = cell(&got, flow, name);
+        assert_eq!(row["identity_partial"], true, "{name}: {row:#}");
+        let said: Vec<&Value> = value["advice"]
+            .as_array()
+            .expect("advice")
+            .iter()
+            .filter(|a| a["type"] == "identity-token-refused")
+            .collect();
+        assert_eq!(said.len(), 1, "{name}: {}", value["advice"]);
+        let message = said[0]["message"].as_str().expect("message");
+        assert!(
+            message.contains(&format!(
+                "the token's {part} has a duplicate key in an object (duplicate-key)"
+            )) && message.contains(name),
+            "{name}: {message}"
+        );
+        let shown = value.to_string();
+        for secret in [
+            "real.bob@shop.test",
+            "other@shop.test",
+            token.as_str(),
+            w.sids[2].as_str(),
+        ] {
+            assert!(!shown.contains(secret), "{name}: a value is shown");
+        }
+    }
+}
+
 // ---- review cr-2htawl of bn-28z2: identities follow the session --------------------------------
 
 /// The testbed's pass boards (`/app/passes/...`) count per process, and a

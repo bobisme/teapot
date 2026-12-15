@@ -28,7 +28,8 @@
 //!
 //! The header and the claims are read by [`sign::json`], the bounded reader
 //! `token edit` and `token sign` use, so every `token` command agrees on
-//! what a token says. A key twice in any object, at any depth, is refused
+//! what a token says. The read is `codec_text::jwt`'s, so `teapot decode`,
+//! `flows show`, nested points and `authz compare` agree too (bn-1yzh). A key twice in any object, at any depth, is refused
 //! ([`TokenError::Json`], `duplicate-key`): parsers disagree on which one
 //! wins (`{"b64":false,"b64":true}`), so no value of such a token is shown
 //! or trusted. So is nesting past [`sign::json::MAX_DEPTH`].
@@ -40,7 +41,7 @@ pub mod sign;
 
 use thiserror::Error;
 
-use self::sign::json::{self, JsonError, Node};
+use self::sign::json::JsonError;
 use crate::codec_text::CodecError;
 use crate::codec_text::jwt::{self, Jwt};
 
@@ -170,8 +171,8 @@ impl TokenError {
     }
 }
 
-fn segment(part: Part, text: &str) -> Result<Vec<u8>, TokenError> {
-    jwt::segment(text, MAX_SEGMENT).map_err(|e| match e {
+const fn segment_error(part: Part, error: &CodecError) -> TokenError {
+    match *error {
         CodecError::TooLarge { .. } => TokenError::SegmentTooLarge {
             part,
             max: MAX_SEGMENT,
@@ -179,34 +180,30 @@ fn segment(part: Part, text: &str) -> Result<Vec<u8>, TokenError> {
         CodecError::Invalid { reason, .. } | CodecError::Unsupported { reason, .. } => {
             TokenError::Base64 { part, reason }
         }
-    })
+        CodecError::Refused(jwt::Refusal { part, error }) => TokenError::Json { part, error },
+    }
 }
 
+const fn part_error(part: Part, error: jwt::PartError) -> TokenError {
+    match error {
+        jwt::PartError::Segment(e) => segment_error(part, &e),
+        jwt::PartError::NotObject => TokenError::NotObject { part },
+        jwt::PartError::Json(error) => TokenError::Json { part, error },
+    }
+}
+
+fn segment(part: Part, text: &str) -> Result<Vec<u8>, TokenError> {
+    jwt::segment(text, MAX_SEGMENT).map_err(|e| segment_error(part, &e))
+}
+
+/// One part as a JSON object, through the shared read (`jwt::object`): a
+/// duplicate key anywhere, or nesting past its bound, is refused as `token
+/// edit` and `token sign` refuse it.
 fn object(
     part: Part,
     text: &str,
 ) -> Result<serde_json::Map<String, serde_json::Value>, TokenError> {
-    let bytes = segment(part, text)?;
-    // The shared reader decides first: a duplicate key anywhere, or nesting
-    // past its bound, is refused as `token edit` and `token sign` refuse it.
-    // Only then is the object built, from bytes it has accepted.
-    let json = std::str::from_utf8(&bytes).map_err(|_| TokenError::NotObject { part })?;
-    match json::parse(json, 0) {
-        Ok(Node::Object(_)) => {}
-        Ok(_) | Err(JsonError::NotJson) => return Err(TokenError::NotObject { part }),
-        // The reader refuses a duplicate key or depth anywhere inside a
-        // value whose syntax it has already checked whole. Only an object is
-        // a header or claims: a list of objects with a key twice is not one.
-        Err(error)
-            if json
-                .trim_start_matches([' ', '\t', '\n', '\r'])
-                .starts_with('{') =>
-        {
-            return Err(TokenError::Json { part, error });
-        }
-        Err(_) => return Err(TokenError::NotObject { part }),
-    }
-    jwt::object(&bytes, "not an object").map_err(|_| TokenError::NotObject { part })
+    jwt::object(&segment(part, text)?).map_err(|e| part_error(part, e))
 }
 
 /// Why a token whose header uses a JWS extension is refused
@@ -258,31 +255,11 @@ pub fn decode(text: &str) -> Result<Jwt, TokenError> {
     else {
         return Err(TokenError::Segments { found });
     };
-    // A JSON refusal (a duplicate key, nesting too deep) is only said once
-    // the whole token is otherwise valid: every segment decoded, both parts
-    // whole JSON objects, the signature of the right shape. Anything that
-    // fails earlier is not a token at all, and says what is wrong with it
-    // as it did before the shared reader. So a search never counts junk that
-    // happens to decode part way as a token it could not read.
-    let mut refused = None;
-    let mut keep = |read: Result<_, TokenError>| match read {
-        Err(e @ TokenError::Json { .. }) => {
-            refused.get_or_insert(e);
-            Ok(serde_json::Map::new())
-        }
-        other => other,
-    };
-    let header = keep(object(Part::Header, header))?;
-    let payload = keep(object(Part::Payload, payload))?;
-    let signature_len = segment(Part::Signature, signature)?.len();
-    if let Some(error) = refused {
-        return Err(error);
-    }
-    Ok(Jwt {
-        header,
-        payload,
-        signature_len,
-    })
+    // The one read of a token's parts (`jwt::read_parts`): a JSON refusal
+    // (a duplicate key, nesting too deep) is only said once the whole token
+    // is otherwise valid.
+    jwt::read_parts(header, payload, signature, MAX_SEGMENT)
+        .map_err(|(part, e)| part_error(part, e))
 }
 
 #[cfg(test)]
