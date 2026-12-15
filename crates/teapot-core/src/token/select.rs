@@ -7,12 +7,14 @@
 //! # What is a token here
 //!
 //! Exactly what [`super::decode`] accepts, so the search and the decoder
-//! cannot disagree (review cr-2k9x6g). The search finds every maximal run
-//! of the characters a token may hold (base64url, `=` and `.`), splits it
-//! where an `=` cannot be padding (the decoder refuses padding inside a
-//! segment, so such an `=` separates a name from a value), and offers each
-//! three consecutive dot-separated segments to the decoder. A token is a
-//! window the decoder accepts. No prefix such as `eyJ` is assumed.
+//! cannot disagree (review cr-2k9x6g). The search is the crate's one
+//! recognizer (`jwt::scan`, the scan under [`jwt::find`]; bn-1u5ys): it
+//! finds every maximal run of the characters a token may hold (base64url,
+//! `=` and `.`), splits it where an `=` cannot be padding (the decoder
+//! refuses padding inside a segment, so such an `=` separates a name from a
+//! value), and offers each three consecutive dot-separated segments to the
+//! decoder. A token is a window the decoder accepts. No prefix such as
+//! `eyJ` is assumed.
 //!
 //! # Where tokens are looked for, in this order
 //!
@@ -93,9 +95,11 @@ use std::ops::ControlFlow;
 
 use serde_json::Value;
 
+use super::MAX_TOKEN_TEXT;
+#[cfg(test)]
+use super::decode;
 use super::sign::json::JsonError;
-use super::{MAX_TOKEN_TEXT, TokenError, decode};
-use crate::codec_text::jwt::{self, Jwt};
+use crate::codec_text::jwt::{self, Jwt, Seen, in_token, is_b64url};
 use crate::codec_text::percent;
 use crate::flow::Headers;
 use crate::redact::message_for_record;
@@ -505,11 +509,16 @@ fn field(found: &mut Found, base: &str, bytes: &[u8], names: Names) {
     }
     for view in views {
         let mut seen: HashMap<String, usize> = HashMap::new();
-        let flow = scan_text(&view, |start, text, hit| {
+        // The one recognizer, shared with `jwt::find` (bn-1u5ys).
+        let flow = jwt::scan(&view, MAX_TOKEN_TEXT, |start, text, hit| {
             let token = match hit {
                 Seen::Token(token) => token,
-                Seen::Refused(error) => return found.refuse(error, text),
+                Seen::Refused(refusal) => return found.refuse(refusal.error, text),
+                // Longer than `token decode` reads, or not a token.
+                Seen::Long | Seen::Neither => return ControlFlow::Continue(()),
             };
+            #[cfg(test)]
+            tests::DECODED.with(|n| n.set(n.get() + 1));
             let nth = seen.entry(text.to_owned()).or_default();
             *nth += 1;
             let have = added.entry(text.to_owned()).or_default();
@@ -1156,10 +1165,10 @@ const MAX_HEADER_STARTS: usize = 64;
 /// not read: anything may follow.
 ///
 /// What [`Look::Any`] looks for in each text [`Deep`] reaches. Looser than
-/// the decoder ([`scan_text`]) on purpose: a token met in a decoded text
+/// the decoder ([`jwt::scan`]) on purpose: a token met in a decoded text
 /// has the bytes around it glued to it (base64 decoded from where the run
 /// starts, a word before it, junk after it), and a window of three whole
-/// segments would read that as no token. Every window [`scan_text`] meets
+/// segments would read that as no token. Every window [`jwt::scan`] meets
 /// is one, so a text with a token in it, at any place, is one. The JSON
 /// refusals of the decoder (a duplicate key, nesting too deep) count as
 /// objects.
@@ -1336,125 +1345,6 @@ pub fn pick(found: &Found, occurrence: Option<u32>) -> Result<&Occurrence, Selec
             count: all.len(),
         }),
     }
-}
-
-const fn is_b64url(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
-}
-
-/// A character a token's text may hold ([`super::decode`]: base64url
-/// segments, padded or not, joined by dots).
-const fn in_token(b: u8) -> bool {
-    is_b64url(b) || b == b'.' || b == b'='
-}
-
-/// What the decoder made of a window of three segments.
-enum Seen {
-    /// A token.
-    Token(Jwt),
-    /// Three segments the decoder refuses for their JSON: well formed
-    /// otherwise, so the window is a token that cannot be decoded.
-    Refused(JsonError),
-}
-
-/// Calls `visit(start, text, seen)` for each token in `bytes` (see the
-/// module docs), and for each window the decoder refuses for its JSON:
-/// maximal runs of token characters, split at each `=` that cannot be
-/// padding, and each three consecutive segments the decoder accepts.
-fn scan_text(
-    bytes: &[u8],
-    mut visit: impl FnMut(usize, &str, Seen) -> ControlFlow<()>,
-) -> ControlFlow<()> {
-    let mut i = 0;
-    while i < bytes.len() {
-        if !in_token(bytes[i]) {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < bytes.len() && in_token(bytes[i]) {
-            i += 1;
-        }
-        // Padding is only ever followed by more padding, a dot or the end.
-        let mut piece = start;
-        for j in start..i {
-            if bytes[j] == b'=' && j + 1 < i && !matches!(bytes[j + 1], b'=' | b'.') {
-                windows(bytes, piece, j + 1, &mut visit)?;
-                piece = j + 1;
-            }
-        }
-        windows(bytes, piece, i, &mut visit)?;
-    }
-    ControlFlow::Continue(())
-}
-
-/// Offers each three consecutive dot-separated segments of
-/// `bytes[start..end]` to the decoder; a window it accepts is a token and
-/// its segments are not offered again.
-fn windows(
-    bytes: &[u8],
-    start: usize,
-    end: usize,
-    visit: &mut impl FnMut(usize, &str, Seen) -> ControlFlow<()>,
-) -> ControlFlow<()> {
-    // The starts of the last segments seen, at most three.
-    let mut starts: Vec<usize> = Vec::with_capacity(3);
-    let mut seg = start;
-    loop {
-        let stop = bytes[seg..end]
-            .iter()
-            .position(|&b| b == b'.')
-            .map_or(end, |p| seg + p);
-        starts.push(seg);
-        if starts.len() == 3 {
-            let from = starts[0];
-            let text = &bytes[from..stop];
-            // A piece's last `=` may be padding or the one `=` of
-            // `name=value` (the name a token): both are tried.
-            let bare = if stop == end {
-                text.strip_suffix(b"=")
-            } else {
-                None
-            };
-            let mut accepted = None;
-            let mut refused = None;
-            for text in [Some(text), bare]
-                .into_iter()
-                .flatten()
-                .filter(|text| text.len() <= MAX_TOKEN_TEXT)
-            {
-                let Ok(t) = std::str::from_utf8(text) else {
-                    continue;
-                };
-                match decode(t) {
-                    Ok(token) => {
-                        accepted = Some((t, token));
-                        break;
-                    }
-                    // Its segments are fine and its JSON is refused: a
-                    // token, not decodable. Never silently not a token.
-                    Err(TokenError::Json { error, .. }) => refused = refused.or(Some((t, error))),
-                    Err(_) => {}
-                }
-            }
-            if let Some((t, token)) = accepted {
-                #[cfg(test)]
-                tests::DECODED.with(|n| n.set(n.get() + 1));
-                visit(from, t, Seen::Token(token))?;
-                starts.clear();
-            } else {
-                if let Some((t, error)) = refused {
-                    visit(from, t, Seen::Refused(error))?;
-                }
-                starts.remove(0);
-            }
-        }
-        if stop >= end {
-            break;
-        }
-        seg = stop + 1;
-    }
-    ControlFlow::Continue(())
 }
 
 /// The JSON key a string value starting at `start` belongs to:
@@ -2312,7 +2202,10 @@ mod tests {
             let _ = find(request(&h, Some(target.as_bytes()), Some(&b)), None);
             let _ = wire_label(&b);
             // Every window the decoder meets is a token shape (bn-13bjk).
-            if scan_text(&b, |_, _, _| ControlFlow::Break(())).is_break() {
+            if jwt::scan(&b, MAX_TOKEN_TEXT, |_, _, seen| match seen {
+                Seen::Token(_) | Seen::Refused(_) => ControlFlow::Break(()),
+                Seen::Long | Seen::Neither => ControlFlow::Continue(()),
+            }).is_break() {
                 proptest::prop_assert!(token_shaped(&b));
             }
         }

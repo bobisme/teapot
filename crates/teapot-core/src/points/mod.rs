@@ -651,10 +651,17 @@ pub enum Note {
     /// ([`write::SkipReason::HostFromTarget`], bn-2j4o).
     HostFromTarget,
     /// A value is a JWT whose header or claims the shared token reader
-    /// refuses (a key twice, nesting too deep: `codec_text::jwt::Refusal`),
-    /// so no nested point is read inside it (bn-1yzh). Which of two keys
-    /// a server reads is unknown, so no point is offered for either.
-    JwtRefused,
+    /// refuses for a key twice (`codec_text::jwt::Refusal`), so no nested
+    /// point is read inside it (bn-1yzh). Which of two keys a server reads
+    /// is unknown, so no point is offered for either. The name is the
+    /// reader's word (`Refusal::reason`, bn-1u5ys): [`Note::jwt_refused`].
+    JwtRefusedDuplicateKey,
+    /// As [`Note::JwtRefusedDuplicateKey`], for nesting past the reader's
+    /// depth bound.
+    JwtRefusedTooDeep,
+    /// As [`Note::JwtRefusedDuplicateKey`], for a part the reader does not
+    /// read as JSON.
+    JwtRefusedNotJson,
 }
 
 impl Note {
@@ -670,7 +677,23 @@ impl Note {
             Self::XmlLimit => "xml-limit",
             Self::ValueCut => "value-cut",
             Self::HostFromTarget => "host-from-target",
-            Self::JwtRefused => "jwt-refused",
+            Self::JwtRefusedDuplicateKey => "jwt-refused-duplicate-key",
+            Self::JwtRefusedTooDeep => "jwt-refused-too-deep",
+            Self::JwtRefusedNotJson => "jwt-refused-not-json",
+        }
+    }
+}
+
+impl Note {
+    /// The note of a JWT the shared token reader refused: its name is the
+    /// reader's word ([`crate::codec_text::jwt::Refusal::reason`]).
+    #[must_use]
+    pub const fn jwt_refused(refusal: crate::codec_text::jwt::Refusal) -> Self {
+        use crate::token::sign::json::JsonError;
+        match refusal.error {
+            JsonError::Duplicate => Self::JwtRefusedDuplicateKey,
+            JsonError::TooDeep => Self::JwtRefusedTooDeep,
+            JsonError::NotJson => Self::JwtRefusedNotJson,
         }
     }
 }
@@ -689,6 +712,12 @@ pub struct Extraction {
     /// What limits or malformed input left out, and whether the request can
     /// be written at all ([`Note::HostFromTarget`]), sorted, each once.
     pub notes: Vec<Note>,
+    /// With a `jwt-refused-*` note ([`Note::jwt_refused`]): why the shared
+    /// token reader refused the
+    /// JWT (a duplicate key outranks a depth bound), so a consumer that
+    /// shows the note says why with the reader's own word
+    /// ([`crate::codec_text::jwt::Refusal::reason`], bn-1u5ys).
+    pub jwt_refused: Option<crate::codec_text::jwt::Refusal>,
 }
 
 /// One request as [`extract`] reads it. Borrowed.

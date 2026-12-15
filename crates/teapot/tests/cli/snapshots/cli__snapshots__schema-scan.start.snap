@@ -778,6 +778,24 @@ expression: pretty(schema)
         ],
         "type": "object"
       },
+      "ScanIdentityRefused": {
+        "description": "A `--sessions` session whose token the shared token reader refused.\n\nbn-1u5ys: a key twice, or nesting too deep, so `authz.idor` took no\nidentity value from it and every cell with the session is\n`identity_partial`. Names and the reader's word only, never a byte of\nthe token.",
+        "properties": {
+          "reason": {
+            "description": "The reader's word (`codec_text::jwt::Refusal::reason`), as\n`jwt-refused-duplicate-key`: the same word `authz compare` and the\nfinding's `detail.identity_refused` say.",
+            "type": "string"
+          },
+          "session": {
+            "description": "The session.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "reason"
+        ],
+        "type": "object"
+      },
       "ScanMacro": {
         "description": "`--macro NAME --step N` (bn-3w0b): what the steps before step N did.\nNames and counts only, never a value.",
         "properties": {
@@ -1411,6 +1429,13 @@ expression: pretty(schema)
           "findings": {
             "$ref": "#/$defs/ScanFindings",
             "description": "The findings it reported."
+          },
+          "identity_refused": {
+            "description": "bn-1u5ys: the `--sessions` whose tokens the shared token reader\nrefused ([`ScanIdentityRefused`]): `authz.idor` read no identity from\nsuch a token, and its cells and findings with the session are\n`identity_partial`. Omitted when none.",
+            "items": {
+              "$ref": "#/$defs/ScanIdentityRefused"
+            },
+            "type": "array"
           },
           "incomplete": {
             "description": "Why it is not complete: `stopped`, `pass-stop`, `budget`,\n`refused-limit`, `failed`, `interrupted`, `blocked-endpoints`,\n`target-unreachable` (a target stopped answering connects; see\n`unreachable`), `running`, `passive-history`, `passive-unavailable`,\n`passive-queue-overload`, `oob-unpolled` (the blind checks'\ncallbacks were not collected), `oob-pending` (a blind point was not\ndecided yet: its window had not closed; `oob.decide_after`, then\n`teapot oob poll`); null when complete.",

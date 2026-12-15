@@ -1893,7 +1893,7 @@ fn a_session_token_with_a_duplicate_key_gives_no_identity_and_the_compare_says_w
         let message = said[0]["message"].as_str().expect("message");
         assert!(
             message.contains(&format!(
-                "the token's {part} has a duplicate key in an object (duplicate-key)"
+                "the token's {part} has a duplicate key in an object (jwt-refused-duplicate-key)"
             )) && message.contains(name),
             "{name}: {message}"
         );
@@ -1905,6 +1905,103 @@ fn a_session_token_with_a_duplicate_key_gives_no_identity_and_the_compare_says_w
             w.sids[2].as_str(),
         ] {
             assert!(!shown.contains(secret), "{name}: a value is shown");
+        }
+    }
+}
+
+/// bn-1u5ys: `scan start --checks authz.idor` says the same as `authz
+/// compare` for a session whose token has a key twice: the report's
+/// `identity_refused` names the session with the reader's word
+/// (`jwt-refused-duplicate-key`), and an `identity-token-refused` warning
+/// says it is partial. A session whose token has each key once is not
+/// named, and gets no warning. No value of either token is shown.
+#[test]
+fn a_scan_names_a_session_whose_token_is_refused_with_the_readers_word() {
+    use base64::Engine as _;
+    let e = |t: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(t);
+    let w = World::new();
+    let flow = w.record("alice", "/app/me/wallet").to_string();
+    let mut tokens = Vec::new();
+    for (name, claims) in [
+        (
+            "dupclaim",
+            r#"{"email":"real.bob@shop.test","email":"other@shop.test"}"#,
+        ),
+        ("onceclaim", r#"{"email":"real.bob@shop.test"}"#),
+    ] {
+        let token = format!("{}.{}.", e(r#"{"alg":"none"}"#), e(claims));
+        let sid_file = w.root().join(format!("{name}-sid.txt"));
+        fs::write(&sid_file, format!("{}\n", w.sids[2])).expect("sid file");
+        fs::set_permissions(&sid_file, fs::Permissions::from_mode(0o600)).expect("chmod");
+        let cookie = format!("sid=@{}", sid_file.display());
+        let origin = w.origin();
+        let out = w.run_with(
+            &[
+                "sessions",
+                "create",
+                name,
+                "--origin",
+                &origin,
+                "--domain",
+                "127.0.0.1",
+                "--cookie",
+                &cookie,
+                "--header",
+                "X-Token: -",
+                "--json",
+            ],
+            Some(&format!("Bearer {token}\n")),
+        );
+        assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+        tokens.push(token);
+    }
+    for (sessions, refused) in [("alice,dupclaim", true), ("alice,onceclaim", false)] {
+        let (exit, value) = w.json(&[
+            "scan",
+            "start",
+            &flow,
+            "--checks",
+            "authz.idor",
+            "--sessions",
+            sessions,
+            "--wait",
+            "--yes",
+        ]);
+        assert_eq!(exit, 0, "{sessions}: {value:#}");
+        let report = &value["scan"];
+        let warned: Vec<&Value> = value["advice"]
+            .as_array()
+            .expect("advice")
+            .iter()
+            .filter(|a| a["type"] == "identity-token-refused")
+            .collect();
+        if refused {
+            assert_eq!(
+                report["identity_refused"],
+                serde_json::json!([{"session": "dupclaim", "reason": "jwt-refused-duplicate-key"}]),
+                "{value:#}"
+            );
+            assert_eq!(warned.len(), 1, "{}", value["advice"]);
+            let message = warned[0]["message"].as_str().expect("message");
+            assert!(
+                message.contains("the identity of dupclaim is partial")
+                    && message.contains("(jwt-refused-duplicate-key)"),
+                "{message}"
+            );
+        } else {
+            assert!(report.get("identity_refused").is_none(), "{value:#}");
+            assert!(warned.is_empty(), "{}", value["advice"]);
+            assert!(!value.to_string().contains("jwt-refused"), "{value:#}");
+        }
+        let shown = value.to_string();
+        for secret in [
+            "real.bob@shop.test",
+            "other@shop.test",
+            tokens[0].as_str(),
+            tokens[1].as_str(),
+            w.sids[2].as_str(),
+        ] {
+            assert!(!shown.contains(secret), "{sessions}: a value is shown");
         }
     }
 }

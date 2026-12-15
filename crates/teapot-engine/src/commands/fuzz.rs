@@ -49,6 +49,7 @@ use teapot_api::commands::sessions::SessionUsed;
 use teapot_api::registry::{
     Advice, AdviceLevel, CommandError, ErrorClass, Failure as _, Handler, Reply, reason,
 };
+use teapot_core::codec_text::jwt::Refusal as JwtRefusal;
 use teapot_core::flow::{
     BodyRef, Completeness, Destination, Flow, FlowId, Headers, Request, Scheme, Timing, WireBytes,
 };
@@ -57,8 +58,9 @@ use teapot_core::fuzz::payloads::{
 };
 use teapot_core::fuzz::rules::{ExtractRule, MatchRule, Mode, Shape};
 use teapot_core::html::Url;
-use teapot_core::points::spec::{Spec, Template};
+use teapot_core::points::spec::{SelectError, Spec, Template};
 use teapot_core::session::SessionRef;
+use teapot_core::token::sign::json::JsonError;
 use teapot_store::fuzz::{self as results, Query, Sort, Totals};
 use teapot_store::jobs::{self as store, ENGINE_CRASHED, JobFilter, JobRow, JobState};
 use teapot_store::open;
@@ -811,7 +813,7 @@ async fn prepare(ctx: &EngineCtx, args: &FuzzStartArgs) -> Result<Prepared, Comm
             let mut set = PointSet::of(&source, body.as_deref(), point_options(&args.at));
             set.write.raw = args.raw_payloads;
             set.choose(&specs).map_err(|e| {
-                usage(reasons::BAD_AT, format!("--at: {e}")).with_fix(CommandLine::with_classed(
+                usage(reasons::BAD_AT, at_error(&e, &set)).with_fix(CommandLine::with_classed(
                     "teapot params list --host {}",
                     &[(ArgClass::Filter, &destination.host)],
                 ))
@@ -977,6 +979,8 @@ async fn prepare(ctx: &EngineCtx, args: &FuzzStartArgs) -> Result<Prepared, Comm
     }
     // bn-2b2e: `--preset content` builds `positions` and `lists` in `content_inputs`.
     // bn-2ouu: `--macro NAME --step N` runs the earlier steps before the job.
+    // bn-1u5ys: a JWT the token reader refused is said, never left out.
+    let advice = positions_advice(&positions);
     Ok(Prepared {
         stored,
         plan: Plan {
@@ -996,7 +1000,7 @@ async fn prepare(ctx: &EngineCtx, args: &FuzzStartArgs) -> Result<Prepared, Comm
         max_time_secs,
         would_send,
         ceiling_left: job_plan.ceiling_left,
-        advice: Vec::new(),
+        advice,
     })
 }
 
@@ -1041,7 +1045,7 @@ fn prepare_macro(
     let point_opts = point_options(&args.at);
     let mut set = PointSet::of(&built.request, built.body.as_deref(), point_opts.clone());
     set.choose(specs).map_err(|e| {
-        usage(reasons::BAD_AT, format!("--at: {e}")).with_fix(CommandLine::with_classed(
+        usage(reasons::BAD_AT, at_error(&e, &set)).with_fix(CommandLine::with_classed(
             "teapot macros show {}",
             &[(ArgClass::Filter, &name)],
         ))
@@ -1179,6 +1183,8 @@ fn prepare_macro(
         spec = spec.run(run);
     }
     let listed = format!("{} {}", clip(&method), clip(&path));
+    // bn-1u5ys: a JWT the token reader refused is said, never left out.
+    let advice = positions_advice(&positions);
     Ok(Prepared {
         stored,
         plan: Plan {
@@ -1213,8 +1219,54 @@ fn prepare_macro(
         max_time_secs,
         would_send,
         ceiling_left: job_plan.ceiling_left,
-        advice: Vec::new(),
+        advice,
     })
+}
+
+/// bn-1u5ys: the note on a value that is a JWT the shared token reader
+/// refuses (a key twice, nesting too deep), so no point inside it is
+/// listed, with the reader's word ([`JwtRefusal::reason`]). Only a key
+/// twice leaves a server two values to choose from, so only that refusal
+/// says so (th-2tt9ze).
+fn jwt_refused_note(refusal: JwtRefusal) -> String {
+    let choice = if refusal.error == JsonError::Duplicate {
+        "; a server may read either of two keys"
+    } else {
+        ""
+    };
+    format!(
+        "a value is a JWT the token reader refuses: {refusal}, so no point inside it is listed{choice} ({})",
+        refusal.reason()
+    )
+}
+
+/// An `--at` error, with the note on a refused JWT when the request has
+/// one: a spec into such a token says why it matches nothing.
+fn at_error(error: &SelectError, set: &PointSet) -> String {
+    match set.jwt_refused {
+        Some(refusal) if matches!(error, SelectError::NoMatch { .. }) => {
+            // The note first: the redactor masks every `;` part after a
+            // `cookie:` in the error's spec as a cookie list.
+            format!("--at: {}; {error}", jwt_refused_note(refusal))
+        }
+        _ => format!("--at: {error}"),
+    }
+}
+
+/// The advice on the chosen positions: a warning for a JWT the shared
+/// token reader refused, whose inner points are not listed.
+fn positions_advice(positions: &Positions) -> Vec<Advice> {
+    match positions {
+        Positions::Points(PointSet {
+            jwt_refused: Some(refusal),
+            ..
+        }) => vec![Advice::new(
+            AdviceLevel::Warn,
+            refusal.reason(),
+            jwt_refused_note(*refusal),
+        )],
+        _ => Vec::new(),
+    }
 }
 
 fn dry_run(prepared: &Prepared) -> Reply<FuzzReport> {

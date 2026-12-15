@@ -862,6 +862,22 @@ impl ScanUnreachable {
     }
 }
 
+/// A `--sessions` session whose token the shared token reader refused.
+///
+/// bn-1u5ys: a key twice, or nesting too deep, so `authz.idor` took no
+/// identity value from it and every cell with the session is
+/// `identity_partial`. Names and the reader's word only, never a byte of
+/// the token.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScanIdentityRefused {
+    /// The session.
+    pub session: String,
+    /// The reader's word (`codec_text::jwt::Refusal::reason`), as
+    /// `jwt-refused-duplicate-key`: the same word `authz compare` and the
+    /// finding's `detail.identity_refused` say.
+    pub reason: String,
+}
+
 /// bn-dmw5: a host that answered the scan with a challenge and was not
 /// cleared, and why. What the scan says about it is unevaluated, not clean.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1038,6 +1054,12 @@ pub struct ScanReport {
     /// Hosts not cleared past the [`LISTED`] rows. Omitted when zero.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub challenged_not_cleared_omitted: u64,
+    /// bn-1u5ys: the `--sessions` whose tokens the shared token reader
+    /// refused ([`ScanIdentityRefused`]): `authz.idor` read no identity from
+    /// such a token, and its cells and findings with the session are
+    /// `identity_partial`. Omitted when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identity_refused: Vec<ScanIdentityRefused>,
     /// Targets that stopped answering connects: the scan stopped work on
     /// each and says how much it left untested (bn-3m6r). The scan ends
     /// incomplete (`target-unreachable`). Omitted when none.

@@ -347,13 +347,17 @@ fn a_jwt_with_a_duplicate_key_gives_no_point_and_a_note() {
             "{what}: {:?}",
             nested_ids(&out)
         );
-        assert_eq!(out.notes, [Note::JwtRefused], "{what}");
-        assert_eq!(Note::JwtRefused.as_str(), "jwt-refused");
+        assert_eq!(out.notes, [Note::JwtRefusedDuplicateKey], "{what}");
+        // bn-1u5ys: the note is the reader's word, and the extraction
+        // keeps the refusal to say why.
+        let refusal = out.jwt_refused.expect("the refusal");
+        assert_eq!(Note::JwtRefusedDuplicateKey.as_str(), refusal.reason());
+        assert_eq!(refusal.reason(), "jwt-refused-duplicate-key");
     }
     // Inside base64 JSON: the outer point stays, the JWT gives none.
     let out = Req::cookie("d", &wrapped).extract();
     assert_eq!(nested_ids(&out), ["p1:cookie:d>base64>json:$.t"]);
-    assert_eq!(out.notes, [Note::JwtRefused]);
+    assert_eq!(out.notes, [Note::JwtRefusedDuplicateKey]);
     // Each key once: the points, and no note.
     let out = Req::cookie("d", &jwt(r#"{"sub":"alice","role":"admin"}"#)).extract();
     assert_eq!(
@@ -361,6 +365,7 @@ fn a_jwt_with_a_duplicate_key_gives_no_point_and_a_note() {
         ["p1:cookie:d>jwt>json:$.role", "p1:cookie:d>jwt>json:$.sub"]
     );
     assert!(out.notes.is_empty(), "{:?}", out.notes);
+    assert_eq!(out.jwt_refused, None);
 }
 
 /// bn-1cea criterion 2: four layers stop at three.

@@ -39,7 +39,8 @@
 --   lead.verbose-error      4  a stack trace or a database error message
 --   lead.csrf               4  a state-changing request with no CSRF defence
 --   lead.jwt                4  a token with an unusual algorithm, key header
---                              or authority claims
+--                              or authority claims, or one the token reader
+--                              refuses (a key twice, nesting too deep)
 --
 -- Not here: "versioned paths when everything else is /v3/" and the rules
 -- that compare flows (a value that differs between sessions, endpoints in a
@@ -884,12 +885,25 @@ local function privileged(value)
   return false
 end
 
-local TOKEN_RE = [[eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]*]]
+-- The tokens inside `text`, by the one recognizer the Rust side uses
+-- (t.util.jwt.find): whatever the token reader accepts or refuses, wherever
+-- it stands, no `eyJ` prefix assumed (bn-1u5ys). At most `max` tokens; past
+-- that the rest is not read, as before (a lead has no coverage to note).
+local function tokens_in(text, max)
+  return (t.util.jwt.find(text, { max = max, tries = 256, token = 65536 }))
+end
 
--- What is unusual about a token, as a list of phrases (names only).
-local function judge_token(token, issued)
-  local ok, jwt = pcall(t.util.jwt.parse, token)
-  if not ok or type(jwt) ~= "table" then
+-- What is unusual about a token found by tokens_in, as a list of phrases
+-- (names only).
+local function judge_token(entry, issued)
+  if entry.refused then
+    -- bn-1u5ys: a token the shared reader refuses (a key twice: parsers
+    -- disagree on which value wins) is itself unusual, and never passed
+    -- over without a word: the reader's word and sentence, no token byte.
+    return { "the token reader refuses it (" .. entry.refused .. ": " .. entry.said .. ")" }
+  end
+  local jwt = entry.token
+  if type(jwt) ~= "table" then
     return {}
   end
   local out = {}
@@ -938,14 +952,15 @@ t.lead{
     -- the token itself, since every request of a signed-in client has one.
     local auth = req.headers:get("authorization")
     if auth and #auth < 4096 then
-      local token = auth:match("^[Bb]earer%s+(%S+)$")
-      if token then
-        local why = judge_token(token, false)
+      local value = auth:match("^[Bb]earer%s+(.-)%s*$")
+      for _, entry in ipairs(value and tokens_in(value, 2) or {}) do
+        local why = judge_token(entry, false)
         if #why > 0 then
           leads[#leads + 1] = {
             detail = "the Authorization header holds a token and " .. table.concat(why, "; ") .. ". No part of the token is shown here.",
             point = "header:authorization",
           }
+          break
         end
       end
     end
@@ -955,29 +970,27 @@ t.lead{
         if #leads >= 3 then
           break
         end
-        if safe_name(name) and value:find("^eyJ") then
-          local why = judge_token(value, false)
-          if #why > 0 then
-            leads[#leads + 1] = {
-              detail = "cookie " .. clean(name, 64) .. " holds a token and " .. table.concat(why, "; ") .. ". No part of the token is shown here.",
-              point = "cookie:" .. name,
-            }
+        if safe_name(name) then
+          for _, entry in ipairs(tokens_in(value, 2)) do
+            local why = judge_token(entry, false)
+            if #why > 0 then
+              leads[#leads + 1] = {
+                detail = "cookie " .. clean(name, 64) .. " holds a token and " .. table.concat(why, "; ") .. ". No part of the token is shown here.",
+                point = "cookie:" .. name,
+              }
+              break
+            end
           end
         end
       end
     end
-    -- Tokens the server issues: also what it puts in them.
+    -- Tokens the server issues: also what it puts in them. The first three.
     local resp = flow.response
     if resp and #leads < 3 and is_textual(lower_header(resp, "content-type")) then
       local body = body_text(resp)
       if body then
-        local n = 0
-        for m in t.util.re.gmatch(TOKEN_RE, body:sub(1, 262144)) do
-          n = n + 1
-          if n > 3 then
-            break
-          end
-          local why = judge_token(m[0], true)
+        for _, entry in ipairs(tokens_in(body:sub(1, 262144), 3)) do
+          local why = judge_token(entry, true)
           if #why > 0 then
             leads[#leads + 1] = {
               detail = "the response issues a token and " .. table.concat(why, "; ") .. ". No part of the token is shown here.",

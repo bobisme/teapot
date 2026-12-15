@@ -51,9 +51,12 @@ reading is followed through up to three nested layers (base64 of base64 of
 JSON).
 
 Output is limited to 20 MB and 100 times the input; a result cut short by a
-limit says so in `stopped`. A JWT is shown, never verified; one whose header or
-claims have a key twice is refused as `token decode` refuses it
-(`duplicate-key`), and no value of it is shown.
+limit says so in `stopped`.
+
+A JWT is shown, never verified; one whose header or claims have a key twice, or
+nest too deep, is refused as `token decode` refuses it (`duplicate-key`,
+`bad-token`), and no value of it is shown; without --as such a token in any
+layer (base64 of a JWT) is said in a warning (`jwt-refused-duplicate-key`).
 
 Bytes that are not UTF-8 are written `\xNN` (and given exactly as `hex` in
 JSON); other control characters are escaped at a terminal unless --raw. The text

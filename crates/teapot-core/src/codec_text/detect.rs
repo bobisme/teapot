@@ -69,9 +69,11 @@ pub struct Detection {
     /// Set when a format accepted the input but its output passed the size
     /// limit, so it is missing from `candidates`.
     pub limited: Option<Stop>,
-    /// Set when the input is a JWT whose header or claims the shared token
-    /// reader refuses (a key twice, nesting too deep), so it is missing
-    /// from `candidates` (bn-1yzh).
+    /// Set when the input, or a layer under it (a JWT in base64, in
+    /// percent-encoding), is a JWT whose header or claims the shared token
+    /// reader refuses (a key twice, nesting too deep), so no candidate
+    /// reads it as a token (bn-1yzh; any layer since bn-1u5ys). A duplicate
+    /// key outranks a depth bound ([`jwt::Refusal::keep`]).
     pub refused: Option<jwt::Refusal>,
 }
 
@@ -86,8 +88,9 @@ fn is_digits(s: &str) -> bool {
 }
 
 /// Scores every format's reading of `input`, best first. The flag is set when
-/// a format's output passed `bound`.
-fn layers(input: &str, bound: usize) -> (Vec<Layer>, bool) {
+/// a format's output passed `bound`; a JWT the shared token reader refuses
+/// goes to `refused` ([`Detection::refused`]).
+fn layers(input: &str, bound: usize, refused: &mut Option<jwt::Refusal>) -> (Vec<Layer>, bool) {
     let mut found = Vec::new();
     let mut too_large = false;
     let mut add = |format: Format, confidence: fn(&Decoded, &str) -> u8| match decode_bounded(
@@ -104,6 +107,7 @@ fn layers(input: &str, bound: usize) -> (Vec<Layer>, bool) {
             }
         }
         Err(CodecError::TooLarge { .. }) => too_large = true,
+        Err(CodecError::Refused(refusal)) => jwt::Refusal::keep(refused, refusal),
         _ => {}
     };
 
@@ -179,8 +183,14 @@ fn layers(input: &str, bound: usize) -> (Vec<Layer>, bool) {
     (found, too_large)
 }
 
-/// Follows a layer through the nested layers under it.
-fn follow(first: Layer, original_len: usize, limits: &Limits) -> Candidate {
+/// Follows a layer through the nested layers under it. A JWT refused in a
+/// layer under it goes to `refused`.
+fn follow(
+    first: Layer,
+    original_len: usize,
+    limits: &Limits,
+    refused: &mut Option<jwt::Refusal>,
+) -> Candidate {
     let bound = limits.bound(original_len);
     let mut chain = vec![first.format];
     let mut confidence = first.confidence;
@@ -191,7 +201,7 @@ fn follow(first: Layer, original_len: usize, limits: &Limits) -> Candidate {
         let Ok(text) = std::str::from_utf8(&current.output) else {
             break;
         };
-        let (next, too_large) = layers(text, bound);
+        let (next, too_large) = layers(text, bound, refused);
         let Some(best) = next.into_iter().find(|l| l.confidence >= FOLLOW_CONFIDENCE) else {
             if too_large {
                 stopped = Some(Stop::Size);
@@ -219,20 +229,13 @@ fn follow(first: Layer, original_len: usize, limits: &Limits) -> Candidate {
 /// Finds the plausible decodings of `input`, most plausible first.
 #[must_use]
 pub fn detect(input: &str, limits: &Limits) -> Detection {
-    let (top, too_large) = layers(input, limits.bound(input.len()));
+    let mut refused = None;
+    let (top, too_large) = layers(input, limits.bound(input.len()), &mut refused);
     let mut candidates: Vec<Candidate> = top
         .into_iter()
-        .map(|l| follow(l, input.len(), limits))
+        .map(|l| follow(l, input.len(), limits, &mut refused))
         .collect();
     candidates.sort_by_key(|c| std::cmp::Reverse(c.confidence));
-    let refused = if jwt::looks_like(input) {
-        match jwt::parse(input, limits.bound(input.len())) {
-            Err(CodecError::Refused(refusal)) => Some(refusal),
-            _ => None,
-        }
-    } else {
-        None
-    };
     Detection {
         candidates,
         limited: too_large.then_some(Stop::Size),

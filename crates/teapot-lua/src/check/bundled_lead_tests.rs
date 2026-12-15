@@ -982,6 +982,49 @@ fn an_ordinary_token_is_not_a_lead() {
     }
 }
 
+/// bn-1u5ys: a token with a key twice is refused by the token reader; that
+/// is itself a lead (parsers disagree on which value wins), with the
+/// reader's word and sentence and no byte of the token, in a header, a
+/// cookie or an issued body. The same ordinary token with each key once is
+/// no lead.
+#[test]
+fn a_refused_token_is_a_lead_with_the_readers_word() {
+    let twice = token(
+        r#"{"alg":"HS256","typ":"JWT"}"#,
+        r#"{"sub":"alice","sub":"admin","exp":1900000000}"#,
+        "c2ln",
+    );
+    let once = token(
+        r#"{"alg":"HS256","typ":"JWT"}"#,
+        r#"{"sub":"alice","exp":1900000000}"#,
+        "c2ln",
+    );
+    let cases = |tok: &str| {
+        [
+            Case::get("/api/me").header("Authorization", &format!("Bearer {tok}")),
+            Case::get("/api/me").header("Cookie", &format!("session={tok}")),
+            Case::get("/x").answer("application/json", &format!(r#"{{"t":"{tok}"}}"#)),
+        ]
+    };
+    for case in cases(&twice) {
+        let raised = judge(&case);
+        let leads = of(&raised, "lead.jwt");
+        assert_eq!(leads.len(), 1, "{:?}", case.request);
+        let d = &leads[0].detail;
+        assert!(
+            d.contains(
+                "the token reader refuses it (jwt-refused-duplicate-key: the token's payload has a duplicate key in an object)"
+            ),
+            "{d}"
+        );
+        assert!(!d.contains(&twice) && !d.contains("admin"), "{d}");
+    }
+    for case in cases(&once) {
+        let raised = judge(&case);
+        assert!(of(&raised, "lead.jwt").is_empty(), "{:?}", case.request);
+    }
+}
+
 // ---- lead.oauth-no-state ----------------------------------------------------------------
 
 #[test]
@@ -1178,4 +1221,83 @@ fn a_lead_rule_never_sends() {
     }
     host.stop();
     assert_eq!(runner.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// Base64url with its `=` padding.
+fn padded(bytes: &[u8]) -> String {
+    let mut text = b64url(bytes);
+    while !text.len().is_multiple_of(4) {
+        text.push('=');
+    }
+    text
+}
+
+/// bn-1u5ys (th-rlliq4): `lead.jwt` finds a token by the token reader's one
+/// recognizer, not by an `eyJ` prefix: a header with white space before its
+/// `{`, padded segments and a padded signature, refused for a claim twice,
+/// are leads with the reader's word in a Bearer header, a cookie, a body's
+/// JSON string and a form field; the same tokens read raise nothing.
+#[test]
+fn every_spelling_the_reader_refuses_is_a_lead_in_every_place() {
+    let header = r#"{"alg":"HS256","typ":"JWT"}"#;
+    let spellings = |claims: &str| {
+        [
+            token(&format!(" {header}"), claims, "c2ln"),
+            format!(
+                "{}.{}.c2ln",
+                padded(header.as_bytes()),
+                padded(claims.as_bytes())
+            ),
+            token(header, claims, &padded(b"sig!")),
+        ]
+    };
+    let places = |tok: &str| {
+        [
+            Case::get("/api/me").header("Authorization", &format!("Bearer {tok}")),
+            Case::get("/api/me").header("Cookie", &format!("a=1; session={tok}")),
+            Case::get("/x").answer("application/json", &format!(r#"{{"t":"{tok}"}}"#)),
+            Case::get("/x").answer("text/plain", &format!("grant=x&access_token={tok}&n=1")),
+        ]
+    };
+    for tok in spellings(r#"{"sub":"alice","sub":"admin","exp":1900000000}"#) {
+        assert!(!tok.starts_with("eyJ") || tok.contains('='), "{tok}");
+        for case in places(&tok) {
+            let raised = judge(&case);
+            let leads = of(&raised, "lead.jwt");
+            assert_eq!(leads.len(), 1, "{tok} {:?}", case.request);
+            let d = &leads[0].detail;
+            assert!(
+                d.contains(
+                    "the token reader refuses it (jwt-refused-duplicate-key: the token's payload has a duplicate key in an object)"
+                ),
+                "{d}"
+            );
+            assert!(!d.contains(&tok) && !d.contains("admin"), "{d}");
+        }
+    }
+    for tok in spellings(r#"{"sub":"alice","exp":1900000000}"#) {
+        for case in places(&tok) {
+            assert!(
+                of(&judge(&case), "lead.jwt").is_empty(),
+                "{tok} {:?}",
+                case.request
+            );
+        }
+    }
+    // A read token in those spellings is still judged: alg none is a lead.
+    let none = format!(
+        "{}.{}.",
+        padded(br#" {"alg":"none"}"#),
+        padded(br#"{"sub":"alice"}"#)
+    );
+    for case in places(&none) {
+        let raised = judge(&case);
+        let leads = of(&raised, "lead.jwt");
+        assert_eq!(leads.len(), 1, "{:?}", case.request);
+        assert!(
+            leads[0].detail.contains("it is unsigned (alg none)"),
+            "{}",
+            leads[0].detail
+        );
+    }
 }

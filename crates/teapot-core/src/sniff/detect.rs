@@ -27,6 +27,7 @@ use base64::engine::general_purpose::{STANDARD_PAD_INDIFFERENT, URL_SAFE_PAD_IND
 
 use super::charset::{Charset, bom, decode_text};
 use super::{ImageFormat, Kind, SNIFF_WINDOW, Sniff};
+use crate::codec_text::{CodecError, jwt};
 
 /// The longest JWT or base64 body looked at.
 const MAX_TOKEN: usize = 16 * 1024;
@@ -1020,33 +1021,16 @@ fn multipart(text: &str, declared_boundary: Option<&str>) -> Option<Kind> {
     })
 }
 
-fn is_base64url(segment: &str) -> bool {
-    segment
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-/// `header.payload.signature`, base64url, the header a JSON object with
-/// `alg`.
+/// A token, by the one recognizer (`codec_text::jwt`, "One recognizer";
+/// bn-1u5ys): what the shared reader accepts or refuses, no `eyJ` prefix
+/// assumed.
 fn is_jwt(whole: &str) -> bool {
-    if whole.len() > MAX_TOKEN || !whole.starts_with("eyJ") {
-        return false;
-    }
-    let mut parts = whole.split('.');
-    let (Some(header), Some(payload), Some(signature), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
-    if payload.is_empty() || ![header, payload, signature].iter().all(|s| is_base64url(s)) {
-        return false;
-    }
-    let Ok(decoded) = URL_SAFE_PAD_INDIFFERENT.decode(header) else {
-        return false;
-    };
-    scan_json(&decoded) == JsonScan::Complete
-        && decoded.first() == Some(&b'{')
-        && find(&decoded, b"\"alg\"").is_some()
+    whole.len() <= MAX_TOKEN
+        && jwt::looks_like(whole)
+        && matches!(
+            jwt::parse(whole, jwt::MAX_SEGMENT),
+            Ok(_) | Err(CodecError::Refused(_))
+        )
 }
 
 /// The whole body is base64 (either alphabet, padded or not) of a JSON object

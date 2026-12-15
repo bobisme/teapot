@@ -1451,6 +1451,7 @@ fn finish(
         refused_total: 0,
         blocked_hosts: Vec::new(),
         challenged_not_cleared: Vec::new(),
+        identity_refused: Vec::new(),
         challenged_not_cleared_omitted: 0,
         unreachable: Vec::new(),
         unreachable_omitted: 0,
@@ -1703,6 +1704,26 @@ fn oob_advice(report: &ScanReport) -> Vec<Advice> {
         .oob
         .as_ref()
         .map_or_else(Vec::new, crate::oob_blind::scan_advice)
+}
+
+/// bn-1u5ys: once per session whose token the shared token reader refused,
+/// as `authz compare` says it (`identity-token-refused`), with the reader's
+/// word: the identity is partial, never clean.
+fn identity_refused_advice(report: &ScanReport) -> Vec<Advice> {
+    report
+        .identity_refused
+        .iter()
+        .map(|r| {
+            Advice::new(
+                AdviceLevel::Warn,
+                "identity-token-refused",
+                format!(
+                    "the identity of {} is partial: a token it sends is not read ({}); no value of it is taken, so authz.idor cells and findings with {} are identity_partial",
+                    r.session, r.reason, r.session
+                ),
+            )
+        })
+        .collect()
 }
 
 fn check_error_advice(report: &ScanReport) -> Option<Advice> {
@@ -2170,6 +2191,7 @@ async fn start(ctx: &EngineCtx, args: ScanStartArgs) -> Result<Reply<ScanReport>
         notes.push(note);
     }
     notes.extend(oob_advice(&report));
+    notes.extend(identity_refused_advice(&report));
     if !args.wait {
         notes.push(Advice::new(
             AdviceLevel::Info,
@@ -2336,6 +2358,7 @@ fn empty(row: &JobRow) -> ScanReport {
         refused_total: row.counters.refused,
         blocked_hosts: Vec::new(),
         challenged_not_cleared: Vec::new(),
+        identity_refused: Vec::new(),
         challenged_not_cleared_omitted: 0,
         unreachable: Vec::new(),
         unreachable_omitted: 0,
@@ -2438,6 +2461,9 @@ fn status(
         reply = reply.advise(note);
     }
     for note in oob_advice(&report) {
+        reply = reply.advise(note);
+    }
+    for note in identity_refused_advice(&report) {
         reply = reply.advise(note);
     }
     Ok(scan_reply(

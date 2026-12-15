@@ -22,11 +22,12 @@
 //! Owner: bn-1hcj (M5, notes/m5-layout.md).
 
 use teapot_api::commands::fuzz::FuzzPosition;
+use teapot_core::codec_text::jwt::Refusal;
 use teapot_core::decode::{Limits as DecodeLimits, decode_body};
 use teapot_core::flow::{Headers, Request};
 use teapot_core::points::spec::{DEFAULT_MAX_SELECTED, SelectError, Spec, Template, select};
 use teapot_core::points::write::{MAX_PAYLOAD, Options as WriteOptions, Source, write};
-use teapot_core::points::{Options as PointOptions, Point, points};
+use teapot_core::points::{self, Extraction, Options as PointOptions, Parts, Point};
 
 use crate::replay::Message;
 
@@ -56,8 +57,18 @@ fn extract(
     wire: Option<&[u8]>,
     options: &PointOptions,
 ) -> (Vec<u8>, Vec<Point>) {
+    let (body, extraction) = extraction(request, wire, options);
+    (body, extraction.points)
+}
+
+/// [`extract`] with the extraction's notes.
+fn extraction(
+    request: &Request,
+    wire: Option<&[u8]>,
+    options: &PointOptions,
+) -> (Vec<u8>, Extraction) {
     let body = wire.map_or_else(Vec::new, |w| decoded(&request.headers, w));
-    let found = points(request, &body, options);
+    let found = points::extract(&Parts::of(request, &body), options);
     (body, found)
 }
 
@@ -116,6 +127,10 @@ pub struct PointSet {
     /// (`write.raw`, `--raw-payloads`, bn-1iab), which nothing sets
     /// implicitly.
     pub write: WriteOptions,
+    /// bn-1u5ys: a value of the request is a JWT the shared token reader
+    /// refuses (a `jwt-refused-*` note), so no point inside it is listed: why, for
+    /// `fuzz start` to say instead of a bare "matches no point".
+    pub jwt_refused: Option<Refusal>,
 }
 
 /// The positions of a run.
@@ -300,13 +315,14 @@ impl PointSet {
     /// `options`; [`Self::choose`] fills `selected` from `--at`.
     #[must_use]
     pub fn of(request: &Request, wire: Option<&[u8]>, options: PointOptions) -> Self {
-        let (body, found) = extract(request, wire, &options);
+        let (body, found) = extraction(request, wire, &options);
         Self {
             options,
-            points: found,
+            points: found.points,
             body,
             selected: Vec::new(),
             write: WriteOptions::default(),
+            jwt_refused: found.jwt_refused,
         }
     }
 

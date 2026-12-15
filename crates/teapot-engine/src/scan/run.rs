@@ -1735,6 +1735,20 @@ pub async fn run_in_job(
             .run(&mut p, &mut reported, &mut finding_ids, live)
             .await;
         p.report.findings.reported = reported;
+        // bn-1u5ys: the sessions whose tokens the shared token reader
+        // refused, with its word: a partial identity is said, never clean.
+        if let Some(identities) = sched.identities.get() {
+            p.report.identity_refused = identities
+                .refused()
+                .into_iter()
+                .map(
+                    |(session, refusal)| teapot_api::commands::scan::ScanIdentityRefused {
+                        session,
+                        reason: refusal.reason().to_owned(),
+                    },
+                )
+                .collect();
+        }
     }
     // bn-283t: the blind checks' callbacks, after a bounded wait, judged
     // before the reproductions so their findings are the scan's.

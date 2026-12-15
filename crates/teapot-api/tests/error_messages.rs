@@ -513,6 +513,9 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
         "find_in_headers",
         SLICE,
     ),
+    // bn-1u5ys: the one token recognizer reads at most MAX_FIND_TEXT of a
+    // text and says so (`Candidates::cut`).
+    ("teapot-core/src/codec_text/jwt.rs", "find", CAP),
     // bn-1645: the token workbench's search of a flow.
     ("teapot-core/src/token/select.rs", "find", CAP),
     // bn-2r2w: the one walk of a message's places splits the target at its

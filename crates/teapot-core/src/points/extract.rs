@@ -108,8 +108,8 @@ pub fn run(parts: &Parts<'_>, options: &Options) -> Extraction {
     if nested.cut {
         out.notes.insert(Note::Cap);
     }
-    if nested.jwt_refused {
-        out.notes.insert(Note::JwtRefused);
+    if let Some(refusal) = nested.jwt_refused {
+        out.notes.insert(Note::jwt_refused(refusal));
     }
     if out.cut {
         out.notes.insert(Note::ValueCut);
@@ -120,6 +120,7 @@ pub fn run(parts: &Parts<'_>, options: &Options) -> Extraction {
     Extraction {
         points: out.points,
         notes: out.notes.into_iter().collect(),
+        jwt_refused: nested.jwt_refused,
     }
 }
 

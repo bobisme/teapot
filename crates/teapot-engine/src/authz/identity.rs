@@ -129,7 +129,6 @@ use teapot_core::flow::FlowId;
 use teapot_core::macros::{Body, Macro};
 use teapot_core::session::login::{Role, bearer_rest, role_of};
 use teapot_core::session::{Secret, Session, SessionName, SessionRef};
-use teapot_core::token::sign::json::JsonError;
 use teapot_store::export::redact::Redactor;
 use teapot_store::macros::MacroDir;
 use teapot_store::project::ProjectDir;
@@ -421,25 +420,11 @@ fn from_token(value: &str, into: &mut Identity, refused: &mut Option<Refusal>) -
         }
         Err(CodecError::Refused(refusal)) => {
             into.mark_truncated();
-            note_refused(refused, refusal);
+            Refusal::keep(refused, refusal);
             true
         }
         // Not a token after all: nothing in it.
         Err(_) => true,
-    }
-}
-
-/// Keeps one refusal per session: a duplicate key outranks a depth bound,
-/// for it is the one to fix first (as `token decode --from` ranks them).
-const fn note_refused(kept: &mut Option<Refusal>, refusal: Refusal) {
-    if !matches!(
-        kept,
-        Some(Refusal {
-            error: JsonError::Duplicate,
-            ..
-        })
-    ) {
-        *kept = Some(refusal);
     }
 }
 
@@ -912,7 +897,7 @@ impl Live {
                 Added::Capped | Added::New | Added::Skipped => {}
             }
             if let Some(refusal) = refused {
-                note_refused(&mut entry.refused, refusal);
+                Refusal::keep(&mut entry.refused, refusal);
             }
             entry.version = entry.version.max(read.version);
             entry.unread = !read.present;

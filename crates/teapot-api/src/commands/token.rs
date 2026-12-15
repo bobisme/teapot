@@ -85,6 +85,20 @@ pub mod reasons {
     /// The header has `crit`, or `b64` other than `true`: a JWS extension
     /// that is refused, not misread (`token decode`, `edit` and `sign`).
     pub const UNSUPPORTED_HEADER: &str = "unsupported-header";
+
+    /// The reason for a header or claims the shared JSON reader refuses.
+    ///
+    /// [`DUPLICATE_KEY`] for a key twice, [`BAD_TOKEN`] for nesting too
+    /// deep. `token decode`, `edit`, `sign` and `teapot decode --as jwt`
+    /// all give this one (bn-1u5ys).
+    #[must_use]
+    pub const fn of_json(error: teapot_core::token::sign::json::JsonError) -> &'static str {
+        use teapot_core::token::sign::json::JsonError;
+        match error {
+            JsonError::Duplicate => DUPLICATE_KEY,
+            JsonError::NotJson | JsonError::TooDeep => BAD_TOKEN,
+        }
+    }
 }
 
 /// Arguments of `teapot token decode`.

@@ -1062,16 +1062,18 @@ fn every_discovery_bound_is_exactly_at_or_one_past_never_silent() {
     assert!(tokens <= 1);
     let (tokens, discovery) = jwt_results(page(at + 5000));
     assert_eq!((tokens, discovery), (0, 1), "a token wholly past the cap");
-    // The candidate cap (64 invalid `eyJ` strings), then the sensitive token.
+    // The candidate cap (64 windows of three segments whose header opens a
+    // JSON object and that the token reader still turns down: the recognizer
+    // reads those, bn-1u5ys), then the sensitive token.
     let invalid = |n: usize| -> String {
         let mut out = String::new();
         for i in 0..n {
-            let _ = write!(out, "\"k{i}\": \"eyJ!!{i}\", ");
+            let _ = write!(out, "\"k{i}\": \"e30.bm90.{i}\", ");
         }
         out
     };
     let with = |n: usize| json_page(&format!("{{{}\"access_token\": \"{sens}\"}}", invalid(n)));
-    // 63 invalid strings + the token = 64 candidates: found, nothing unread.
+    // 63 invalid windows + the token = 64 candidates: found, nothing unread.
     assert_eq!(jwt_results(with(63)), (1, 0));
     // 64 invalid + the token = the 65th candidate: said, never silent.
     assert_eq!(jwt_results(with(64)), (0, 1));
@@ -1212,7 +1214,6 @@ fn malformed_and_oversized_tokens_are_ignored_without_a_panic() {
         "eyJ!!!.eyJ!!!.xx".to_owned(),
         "eyJhbGciOiJub25lIn0".to_owned(),
         "eyJhbGciOiJub25lIn0.".to_owned(),
-        format!("{good}.extra"),
         "eyJhbGciOiJub25lIn0.e30+/.".to_owned(),
         // Not JSON objects.
         token("[1,2]", "{}", b""),
@@ -1230,6 +1231,16 @@ fn malformed_and_oversized_tokens_are_ignored_without_a_panic() {
     for tok in &cases {
         silent(&judge(in_json(tok)));
     }
+    // A token followed by a dot and more is still that token, as `token
+    // select` reads it (one recognizer, bn-1u5ys): judged, not passed over.
+    let judged = |body: &str| {
+        ids(&judge(in_json(body)))
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(judged(&format!("{good}.extra")), judged(&good));
+    assert_ne!(judged(&good), Vec::<String>::new());
     // A body of nothing but candidates: bounded work, no failure.
     let mut c = json_page(&format!(r#"{{"k": "{}"}}"#, "eyJ".repeat(100_000)));
     // ... is said to be unexamined (coverage), and nothing else.
@@ -2750,4 +2761,167 @@ fn a_form_action_past_the_size_bound_is_coverage_never_a_finding() {
     let c = with_cookie(html(&form), "sid=abc; Path=/; Secure; HttpOnly");
     let out = judge_seq_b(&[c]);
     assert_eq!(ids(&out[0]), BOUND);
+}
+
+/// bn-1u5ys: a token with a key twice (an unsigned one, a server reading
+/// either `sub`) is refused by the token reader, so no `jwt.*` check judges
+/// it; each says so in its coverage with the reader's word
+/// (`jwt-refused-duplicate-key`), in a body and in a Bearer header, never a
+/// clean pass. The same token with each key once is the `alg none` finding
+/// and has no such coverage.
+#[test]
+fn a_refused_token_is_coverage_with_the_readers_word_never_a_clean_pass() {
+    let claims = |twice: bool| {
+        let dup = if twice { r#","sub":"admin""# } else { "" };
+        format!(
+            r#"{{"sub":"{MARKER}"{dup},"iat":{IAT},"exp":{}}}"#,
+            IAT + 900
+        )
+    };
+    let header = r#"{"alg":"none","typ":"JWT"}"#;
+    let refused = token(header, &claims(true), b"");
+    let read = token(header, &claims(false), b"");
+    let bearer = |tok: &str| {
+        let mut c = json_page("{}");
+        c.request.push(("Authorization", format!("Bearer {tok}")));
+        c
+    };
+    let word = "jwt-refused-duplicate-key".to_owned();
+    let jwt_checks: Vec<&str> = CHECKS
+        .iter()
+        .filter(|(id, _)| id.starts_with("jwt."))
+        .map(|(id, _)| *id)
+        .collect();
+    for (place, case) in [("body", in_json(&refused)), ("bearer", bearer(&refused))] {
+        let reports = judge(case.clone());
+        assert!(ids(&reports).is_empty(), "{place}: {reports:?}");
+        let cov = coverage_of(case);
+        for id in &jwt_checks {
+            assert!(
+                cov.iter().any(|(c, w)| c == id && w.contains(&word)),
+                "{place} {id}: {cov:?}"
+            );
+        }
+        assert!(!format!("{cov:?}").contains(MARKER), "{place}: {cov:?}");
+    }
+    for (place, case) in [("body", in_json(&read)), ("bearer", bearer(&read))] {
+        let reports = judge(case.clone());
+        assert!(
+            ids(&reports).contains(&"jwt.alg-none"),
+            "{place}: {reports:?}"
+        );
+        let cov = coverage_of(case);
+        assert!(
+            !format!("{cov:?}").contains("jwt-refused"),
+            "{place}: {cov:?}"
+        );
+    }
+}
+
+/// Base64url with its `=` padding, as some issuers write a segment.
+fn padded(bytes: &[u8]) -> String {
+    let mut text = b64url(bytes);
+    while !text.len().is_multiple_of(4) {
+        text.push('=');
+    }
+    text
+}
+
+/// Review cr-2weoxo (th-rlliq4): the three spellings no `eyJ` prefix or
+/// unpadded shape finds (a header with white space before its `{`, padded
+/// segments, a padded signature), each refused (a claim twice) or read.
+fn spellings(twice: bool) -> Vec<(&'static str, String)> {
+    let dup = if twice { r#","sub":"admin""# } else { "" };
+    let claims = format!(
+        r#"{{"sub":"{MARKER}"{dup},"iat":{IAT},"exp":{}}}"#,
+        IAT + 900
+    );
+    let none = r#"{"alg":"none","typ":"JWT"}"#;
+    vec![
+        ("white space", token(&format!(" {none}"), &claims, b"")),
+        (
+            "padded",
+            format!("{}.{}.", padded(none.as_bytes()), padded(claims.as_bytes())),
+        ),
+        (
+            "padded signature",
+            format!(
+                "{}.{}.{}",
+                b64url(none.as_bytes()),
+                b64url(claims.as_bytes()),
+                padded(b"sig!")
+            ),
+        ),
+    ]
+}
+
+/// Each place a token is looked for: a body's JSON string and form field,
+/// a Set-Cookie, a Bearer header.
+fn places(tok: &str) -> Vec<(&'static str, Case)> {
+    let mut form = json_page(&format!("grant=x&access_token={tok}&n=1"));
+    form.response = vec![(
+        "Content-Type",
+        "application/x-www-form-urlencoded".to_owned(),
+    )];
+    let mut cookie = json_page("{}");
+    cookie
+        .response
+        .push(("Set-Cookie", format!("session={tok}; Path=/; Secure")));
+    let mut bearer = json_page("{}");
+    bearer
+        .request
+        .push(("Authorization", format!("Bearer {tok}")));
+    vec![
+        ("body json", in_json(tok)),
+        ("body form", form),
+        ("set-cookie", cookie),
+        ("bearer", bearer),
+    ]
+}
+
+/// bn-1u5ys (th-rlliq4): the bundled `jwt.*` checks find a token by the
+/// token reader's one recognizer, not by an `eyJ` prefix: every spelling
+/// the reader refuses is coverage with its word in every place, for all
+/// four checks, never a clean pass; the same spelling read is judged.
+#[test]
+fn every_spelling_the_reader_refuses_is_coverage_in_every_place() {
+    let word = "jwt-refused-duplicate-key";
+    let jwt_checks: Vec<&str> = CHECKS
+        .iter()
+        .filter(|(id, _)| id.starts_with("jwt."))
+        .map(|(id, _)| *id)
+        .collect();
+    assert_eq!(jwt_checks.len(), 4);
+    for (spelling, tok) in spellings(true) {
+        assert!(!tok.starts_with("eyJ") || tok.contains('='), "{spelling}");
+        for (place, case) in places(&tok) {
+            let reports = judge(case.clone());
+            assert!(ids(&reports).is_empty(), "{spelling} {place}: {reports:?}");
+            let cov = coverage_of(case);
+            for id in &jwt_checks {
+                assert!(
+                    cov.iter()
+                        .any(|(c, w)| c == id && w.iter().any(|w| w == word)),
+                    "{spelling} {place} {id}: {cov:?}"
+                );
+            }
+            assert!(!format!("{cov:?}").contains(MARKER), "{spelling} {place}");
+        }
+    }
+    // The same spellings, read: judged (alg none), and no refusal said.
+    for (spelling, tok) in spellings(false) {
+        for (place, case) in places(&tok) {
+            let reports = judge(case.clone());
+            assert!(
+                ids(&reports).contains(&"jwt.alg-none"),
+                "{spelling} {place}: {reports:?}"
+            );
+            assert_no_secret(&reports, &tok);
+            let cov = coverage_of(case);
+            assert!(
+                !format!("{cov:?}").contains("jwt-refused"),
+                "{spelling} {place}: {cov:?}"
+            );
+        }
+    }
 }

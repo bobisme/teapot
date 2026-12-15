@@ -624,6 +624,12 @@ pub const REFERENCE: &[ApiEntry] = &[
         summary: "HMAC of data; alg is \"sha1\", \"sha256\" or \"md5\"; hex, or raw bytes when raw is true",
     },
     ApiEntry {
+        name: "t.util.jwt.find",
+        availability: Availability::Both,
+        signature: "t.util.jwt.find(text, limits)",
+        summary: "list, cut, long: every JWT inside text the token reader accepts or refuses, wherever it stands (no eyJ prefix assumed); each {start, stop, text, token} with token as t.util.jwt.parse gives it, or {refused, said} with the reader's word (jwt-refused-duplicate-key, jwt-refused-too-deep) and sentence; limits {max (16, at most 64), tries (64, at most 1024), token (4096 bytes, at most 65536)}; cut when a bound left text unread, long when a token was too long to read",
+    },
+    ApiEntry {
         name: "t.util.jwt.parse",
         availability: Availability::Both,
         signature: "t.util.jwt.parse(token)",

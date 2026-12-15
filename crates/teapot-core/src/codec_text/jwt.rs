@@ -17,8 +17,22 @@
 //! ([`Refusal`], [`CodecError::Refused`]): parsers disagree on which of two
 //! keys wins, so no value of such a token is shown or used. No caller reads
 //! a part last-wins (bn-1yzh).
+//!
+//! # One recognizer
+//!
+//! What may be a token is said here once, and agrees with [`parse`]
+//! (bn-1u5ys): [`looks_like`] for a whole text, [`find`] (and the crate's
+//! `scan`, which `token select` uses) for the tokens inside a text. A
+//! candidate is three dot-separated segments of base64url characters, each
+//! with at most two `=` of padding at its end, the first two not empty, and
+//! no white space: every text [`parse`] accepts or refuses has that shape,
+//! and [`parse`] then decides between a token, a refused token and none. No
+//! prefix (`eyJ`) is assumed: a header with JSON white space before its
+//! `{`, or padded segments, is a token too. Nothing else may decide where
+//! a JWT is.
 
 use std::fmt;
+use std::ops::ControlFlow;
 
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
@@ -98,18 +112,33 @@ impl Jwt {
     }
 }
 
-/// Whether `input` has the shape of a JWT: three dot-separated runs of base64url
-/// characters, the first two non-empty. A cheap pre-check; [`parse`] decides.
+/// Whether `input` (trimmed) is a candidate token (module doc, "One recognizer").
+///
+/// That is three dot-separated segments of base64url characters, each with
+/// at most two `=` at its end, the first two not empty. Every text
+/// [`parse`] accepts or refuses is one; [`parse`] decides.
 #[must_use]
 pub fn looks_like(input: &str) -> bool {
     let parts: Vec<&str> = input.trim().split('.').collect();
-    parts.len() == 3
-        && !parts[0].is_empty()
-        && !parts[1].is_empty()
-        && parts.iter().all(|p| {
-            p.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
-        })
+    parts.len() == 3 && parts.iter().enumerate().all(|(at, p)| shaped(p, at < 2))
+}
+
+/// One segment of a candidate: base64url characters, then at most two `=`.
+fn shaped(segment: &str, nonempty: bool) -> bool {
+    let body = segment.trim_end_matches('=');
+    segment.len() - body.len() <= 2
+        && (!nonempty || !body.is_empty())
+        && body.bytes().all(is_b64url)
+}
+
+/// A base64url character.
+pub(crate) const fn is_b64url(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+/// A character a token's text may hold: base64url, `=` and `.`.
+pub(crate) const fn in_token(b: u8) -> bool {
+    is_b64url(b) || b == b'.' || b == b'='
 }
 
 /// One base64url segment, decoded; at most `max` bytes. Shared with the
@@ -144,6 +173,38 @@ impl Refusal {
             JsonError::Duplicate => "duplicate-key",
             JsonError::TooDeep => "too-deep",
             JsonError::NotJson => "not-json",
+        }
+    }
+
+    /// The one word every consumer that skips a refused token records in
+    /// its own place for notes (bn-1u5ys): `jwt-refused-` and [`Self::kind`],
+    /// as `jwt-refused-duplicate-key` or `jwt-refused-too-deep`. A passive
+    /// check's coverage, `lead.jwt`'s lead, a scan's `identity_refused`, the
+    /// point extraction's note in `fuzz start` and `teapot decode`'s advice
+    /// all say this word, never their own paraphrase. A coverage word: lower
+    /// case, digits and `-`, at most 32 bytes.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self.error {
+            JsonError::Duplicate => "jwt-refused-duplicate-key",
+            JsonError::TooDeep => "jwt-refused-too-deep",
+            JsonError::NotJson => "jwt-refused-not-json",
+        }
+    }
+
+    /// Keeps the refusal to say first of `kept` and `refusal`: a duplicate
+    /// key outranks a depth bound, for it is the one to fix first (as `token
+    /// decode --from` ranks them); otherwise the first one stays.
+    pub const fn keep(kept: &mut Option<Self>, refusal: Self) {
+        match kept {
+            None => *kept = Some(refusal),
+            Some(old)
+                if !matches!(old.error, JsonError::Duplicate)
+                    && matches!(refusal.error, JsonError::Duplicate) =>
+            {
+                *kept = Some(refusal);
+            }
+            Some(_) => {}
         }
     }
 }
@@ -245,12 +306,247 @@ pub fn parse(input: &str, max: usize) -> Result<Jwt, CodecError> {
     let [header, payload, signature] = parts[..] else {
         return Err(invalid("a token has three segments separated by dots"));
     };
+    // The base64 reader skips white space; a token holds none (as `token
+    // decode` says), so every token is a candidate ([`looks_like`]).
+    if parts
+        .iter()
+        .any(|p| p.bytes().any(|b| b.is_ascii_whitespace()))
+    {
+        return Err(invalid("a token holds no white space"));
+    }
     read_parts(header, payload, signature, max).map_err(|(part, e)| match e {
         PartError::Segment(e) => e,
         PartError::NotObject if part == Part::Header => invalid("the header is not a JSON object"),
         PartError::NotObject => invalid("the payload is not a JSON object"),
         PartError::Json(error) => CodecError::Refused(Refusal { part, error }),
     })
+}
+
+/// What [`scan`] saw in one window of three segments.
+pub(crate) enum Seen {
+    /// A token.
+    Token(Jwt),
+    /// A token the shared JSON reader refuses.
+    Refused(Refusal),
+    /// A window whose header decodes to a JSON object's start, that
+    /// [`parse`] still does not take: not a token.
+    Neither,
+    /// A candidate longer than the scan's `max_text`: not read.
+    Long,
+}
+
+/// Whether a window may be a token: its header decodes, within
+/// [`MAX_SEGMENT`], to text whose first byte after JSON white space is
+/// `{`. [`parse`] accepts or refuses nothing else (its reader needs an
+/// object there), so this only spares it the windows it would turn down.
+fn plausible(window: &str) -> bool {
+    let header = window.split('.').next().unwrap_or_default();
+    segment(header, MAX_SEGMENT).is_ok_and(|bytes| {
+        bytes
+            .iter()
+            .find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+            .is_some_and(|&b| b == b'{')
+    })
+}
+
+/// The one scan for tokens inside a text (module doc, "One recognizer"):
+/// `visit(start, text, seen)` for each window it reads.
+///
+/// It reads maximal runs of token characters, split at each `=` that
+/// cannot be padding (padding is only ever followed by more padding, a dot
+/// or the end, so such an `=` separates a name from a value), and offers
+/// each three consecutive dot-separated segments to [`parse`] (with
+/// [`MAX_SEGMENT`]). A window it accepts is a token and its segments are
+/// not offered again. A run's last `=` may be padding or the one `=` of
+/// `name=value` (the name a token): both are tried. A window longer than
+/// `max_text` is [`Seen::Long`] when it is a candidate, and not read.
+pub(crate) fn scan(
+    bytes: &[u8],
+    max_text: usize,
+    mut visit: impl FnMut(usize, &str, Seen) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    let mut i = 0;
+    while i < bytes.len() {
+        if !in_token(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && in_token(bytes[i]) {
+            i += 1;
+        }
+        let mut piece = start;
+        for j in start..i {
+            if bytes[j] == b'=' && j + 1 < i && !matches!(bytes[j + 1], b'=' | b'.') {
+                windows(bytes, piece, j + 1, max_text, &mut visit)?;
+                piece = j + 1;
+            }
+        }
+        windows(bytes, piece, i, max_text, &mut visit)?;
+    }
+    ControlFlow::Continue(())
+}
+
+/// The windows of three segments of `bytes[start..end]` ([`scan`]).
+fn windows(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    max_text: usize,
+    visit: &mut impl FnMut(usize, &str, Seen) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    // The starts of the last segments seen, at most three.
+    let mut starts: Vec<usize> = Vec::with_capacity(3);
+    let mut seg = start;
+    loop {
+        let stop = bytes[seg..end]
+            .iter()
+            .position(|&b| b == b'.')
+            .map_or(end, |p| seg + p);
+        starts.push(seg);
+        if starts.len() == 3 {
+            let from = starts[0];
+            let text = &bytes[from..stop];
+            let bare = if stop == end {
+                text.strip_suffix(b"=")
+            } else {
+                None
+            };
+            let mut accepted = None;
+            let mut refused = None;
+            let mut neither = None;
+            let mut long = None;
+            for text in [Some(text), bare].into_iter().flatten() {
+                // Token characters are ASCII.
+                let Ok(t) = std::str::from_utf8(text) else {
+                    continue;
+                };
+                if t.len() > max_text {
+                    if looks_like(t) {
+                        long = long.or(Some(t));
+                    }
+                    continue;
+                }
+                if !plausible(t) {
+                    continue;
+                }
+                match parse(t, MAX_SEGMENT) {
+                    Ok(token) => {
+                        accepted = Some((t, token));
+                        break;
+                    }
+                    Err(CodecError::Refused(r)) => refused = refused.or(Some((t, r))),
+                    Err(_) => neither = neither.or(Some(t)),
+                }
+            }
+            if let Some((t, token)) = accepted {
+                visit(from, t, Seen::Token(token))?;
+                starts.clear();
+            } else {
+                if let Some((t, refusal)) = refused {
+                    visit(from, t, Seen::Refused(refusal))?;
+                } else if let Some(t) = long {
+                    visit(from, t, Seen::Long)?;
+                } else if let Some(t) = neither {
+                    visit(from, t, Seen::Neither)?;
+                }
+                starts.remove(0);
+            }
+        }
+        if stop >= end {
+            break;
+        }
+        seg = stop + 1;
+    }
+    ControlFlow::Continue(())
+}
+
+/// The bounds of one [`find`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FindLimits {
+    /// Most tokens listed, accepted and refused together.
+    pub max_found: usize,
+    /// Most windows offered to [`parse`] (those whose header opens a JSON
+    /// object).
+    pub max_tries: usize,
+    /// Longest token text read.
+    pub max_text: usize,
+}
+
+/// Longest text [`find`] reads: past it the rest is not read, and the
+/// result says so ([`Candidates::cut`]).
+pub const MAX_FIND_TEXT: usize = 4 * 1024 * 1024;
+
+/// One token [`find`] listed: where it is, and the token or why the
+/// shared reader refused it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    /// Its first byte in the text.
+    pub start: usize,
+    /// One past its last byte.
+    pub end: usize,
+    /// The token, or its refusal ([`Refusal::reason`] is the word to say).
+    pub token: Result<Jwt, Refusal>,
+}
+
+/// What [`find`] found, and whether a bound left any of the text unread.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Candidates {
+    /// The tokens, accepted and refused, in text order.
+    pub found: Vec<Candidate>,
+    /// A bound was reached: more tokens than `max_found`, more windows than
+    /// `max_tries`, or a text past [`MAX_FIND_TEXT`]. What was not read
+    /// may hold a token.
+    pub cut: bool,
+    /// A candidate was longer than `max_text`, and not read.
+    pub long: bool,
+}
+
+/// Every token in `text`, accepted or refused by the shared reader, in
+/// text order, within `limits` (module doc, "One recognizer").
+///
+/// A token is found wherever it stands, with no prefix assumed. `text` is
+/// bytes (a body need not be UTF-8); a token is ASCII.
+#[must_use]
+pub fn find(text: &[u8], limits: &FindLimits) -> Candidates {
+    let mut out = Candidates::default();
+    let bytes = if text.len() > MAX_FIND_TEXT {
+        out.cut = true;
+        &text[..MAX_FIND_TEXT]
+    } else {
+        text
+    };
+    let mut tries = 0usize;
+    let _ = scan(bytes, limits.max_text, |start, t, seen| {
+        let token = match seen {
+            Seen::Long => {
+                out.long = true;
+                return ControlFlow::Continue(());
+            }
+            _ if tries >= limits.max_tries => {
+                out.cut = true;
+                return ControlFlow::Break(());
+            }
+            Seen::Neither => {
+                tries += 1;
+                return ControlFlow::Continue(());
+            }
+            Seen::Token(token) => Ok(token),
+            Seen::Refused(refusal) => Err(refusal),
+        };
+        tries += 1;
+        if out.found.len() >= limits.max_found {
+            out.cut = true;
+            return ControlFlow::Break(());
+        }
+        out.found.push(Candidate {
+            start,
+            end: start + t.len(),
+            token,
+        });
+        ControlFlow::Continue(())
+    });
+    out
 }
 
 /// Most tokens [`find_in_headers`] returns for one message.
@@ -293,7 +589,8 @@ pub(crate) fn tidy(name: &[u8]) -> String {
 fn token_in(value: &[u8]) -> Option<Result<Jwt, Refusal>> {
     let text = std::str::from_utf8(value).ok()?.trim().trim_matches('"');
     let word = text.rsplit(char::is_whitespace).next()?.trim_matches('"');
-    if !(word.starts_with("eyJ") && looks_like(word)) {
+    // The recognizer's shape, no `eyJ` assumed (bn-1u5ys).
+    if !looks_like(word) {
         return None;
     }
     match parse(word, MAX_SEGMENT) {
@@ -469,6 +766,7 @@ mod tests {
                 "{claims}"
             );
             assert_eq!(want.kind(), "duplicate-key");
+            assert_eq!(want.reason(), "jwt-refused-duplicate-key");
             // The words `token decode` says for the same token.
             let token_decode = crate::token::decode(&t).expect_err("refused");
             assert_eq!(want.to_string(), token_decode.to_string());
@@ -516,6 +814,245 @@ mod tests {
         }
         // Standard-alphabet characters never appear in a JWT.
         assert!(!looks_like("ab+/.cd.ef"));
+    }
+
+    /// Base64url with its padding, as some issuers write it.
+    fn padded(bytes: &[u8]) -> String {
+        let mut text = b64::encode(bytes, true, 1 << 20).expect("small");
+        while !text.len().is_multiple_of(4) {
+            text.push('=');
+        }
+        text
+    }
+
+    /// The tokens of review cr-2weoxo (th-rlliq4): a header with JSON white
+    /// space before its `{`, padded segments, a padded signature. None
+    /// starts with `eyJ`, or none is unpadded.
+    fn reviewers_tokens(claims: &str) -> Vec<String> {
+        let e = |b: &[u8]| b64::encode(b, true, 1 << 20).expect("small");
+        vec![
+            format!("{}.{}.", e(br#" {"alg":"none"}"#), e(claims.as_bytes())),
+            format!(
+                "{}.{}.",
+                padded(br#"{"alg":"none"}"#),
+                padded(claims.as_bytes())
+            ),
+            format!(
+                "{}.{}.{}",
+                e(br#"{"alg":"HS256"}"#),
+                e(claims.as_bytes()),
+                padded(b"sig!")
+            ),
+        ]
+    }
+
+    fn found(text: &str) -> Vec<(&str, Result<Jwt, Refusal>)> {
+        let limits = FindLimits {
+            max_found: 64,
+            max_tries: 1024,
+            max_text: 1 << 16,
+        };
+        let all = find(text.as_bytes(), &limits);
+        assert!(!all.cut && !all.long, "{text}");
+        all.found
+            .into_iter()
+            .map(|c| (&text[c.start..c.end], c.token))
+            .collect()
+    }
+
+    /// bn-1u5ys (th-rlliq4): a token is found wherever it stands and
+    /// however its header starts; a refused one is listed with its refusal,
+    /// never passed over.
+    #[test]
+    fn the_reviewers_tokens_are_found_in_every_place_refused_or_not() {
+        let duplicate = Refusal {
+            part: Part::Payload,
+            error: JsonError::Duplicate,
+        };
+        // As the reviewer wrote them.
+        for t in [
+            "IHsiYWxnIjoibm9uZSJ9.eyJzdWIiOiJhbGljZSIsInN1YiI6ImFkbWluIn0.",
+            "eyJhbGciOiJub25lIn0=.eyJzdWIiOiJhbGljZSIsInN1YiI6ImFkbWluIn0=.",
+        ] {
+            assert!(looks_like(t), "{t}");
+            assert_eq!(parse(t, MAX_SEGMENT), Err(CodecError::Refused(duplicate)));
+            assert_eq!(found(t), [(t, Err(duplicate))]);
+        }
+        for (claims, want) in [
+            (r#"{"sub":"alice","sub":"admin"}"#, Err(duplicate)),
+            (r#"{"sub":"alice"}"#, Ok(())),
+        ] {
+            for t in reviewers_tokens(claims) {
+                assert!(looks_like(&t), "{t}");
+                assert!(!t.starts_with("eyJ") || t.contains('='), "{t}");
+                let read = parse(&t, MAX_SEGMENT).map_err(|e| match e {
+                    CodecError::Refused(r) => r,
+                    other => panic!("{t}: {other}"),
+                });
+                assert_eq!(read.as_ref().map(|_| ()).map_err(|r| *r), want, "{t}");
+                // `token decode` agrees.
+                assert_eq!(crate::token::decode(&t).is_ok(), want.is_ok(), "{t}");
+                for text in [
+                    format!(r#"{{"id_token":"{t}","n":1}}"#),
+                    format!("grant=x&assertion={t}&b=2"),
+                    format!("sid={t}; Path=/; HttpOnly"),
+                    format!("Bearer {t}"),
+                    format!("{t}={t}"),
+                ] {
+                    let all = found(&text);
+                    assert!(!all.is_empty(), "{text}");
+                    for (at, token) in all {
+                        assert_eq!(at, t, "{text}");
+                        assert_eq!(token.map(|_| ()), want, "{text}");
+                    }
+                }
+                // The header and cookie listing of `flows show`.
+                let mut h = crate::flow::Headers::default();
+                h.push(
+                    b"Authorization".to_vec(),
+                    format!("Bearer {t}").into_bytes(),
+                );
+                h.push(b"Cookie".to_vec(), format!("a=1; sid={t}").into_bytes());
+                h.push(
+                    b"Set-Cookie".to_vec(),
+                    format!("s={t}; HttpOnly").into_bytes(),
+                );
+                let listed = find_in_headers(&h, "request");
+                assert_eq!(listed.len(), 3, "{t}");
+                for one in listed {
+                    assert_eq!(one.token.map(|_| ()), want, "{t}");
+                }
+            }
+        }
+        // Not a token: still not found.
+        for text in [
+            "eyJhbGciOiJIUzI1NiJ9.e30",
+            "a.b.c",
+            "e30!e30.e30",
+            "W10.e30.",
+            "hello",
+        ] {
+            assert_eq!(found(text), [], "{text}");
+        }
+    }
+
+    #[test]
+    fn find_says_when_a_bound_left_text_unread() {
+        let t = token(r#"{"alg":"HS256"}"#, r#"{"sub":"a"}"#, b"s");
+        let text = format!("{t} {t} {t}");
+        let one = FindLimits {
+            max_found: 2,
+            max_tries: 64,
+            max_text: 4096,
+        };
+        let all = find(text.as_bytes(), &one);
+        assert_eq!((all.found.len(), all.cut, all.long), (2, true, false));
+        let all = find(
+            text.as_bytes(),
+            &FindLimits {
+                max_found: 3,
+                ..one
+            },
+        );
+        assert_eq!((all.found.len(), all.cut), (3, false));
+        let all = find(
+            text.as_bytes(),
+            &FindLimits {
+                max_tries: 1,
+                ..one
+            },
+        );
+        assert_eq!((all.found.len(), all.cut), (1, true));
+        let all = find(text.as_bytes(), &FindLimits { max_text: 8, ..one });
+        assert_eq!((all.found.len(), all.cut, all.long), (0, false, true));
+        let all = find("a".repeat(MAX_FIND_TEXT + 1).as_bytes(), &one);
+        assert!(all.cut);
+    }
+
+    /// Where a token may stand: a run of token characters starts or ends
+    /// there, a dot is next to it, or an `=` that splits a run.
+    fn left_edge(b: &[u8], i: usize) -> bool {
+        i == 0 || !in_token(b[i - 1]) || b[i - 1] == b'.' || b[i - 1] == b'='
+    }
+
+    fn right_edge(b: &[u8], j: usize) -> bool {
+        j == b.len()
+            || !in_token(b[j])
+            || b[j] == b'.'
+            || (b[j] == b'=' && (j + 1 == b.len() || !matches!(b[j + 1], b'=' | b'.')))
+    }
+
+    fn piece() -> impl Strategy<Value = String> {
+        let claims = proptest::collection::btree_map("[a-z]{1,4}", any::<u8>(), 0..3)
+            .prop_map(|m| serde_json::to_string(&m).expect("map"));
+        prop_oneof![
+            (claims.clone(), 0..3usize, any::<bool>()).prop_map(|(c, ws, pad)| {
+                let header = format!("{}{{\"alg\":\"none\"}}", [" ", "\n", "\t"][..ws].concat());
+                if pad {
+                    format!(
+                        "{}.{}.{}",
+                        padded(header.as_bytes()),
+                        padded(c.as_bytes()),
+                        padded(b"sg")
+                    )
+                } else {
+                    token(&header, &c, b"sg")
+                }
+            }),
+            (claims, any::<bool>()).prop_map(|(c, pad)| {
+                let dup = c.replacen('{', r#"{"k":1,"k":2,"#, 1).replace(",}", "}");
+                if pad {
+                    format!(
+                        "{}.{}.",
+                        padded(br#" {"alg":"none"}"#),
+                        padded(dup.as_bytes())
+                    )
+                } else {
+                    token(r#"{"alg":"none"}"#, &dup, b"")
+                }
+            }),
+            "[A-Za-z0-9_=. \"':;&,-]{0,10}",
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+        /// bn-1u5ys: for any text, every token `parse` accepts or refuses
+        /// inside it, where a token may stand, is listed by `find`, or
+        /// overlaps one listed (a token takes its segments, so a window
+        /// that shares them is not offered again).
+        #[test]
+        fn find_lists_every_token_parse_reads_inside_a_text(
+            pieces in proptest::collection::vec(piece(), 0..8),
+        ) {
+            let text = pieces.concat();
+            let b = text.as_bytes();
+            let limits = FindLimits { max_found: 1 << 10, max_tries: 1 << 16, max_text: 1 << 16 };
+            let all = find(b, &limits);
+            prop_assert!(!all.cut && !all.long);
+            for c in &all.found {
+                let read = parse(&text[c.start..c.end], MAX_SEGMENT);
+                match (&c.token, read) {
+                    (Ok(a), Ok(b)) => prop_assert_eq!(a, &b),
+                    (Err(a), Err(CodecError::Refused(b))) => prop_assert_eq!(*a, b),
+                    other => prop_assert!(false, "{:?}", other),
+                }
+            }
+            for i in (0..b.len()).filter(|&i| left_edge(b, i)) {
+                for j in (i + 1..=b.len()).filter(|&j| right_edge(b, j)) {
+                    let window = &text[i..j];
+                    if !looks_like(window) || window.trim() != window {
+                        continue;
+                    }
+                    if matches!(parse(window, MAX_SEGMENT), Ok(_) | Err(CodecError::Refused(_))) {
+                        prop_assert!(
+                            all.found.iter().any(|c| c.start < j && i < c.end),
+                            "{window:?} in {text:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     proptest! {

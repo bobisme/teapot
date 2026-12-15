@@ -4,6 +4,16 @@
 //! can write any claim. The header and claims are read by the token
 //! reader of `token decode`: a key twice, or nesting past 32 levels, raises
 //! with `token decode`'s words, never gives the last of two keys (bn-1yzh).
+//!
+//! `t.util.jwt.find(text, limits)` lists the tokens inside a text: the one
+//! recognizer of `codec_text::jwt` (`jwt::find`), so a script finds what
+//! the reader would accept or refuse wherever it stands, with no prefix
+//! (`eyJ`) assumed: a header with white space before its `{`, padded
+//! segments (bn-1u5ys). Each entry is the parsed token, or the reader's
+//! word for a refused one (`jwt-refused-duplicate-key`,
+//! `jwt-refused-too-deep`) and its sentence. A script records the word (a
+//! passive check's coverage, a lead), so a refusal is never a clean pass;
+//! and it says when a bound left text unread.
 
 use mlua::{Lua, LuaSerdeExt, Table};
 use teapot_core::codec_text::{Limits, jwt};
@@ -21,18 +31,94 @@ pub(super) fn install(lua: &Lua, util: &Table) -> mlua::Result<()> {
                 .map_err(|_| error(api, "the token is not valid UTF-8 text"))?;
             let limits = Limits::default();
             let parsed = jwt::parse(text, limits.bound(text.len())).map_err(|e| error(api, e))?;
-            let out = lua.create_table()?;
-            out.set("header", lua.to_value(&parsed.header)?)?;
-            out.set("payload", lua.to_value(&parsed.payload)?)?;
-            out.set("signature_len", parsed.signature_len)?;
-            out.set("alg", parsed.alg())?;
-            out.set("typ", parsed.typ())?;
-            out.set("exp", parsed.exp())?;
-            Ok(out)
+            parsed_table(lua, &parsed)
+        })?,
+    )?;
+    table.set(
+        "find",
+        lua.create_function(|lua, (text, limits): (mlua::LuaString, Option<Table>)| {
+            let limits = find_limits(limits.as_ref())?;
+            let found = jwt::find(&text.as_bytes(), &limits);
+            let list = lua.create_table()?;
+            for c in found.found {
+                let entry = lua.create_table()?;
+                entry.set("start", c.start + 1)?;
+                entry.set("stop", c.end)?;
+                entry.set("text", lua.create_string(&text.as_bytes()[c.start..c.end])?)?;
+                match c.token {
+                    Ok(token) => entry.set("token", parsed_table(lua, &token)?)?,
+                    Err(refusal) => {
+                        entry.set("refused", refusal.reason())?;
+                        entry.set("said", refusal.to_string())?;
+                    }
+                }
+                list.push(entry)?;
+            }
+            Ok((list, found.cut, found.long))
         })?,
     )?;
     util.set("jwt", table)?;
     Ok(())
+}
+
+/// The table `parse` returns, and each found token's `token`.
+fn parsed_table(lua: &Lua, parsed: &jwt::Jwt) -> mlua::Result<Table> {
+    let out = lua.create_table()?;
+    out.set("header", lua.to_value(&parsed.header)?)?;
+    out.set("payload", lua.to_value(&parsed.payload)?)?;
+    out.set("signature_len", parsed.signature_len)?;
+    out.set("alg", parsed.alg())?;
+    out.set("typ", parsed.typ())?;
+    out.set("exp", parsed.exp())?;
+    Ok(out)
+}
+
+/// `find`'s bounds: `max` tokens listed (default 16, at most 64), `tries`
+/// windows read (default 64, at most 1024), `token` bytes of one token
+/// (default 4096, at most 65536).
+const FIND_BOUNDS: [(&str, usize, usize); 3] =
+    [("max", 16, 64), ("tries", 64, 1024), ("token", 4096, 65536)];
+
+fn find_limits(given: Option<&Table>) -> mlua::Result<jwt::FindLimits> {
+    let api = "t.util.jwt.find";
+    let mut values = [0usize; 3];
+    for (value, (name, default, most)) in values.iter_mut().zip(FIND_BOUNDS) {
+        let set: Option<i64> = match given {
+            Some(t) => t
+                .get(name)
+                .map_err(|_| error(api, format!("limits.{name} is a whole number")))?,
+            None => None,
+        };
+        *value = match set {
+            None => default,
+            Some(n) => usize::try_from(n)
+                .ok()
+                .filter(|&n| (1..=most).contains(&n))
+                .ok_or_else(|| error(api, format!("limits.{name} is from 1 to {most}")))?,
+        };
+    }
+    if let Some(t) = given {
+        for pair in t.pairs::<mlua::Value, mlua::Value>() {
+            let (key, _) = pair?;
+            let known = key
+                .as_string()
+                .and_then(|k| {
+                    k.to_str()
+                        .ok()
+                        .map(|k| FIND_BOUNDS.iter().any(|b| b.0 == &*k))
+                })
+                .unwrap_or(false);
+            if !known {
+                return Err(error(api, "limits takes max, tries and token only"));
+            }
+        }
+    }
+    let [max_found, max_tries, max_text] = values;
+    Ok(jwt::FindLimits {
+        max_found,
+        max_tries,
+        max_text,
+    })
 }
 
 #[cfg(test)]
@@ -71,6 +157,67 @@ mod tests {
                 .expect("runs");
             assert!(!ok, "{bad}");
             assert!(e.contains("t.util.jwt.parse"), "{e}");
+        }
+    }
+
+    /// bn-1u5ys: `find` lists every token inside a text, wherever it
+    /// stands and however its header starts: a token's table, or the
+    /// reader's word and sentence for a refused one, and says when a bound
+    /// left text unread.
+    #[test]
+    fn find_lists_tokens_and_refusals_with_the_readers_word() {
+        let lua = test_lua();
+        // The reviewer's tokens (cr-2weoxo): white space before the
+        // header's `{`, and padded segments; then a well-formed one.
+        let text = format!(
+            "{{\"a\":\"IHsiYWxnIjoibm9uZSJ9.eyJzdWIiOiJhbGljZSIsInN1YiI6ImFkbWluIn0.\"}} \
+             b=eyJhbGciOiJub25lIn0=.eyJzdWIiOiJhbGljZSIsInN1YiI6ImFkbWluIn0=.&c={TOKEN}"
+        );
+        lua.globals().set("text", text).expect("set");
+        let (n, words, sub, cut, long): (usize, String, String, bool, bool) = lua
+            .load(
+                "local list, cut, long = t.util.jwt.find(text) \
+                 local words = {} \
+                 for _, e in ipairs(list) do \
+                   words[#words + 1] = (e.refused or 'ok') .. '@' .. e.start .. '-' .. e.stop \
+                     .. (e.said and (':' .. e.said) or '') \
+                     .. (text:sub(e.start, e.stop) == e.text and '' or '!') \
+                 end \
+                 return #list, table.concat(words, ' '), list[3].token.payload.sub, cut, long",
+            )
+            .eval()
+            .expect("runs");
+        assert_eq!(n, 3);
+        assert_eq!(
+            words,
+            "jwt-refused-duplicate-key@7-67:the token's payload has a duplicate key in an object \
+             jwt-refused-duplicate-key@73-134:the token's payload has a duplicate key in an object \
+             ok@138-217"
+        );
+        assert_eq!(sub, "1");
+        assert!(!cut && !long);
+        let (n, cut, n2, long): (usize, bool, usize, bool) = lua
+            .load(
+                "local a, cut = t.util.jwt.find(text, { max = 1 }) \
+                 local b, _, long = t.util.jwt.find(text, { token = 20 }) \
+                 return #a, cut, #b, long",
+            )
+            .eval()
+            .expect("runs");
+        assert_eq!((n, cut, n2, long), (1, true, 0, true));
+        for bad in [
+            "{ max = 0 }",
+            "{ tries = 2000 }",
+            "{ token = 'x' }",
+            "{ other = 1 }",
+        ] {
+            let (ok, e): (bool, String) = lua
+                .load(format!(
+                    "local ok, e = pcall(t.util.jwt.find, text, {bad}) return ok, tostring(e)"
+                ))
+                .eval()
+                .expect("runs");
+            assert!(!ok && e.contains("t.util.jwt.find"), "{bad}: {e}");
         }
     }
 

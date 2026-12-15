@@ -34,6 +34,9 @@ pub const ENCODE: &str = "encode";
 pub mod reasons {
     /// The input is not valid in the format asked for.
     pub const UNDECODABLE: &str = "undecodable";
+    /// A JWT whose header or claims are nested too deep: the reason `token
+    /// decode` gives (bn-1u5ys).
+    pub use super::super::token::reasons::BAD_TOKEN;
     /// A JWT whose header or claims have a key twice: the reason `token
     /// decode` gives (bn-1yzh).
     pub use super::super::token::reasons::DUPLICATE_KEY;
@@ -199,8 +202,10 @@ impl Command for Decode {
          followed through up to three nested layers (base64 of base64 of JSON). Output is \
          limited to 20 MB and 100 times the input; a result cut short by a limit says so in \
          `stopped`. A JWT is shown, never verified; one whose header or claims have a key \
-         twice is refused as `token decode` refuses it (`duplicate-key`), and no value of it \
-         is shown. Bytes that are not UTF-8 are written \
+         twice, or nest too deep, is refused as `token decode` refuses it (`duplicate-key`, \
+         `bad-token`), and no value of it is shown; without --as such a token in any layer \
+         (base64 of a JWT) is said in a warning (`jwt-refused-duplicate-key`). Bytes that \
+         are not UTF-8 are written \
          `\\xNN` (and given exactly as `hex` in JSON); other control characters are escaped at \
          a terminal unless --raw. The text may be `-` for standard input or `@FILE`. Read-only; \
          works with no engine running.",
@@ -287,13 +292,11 @@ fn failure(error: &CodecError) -> CommandError {
     }
 }
 
-/// The reason for a JWT the shared token reader refuses: `duplicate-key`,
-/// the reason of `token decode`, for a key twice; `undecodable` otherwise.
+/// The reason for a JWT the shared token reader refuses: the one `token
+/// decode` gives (`duplicate-key` for a key twice, `bad-token` for nesting
+/// too deep; bn-1u5ys).
 const fn refused_reason(refusal: codec_text::jwt::Refusal) -> &'static str {
-    match refusal.error {
-        teapot_core::token::sign::json::JsonError::Duplicate => reasons::DUPLICATE_KEY,
-        _ => reasons::UNDECODABLE,
-    }
+    super::token::reasons::of_json(refusal.error)
 }
 
 /// `\xNN` for each byte that is not UTF-8; valid text as it is.
@@ -353,7 +356,9 @@ fn entry(
 /// # Errors
 ///
 /// Exit 1 `undecodable` when `--as` names a format the text is not valid in,
-/// `output-too-large` when the result would pass the limit.
+/// `output-too-large` when the result would pass the limit, and `token
+/// decode`'s reason for a JWT the shared reader refuses (`duplicate-key`,
+/// `bad-token`).
 pub fn decode(args: &DecodeArgs) -> Result<Reply<Vec<Decoding>>, CommandError> {
     let limits = Limits::default();
     if let Some(format) = args.format {
@@ -394,7 +399,10 @@ pub fn decode(args: &DecodeArgs) -> Result<Reply<Vec<Decoding>>, CommandError> {
         reply = reply.advise(Advice::new(
             AdviceLevel::Warn,
             refused_reason(refusal),
-            format!("not read as a JWT: {refusal}; no value of it is shown"),
+            format!(
+                "not read as a JWT: {refusal}; no value of it is shown ({})",
+                refusal.reason()
+            ),
         ));
     }
     if reply.value.is_empty() && found.refused.is_none() {

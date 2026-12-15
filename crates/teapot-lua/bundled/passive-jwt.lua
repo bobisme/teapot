@@ -12,11 +12,15 @@
 -- ("password", "ssn", ...), not by its name or value.
 --
 -- Where a token is looked for (and nowhere else):
---   * the value of a NAMED field in a response body (`"access_token": "eyJ..."`,
---     `token=eyJ...`): a token in prose, in a <code> sample or in a bare
+--   * the value of a NAMED field in a response body (`"access_token": "<jwt>"`,
+--     `token=<jwt>`): a token in prose, in a <code> sample or in a bare
 --     list is not a field of this site and is skipped;
 --   * the value of a Set-Cookie of a response;
 --   * a `Bearer` token in a request's Authorization header.
+-- A token is whatever the token reader accepts or refuses, found by its one
+-- recognizer (t.util.jwt.find), wherever it stands: no `eyJ` prefix is
+-- assumed, so a header with white space before its `{` or padded segments
+-- are tokens too (bn-1u5ys).
 -- Where a finding is reported (bn-3v5w):
 --   * a token ISSUED in a response BODY is judged per PATH that issued it
 --     (scope = "path": method and path, no query or form): that is what the
@@ -40,7 +44,13 @@
 --   * "no expiry" and "long lifetime" are tentative: the server may bound
 --     the token another way (a session record, a revocation list);
 --   * bounded: only the first 256 KiB of a body, at most 64 candidate
---     strings looked at, 3 tokens per response, 4096 characters per token.
+--     windows read per field, 3 tokens per source, 4096 characters per
+--     token; each bound reached is coverage (`candidate-cap`,
+--     `<source>-token-cap`, `token-size`, `read-cut`).
+--   * a token the token reader refuses (a key twice, so parsers disagree on
+--     which value wins; or nesting past 32 levels) is not judged: its word
+--     (`jwt-refused-duplicate-key`, `jwt-refused-too-deep`) is coverage of
+--     the response, never a clean pass and never a finding (bn-1u5ys).
 
 local t = require("teapot")
 local complete = require("completeness")
@@ -62,38 +72,37 @@ end
 -- Claims the RFC registers; the only names a finding lists by name.
 local REGISTERED = { "iss", "sub", "aud", "exp", "nbf", "iat", "jti" }
 
--- A decoded token, or nil when the string is not one.
-local SHAPE = "^eyJ[%w_%-]+%.[%w_%-]+%.[%w_%-]*$"
-
-local function decode(run, view)
-  if #run > MAX_TOKEN then
-    -- Syntactically a token but too long to decode: unexamined, said once.
-    if run:find(SHAPE) then view:note("token-size") end
-    return nil
-  end
-  if not run:find(SHAPE) then return nil end
-  local ok, parsed = pcall(t.util.jwt.parse, run)
-  if not ok or type(parsed) ~= "table" then return nil end
-  if type(parsed.header) ~= "table" or type(parsed.payload) ~= "table" then return nil end
-  return parsed
+-- The tokens inside `text`, by the one recognizer the Rust side uses
+-- (t.util.jwt.find): whatever the token reader accepts or refuses, wherever
+-- it stands, no `eyJ` prefix assumed (a header with white space before its
+-- `{`, padded segments; bn-1u5ys). A bound reached is noted, never silent:
+-- `candidate-cap` (more windows or tokens than the bounds), `token-size` (a
+-- token longer than MAX_TOKEN, unexamined).
+local function found_in(text, view, max)
+  local list, cut, long = t.util.jwt.find(text, { max = max, tries = MAX_TRIES, token = MAX_TOKEN })
+  if cut then view:note("candidate-cap") end
+  if long then view:note("token-size") end
+  return list
 end
 
 -- The name of the field a token is the value of, from the text in front of
--- it; nil when it is not the value of a named field.
+-- it: a quoted value (`"access_token": "`, `token='`) or a form field
+-- (`access_token=`, the `=` right after the name); nil when it is not the
+-- value of a named field (`a sample: <jwt>` is prose).
 local function field_of(body, s)
   local before = body:sub(math.max(1, s - 80), s - 1)
-  local name = before:match("([%w_%-%.]+)[\"']?%s*[:=]%s*[\"']$")
-  return name
+  return before:match("([%w_%-%.]+)[\"']?%s*[:=]%s*[\"']$") or before:match("([%w_%-]+)=$")
 end
 
 -- Every token the flow shows: a list of { where = point, parsed = table },
 -- and the discovery's completeness view. Each source has its own budget, so
 -- a body cannot starve a header and the reverse (bn-g3fx): the Authorization
 -- header (one token), the Set-Cookie fields (MAX_COOKIE_LINES fields looked
--- at, MAX_TOKENS tokens) and the body (MAX_BODY bytes, MAX_TRIES candidates,
--- MAX_TOKENS tokens). A bound reached is NOTED in the view, never silent, and
--- so is a body that exists but is not here (`body-unread`): the caller
--- returns it as coverage beside its findings, once per response.
+-- at, MAX_TOKENS tokens) and the body (MAX_BODY bytes, MAX_TRIES candidate
+-- windows, MAX_TOKENS tokens). A bound reached is NOTED in the view, never
+-- silent, and so is a body that exists but is not here (`body-unread`): the
+-- caller returns it as coverage beside its findings, once per response. A
+-- token the reader refuses is not judged: its word is coverage (bn-1u5ys).
 local MAX_COOKIE_LINES = 128
 
 local function tokens(flow)
@@ -101,15 +110,20 @@ local function tokens(flow)
   local view = complete.view(flow.response)
   local counts = { cookie = 0, body = 0, auth = 0 }
   local limits = { cookie = MAX_TOKENS, body = MAX_TOKENS, auth = 1 }
-  local function add(source, where, run)
-    if seen[run] then return end
-    local parsed = decode(run, view)
-    if not parsed then return end
+  local function add(source, where, entry)
+    if entry.refused then
+      -- Never a clean pass: the reader's word is coverage (bn-1u5ys).
+      view:note(entry.refused)
+      return
+    end
+    local parsed = entry.token
+    if seen[entry.text] or type(parsed) ~= "table" then return end
+    if type(parsed.header) ~= "table" or type(parsed.payload) ~= "table" then return end
     if counts[source] >= limits[source] then
       view:note(source .. "-token-cap")
       return
     end
-    seen[run] = true
+    seen[entry.text] = true
     counts[source] = counts[source] + 1
     out[#out + 1] = { where = where, parsed = parsed }
   end
@@ -117,8 +131,12 @@ local function tokens(flow)
   -- The small sources first.
   local auth = flow.request.headers:get("authorization")
   if auth then
-    local run = auth:match("^%s*[Bb][Ee][Aa][Rr][Ee][Rr]%s+(%S+)%s*$")
-    if run then add("auth", "request-header:authorization", run) end
+    local run = auth:match("^%s*[Bb][Ee][Aa][Rr][Ee][Rr]%s+(.-)%s*$")
+    if run then
+      for _, entry in ipairs(found_in(run, view, 2)) do
+        add("auth", "request-header:authorization", entry)
+      end
+    end
   end
 
   local resp = flow.response
@@ -128,8 +146,10 @@ local function tokens(flow)
     for i, line in ipairs(lines) do
       if i > MAX_COOKIE_LINES then break end
       local name, value = line:match("^%s*([^=;]+)=([^;]*)")
-      if name and value and value:sub(1, 3) == "eyJ" then
-        add("cookie", "response-cookie:" .. clean(name:lower(), 60), value)
+      if name and value then
+        for _, entry in ipairs(found_in(value, view, 2)) do
+          add("cookie", "response-cookie:" .. clean(name:lower(), 60), entry)
+        end
       end
     end
     local body = resp.body
@@ -139,19 +159,9 @@ local function tokens(flow)
         view:note("read-cut")
         body = body:sub(1, MAX_BODY)
       end
-      local pos, tries = 1, 0
-      while true do
-        local s = body:find("eyJ", pos, true)
-        if not s then break end
-        if tries >= MAX_TRIES then
-          view:note("candidate-cap")
-          break
-        end
-        tries = tries + 1
-        local run = body:match("^[%w_%-%.]*", s)
-        pos = s + math.max(#run, 3)
-        local name = field_of(body, s)
-        if name then add("body", "response-body:" .. clean(name:lower(), 60), run) end
+      for _, entry in ipairs(found_in(body, view, 64)) do
+        local name = field_of(body, entry.start)
+        if name then add("body", "response-body:" .. clean(name:lower(), 60), entry) end
       end
     end
   end

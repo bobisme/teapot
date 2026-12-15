@@ -551,6 +551,7 @@ fn scan_report(job: u64) -> ScanReport {
         refused_total: 3,
         blocked_hosts: vec!["cdn.shop.test".to_owned()],
         challenged_not_cleared: Vec::new(),
+        identity_refused: Vec::new(),
         challenged_not_cleared_omitted: 0,
         unreachable: Vec::new(),
         unreachable_omitted: 0,

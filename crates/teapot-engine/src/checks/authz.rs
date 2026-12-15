@@ -504,12 +504,13 @@ pub async fn run(
             active.destination.clone(),
         )),
     };
+    let live = identities_of(engine, named, identities);
     let env = CompareEnv {
         sender: &engine.sessions,
         matcher: engine.challenges.matcher(),
         same_similarity: same_similarity(engine),
         // Review cr-uxh733 of bn-28z2: the compare's identities.
-        identities: identities_of(engine, named, identities),
+        identities: Arc::clone(&live),
     };
     let how = Sending {
         origin: Origin::Scan,
@@ -534,7 +535,10 @@ pub async fn run(
         tracing::warn!(job = run.job.id().0, flow = target.flow.0, %error, "authz.idor: result rows not stored");
     }
     let mut findings = Vec::new();
-    for report in reports(&owner, &flow, &active.endpoint, run.job.id().0) {
+    // bn-1u5ys: the sessions whose tokens the shared token reader refused,
+    // read after the compare (a send may have learnt a token).
+    let refused = live.refused();
+    for report in reports(&owner, &flow, &active.endpoint, run.job.id().0, &refused) {
         // bn-1b46: the run's sink hears the id from the writer at commit.
         match engine
             .findings
@@ -629,12 +633,34 @@ fn control<'a>(cells: &'a [Cell], other: &Cell) -> Option<&'a Cell> {
     })
 }
 
+/// bn-1u5ys: the reader's word for each session of a finding (its owner,
+/// cell and control) whose token the shared token reader refused; `None`
+/// when none was.
+fn refused_of(
+    owner: &str,
+    cell: &Cell,
+    control: Option<&Cell>,
+    refused: &BTreeMap<String, teapot_core::codec_text::jwt::Refusal>,
+) -> Option<BTreeMap<String, &'static str>> {
+    let named: BTreeMap<String, &'static str> = [Some(owner), Some(cell.session.as_str())]
+        .into_iter()
+        .chain([control.map(|c| c.session.as_str())])
+        .flatten()
+        .filter_map(|name| Some((name.to_owned(), refused.get(name)?.reason())))
+        .collect();
+    (!named.is_empty()).then_some(named)
+}
+
 /// The findings of one compared endpoint (module docs, "A finding").
+/// `refused` is each session whose token the shared token reader refused
+/// (`Live::refused`): a finding names the reader's word for each of its
+/// sessions there (`detail.identity_refused`, bn-1u5ys).
 fn reports(
     owner: &SessionRef,
     flow: &FlowOutcome,
     endpoint: &teapot_core::findings::Endpoint,
     job: u64,
+    refused: &BTreeMap<String, teapot_core::codec_text::jwt::Refusal>,
 ) -> Vec<CheckReport> {
     // The word `authz compare` prints on each cell (`check`, `public`).
     let words = crate::authz::notes(Some(owner), &flow.cells, None);
@@ -703,6 +729,7 @@ fn reports(
             "why": why,
             "identity_partial": partial,
             "identity_note": partial.then_some(teapot_core::authz::IDENTITY_PARTIAL_NOTE),
+            "identity_refused": refused_of(owner, cell, control, refused),
             // bn-2xgm: why no owner evidence cleared the cell, when the
             // question arose.
             "owner_gap": owner_gap,
@@ -858,7 +885,7 @@ mod tests {
             cell("carol", "same"),
             cell("anon", "denied"),
         ]);
-        let found = reports(&alice(), &flow, &endpoint(), 9);
+        let found = reports(&alice(), &flow, &endpoint(), 9, &BTreeMap::new());
         assert_eq!(found.len(), 2, "one per session pair");
         let ids: Vec<&str> = found
             .iter()
@@ -885,22 +912,22 @@ mod tests {
     fn public_blocked_and_unjudged_answers_give_nothing() {
         // Anonymous got it too: public by design.
         let public = outcome(vec![cell("bob", "same"), cell("anon", "same")]);
-        assert!(reports(&alice(), &public, &endpoint(), 9).is_empty());
+        assert!(reports(&alice(), &public, &endpoint(), 9, &BTreeMap::new()).is_empty());
         // No control was judged (a challenge, a skip).
         let unjudged = outcome(vec![cell("bob", "same"), cell("anon", "blocked")]);
-        assert!(reports(&alice(), &unjudged, &endpoint(), 9).is_empty());
+        assert!(reports(&alice(), &unjudged, &endpoint(), 9, &BTreeMap::new()).is_empty());
         // A blocked or different answer of the other session is not `same`.
         let blocked = outcome(vec![cell("bob", "blocked"), cell("anon", "denied")]);
-        assert!(reports(&alice(), &blocked, &endpoint(), 9).is_empty());
+        assert!(reports(&alice(), &blocked, &endpoint(), 9, &BTreeMap::new()).is_empty());
         let other = outcome(vec![cell("bob", "different"), cell("anon", "denied")]);
-        assert!(reports(&alice(), &other, &endpoint(), 9).is_empty());
+        assert!(reports(&alice(), &other, &endpoint(), 9, &BTreeMap::new()).is_empty());
         // An unrelated session that is refused is a control too.
         let unrelated = outcome(vec![
             cell("bob", "same"),
             cell("carol", "denied"),
             cell("anon", "skipped"),
         ]);
-        let found = reports(&alice(), &unrelated, &endpoint(), 9);
+        let found = reports(&alice(), &unrelated, &endpoint(), 9, &BTreeMap::new());
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].detail["control"]["session"], "carol");
     }
@@ -955,7 +982,7 @@ mod tests {
                 "{kind}: {verdict:?}"
             );
             let flow = outcome(vec![cell("bob", "own-data"), cell("anon", "denied")]);
-            let found = reports(&alice(), &flow, &endpoint(), 9);
+            let found = reports(&alice(), &flow, &endpoint(), 9, &BTreeMap::new());
             assert_eq!(found.len(), 1, "{kind}: a finding");
             assert_eq!(found[0].detail["reason"], "own-data");
             assert_eq!(found[0].detail["note"], "own-data");
@@ -970,7 +997,7 @@ mod tests {
         // An `own-data` cell is no control for another session's `same`
         // (nor a `same` for it): no control holds, nothing is reported.
         let flow = outcome(vec![cell("bob", "same"), cell("carol", "own-data")]);
-        assert!(reports(&alice(), &flow, &endpoint(), 9).is_empty());
+        assert!(reports(&alice(), &flow, &endpoint(), 9, &BTreeMap::new()).is_empty());
     }
 
     /// Review cr-uxh733 of bn-28z2: a cell whose answer holds the owner's
@@ -985,7 +1012,7 @@ mod tests {
             c
         };
         let flow = outcome(vec![leak("bob", "denied"), leak("anon", "different")]);
-        let found = reports(&alice(), &flow, &endpoint(), 9);
+        let found = reports(&alice(), &flow, &endpoint(), 9, &BTreeMap::new());
         let ids: Vec<&str> = found
             .iter()
             .filter_map(|r| r.point.as_ref().map(|p| p.id.as_str()))
@@ -997,7 +1024,7 @@ mod tests {
         }
         // The same classes without the leak are no finding.
         let flow = outcome(vec![cell("bob", "denied"), cell("anon", "different")]);
-        assert!(reports(&alice(), &flow, &endpoint(), 9).is_empty());
+        assert!(reports(&alice(), &flow, &endpoint(), 9, &BTreeMap::new()).is_empty());
     }
 
     /// Review cr-2htawl of bn-28z2 (round 20): a cut identity pass is an
@@ -1012,7 +1039,7 @@ mod tests {
             c
         };
         let flow = outcome(vec![cell("bob", "same"), partial("anon", "denied")]);
-        let found = reports(&alice(), &flow, &endpoint(), 9);
+        let found = reports(&alice(), &flow, &endpoint(), 9, &BTreeMap::new());
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].detail["control"]["session"], "anon");
         assert_eq!(found[0].detail["identity_partial"], true);
@@ -1022,18 +1049,57 @@ mod tests {
         );
         assert!(found[0].detail["reason"].is_null(), "{:?}", found[0].detail);
         let flow = outcome(vec![partial("bob", "denied"), partial("anon", "different")]);
-        assert!(reports(&alice(), &flow, &endpoint(), 9).is_empty());
+        assert!(reports(&alice(), &flow, &endpoint(), 9, &BTreeMap::new()).is_empty());
         // A cut `same` with a whole control is a finding with the note.
         let flow = outcome(vec![partial("bob", "same"), cell("anon", "denied")]);
-        let found = reports(&alice(), &flow, &endpoint(), 9);
+        let found = reports(&alice(), &flow, &endpoint(), 9, &BTreeMap::new());
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].detail["identity_partial"], true);
         assert!(found[0].detail["reason"].is_null(), "{:?}", found[0].detail);
         // Whole on both sides: no note.
         let flow = outcome(vec![cell("bob", "same"), cell("anon", "denied")]);
-        let found = reports(&alice(), &flow, &endpoint(), 9);
+        let found = reports(&alice(), &flow, &endpoint(), 9, &BTreeMap::new());
         assert_eq!(found[0].detail["identity_partial"], false);
         assert!(found[0].detail["identity_note"].is_null());
+        assert!(found[0].detail["identity_refused"].is_null());
+    }
+
+    /// bn-1u5ys: a finding whose owner, cell or control session sent a
+    /// token the shared token reader refused names each with the reader's
+    /// word beside `identity_partial`; a refused session not in the
+    /// finding is not named.
+    #[test]
+    fn a_finding_names_the_refused_token_of_its_sessions_beside_identity_partial() {
+        use teapot_core::codec_text::jwt::Refusal;
+        use teapot_core::token::Part;
+        use teapot_core::token::sign::json::JsonError;
+        let partial = |session: &str, class: &'static str| {
+            let mut c = cell(session, class);
+            c.identity_partial = true;
+            c
+        };
+        let dup = Refusal {
+            part: Part::Payload,
+            error: JsonError::Duplicate,
+        };
+        let refused = BTreeMap::from([("bob".to_owned(), dup), ("carol".to_owned(), dup)]);
+        let flow = outcome(vec![partial("bob", "same"), cell("anon", "denied")]);
+        let found = reports(&alice(), &flow, &endpoint(), 9, &refused);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].detail["identity_partial"], true);
+        assert_eq!(
+            found[0].detail["identity_refused"],
+            json!({"bob": "jwt-refused-duplicate-key"}),
+            "{:?}",
+            found[0].detail
+        );
+        // The owner's token refused: named too.
+        let owner = BTreeMap::from([("alice".to_owned(), dup)]);
+        let found = reports(&alice(), &flow, &endpoint(), 9, &owner);
+        assert_eq!(
+            found[0].detail["identity_refused"],
+            json!({"alice": "jwt-refused-duplicate-key"})
+        );
     }
 
     /// Review cr-2htawl of bn-28z2: a binary owner sample (the third, or
@@ -1087,7 +1153,7 @@ mod tests {
                     assert_eq!(leak.class, class, "{what}");
                     assert_eq!(leak.reason.as_deref(), Some(OTHER_IDENTITY), "{what}");
                     let flow = outcome(vec![leak, cell("anon", "denied")]);
-                    let found = reports(&alice(), &flow, &endpoint(), 9);
+                    let found = reports(&alice(), &flow, &endpoint(), 9, &BTreeMap::new());
                     assert_eq!(found.len(), 1, "{what}");
                     assert_eq!(found[0].detail["reason"], "other-identity", "{what}");
                 }
@@ -1154,7 +1220,7 @@ mod tests {
         assert!(same.identity_partial);
         assert_eq!(same.reason, None);
         let flow = outcome(vec![same, cell("anon", "denied")]);
-        let found = reports(&alice(), &flow, &endpoint(), 9);
+        let found = reports(&alice(), &flow, &endpoint(), 9, &BTreeMap::new());
         assert_eq!(found.len(), 1);
         assert!(found[0].detail["reason"].is_null());
         assert_eq!(found[0].detail["identity_partial"], true);
@@ -1285,7 +1351,7 @@ mod tests {
             assert_eq!(anon.class, "denied", "{kind}");
             assert!(anon.identity_partial, "{kind}");
             let flow = outcome(vec![bob, anon]);
-            let found = reports(&alice(), &flow, &endpoint(), 9);
+            let found = reports(&alice(), &flow, &endpoint(), 9, &BTreeMap::new());
             assert_eq!(found.len(), 1, "{kind}");
             let detail = &found[0].detail;
             assert_eq!(detail["as"], "bob", "{kind}");
@@ -1306,14 +1372,14 @@ mod tests {
         let mut bob = cell("bob", "same");
         bob.masked = false;
         let flow = outcome(vec![bob, cell("anon", "denied")]);
-        let found = reports(&alice(), &flow, &endpoint(), 9);
+        let found = reports(&alice(), &flow, &endpoint(), 9, &BTreeMap::new());
         assert_eq!(found[0].confidence, Some(Confidence::Tentative));
     }
 
     #[test]
     fn a_report_holds_names_words_and_sizes_only() {
         let flow = outcome(vec![cell("bob", "same"), cell("anon", "denied")]);
-        let found = reports(&alice(), &flow, &endpoint(), 9);
+        let found = reports(&alice(), &flow, &endpoint(), 9, &BTreeMap::new());
         let text = format!("{:?}", found[0]);
         for word in ["Cookie", "cookie", "sid=", "Authorization", "Bearer"] {
             assert!(!text.contains(word), "{word} in {text}");

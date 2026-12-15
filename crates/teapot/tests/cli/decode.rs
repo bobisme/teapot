@@ -172,6 +172,107 @@ fn a_jwt_with_a_duplicate_key_is_refused_as_token_decode_refuses_it() {
     }
 }
 
+/// bn-1u5ys: detection says a refused JWT inside another layer too (base64
+/// of the token, percent-encoding of it), with the reader's word
+/// `jwt-refused-duplicate-key`, never a clean reading. The same token with
+/// each key once is read through the layer as a JWT, with no warning.
+#[test]
+fn a_refused_jwt_inside_another_layer_is_said_with_the_readers_word() {
+    use base64::Engine as _;
+    let marker = "TESTMARKER1u5ys";
+    let token = |claims: &str| {
+        format!(
+            "{}.{}.{}",
+            base64url(r#"{"alg":"HS256"}"#),
+            base64url(claims),
+            base64url("sig")
+        )
+    };
+    let twice = token(&format!(
+        r#"{{"m":"{marker}","sub":"alice","sub":"admin"}}"#
+    ));
+    let once = token(&format!(r#"{{"m":"{marker}","sub":"alice"}}"#));
+    let base64 = |t: &str| base64::engine::general_purpose::STANDARD.encode(t);
+    let url = |t: &str| t.replace('.', "%2E");
+    for layer in ["base64", "url"] {
+        let wrap = |t: &str| if layer == "base64" { base64(t) } else { url(t) };
+        let v = json(&["decode", &wrap(&twice)]);
+        let warned: Vec<&Value> = v["advice"]
+            .as_array()
+            .expect("advice")
+            .iter()
+            .filter(|a| a["type"] == "duplicate-key")
+            .collect();
+        assert_eq!(warned.len(), 1, "{layer}: {v}");
+        let message = warned[0]["message"].as_str().expect("message");
+        assert!(
+            message.contains("(jwt-refused-duplicate-key)")
+                && message.contains("the token's payload has a duplicate key in an object"),
+            "{layer}: {message}"
+        );
+        let decoded = v["decoded"].as_array().expect("list");
+        assert!(
+            decoded.iter().all(|d| d["chain"]
+                .as_array()
+                .is_some_and(|c| !c.iter().any(|f| f == "jwt"))),
+            "{layer}: {v}"
+        );
+        assert!(!v.to_string().contains(marker), "{layer}: {v}");
+        // The same token with each key once: read as a JWT, no warning.
+        let v = json(&["decode", &wrap(&once)]);
+        assert!(
+            v["decoded"]
+                .as_array()
+                .expect("list")
+                .iter()
+                .any(|d| d["chain"]
+                    .as_array()
+                    .is_some_and(|c| c.iter().any(|f| f == "jwt"))),
+            "{layer}: {v}"
+        );
+        assert!(!v.to_string().contains("jwt-refused"), "{layer}: {v}");
+    }
+}
+
+/// bn-1u5ys: a JWT nested past 32 levels fails `decode --as jwt` with the
+/// reason `token decode` gives (`bad-token`, not `undecodable`) and its
+/// words; detection warns with the reader's word `jwt-refused-too-deep`.
+/// A token nested 30 levels decodes.
+#[test]
+fn a_too_deep_jwt_fails_decode_with_token_decodes_reason() {
+    let nest = |levels: usize| {
+        let claims = format!("{}1{}", r#"{"a":"#.repeat(levels), "}".repeat(levels));
+        format!(
+            "{}.{}.{}",
+            base64url(r#"{"alg":"HS256"}"#),
+            base64url(&claims),
+            base64url("sig")
+        )
+    };
+    let deep = nest(40);
+    let token = teapot(&["token", "decode", &deep, "--json"]);
+    let token: Value = serde_json::from_str(stderr(&token).trim()).expect("JSON error");
+    assert_eq!(token["error"]["reason"], "bad-token", "{token}");
+    let out = teapot(&["decode", &deep, "--as", "jwt", "--json"]);
+    assert_eq!(code(&out), 1, "{}", stdout(&out));
+    let e: Value = serde_json::from_str(stderr(&out).trim()).expect("JSON error");
+    assert_eq!(e["error"]["reason"], "bad-token", "{e}");
+    assert_eq!(e["error"]["message"], token["error"]["message"], "{e}");
+    let v = json(&["decode", &deep]);
+    let advice = &v["advice"][0];
+    assert_eq!(advice["type"], "bad-token", "{v}");
+    assert!(
+        advice["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("(jwt-refused-too-deep)")),
+        "{v}"
+    );
+    // Within the bound: decoded, no warning.
+    let v = json(&["decode", &nest(30), "--as", "jwt"]);
+    assert_eq!(v["decoded"][0]["chain"][0], "jwt", "{v}");
+    assert!(!v.to_string().contains("jwt-refused"), "{v}");
+}
+
 fn base64url(text: &str) -> String {
     use base64::Engine as _;
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text)

@@ -2,7 +2,7 @@
 //! expressions, JSON (plan 8.2; bn-4z0j).
 //!
 //! base64/base64url/hex/url/html encode and decode reuse the M2 codecs in
-//! `teapot_core::codec_text`; `sha1`, `sha256`, `md5`, `hmac`; `jwt.parse`
+//! `teapot_core::codec_text`; `sha1`, `sha256`, `md5`, `hmac`; `jwt.parse`, `jwt.find`
 //! (structure only, no trust); `re.match/find/gmatch/gsub` on the Rust
 //! `regex` crate with a size limit; `json.encode/decode`. Decoded output is
 //! size-limited like the CLI's. Malformed input gives an error value, never
@@ -25,7 +25,7 @@ pub const MAX_BYTES: usize = teapot_core::codec_text::MAX_OUTPUT;
 
 /// Builds `t.util` (plan 8.2): `base64`, `base64url`, `hex`, `url`, `html`
 /// (each with `encode` and `decode`), `sha1`, `sha256`, `md5`, `hmac`,
-/// `jwt.parse`, `re`, `json`.
+/// `jwt.parse`, `jwt.find`, `re`, `json`.
 ///
 /// Every function takes and returns Lua strings as exact bytes and raises a
 /// catchable Lua error with a clear message on bad input; none panics.

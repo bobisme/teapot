@@ -76,14 +76,9 @@ pub(crate) fn unsupported_header() -> CommandError {
         .with_fix("teapot guide tokens")
 }
 
-/// The reason for a header or claims the shared JSON reader refuses: one
-/// word for decode, edit and sign, and for a token a search found.
-pub(crate) const fn json_reason(error: JsonError) -> &'static str {
-    match error {
-        JsonError::Duplicate => reasons::DUPLICATE_KEY,
-        JsonError::NotJson | JsonError::TooDeep => reasons::BAD_TOKEN,
-    }
-}
+/// The reason for a header or claims the shared JSON reader refuses
+/// (`reasons::of_json`, shared with `teapot decode`).
+pub(crate) use reasons::of_json as json_reason;
 
 pub(crate) fn token_error(error: &TokenError) -> CommandError {
     if let TokenError::Json { error: json, .. } = error {

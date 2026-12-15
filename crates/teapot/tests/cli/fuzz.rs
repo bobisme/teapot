@@ -2188,3 +2188,110 @@ url = "http://TB/hello?x=0"
         "compute sent no request"
     );
 }
+
+/// bn-1u5ys: a cookie that is a JWT with a key twice gives no nested point,
+/// and `fuzz start --at` into it says why with the reader's word
+/// (`jwt-refused-duplicate-key`) instead of a bare "matches no point"; a
+/// run at another point warns the same. The same token with each key once
+/// gives the point and no warning. Dry runs: nothing is sent.
+#[test]
+fn an_at_into_a_refused_jwt_says_why_with_the_readers_word() {
+    use base64::Engine as _;
+    let b64 = |t: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(t);
+    let token = |claims: &str| {
+        format!(
+            "{}.{}.{}",
+            b64(r#"{"alg":"HS256"}"#),
+            b64(claims),
+            b64("sig")
+        )
+    };
+    let w = World::new();
+    let twice = token(r#"{"sub":"alice","sub":"admin"}"#);
+    let once = token(r#"{"sub":"alice"}"#);
+    let refused = w
+        .record(
+            "GET",
+            "/echo?id=7",
+            &["--header", &format!("Cookie: d={twice}")],
+        )
+        .to_string();
+    let read = w
+        .record(
+            "GET",
+            "/echo?id=7",
+            &["--header", &format!("Cookie: d={once}")],
+        )
+        .to_string();
+    let before = w.seen("GET /echo").len();
+    let at = [
+        "--at",
+        "cookie:d>jwt>json:$.sub",
+        "--payloads",
+        "range:1-3",
+        "--dry-run",
+    ];
+    let start = |id: &str, args: &[&str]| {
+        let mut all = vec!["start", id];
+        all.extend_from_slice(args);
+        w.fuzz(&all)
+    };
+    let (exit, value) = start(&refused, &at);
+    assert_eq!(exit, 1, "{value:#}");
+    assert_eq!(value["error"]["reason"], "bad-at", "{value:#}");
+    let message = value["error"]["message"].as_str().expect("message");
+    assert!(
+        message.contains("matches no point")
+            && message.contains("a value is a JWT the token reader refuses: the token's payload has a duplicate key in an object, so no point inside it is listed; a server may read either of two keys (jwt-refused-duplicate-key)"),
+        "{message}"
+    );
+    // Another point of the same request: the run plans, and warns.
+    let other = ["--at", "query:id", "--payloads", "range:1-3", "--dry-run"];
+    let (exit, value) = start(&refused, &other);
+    assert_eq!(exit, 0, "{value:#}");
+    let warned = advice(&value, "jwt-refused-duplicate-key").expect("a warning");
+    assert_eq!(warned["level"], "warn", "{value:#}");
+    assert!(
+        warned["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("the token's payload has a duplicate key in an object")),
+        "{value:#}"
+    );
+    // Each key once: the nested point is there, and nothing is said.
+    for args in [&at, &other] {
+        let (exit, value) = start(&read, args);
+        assert_eq!(exit, 0, "{value:#}");
+        assert!(!value.to_string().contains("jwt-refused"), "{value:#}");
+    }
+    assert_eq!(w.seen("GET /echo").len(), before, "a dry run sends nothing");
+    // th-2tt9ze: nesting too deep is said as itself, with its own word;
+    // no key is twice, so no choice between two keys is said.
+    let deep = token(&format!(
+        r#"{{"sub":{}1{}}}"#,
+        r#"{"a":"#.repeat(40),
+        "}".repeat(40)
+    ));
+    let deep = w
+        .record(
+            "GET",
+            "/echo?id=7",
+            &["--header", &format!("Cookie: d={deep}")],
+        )
+        .to_string();
+    let before = w.seen("GET /echo").len();
+    let (exit, value) = start(&deep, &at);
+    assert_eq!(exit, 1, "{value:#}");
+    let message = value["error"]["message"].as_str().expect("message");
+    assert!(
+        message.contains(
+            "a value is a JWT the token reader refuses: the token's payload is nested deeper than 32 levels, so no point inside it is listed (jwt-refused-too-deep)"
+        ),
+        "{message}"
+    );
+    let (exit, value) = start(&deep, &other);
+    assert_eq!(exit, 0, "{value:#}");
+    let warned = advice(&value, "jwt-refused-too-deep").expect("a warning");
+    assert!(!value.to_string().contains("two keys"), "{value:#}");
+    assert_eq!(warned["level"], "warn", "{value:#}");
+    assert_eq!(w.seen("GET /echo").len(), before, "a dry run sends nothing");
+}

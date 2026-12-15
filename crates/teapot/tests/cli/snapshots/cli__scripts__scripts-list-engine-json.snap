@@ -459,28 +459,28 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
         {
           "id": "jwt.alg-none",
           "kind": "passive",
-          "line": 226,
+          "line": 236,
           "severity": "medium",
           "state": "enabled"
         },
         {
           "id": "jwt.long-expiry",
           "kind": "passive",
-          "line": 246,
+          "line": 256,
           "severity": "low",
           "state": "enabled"
         },
         {
           "id": "jwt.no-expiry",
           "kind": "passive",
-          "line": 270,
+          "line": 280,
           "severity": "low",
           "state": "enabled"
         },
         {
           "id": "jwt.sensitive-claims",
           "kind": "passive",
-          "line": 315,
+          "line": 325,
           "severity": "medium",
           "state": "enabled"
         }
@@ -566,73 +566,73 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
       "leads": [
         {
           "id": "lead.object-id",
-          "line": 327,
+          "line": 328,
           "state": "enabled",
           "weight": 6
         },
         {
           "id": "lead.file-param",
-          "line": 428,
+          "line": 429,
           "state": "enabled",
           "weight": 7
         },
         {
           "id": "lead.redirect-param",
-          "line": 485,
+          "line": 486,
           "state": "enabled",
           "weight": 7
         },
         {
           "id": "lead.url-param",
-          "line": 515,
+          "line": 516,
           "state": "enabled",
           "weight": 6
         },
         {
           "id": "lead.reflection",
-          "line": 558,
+          "line": 559,
           "state": "enabled",
           "weight": 4
         },
         {
           "id": "lead.admin-path",
-          "line": 648,
+          "line": 649,
           "state": "enabled",
           "weight": 5
         },
         {
           "id": "lead.csrf",
-          "line": 689,
+          "line": 690,
           "state": "enabled",
           "weight": 4
         },
         {
           "id": "lead.upload",
-          "line": 737,
+          "line": 738,
           "state": "enabled",
           "weight": 5
         },
         {
           "id": "lead.verbose-error",
-          "line": 785,
+          "line": 786,
           "state": "enabled",
           "weight": 4
         },
         {
           "id": "lead.graphql-introspection",
-          "line": 817,
+          "line": 818,
           "state": "enabled",
           "weight": 7
         },
         {
           "id": "lead.jwt",
-          "line": 929,
+          "line": 943,
           "state": "enabled",
           "weight": 4
         },
         {
           "id": "lead.oauth-no-state",
-          "line": 1013,
+          "line": 1026,
           "state": "enabled",
           "weight": 6
         }

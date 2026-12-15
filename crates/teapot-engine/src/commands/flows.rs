@@ -1407,7 +1407,7 @@ fn header_jwts(
                     format!(
                         "{}: JWT not decoded: {refusal} ({}); no value of it is shown",
                         f.at,
-                        refusal.kind()
+                        refusal.reason()
                     ),
                 ));
                 refused.push(RefusedJwt {

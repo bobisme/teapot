@@ -630,7 +630,7 @@ fn refused_notice(
             "identity-token-refused",
             format!(
                 "the identity of {name} is partial: a token it sends is not read: {refusal} ({}); no value of it is taken, so every cell with {name} is identity_partial",
-                refusal.kind()
+                refusal.reason()
             ),
         ));
     }

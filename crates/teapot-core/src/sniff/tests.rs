@@ -131,6 +131,20 @@ fn table() -> Vec<(Option<&'static str>, Vec<u8>, Kind, bool)> {
         (Some("text/html"), b("just words"), Kind::Html, false),
         // JWT and base64-wrapped JSON.
         (Some("text/plain"), b(JWT), Kind::Jwt, false),
+        // bn-1u5ys: the one recognizer, no `eyJ` prefix: a header with white
+        // space before its `{`, padded segments, a claim twice (refused).
+        (
+            Some("text/plain"),
+            b("IHsiYWxnIjoibm9uZSJ9.eyJzdWIiOiJhbGljZSIsInN1YiI6ImFkbWluIn0."),
+            Kind::Jwt,
+            false,
+        ),
+        (
+            Some("text/plain"),
+            b("eyJhbGciOiJub25lIn0=.eyJzdWIiOiJhbGljZSIsInN1YiI6ImFkbWluIn0=."),
+            Kind::Jwt,
+            false,
+        ),
         (
             Some("application/jwt"),
             b(&format!("{JWT}\n")),

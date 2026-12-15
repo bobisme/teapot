@@ -1335,10 +1335,80 @@ fn show_lists_a_jwt_with_a_duplicate_key_as_refused() {
     let text = stdout(&run(&root, &["flows", "show", "1"]));
     assert!(
         text.contains(
-            "request header authorization: JWT not decoded: the token's payload has a duplicate key in an object (duplicate-key)"
+            "request header authorization: JWT not decoded: the token's payload has a duplicate key in an object (jwt-refused-duplicate-key)"
         ),
         "{text}"
     );
+}
+
+/// bn-1u5ys (th-rlliq4): the header and cookie listing finds a token by the
+/// token reader's one recognizer, not by an `eyJ` prefix. A header with
+/// white space before its `{`, padded segments and a padded signature,
+/// refused for a claim twice, are listed in `refused_jwts` in a Bearer
+/// header, a cookie and a Set-Cookie; the same spellings read are decoded.
+#[test]
+fn show_lists_every_spelling_the_reader_refuses_as_refused() {
+    use base64::Engine as _;
+    let e = |t: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(t);
+    let p = |t: &[u8]| base64::engine::general_purpose::URL_SAFE.encode(t);
+    let marker = "TESTMARKER1u5ys";
+    let spellings = |claims: &str| {
+        let c = claims.as_bytes();
+        [
+            format!("{}.{}.", e(br#" {"alg":"none"}"#), e(c)),
+            format!("{}.{}.", p(br#"{"alg":"none"}"#), p(c)),
+            format!("{}.{}.{}", e(br#"{"alg":"HS256"}"#), e(c), p(b"sig!")),
+        ]
+    };
+    let twice = format!(r#"{{"m":"{marker}","sub":"alice","sub":"admin"}}"#);
+    for (refused, tok) in spellings(&twice).into_iter().map(|t| (true, t)).chain(
+        spellings(r#"{"sub":"alice"}"#)
+            .into_iter()
+            .map(|t| (false, t)),
+    ) {
+        assert!(!tok.starts_with("eyJ") || tok.contains('='), "{tok}");
+        let mut f = flow(spec("/login"));
+        f.request.headers.push(
+            b"authorization".to_vec(),
+            format!("Bearer {tok}").into_bytes(),
+        );
+        f.request.headers.push(
+            b"cookie".to_vec(),
+            format!("a=1; session={tok}").into_bytes(),
+        );
+        f.response.as_mut().expect("response").headers.push(
+            b"set-cookie".to_vec(),
+            format!("sid={tok}; Path=/; HttpOnly").into_bytes(),
+        );
+        let (_tmp, root) = store_flows(&[f]);
+        let v = json(&run(&root, &["flows", "show", "1", "--json"]));
+        let flow = &v["flow"];
+        let places = [
+            "request header authorization",
+            "request cookie session",
+            "response set-cookie sid",
+        ];
+        let at = |key: &str| -> Vec<String> {
+            flow.get(key)
+                .and_then(Value::as_array)
+                .map_or_else(Vec::new, |list| {
+                    list.iter()
+                        .map(|j| j["at"].as_str().expect("at").to_owned())
+                        .collect()
+                })
+        };
+        if refused {
+            assert_eq!(at("refused_jwts"), places, "{tok}: {flow}");
+            assert_eq!(at("jwts"), Vec::<String>::new(), "{tok}");
+            for one in flow["refused_jwts"].as_array().expect("refused") {
+                assert_eq!(one["reason"], "duplicate-key", "{one}");
+            }
+            assert!(!flow.to_string().contains(marker), "{tok}");
+        } else {
+            assert_eq!(at("jwts"), places, "{tok}: {flow}");
+            assert_eq!(at("refused_jwts"), Vec::<String>::new(), "{tok}");
+        }
+    }
 }
 
 #[test]

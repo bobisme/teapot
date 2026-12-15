@@ -263,6 +263,7 @@ fn scan_report(job: Option<u64>, methods_all: bool) -> ScanReport {
         refused_total: 0,
         blocked_hosts: Vec::new(),
         challenged_not_cleared: Vec::new(),
+        identity_refused: Vec::new(),
         challenged_not_cleared_omitted: 0,
         unreachable: Vec::new(),
         unreachable_omitted: 0,
