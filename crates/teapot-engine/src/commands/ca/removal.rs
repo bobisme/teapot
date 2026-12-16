@@ -12,12 +12,9 @@
 use teapot_api::commands::ca::{RemovalGroup, RemovalTarget};
 
 use teapot_core::shell::Literal;
+use teapot_core::shell::literals::{NSSDB, PROFILE_DIR};
 
 use super::{FIREFOX_PROFILE_GLOBS, LEGACY_NICKNAMES, Root};
-
-/// The user's NSS database, as the person's own shell expands it: a word
-/// written here, never built from a captured value (see [`Literal`]).
-pub(super) const NSSDB: Literal = Literal::new(r#""$HOME/.pki/nssdb""#);
 
 /// `teapot_file_fp FILE`: `PRESENT:<colon SHA-256>` for a file that is exactly
 /// one certificate, proved by a round trip. A PEM file must equal what
@@ -211,7 +208,7 @@ pub(super) fn nss_install(db: Literal, nick: &str, cert: &str, root: &Root) -> S
 pub(super) fn firefox_install(cert: &str, root: &Root) -> String {
     format!(
         "{NSS_FN}; n=0; for db in {FIREFOX_PROFILE_GLOBS}; do [ -f \"$db\" ] || continue; n=$((n+1)); d=\"$(dirname \"$db\")\"; echo \"profile: $d\"; {}; done; [ \"$n\" -gt 0 ] || echo 'no cert9.db found in the native, Snap or Flatpak Firefox locations'",
-        nss_install_body(Literal::new("\"$d\""), &root.nick, cert, root)
+        nss_install_body(PROFILE_DIR, &root.nick, cert, root)
     )
 }
 
@@ -259,7 +256,7 @@ pub(super) fn linux_removal(cert: &str, root: &Root) -> Vec<RemovalTarget> {
         .map(|nick| {
             format!(
                 "{NSS_FN}; n=0; for db in {FIREFOX_PROFILE_GLOBS}; do [ -f \"$db\" ] || continue; n=$((n+1)); d=\"$(dirname \"$db\")\"; echo \"profile: $d\"; {}; done; [ \"$n\" -gt 0 ] || echo 'UNKNOWN: no cert9.db in the native, Snap or Flatpak Firefox locations'",
-                nss_body(Literal::new("\"$d\""), nick, root)
+                nss_body(PROFILE_DIR, nick, root)
             )
         })
         .collect();

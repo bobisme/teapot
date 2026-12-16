@@ -60,16 +60,39 @@ pub fn word_bytes(bytes: &[u8]) -> Vec<u8> {
 /// see expanded by their own shell (`$HOME`, `~`), written in the source
 /// next to the command it belongs to.
 ///
-/// It is not a second quoting rule: it quotes nothing. The only way to make
-/// one is [`Literal::new`] with a `&'static str`, so a value read from a
-/// flow, a file or a lead cannot become one.
+/// It is not a second quoting rule: it quotes nothing. No crate outside
+/// `teapot-core` can make one: the field and the constructor are private to
+/// this module, and the only values are the named constants in [`literals`],
+/// each written here as a string literal. A value read from a flow, a file or
+/// a lead, or a runtime string leaked to `'static`, has no path to it; text
+/// from a person goes through [`word`].
+///
+/// A crate outside this one cannot build a `Literal` at all:
+///
+/// ```compile_fail
+/// let _ = teapot_core::shell::Literal("; touch /tmp/x; #");
+/// ```
+///
+/// ```compile_fail
+/// let runtime: &'static str = Box::leak(format!("; {}", 1).into_boxed_str());
+/// let _ = teapot_core::shell::Literal::from_source(runtime);
+/// ```
+///
+/// ```compile_fail
+/// let runtime: &'static str = Box::leak(format!("; {}", 1).into_boxed_str());
+/// let _ = teapot_core::shell::Literal::__from_source_literal(runtime);
+/// ```
+///
+/// ```compile_fail
+/// let _ = teapot_core::shell_literal!("x");
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Literal(&'static str);
 
 impl Literal {
-    /// A literal word, written in the source.
-    #[must_use]
-    pub const fn new(text: &'static str) -> Self {
+    /// The one constructor, private to this module: its only callers are
+    /// the constants in [`literals`], through `source_literal!`.
+    const fn from_source(text: &'static str) -> Self {
         Self(text)
     }
 
@@ -78,6 +101,29 @@ impl Literal {
     pub const fn as_str(self) -> &'static str {
         self.0
     }
+}
+
+/// A [`Literal`] from a string literal written at the call site. Private to
+/// this module (not exported), so only the constants below use it; anything
+/// but a string literal does not compile.
+macro_rules! source_literal {
+    ($text:literal) => {{
+        // A number, a byte string or a char fails this line.
+        const TEXT: &str = $text;
+        Literal::from_source(TEXT)
+    }};
+}
+
+/// Every shell literal teapot uses, by name. A new one is added here, in
+/// review, as a string literal.
+pub mod literals {
+    use super::Literal;
+
+    /// The user's NSS database directory, expanded by their own shell.
+    pub const NSSDB: Literal = source_literal!(r#""$HOME/.pki/nssdb""#);
+
+    /// The profile directory `d` that a generated Firefox loop sets.
+    pub const PROFILE_DIR: Literal = source_literal!("\"$d\"");
 }
 
 impl std::fmt::Display for Literal {

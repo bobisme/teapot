@@ -2030,21 +2030,18 @@ fn install_never_overwrites_another_certificate_in_nss() {
     // A free name is added and verified.
     let fresh = home.join("fresh");
     nss_new(&fresh);
-    let out = bash_with(
-        &super::removal::nss_install(
-            // A literal word must be written in the source; this test's
-            // directory is known only now, so it is leaked once.
-            teapot_core::shell::Literal::new(Box::leak(
-                format!("\"{}\"", fresh.display()).into_boxed_str(),
-            )),
+    // The directory is known only now, so the script reads it from `$1`
+    // (quoted, as a person's own shell would) and the word is a literal.
+    let script = format!(
+        "d=\"$1\"; {}",
+        super::removal::nss_install(
+            teapot_core::shell::literals::PROFILE_DIR,
             &model.nick,
             &format!("\"{}\"", ours.display()),
             &model,
-        ),
-        "",
-        &home,
-        None,
+        )
     );
+    let out = bash_with(&script, &fresh.display().to_string(), &home, None);
     assert!(
         out.contains("installed:") && !out.contains("REFUSED"),
         "{out}"

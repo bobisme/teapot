@@ -759,7 +759,7 @@ fn fedora_file(root: &Root) -> String {
 }
 
 fn linux_steps(cert: &str, root: &Root) -> Vec<Step> {
-    let nssdb = removal::NSSDB;
+    let nssdb = teapot_core::shell::literals::NSSDB;
     let chromium = vec![
         r#"mkdir -p "$HOME/.pki/nssdb""#.to_owned(),
         format!("[ -f {nssdb}/cert9.db ] || certutil -d sql:{nssdb} -N --empty-password"),
