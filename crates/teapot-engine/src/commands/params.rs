@@ -18,6 +18,18 @@
 //! then one small read per group of the page). The page is the only thing
 //! held in memory; `--limit` is at most 500.
 //!
+//! # One snapshot (bn-3paoq)
+//!
+//! A page is the observed groups, their discovery marks, the discovered
+//! names no flow carries, and the site map's backlog. The follower commits
+//! while a command runs, and a name moves from "no flow carries it" to an
+//! observed group in one of its commits. Each read on its own would see the
+//! map at its own time: groups read before the commit and discovered names
+//! after it leave the name in neither, and the page loses its row. So all the
+//! store reads of a page run in one read transaction, and the
+//! flow bodies `--values` reads again come after it (the flow reader opens
+//! transactions of its own, which cannot nest).
+//!
 //! # What `--values` can show, exactly
 //!
 //! The store never keeps a credential as a sample: a cookie, a credential
@@ -343,20 +355,21 @@ fn more_command(args: &ParamsListArgs, offset: u64) -> CommandLine {
     .unwrap_or_else(|| CommandLine::fixed("teapot params list --help"))
 }
 
-/// Adds the discovered names no flow carries after the observed rows, in
-/// the same offsets (module docs of the API type, "Discovered parameters"),
-/// up to `page` rows; whether more follow.
-fn append_marked(
+/// The discovered names no flow carries, to show after the `built` observed
+/// rows, in the same offsets (module docs of the API type, "Discovered
+/// parameters"), up to `page` rows in all; whether more follow. A read of
+/// the page's snapshot (module doc, "One snapshot").
+fn marked_rows(
     conn: &teapot_store::annotate::Connection,
     args: &ParamsListArgs,
     page: usize,
-    rows: &mut Vec<ParamRow>,
-) -> Result<bool, CommandError> {
-    let room = page.saturating_sub(rows.len());
+    built: usize,
+) -> Result<(Vec<Discovery>, bool), CommandError> {
+    let room = page.saturating_sub(built);
     let location = args.location.map(Location::as_str);
     // Where the observed rows end: past the page's end when it came back
     // short, else the whole count.
-    let observed = if rows.is_empty() && args.offset > 0 {
+    let observed = if built == 0 && args.offset > 0 {
         param_discoveries::observed_groups(
             conn,
             args.host.as_deref(),
@@ -365,7 +378,7 @@ fn append_marked(
         )
         .map_err(|e| store_error(&e))?
     } else {
-        u64::from(args.offset) + rows.len() as u64
+        u64::from(args.offset) + built as u64
     };
     let skip = u64::from(args.offset).saturating_sub(observed);
     let marked = param_discoveries::only_discovered(
@@ -379,8 +392,8 @@ fn append_marked(
         },
     )
     .map_err(|e| store_error(&e))?;
-    rows.extend(marked.iter().take(room).map(marked_row));
-    Ok(marked.len() > room)
+    let more = marked.len() > room;
+    Ok((marked.into_iter().take(room).collect(), more))
 }
 
 /// Says how far the site map is behind capture, or that no parameter matches
@@ -420,10 +433,8 @@ fn backlog_advice(
     }))
 }
 
-fn list(
-    ctx: &impl ProjectCtx,
-    args: &ParamsListArgs,
-) -> Result<Reply<Vec<ParamRow>>, CommandError> {
+/// The arguments `params list` takes.
+fn check_args(args: &ParamsListArgs) -> Result<(), CommandError> {
     if args.limit == 0 || args.limit > MAX_LIMIT {
         return Err(CommandError::usage(
             reason::INVALID_ARGUMENTS,
@@ -439,11 +450,23 @@ fn list(
             return Err(bad_filter(what));
         }
     }
+    Ok(())
+}
+
+fn list(
+    ctx: &impl ProjectCtx,
+    args: &ParamsListArgs,
+) -> Result<Reply<Vec<ParamRow>>, CommandError> {
+    check_args(args)?;
     let reader = open_reader(ctx)?;
-    let conn = reader.connection();
     let page = args.limit as usize;
+    // Every store read of the page, in one snapshot (module doc).
+    let snapshot = reader
+        .connection()
+        .unchecked_transaction()
+        .map_err(|e| store_error(&e))?;
     let mut groups = sitemap::param_groups(
-        conn,
+        &snapshot,
         &GroupQuery {
             host: args.host.as_deref(),
             location: args.location,
@@ -456,15 +479,25 @@ fn list(
     .map_err(|e| store_error(&e))?;
     let more = groups.len() > page;
     groups.truncate(page);
-
-    let mut kept_mask = 0usize;
-    let mut rows = Vec::with_capacity(groups.len());
     let pairs: Vec<(&str, &str)> = groups
         .iter()
         .map(|g| (g.location.as_str(), g.name.as_str()))
         .collect();
-    let marks = param_discoveries::marks(conn, &pairs, args.host.as_deref())
+    let marks = param_discoveries::marks(&snapshot, &pairs, args.host.as_deref())
         .map_err(|e| store_error(&e))?;
+    #[cfg(test)]
+    tests::between_reads();
+    let (marked, more_marked) = marked_rows(&snapshot, args, page, groups.len())?;
+    let more = more || more_marked;
+    let backlog = backlog_advice(
+        ctx,
+        &snapshot,
+        groups.is_empty() && marked.is_empty() && args.offset == 0,
+    )?;
+    drop(snapshot);
+
+    let mut kept_mask = 0usize;
+    let mut rows = Vec::with_capacity(groups.len() + marked.len());
     for (group, mark) in groups.iter().zip(marks) {
         let mut built = build(&reader, group, args.values);
         if let Some(mark) = mark {
@@ -474,9 +507,8 @@ fn list(
         kept_mask += usize::from(built.unavailable);
         rows.push(built.row);
     }
-    let more = more || append_marked(conn, args, page, &mut rows)?;
+    rows.extend(marked.iter().map(marked_row));
     let first_flow = rows.iter().find_map(|r| r.first_flow);
-    let empty = rows.is_empty();
     let discovered = discovered_advice(&rows);
     let mut reply = Reply::new(rows);
     if let Some(advice) = discovered {
@@ -514,7 +546,7 @@ fn list(
             .with_command(more_command(args, next_offset)),
         );
     }
-    if let Some(advice) = backlog_advice(ctx, conn, empty && args.offset == 0)? {
+    if let Some(advice) = backlog {
         reply = reply.advise(advice);
     }
     if let Some(flow) = first_flow {
@@ -538,3 +570,102 @@ macro_rules! params_handler {
 
 params_handler!(Offline);
 params_handler!(EngineCtx);
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use serde_json::json;
+    use teapot_core::findings::{LeadSource, PointRef};
+    use teapot_store::leads::NewLead;
+    use teapot_store::open::open_write;
+    use teapot_store::project::ProjectDir;
+    use time::macros::datetime;
+
+    use super::*;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    }
+
+    /// Runs the hook the test set, if any: the point of a page's reads where
+    /// the follower's commit can land.
+    pub(super) fn between_reads() {
+        HOOK.with(|h| {
+            if let Some(hook) = h.borrow_mut().as_mut() {
+                hook();
+            }
+        });
+    }
+
+    const SHAPE: &str = "s1-0000000000000000000000000000000a";
+
+    /// bn-3paoq: a discovered name that the follower folds while `params
+    /// list` reads is on the page once, whichever side of the commit the
+    /// reads fall: before it as a marked row, after it as an observed one.
+    /// Never on neither, which is what reads of separate snapshots gave when
+    /// the groups were read before the commit and the discovered names
+    /// after it.
+    #[test]
+    fn a_name_folded_while_the_page_is_read_is_not_lost_from_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ProjectDir::new(tmp.path());
+        let acquired = dir.acquire("test").expect("acquire");
+        let mut conn = open_write(&dir, &acquired.lock).expect("writer");
+        teapot_store::leads::raise(
+            &mut conn,
+            &NewLead {
+                rule: teapot_core::leads::params::DISCOVERED.to_owned(),
+                shape_key: SHAPE.to_owned(),
+                host: "shop.example".to_owned(),
+                port: 443,
+                method: "GET".to_owned(),
+                template: "/orders".to_owned(),
+                point: Some(PointRef {
+                    id: "p1:query:debug".to_owned(),
+                    point: json!({"location": "query", "name": "debug", "inventory_name": "debug"}),
+                }),
+                title: "Discovered query parameter debug".to_owned(),
+                detail: json!({"job": 1, "outcome": "found"}),
+                weight: 6,
+                follow_up: None,
+                source: LeadSource::Cross,
+                flows: Vec::new(),
+                at: datetime!(2026-12-15 10:00:00 UTC),
+            },
+        )
+        .expect("lead");
+        let folded = RefCell::new(Some(conn));
+        HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                // The follower's commit: the endpoint's node, now with the name.
+                let Some(conn) = folded.borrow_mut().take() else {
+                    return;
+                };
+                conn.execute_batch(&format!(
+                    "INSERT INTO sitemap_nodes (shape_key, scheme, host, port, method, template, count) \
+                     VALUES ('{SHAPE}', 'https', 'shop.example', 443, 'GET', '/orders', 1); \
+                     INSERT INTO params (node, location, name, count) \
+                     VALUES ((SELECT id FROM sitemap_nodes WHERE shape_key = '{SHAPE}'), 'query', 'debug', 1);"
+                ))
+                .expect("fold");
+            }));
+        });
+        let ctx = Offline::new(Some(tmp.path().to_owned()));
+        let args = ParamsListArgs {
+            name: Some("debug".to_owned()),
+            ..ParamsListArgs::default()
+        };
+        // The page began before the commit: the name is a marked row.
+        let first = list(&ctx, &args).expect("list").value;
+        HOOK.with(|h| *h.borrow_mut() = None);
+        assert_eq!(first.len(), 1, "{first:#?}");
+        assert_eq!(first[0].name, "debug");
+        assert_eq!(first[0].nodes, 0, "{first:#?}");
+        // The next page began after it: the name is an observed row.
+        let second = list(&ctx, &args).expect("list").value;
+        assert_eq!(second.len(), 1, "{second:#?}");
+        assert_eq!(second[0].nodes, 1, "{second:#?}");
+        assert!(second[0].discovered.is_some(), "{second:#?}");
+    }
+}
