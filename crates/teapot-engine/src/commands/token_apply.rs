@@ -78,9 +78,10 @@ pub(crate) fn confirm_detail(applying: Applying<'_>, occurrence: Option<u32>) ->
     ))
 }
 
-/// A selector as the operator gave it, fit for a message.
+/// A selector as the operator gave it, fit for a message. No token is
+/// taken yet, so none is known to withhold beyond any token's shape.
 fn clipped(given: &str) -> String {
-    teapot_api::registry::clipped_for_record(&select::withhold_text(given), 64)
+    teapot_api::registry::clipped_for_record(&select::withhold_text(given, &[]), 64)
 }
 
 fn usage(reason: &'static str, message: impl Into<String>, fix: &'static str) -> CommandError {
@@ -210,7 +211,7 @@ async fn plan(ctx: &EngineCtx, making: Making<'_>) -> Result<Planned, CommandErr
             "the token was not taken from the flow",
         ));
     };
-    let (occurrence, location) = (*occurrence, select::withhold_text(location));
+    let (occurrence, location) = (*occurrence, select::withhold_text(location, &[text]));
     if !location.starts_with("request ") {
         return Err(CommandError::usage(
             reasons::TOKEN_NOT_IN_REQUEST,
@@ -259,6 +260,7 @@ async fn plan(ctx: &EngineCtx, making: Making<'_>) -> Result<Planned, CommandErr
             text,
         ),
         caller(fix),
+        text,
     )?;
     let scope = ctx.scope.current();
     let (urls, inherited) = key_urls(id, &scope, text, &made.text, fix)?;
@@ -272,8 +274,8 @@ async fn plan(ctx: &EngineCtx, making: Making<'_>) -> Result<Planned, CommandErr
             )
         },
     );
-    let path = shown(&target_text, PATH_SHOWN);
-    let listed = format!("{} {path}", shown(&method, 16));
+    let path = shown(&target_text, PATH_SHOWN, text);
+    let listed = format!("{} {path}", shown(&method, 16, text));
     let units_left = ctx.jobs.plan(1, Some(1)).ceiling_left;
     let applied = TokenApplied {
         outcome: outcomes::PLANNED.to_owned(),
@@ -289,12 +291,13 @@ async fn plan(ctx: &EngineCtx, making: Making<'_>) -> Result<Planned, CommandErr
                 destination.port
             ),
             PATH_SHOWN,
+            text,
         ),
-        method: shown(&method, 16),
+        method: shown(&method, 16, text),
         path,
         occurrence,
         location,
-        key_urls: urls.iter().map(|u| shown(u, PATH_SHOWN)).collect(),
+        key_urls: urls.iter().map(|u| shown(u, PATH_SHOWN, text)).collect(),
         estimate: 1,
         units_left,
         within_ceiling: units_left.map(|left| left >= 1),
@@ -306,6 +309,7 @@ async fn plan(ctx: &EngineCtx, making: Making<'_>) -> Result<Planned, CommandErr
         request: Box::new(attack::place(&request, text, &made.text).request),
         body,
     };
+    let withheld = vec![text.to_owned(), made.text.clone()];
     let mut out = reply(taken, &made, &making.changes, making.path)?;
     let shown = &mut out.value;
     // No token form in the reply of a send: not the token, its header or
@@ -324,6 +328,7 @@ async fn plan(ctx: &EngineCtx, making: Making<'_>) -> Result<Planned, CommandErr
             message,
             key_urls: urls,
             inherited,
+            withheld,
         },
         occurrence,
         reply: out,

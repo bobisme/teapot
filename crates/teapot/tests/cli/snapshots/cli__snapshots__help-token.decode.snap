@@ -56,20 +56,24 @@ query, the request body, the response headers (Set-Cookie), the response body
 (the first 1 MiB).
 
 A token is any text the decoder accepts, padded, percent-encoded or JSON-escaped
-too. --occurrence N picks one; without it a token is taken only when the search
-was complete and every token found is the same, else the call fails and lists
-them by number and place, never by their text.
+too. A token behind base64 or JSON escapes (composed, up to 8 steps) is listed
+too, after every other, at its place followed by `, encoded`; a token nested in
+another token is that token's content and is not listed.
 
-The same token in two fields counts twice. The search is incomplete when a body
-was not read whole or while the flow is still open.
+--occurrence N picks one; without it a token is taken only when the search was
+complete and every token found is the same, else the call fails and lists them
+by number and place, never by their text. The same token in two fields counts
+twice.
 
-A flow with more than 32 tokens (refused ones count) is refused whole, with or
-without --occurrence, because the text of every other token is withheld from the
-output and a longer list cannot be kept. Limits: 64 KiB of token text, three
-segments (an encrypted JWT is refused), 16 KiB per decoded segment.
+The search is incomplete when a body was not read whole or while the flow is
+still open. A flow with more than 32 tokens (refused ones count) is refused
+whole, with or without --occurrence, because the text of every other token is
+withheld from the output and a longer list cannot be kept.
 
-A header with crit, or b64 other than true, uses a JWS extension that is not
-implemented and is refused (unsupported-header) rather than misread.
+Limits: 64 KiB of token text, three segments (an encrypted JWT is refused), 16
+KiB per decoded segment. A header with crit, or b64 other than true, uses a JWS
+extension that is not implemented and is refused (unsupported-header) rather
+than misread.
 
 A header or claims with a key twice (parsers disagree on which wins) is refused
 (duplicate-key, as `token edit` and `token sign` refuse it), and so is nesting

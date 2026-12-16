@@ -942,6 +942,7 @@ fn apply_at(host: &str, path: &str, token: &str, new: &str) -> (Target, Apply) {
         },
         key_urls: urls,
         inherited: Vec::new(),
+        withheld: Vec::new(),
     };
     (target, apply)
 }

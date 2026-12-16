@@ -96,10 +96,11 @@ const ATTACK: Caller = Caller {
 };
 
 /// Captured text (the flow's method, path, a key URL): every part that
-/// holds a token withheld (`select::withhold_text`, the one withholding
-/// function), then recorded and fitted for the output.
-pub(crate) fn shown(text: &str, max: usize) -> String {
-    let recorded = teapot_api::registry::message_for_record(&select::withhold_text(text));
+/// holds a token, or `token` (the token taken) or its signature, withheld
+/// (`select::withhold_text`, the one withholding function), then recorded
+/// and fitted for the output.
+pub(crate) fn shown(text: &str, max: usize, token: &str) -> String {
+    let recorded = teapot_api::registry::message_for_record(&select::withhold_text(text, &[token]));
     let text = recorded.as_str();
     match text.char_indices().nth(max) {
         Some((end, _)) => format!("{}...", &text[..end]),
@@ -273,18 +274,19 @@ fn mask(what: &str, secret: &str, pem: bool) -> Result<(), CommandError> {
     Ok(())
 }
 
-/// The endpoint of the reference request: its shape.
-fn endpoint_of(destination: &Destination, request: &Request) -> Option<Endpoint> {
+/// The endpoint of the reference request: its shape. No part of it holds
+/// a token, or `token` (the token taken) or its signature.
+fn endpoint_of(destination: &Destination, request: &Request, token: &str) -> Option<Endpoint> {
     let shape = Shape::of(&Input::from_request(destination, request, &[])?);
     // A finding's endpoint comes from the request too: no part of it may
     // hold a token.
     Some(Endpoint {
-        shape_key: select::withhold_text(shape.key().as_str()),
+        shape_key: select::withhold_text(shape.key().as_str(), &[token]),
         scheme: shape.scheme().to_owned(),
-        host: select::withhold_text(shape.host()),
+        host: select::withhold_text(shape.host(), &[token]),
         port: shape.port(),
-        method: select::withhold_text(shape.method()),
-        template: select::withhold_text(shape.template()),
+        method: select::withhold_text(shape.method(), &[token]),
+        template: select::withhold_text(shape.template(), &[token]),
     })
 }
 
@@ -329,11 +331,14 @@ pub(crate) fn key_urls_in_scope(scope: &Scope, token: &str) -> Result<Vec<String
 /// caller replaces is replaced, or that the search cannot read whole: the
 /// search `token decode --from` uses, over the request as each send
 /// carries it (`select::left_in`). The one test of where a token is left,
-/// for `token attack` and `token edit|sign --apply`.
+/// for `token attack` and `token edit|sign --apply`. Where a copy is is
+/// shown withheld as every field beside the token is (`token`, the token
+/// taken).
 pub(crate) fn refuse_left(
     id: FlowId,
     left: Result<(), Left>,
     caller: Caller,
+    token: &str,
 ) -> Result<(), CommandError> {
     let refused =
         |reason, message: String| CommandError::usage(reason, message).with_fix(caller.fix);
@@ -344,14 +349,14 @@ pub(crate) fn refuse_left(
             reasons::TOKEN_IN_BODY,
             format!(
                 "flow {id}'s request body holds the token too, and a token in the body is not replaced, so it would go beside {sent}; it is at {}",
-                select::withhold_text(&at)
+                select::withhold_text(&at, &[token])
             ),
         )),
         Err(Left::Copy(at)) => Err(refused(
             reasons::TOKEN_ELSEWHERE,
             format!(
                 "flow {id}'s request still holds the token once its copies in header values and the target are replaced, and only its exact text there is replaced, so it would go beside {sent}; it is at {}",
-                select::withhold_text(&at)
+                select::withhold_text(&at, &[token])
             ),
         )),
         Err(Left::Unchecked(gap)) => Err(refused(
@@ -440,7 +445,7 @@ async fn plan(ctx: &EngineCtx, args: &TokenAttackArgs) -> Result<Planned, Comman
             reasons::STATE_CHANGING,
             format!(
                 "flow {id} is a {} request: every control and case would repeat it, and a method other than GET or HEAD may change state on the target each time",
-                shown(&method, 16)
+                shown(&method, 16, text)
             ),
         )
         .with_fix(CommandLine::with_ids(
@@ -474,7 +479,7 @@ async fn plan(ctx: &EngineCtx, args: &TokenAttackArgs) -> Result<Planned, Comman
             "the token was not taken from the flow",
         ));
     };
-    let (occurrence, location) = (*occurrence, select::withhold_text(location));
+    let (occurrence, location) = (*occurrence, select::withhold_text(location, &[text]));
     if !location.starts_with("request ") {
         return Err(CommandError::usage(
             reasons::TOKEN_NOT_IN_REQUEST,
@@ -512,6 +517,7 @@ async fn plan(ctx: &EngineCtx, args: &TokenAttackArgs) -> Result<Planned, Comman
             text,
         ),
         ATTACK,
+        text,
     )?;
     let (built, skipped) = attack::cases(text, &material).map_err(|e| attack_error(&e))?;
     let invalid = attack::invalid_control(text).map_err(|e| make_error(&e, FIX))?;
@@ -539,7 +545,7 @@ async fn plan(ctx: &EngineCtx, args: &TokenAttackArgs) -> Result<Planned, Comman
             mistake: case.info.mistake.to_owned(),
             outcome: if urls.is_some() { "planned" } else { "blocked" }.to_owned(),
             reason: urls.is_none().then(|| "off-scope".to_owned()),
-            key_url: case.key_url.as_deref().map(|u| shown(u, PATH_SHOWN)),
+            key_url: case.key_url.as_deref().map(|u| shown(u, PATH_SHOWN, text)),
             flow: None,
             status: None,
             finding: None,
@@ -564,20 +570,20 @@ async fn plan(ctx: &EngineCtx, args: &TokenAttackArgs) -> Result<Planned, Comman
     hold(&forged, ATTACK)?;
     let estimate = 3 * CONTROLS + cases.len() as u64;
     let units_left = ctx.jobs.plan(estimate, Some(estimate)).ceiling_left;
-    let path = shown(&target_text, PATH_SHOWN);
-    let listed = format!("{} {path}", shown(&method, 16));
+    let path = shown(&target_text, PATH_SHOWN, text);
+    let listed = format!("{} {path}", shown(&method, 16, text));
     let out = TokenAttacked {
         job: None,
         state: "planned".to_owned(),
         plan: false,
         flow: id.0,
-        method: shown(&method, 16),
+        method: shown(&method, 16, text),
         path,
         occurrence,
         location,
         alg: select::alg_label(&taken.token).map(str::to_owned),
         copies: copies as u64,
-        oracle: select::withhold_text(&oracle.describe()),
+        oracle: select::withhold_text(&oracle.describe(), &[text]),
         estimate,
         units: estimate,
         units_left,
@@ -598,7 +604,7 @@ async fn plan(ctx: &EngineCtx, args: &TokenAttackArgs) -> Result<Planned, Comman
             .collect(),
         summary: String::new(),
     };
-    let endpoint = endpoint_of(&destination, &request);
+    let endpoint = endpoint_of(&destination, &request, text);
     let plan = Plan {
         valid: message(text),
         invalid: message(&invalid),

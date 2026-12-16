@@ -36,7 +36,9 @@
 //!   decoded first so the rules can see inside; one that cannot be decoded
 //!   completely is replaced whole, because it cannot be checked.
 //! - **Secret formats**, anywhere in a header value, a URL or a body, whatever
-//!   the field name: JWTs, AWS access key IDs, GitHub, Slack, Stripe and Google
+//!   the field name: JWTs (found by the token search, as written or behind
+//!   percent, base64 or JSON escapes: [`Redactor::formats`], bn-1d8ix), AWS
+//!   access key IDs, GitHub, Slack, Stripe and Google
 //!   API keys, PEM private keys, `Bearer`/`Basic` credentials, passwords in URL
 //!   user information, and `password=...`-style pairs in text.
 //! - **Sensitive names** are matched without regard to case, with `-` and `_`
@@ -537,9 +539,9 @@ struct Patterns {
     formats: Regex,
 }
 
-/// The built-in secret formats, one alternative each.
+/// The built-in secret formats, one alternative each. A JWT is not one of
+/// them: the token search finds it ([`Redactor::formats`], bn-1d8ix).
 const FORMATS: &[&str] = &[
-    r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*",
     r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA|ANPA|ANVA|AIPA)[A-Z0-9]{16}\b",
     r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,})",
     r"\bxox[abprs]-[A-Za-z0-9-]{10,}",
@@ -838,21 +840,38 @@ impl Redactor {
     ///
     /// bn-2k90 (review th-1scs3c): the built-in formats and every added
     /// pattern are one alternation ([`Redactor::with_pattern`]), read in one
-    /// pass over the text, so each byte is masked at most once and no
-    /// pattern reads another's mask; an empty match is never replaced.
+    /// pass over the text; an empty match is never replaced.
+    ///
+    /// bn-1d8ix: a JWT is found by the token search every token command
+    /// uses (`token::select`'s one search: a token's shape as written,
+    /// with no `eyJ` prefix assumed, and a token behind percent, base64 or
+    /// JSON escapes, composed, to its bounds), not by a pattern. A token as
+    /// written is masked from its header to the end of its signature; one
+    /// behind an encoding takes the part of the text it is in (a word, a
+    /// value, a quoted string). The ranges of both are found in the text
+    /// as given and masked as one union, so each byte is masked at most
+    /// once and no pattern reads another's mask. A text the search cannot
+    /// read whole, or that still holds a token once masked, is masked
+    /// whole: fail closed.
     fn formats(&self, text: &[u8]) -> Vec<u8> {
         if !work::charge(work::SCAN + text.len()) {
             return MASK.to_vec();
         }
         let p = &*PATTERNS;
         let formats = self.formats.as_ref().unwrap_or(&p.formats);
-        let cur = formats.replace_all(text, |c: &Captures<'_>| {
-            if c[0].is_empty() {
-                Vec::new()
-            } else {
-                MASK.to_vec()
-            }
-        });
+        let Some(mut spans) = crate::token::select::record_spans(text) else {
+            return MASK.to_vec();
+        };
+        spans.extend(
+            formats
+                .find_iter(text)
+                .filter(|m| !m.is_empty())
+                .map(|m| m.range()),
+        );
+        let cur = crate::token::select::masked(text, &spans, MASK);
+        if !spans.is_empty() && crate::token::select::record_holds(&cur) {
+            return MASK.to_vec();
+        }
         p.scheme_credential
             .replace_all(&cur, |c: &Captures<'_>| {
                 let mut out = c[1].to_vec();
@@ -2481,6 +2500,173 @@ mod tests {
                 start.elapsed(),
                 out.len()
             );
+        }
+    }
+
+    /// bn-1d8ix: the `eyJ` pattern is gone and a JWT is found by the token
+    /// search. Masking is no looser: every text the old pattern masked is
+    /// masked still, as a table and as a property.
+    mod jwt_search {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// The pattern the redactor used before bn-1d8ix.
+        fn old() -> Regex {
+            Regex::new(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*")
+                .expect("compiles")
+        }
+
+        /// Whether `out` shows no segment of any match the old pattern
+        /// makes in `text` (a header from its `eyJ`, the claims, a
+        /// signature of 6 characters or more).
+        fn masked_as_before(text: &[u8], out: &[u8]) -> Result<(), String> {
+            let matches: Vec<&[u8]> = old().find_iter(text).map(|m| m.as_bytes()).collect();
+            if matches.is_empty() {
+                return Err("the old pattern masks nothing here".to_owned());
+            }
+            for m in matches {
+                for (i, segment) in m.split(|&b| b == b'.').enumerate() {
+                    if (i < 2 || segment.len() >= 6) && memchr::memmem::find(out, segment).is_some()
+                    {
+                        return Err(format!(
+                            "{} shows in {}",
+                            String::from_utf8_lossy(segment),
+                            String::from_utf8_lossy(out)
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        const JWT: &str = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2lnbmF0dXJlLWJ5dGVz";
+
+        #[test]
+        fn every_text_the_old_pattern_masked_is_masked_still() {
+            let many_e = format!("{}{JWT}", "e".repeat(70));
+            let cases: Vec<String> = vec![
+                JWT.to_owned(),
+                format!("token {JWT} here"),
+                format!("abc{JWT}"),
+                format!("x_{JWT}"),
+                format!("x-{JWT}-y"),
+                format!("{JWT}.extra.more"),
+                format!("a.b.{JWT}"),
+                format!("v={JWT}&w=1"),
+                format!("/p/{JWT}/q"),
+                format!("/p?t={JWT}#f"),
+                format!("{{\"a\":\"{JWT}\"}}"),
+                format!("<b>{JWT}</b>"),
+                format!("é {JWT} ü"),
+                format!("{JWT} and {JWT}"),
+                // Empty signature.
+                "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.".to_owned(),
+                // Claims cut short: not JSON, not a token the decoder reads.
+                "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGlj.c2ln".to_owned(),
+                // Segments base64 cannot decode whole (13 characters).
+                "eyJxxxxxxxxxx.eyJyyyyyyyyyy.zzzz".to_owned(),
+                // Junk after `eyJ`.
+                "eyJ________.eyJ--------.sig".to_owned(),
+                // A header past the starts the shape tries.
+                many_e,
+                // Padded signature, and one with `=` in it.
+                format!("{JWT}=="),
+                format!("{JWT}=x"),
+            ];
+            let r = Redactor::standard();
+            for text in &cases {
+                let out = r.scrub(text.as_bytes());
+                if let Err(why) = masked_as_before(text.as_bytes(), &out) {
+                    panic!("{text}: {why}");
+                }
+                // A URL and a header value too.
+                let url = format!("https://h.test/a?q={text}");
+                let out = r.url(url.as_bytes());
+                if let Err(why) = masked_as_before(url.as_bytes(), &out) {
+                    panic!("url {url}: {why}");
+                }
+            }
+        }
+
+        /// Shapes the old pattern did not see are masked too: no `eyJ`
+        /// prefix (white space before the `{`), and a token behind
+        /// base64, a JSON escape or percent.
+        #[test]
+        fn a_token_without_the_prefix_or_behind_an_encoding_is_masked() {
+            use base64::Engine as _;
+            use base64::engine::general_purpose::STANDARD;
+            let r = Redactor::standard();
+            let e = |b: &[u8]| crate::codec_text::b64::encode(b, true, 1 << 20).expect("small");
+            let spaced = format!(
+                "{}.{}.{}",
+                e(br#" {"alg":"HS256"}"#),
+                e(br#"{"sub":"bob-spaced"}"#),
+                e(b"a-signature-of-enough-bytes")
+            );
+            assert!(!spaced.starts_with("eyJ"));
+            let escaped: String = JWT.chars().fold(String::new(), |mut out, c| {
+                let _ =
+                    std::fmt::Write::write_fmt(&mut out, format_args!("\\u{:04x}", u32::from(c)));
+                out
+            });
+            let percent: String = JWT.bytes().fold(String::new(), |mut out, b| {
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("%{b:02X}"));
+                out
+            });
+            for (text, want) in [
+                (
+                    format!("see {spaced} here"),
+                    "see [REDACTED] here".to_owned(),
+                ),
+                (
+                    format!("Basic-ish {} end", STANDARD.encode(JWT)),
+                    // Padding is a part of its own, and shows nothing.
+                    "Basic-ish [REDACTED]= end".to_owned(),
+                ),
+                (
+                    format!(r#"cfg {{"t":"{escaped}"}}"#),
+                    r#"cfg {"t":"[REDACTED]"}"#.to_owned(),
+                ),
+                (format!("/p/{percent}/q"), "/p/[REDACTED]/q".to_owned()),
+            ] {
+                let out = String::from_utf8(r.scrub(text.as_bytes())).expect("utf-8");
+                assert_eq!(out, want, "{text}");
+                // Idempotent.
+                assert_eq!(
+                    String::from_utf8(r.scrub(out.as_bytes())).expect("utf-8"),
+                    out
+                );
+            }
+            // Words whose first characters decode to `{` are not tokens.
+            for plain in ["elsewhere.example.com", "see www.example.com/express.html"] {
+                assert_eq!(r.scrub(plain.as_bytes()), plain.as_bytes());
+            }
+            // A large text stays within the redaction's work.
+            let big: String = "QUJDREVGR0hJSktMTU5PUA ".repeat(200_000).chars().collect();
+            let out = r.scrub(big.as_bytes());
+            assert!(out.len() <= big.len() + 16);
+        }
+
+        fn segment() -> impl Strategy<Value = String> {
+            "[A-Za-z0-9_-]{8,24}".prop_map(|s| format!("eyJ{s}"))
+        }
+
+        proptest! {
+            #[test]
+            fn the_old_patterns_matches_stay_masked(
+                header in segment(),
+                claims in segment(),
+                signature in "[A-Za-z0-9_-]{0,40}",
+                before in "[ -~]{0,12}",
+                after in "[ -~]{0,12}",
+            ) {
+                let text = format!("{before}{header}.{claims}.{signature}{after}");
+                prop_assume!(old().is_match(text.as_bytes()));
+                let out = Redactor::standard().scrub(text.as_bytes());
+                if let Err(why) = masked_as_before(text.as_bytes(), &out) {
+                    prop_assert!(false, "{text}: {why}");
+                }
+            }
         }
     }
 }

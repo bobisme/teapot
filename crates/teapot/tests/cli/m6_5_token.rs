@@ -1463,6 +1463,61 @@ fn the_same_token_in_two_cookies_is_two_occurrences() {
     );
 }
 
+/// bn-1d8ix: the listing reads every view the search reads, so a token
+/// behind base64 is a candidate. It is numbered after the tokens the
+/// percent views show (an older version's number still names the same
+/// token), and its text, behind base64 too, is withheld from the chosen
+/// token's claims as another candidate's.
+#[test]
+fn a_token_behind_base64_is_a_candidate_numbered_last() {
+    let hidden = hs256(&json!({"sub": "hidden"}), b"H");
+    let wrapped = b64(hidden.as_bytes());
+    let t = hs256(&json!({"sub": "alice", "ref": wrapped}), b"S");
+    let (_tmp, root) = store_flows(&[carrying(
+        &[
+            ("X-Blob", &wrapped),
+            ("Authorization", &format!("Bearer {t}")),
+        ],
+        "/",
+        None,
+        A,
+    )]);
+    let out = project_run(
+        &root,
+        &["token", "decode", "--from", "1", "--occurrence", "1"],
+    );
+    let v = ok_json(&out);
+    let at: Vec<&str> = v["token"]["candidates"]
+        .as_array()
+        .expect("candidates")
+        .iter()
+        .map(|c| c["location"].as_str().expect("location"))
+        .collect();
+    assert_eq!(
+        at,
+        [
+            "request header authorization",
+            "response body",
+            "request header x-blob, encoded",
+        ]
+    );
+    assert_eq!(v["token"]["location"], "request header authorization");
+    assert_eq!(v["token"]["claims"]["sub"], "alice");
+    assert_eq!(v["token"]["claims"]["ref"], "(withheld: may hold a token)");
+    let shown = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !shown.contains(&hidden) && !shown.contains(&wrapped),
+        "{shown}"
+    );
+    // The one behind base64 is taken by its number.
+    let v = ok_json(&project_run(
+        &root,
+        &["token", "decode", "--from", "1", "--occurrence", "3"],
+    ));
+    assert_eq!(v["token"]["claims"]["sub"], "hidden");
+    assert_eq!(v["token"]["location"], "request header x-blob, encoded");
+}
+
 /// Lead ruling before round 3: the chosen token's own claims are shown as
 /// decoded (a URL issuer, a host audience, an address, a token nested in
 /// them that is not a candidate), supplied or taken from a flow beside

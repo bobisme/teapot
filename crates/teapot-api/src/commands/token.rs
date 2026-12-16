@@ -243,7 +243,10 @@ impl Command for TokenDecode {
          from 1 in a fixed order: request headers (Authorization, each cookie, any header that \
          is a token), the request path and query, the request body, the response headers \
          (Set-Cookie), the response body (the first 1 MiB). A token is any text the decoder \
-         accepts, padded, percent-encoded or JSON-escaped too. --occurrence N picks one; \
+         accepts, padded, percent-encoded or JSON-escaped too. A token behind base64 or JSON \
+         escapes (composed, up to 8 steps) is listed too, after every other, at its place \
+         followed by `, encoded`; a token nested in another token is that token's content \
+         and is not listed. --occurrence N picks one; \
          without it a token is taken only when the search was complete and every token found \
          is the same, else the call fails and lists them by number and place, never by their \
          text. The same token in two fields counts twice. The search is incomplete when a \

@@ -521,6 +521,9 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     // bn-2r2w: the one walk of a message's places splits the target at its
     // `?`; the search for a known token reads the first 1 MiB of a body.
     ("teapot-core/src/token/select.rs", "places", SLICE),
+    // bn-1d8ix: the deeper listing reads a `name=value` pair's value on its
+    // own, split at its `=`; the name is shown only through `wire_label`.
+    ("teapot-core/src/token/select.rs", "roots", SLICE),
     ("teapot-core/src/token/select.rs", "left_in", CAP),
     // bn-2znx: the HMAC key-material check reads a DER length and an SSH
     // blob's name length and answers yes or no; nothing is quoted.

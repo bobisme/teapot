@@ -10,7 +10,7 @@ Decode, edit, sign, crack and attack a JWT from a flow or from text
 2. Decode the token a stored flow carries. Tokens are numbered from 1: request headers (Authorization, each cookie, a header that is a token), request path and query, request body, response headers (Set-Cookie), response body
    teapot token decode --from @last
 
-3. Several different tokens in one flow, or a flow whose every token could not be checked (a body past 1 MiB or cut when captured, a flow still open): the call fails and lists them by number and place, never by their text. Pick one. A flow with more than 32 tokens is refused whole, with or without --occurrence: no other token's text could be withheld safely
+3. Several different tokens in one flow, or a flow whose every token could not be checked (a body past 1 MiB or cut when captured, a flow still open): the call fails and lists them by number and place, never by their text. Pick one. A token behind base64 or JSON escapes is numbered after every other, at `<place>, encoded`, so a number an older teapot gave names the same token. A flow with more than 32 tokens is refused whole, with or without --occurrence: no other token's text could be withheld safely
    teapot token decode --from @last --occurrence 2 --json
 
 4. Change a claim (a JSON Pointer and a JSON value, so a string is quoted). The result is UNVERIFIED and unsigned: it keeps the old signature, which no longer matches

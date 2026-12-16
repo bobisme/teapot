@@ -799,7 +799,7 @@ proptest! {
         let field = display_field(variant, &enc, &junk, delim);
         let guard = left_in_value(field.as_bytes(), &text);
         prop_assume!(guard.is_err());
-        let shown = withhold_text(&field);
+        let shown = withhold_text(&field, &[]);
         let left = left_in_value(shown.as_bytes(), &text);
         prop_assert!(
             !matches!(left, Err(Left::Copy(_))),
@@ -809,7 +809,9 @@ proptest! {
             shown == FIELD_WITHHELD || shown.contains(TOKEN_SHOWN),
             "{chain:?}\nfield {field:?}\nshown {shown:?}"
         );
-        if variant == 0 && shown != FIELD_WITHHELD {
+        // A part the fine split cannot cut out goes with its coarse part
+        // (bn-1d8ix), here the whole path.
+        if variant == 0 && shown != FIELD_WITHHELD && shown != TOKEN_SHOWN {
             prop_assert!(shown.starts_with("/v1/") && shown.ends_with("/me"), "{shown:?}");
         }
     }

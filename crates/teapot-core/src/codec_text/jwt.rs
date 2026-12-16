@@ -552,7 +552,7 @@ pub fn find(text: &[u8], limits: &FindLimits) -> Candidates {
 /// Most tokens [`find_in_headers`] returns for one message.
 pub const MAX_FOUND: usize = 8;
 /// Longest header value [`find_in_headers`] reads.
-const MAX_VALUE: usize = 8 * 1024;
+pub const MAX_VALUE: usize = 8 * 1024;
 /// Longest token it decodes, per segment (also the cap on a name). The
 /// token workbench uses the same cap (bn-1645).
 pub const MAX_SEGMENT: usize = 16 * 1024;
@@ -584,71 +584,82 @@ pub(crate) fn tidy(name: &[u8]) -> String {
         .collect()
 }
 
-/// A token as the whole of `value`, or as its last word (`Bearer <token>`):
-/// decoded, or refused by the shared reader. `None` when it is not a token.
-fn token_in(value: &[u8]) -> Option<Result<Jwt, Refusal>> {
-    let text = std::str::from_utf8(value).ok()?.trim().trim_matches('"');
-    let word = text.rsplit(char::is_whitespace).next()?.trim_matches('"');
-    // The recognizer's shape, no `eyJ` assumed (bn-1u5ys).
-    if !looks_like(word) {
-        return None;
-    }
-    match parse(word, MAX_SEGMENT) {
-        Ok(token) => Some(Ok(token)),
-        Err(CodecError::Refused(refusal)) => Some(Err(refusal)),
-        Err(_) => None,
-    }
-}
-
-/// The JWTs in `headers` of the `side` (`request` or `response`).
+/// The JWTs in `headers` of the `side` (`request` or `response`), and
+/// whether the search was cut (a bound reached, so one may be missing).
 ///
-/// They are the last word of `Authorization` and `Proxy-Authorization` (`Bearer <token>`), the
-/// value of each cookie of `Cookie`, the first pair of `Set-Cookie`, and any
-/// other header whose whole value is a token. At most [`MAX_FOUND`], in
-/// header order. Decoding only: nothing is verified, and the signature is
-/// never returned, only its size. A token the shared reader refuses is
-/// returned with its [`Refusal`] in its place, never dropped.
+/// Every token in a header value, wherever it stands, in any view of the
+/// one search the token commands use (bn-1d8ix,
+/// `crate::token::select::each_token`: as written, and behind percent,
+/// base64 and JSON escapes, composed, to its bounds): in each cookie of
+/// `Cookie` and each pair of `Set-Cookie` (at `<side> cookie <name>`,
+/// `<side> set-cookie <name>`), in `Authorization` (`Bearer <token>`) and
+/// any other header (`<side> header <name>`). One found only behind an
+/// encoding is at `<place>, encoded`. Each token once per header, at most
+/// [`MAX_FOUND`] in all, in header order; a value longer than
+/// [`MAX_VALUE`] is not read, and that cuts the search. Decoding only:
+/// nothing is verified, and the signature is never returned, only its
+/// size. A token the shared reader refuses is returned with its
+/// [`Refusal`] in its place, never dropped.
 #[must_use]
-pub fn find_in_headers(headers: &crate::flow::Headers, side: &str) -> Vec<FoundJwt> {
-    let mut found = Vec::new();
-    let mut add = |at: String, value: &[u8]| {
-        if found.len() < MAX_FOUND
-            && let Some(token) = token_in(value)
-        {
-            found.push(FoundJwt { at, token });
-        }
-    };
+pub fn find_in_headers(headers: &crate::flow::Headers, side: &str) -> (Vec<FoundJwt>, bool) {
+    let mut found: Vec<FoundJwt> = Vec::new();
+    let mut cut = false;
+    // One decoding budget for the message.
+    let mut spent = 0;
     for header in headers {
         let value = header.value();
+        let name = header.name().to_ascii_lowercase();
         if value.len() > MAX_VALUE {
+            cut = true;
             continue;
         }
-        let name = header.name().to_ascii_lowercase();
-        match name.as_slice() {
-            b"cookie" => {
-                for pair in value.split(|&b| b == b';') {
-                    if let Some(eq) = pair.iter().position(|&b| b == b'=') {
-                        let cookie = pair[..eq].trim_ascii();
-                        add(
-                            format!("{side} cookie {}", tidy(cookie)),
-                            pair[eq + 1..].trim_ascii(),
-                        );
-                    }
+        let mut roots: Vec<(String, Vec<u8>)> = Vec::new();
+        let base = match name.as_slice() {
+            b"cookie" => format!("{side} cookie"),
+            b"set-cookie" => format!("{side} set-cookie"),
+            _ => format!("{side} header {}", tidy(&name)),
+        };
+        if matches!(name.as_slice(), b"cookie" | b"set-cookie") {
+            for pair in value.split(|&b| b == b';') {
+                if let Some(eq) = pair.iter().position(|&b| b == b'=') {
+                    roots.push((
+                        format!("{base} {}", tidy(pair[..eq].trim_ascii())),
+                        pair[eq + 1..].trim_ascii().to_vec(),
+                    ));
                 }
             }
-            b"set-cookie" => {
-                let first = value.split(|&b| b == b';').next().unwrap_or_default();
-                if let Some(eq) = first.iter().position(|&b| b == b'=') {
-                    add(
-                        format!("{side} set-cookie {}", tidy(first[..eq].trim_ascii())),
-                        first[eq + 1..].trim_ascii(),
-                    );
+        }
+        roots.push((base.clone(), value.to_vec()));
+        // Each token once per place; the whole value lists only what no
+        // pair of it did.
+        let mut texts: Vec<(String, String)> = Vec::new();
+        let gap =
+            crate::token::select::each_token(roots, &mut spent, |place, text, token, depth| {
+                if texts
+                    .iter()
+                    .any(|(p, t)| t == text && (p == place || place == base))
+                {
+                    return ControlFlow::Continue(());
                 }
-            }
-            _ => add(format!("{side} header {}", tidy(&name)), value),
+                if found.len() == MAX_FOUND {
+                    cut = true;
+                    return ControlFlow::Break(());
+                }
+                texts.push((place.to_owned(), text.to_owned()));
+                let at = if depth > 0 {
+                    format!("{place}, encoded")
+                } else {
+                    place.to_owned()
+                };
+                found.push(FoundJwt { at, token });
+                ControlFlow::Continue(())
+            });
+        cut |= gap.is_some();
+        if found.len() == MAX_FOUND && cut {
+            break;
         }
     }
-    found
+    (found, cut)
 }
 
 #[cfg(test)]
@@ -668,7 +679,7 @@ mod tests {
     }
 
     #[test]
-    fn finds_tokens_in_authorization_cookie_and_set_cookie_only_when_whole() {
+    fn finds_tokens_in_authorization_cookie_and_set_cookie() {
         use crate::flow::Headers;
         let t = token(r#"{"alg":"HS256"}"#, r#"{"sub":"a"}"#, b"sig");
         let mut h = Headers::default();
@@ -690,6 +701,7 @@ mod tests {
         );
         h.push(b"Authorization".to_vec(), b"Basic dXNlcjpwYXNz".to_vec());
         let at: Vec<String> = find_in_headers(&h, "request")
+            .0
             .into_iter()
             .map(|f| f.at)
             .collect();
@@ -703,17 +715,63 @@ mod tests {
             ]
         );
         // A signature is a size, never a value.
-        let found = find_in_headers(&h, "request");
+        let (found, cut) = find_in_headers(&h, "request");
+        assert!(!cut);
         assert_eq!(found[0].token.as_ref().expect("decoded").signature_len, 3);
         // An oversized value is not read, and the count is capped.
         let mut many = Headers::default();
         for i in 0..20 {
             many.push(format!("x-{i}").into_bytes(), t.clone().into_bytes());
         }
-        assert_eq!(find_in_headers(&many, "response").len(), MAX_FOUND);
+        let (listed, cut) = find_in_headers(&many, "response");
+        assert_eq!((listed.len(), cut), (MAX_FOUND, true));
         let mut big = Headers::default();
         big.push(b"x".to_vec(), vec![b'a'; MAX_VALUE + 1]);
-        assert_eq!(find_in_headers(&big, "request").len(), 0);
+        let (listed, cut) = find_in_headers(&big, "request");
+        assert_eq!((listed.len(), cut), (0, true));
+    }
+
+    /// bn-1d8ix: `flows show` lists a header token through the search the
+    /// token commands use: anywhere in a value, and behind base64, a JSON
+    /// escape or percent-encoding, at `<place>, encoded`.
+    #[test]
+    fn finds_a_header_token_behind_an_encoding() {
+        use crate::flow::Headers;
+        let t = token(r#"{"alg":"HS256"}"#, r#"{"sub":"a"}"#, b"sig");
+        let e = |b: &[u8]| b64::encode(b, false, 1 << 20).expect("small");
+        let escaped: String = t.chars().fold(String::new(), |mut out, c| {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\u{:04x}", u32::from(c)));
+            out
+        });
+        let mut h = Headers::default();
+        h.push(b"X-Note".to_vec(), format!("see {t} here").into_bytes());
+        h.push(
+            b"Cookie".to_vec(),
+            format!("a=1; blob={}", e(format!(r#"{{"jwt":"{t}"}}"#).as_bytes())).into_bytes(),
+        );
+        h.push(
+            b"X-Json".to_vec(),
+            format!(r#"{{"t":"{escaped}"}}"#).into_bytes(),
+        );
+        h.push(
+            b"Authorization".to_vec(),
+            format!("Basic {}", e(format!("user:{t}").as_bytes())).into_bytes(),
+        );
+        let (found, cut) = find_in_headers(&h, "request");
+        assert!(!cut);
+        let at: Vec<&str> = found.iter().map(|f| f.at.as_str()).collect();
+        assert_eq!(
+            at,
+            [
+                "request header x-note",
+                "request cookie blob, encoded",
+                "request header x-json, encoded",
+                "request header authorization, encoded",
+            ]
+        );
+        for f in &found {
+            assert_eq!(f.token.as_ref().expect("decoded").signature_len, 3);
+        }
     }
 
     #[test]
@@ -777,7 +835,7 @@ mod tests {
                 b"Authorization".to_vec(),
                 format!("Bearer {t}").into_bytes(),
             );
-            let found = find_in_headers(&h, "request");
+            let (found, _) = find_in_headers(&h, "request");
             assert_eq!(found.len(), 1);
             assert_eq!(found[0].at, "request header authorization");
             assert_eq!(found[0].token, Err(want));
@@ -917,7 +975,7 @@ mod tests {
                     b"Set-Cookie".to_vec(),
                     format!("s={t}; HttpOnly").into_bytes(),
                 );
-                let listed = find_in_headers(&h, "request");
+                let (listed, _) = find_in_headers(&h, "request");
                 assert_eq!(listed.len(), 3, "{t}");
                 for one in listed {
                     assert_eq!(one.token.map(|_| ()), want, "{t}");

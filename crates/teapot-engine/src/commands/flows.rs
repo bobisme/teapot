@@ -1374,7 +1374,9 @@ fn summary_detail(flow: &Flow, id: FlowId, selector: Selector) -> FlowDetail {
 /// bn-drg4: the JWTs in the request and response headers of `flow`, decoded
 /// from the stored heads, with one `jwt` advice line each for the text form.
 /// bn-1yzh: then the tokens the shared reader refuses, each with its
-/// reason and a warning line, never dropped.
+/// reason and a warning line, never dropped. bn-1d8ix: found by the search
+/// the token commands use (`codec_text::jwt::find_in_headers`), behind an
+/// encoding too, with a warning when it stopped at a bound.
 fn header_jwts(
     flow: &Flow,
     want_request: bool,
@@ -1383,16 +1385,33 @@ fn header_jwts(
 ) -> (Vec<HeaderJwt>, Vec<RefusedJwt>) {
     let started = flow.request.timing.start.unix_timestamp();
     let mut found = Vec::new();
+    let mut cut = false;
+    let mut add = |(listed, was_cut): (Vec<codec_text::jwt::FoundJwt>, bool)| {
+        found.extend(listed);
+        cut |= was_cut;
+    };
     if want_request {
-        found.extend(codec_text::jwt::find_in_headers(
+        add(codec_text::jwt::find_in_headers(
             &flow.request.headers,
             "request",
         ));
     }
     if want_response && let Some(response) = &flow.response {
-        found.extend(codec_text::jwt::find_in_headers(
+        add(codec_text::jwt::find_in_headers(
             &response.headers,
             "response",
+        ));
+    }
+    if cut {
+        // bn-1d8ix: the listing stopped at a bound; say so, never drop it.
+        advice.push(Advice::new(
+            AdviceLevel::Warn,
+            "jwt-search-cut",
+            format!(
+                "the header JWT listing stopped at a bound (more than {} tokens in a message, a header value over {} KiB, or more decoding than the search allows), so a token may not be listed",
+                codec_text::jwt::MAX_FOUND,
+                codec_text::jwt::MAX_VALUE >> 10
+            ),
         ));
     }
     let mut out = Vec::with_capacity(found.len());

@@ -47,6 +47,10 @@ pub struct Apply {
     pub key_urls: Vec<String>,
     /// Those of them kept from the token taken.
     pub inherited: Vec<String>,
+    /// The token taken and the made token: credentials, withheld from every
+    /// message the outcome shows, with their signatures on their own
+    /// (`select::withhold_text`).
+    pub withheld: Vec<String>,
 }
 
 impl std::fmt::Debug for Apply {
@@ -160,13 +164,14 @@ pub async fn run<R: Resolve + 'static, D: Dial>(
             flow: None,
             status: None,
         },
-        Err(ended) => blocked(ended),
+        Err(ended) => blocked(ended, &apply.withheld),
     };
     ApplyOutcome { sent, applied }
 }
 
-/// Nothing was written: why, in the refusal's own words.
-fn blocked(ended: Ended) -> Applied {
+/// Nothing was written: why, in the refusal's own words, with any token
+/// and each of `withheld` (the token taken, the made token) withheld.
+fn blocked(ended: Ended, withheld: &[String]) -> Applied {
     let (reason, message) = match ended {
         Ended::Refused(e) => (e.reason().to_owned(), e.message().to_owned()),
         Ended::Blocked => (
@@ -185,6 +190,9 @@ fn blocked(ended: Ended) -> Applied {
     };
     Applied::Blocked {
         reason,
-        message: select::withhold_text(&message),
+        message: select::withhold_text(
+            &message,
+            &withheld.iter().map(String::as_str).collect::<Vec<_>>(),
+        ),
     }
 }

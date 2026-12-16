@@ -29,16 +29,27 @@
 //! (an object, an array, a bare string) is read through its unescaped
 //! strings and keys (an object's keys in sorted order), each its own field.
 //! Each field (a header's name or value, the path, the query, a body that
-//! is not JSON, a JSON string or key) is read in its views: percent-decoded
-//! once per round while a round changes it, at most [`MAX_DECODE_ROUNDS`]
-//! rounds (a field still changing after that is [`Gap::TooDeep`]), then as
-//! it is. Decoded bytes count against [`MAX_DECODED`] per message
-//! ([`Gap::DecodeBudget`]). A token met in two views of one
-//! field is one occurrence; the same token in two cookies, two query fields
-//! or two JSON values is two occurrences.
+//! is not JSON, a JSON string or key) is read in its percent views:
+//! percent-decoded once per round while a round changes it, at most
+//! [`MAX_DECODE_ROUNDS`] rounds, then as it is. Then in every view of the
+//! one search ([`Deep`], [`each_token`]: percent, base64 of either
+//! alphabet, JSON escapes wherever they stand, composed, to
+//! [`MAX_DECODE_DEPTH`] steps; bn-1d8ix): a part still decoding after that
+//! is [`Gap::TooDeep`]. Decoded bytes count against [`MAX_DECODED`] per
+//! message, for each of the two readings ([`Gap::DecodeBudget`]). A token
+//! met in two views of one field is one occurrence; the same token in two
+//! cookies, two query fields or two JSON values is two occurrences. A
+//! token's own text is not decoded further: a token nested in another's
+//! claims is that token's content, not an occurrence.
 //!
 //! Each token found is an [`Occurrence`], numbered from 1 in that order, so
-//! `--occurrence N` names the same token every time for a stored flow. Its
+//! `--occurrence N` names the same token every time for a stored flow. The
+//! tokens only the deeper views show (behind base64, a JSON escape, or
+//! percent past [`MAX_DECODE_ROUNDS`]) are numbered after every other, at
+//! `<place>, encoded`, once a field (bn-1d8ix): the numbers a version that
+//! read the percent views alone gave still name the same tokens, and a flow
+//! where they add a token is refused without `--occurrence` (two different
+//! tokens) or past the cap, never resolved to another token. Its
 //! location ([`Occurrence::at`]) says where it is: `request header
 //! authorization`, `request cookie sid`, `request query access_token`,
 //! `request path`, `response body json id_token`, `request body field
@@ -53,10 +64,13 @@
 //! Every decision of whether a text holds a token goes through one search
 //! of its views ([`Deep`]: percent, JSON strings wherever they stand,
 //! base64 of either alphabet, composed): whether a known token is left in a
-//! request ([`left_in`]) and whether a field shown holds one
-//! ([`withhold_text`], [`withhold_tokens`], [`withheld`]). Only [`find`],
-//! which lists the tokens of a flow by place and number, reads its fields
-//! in percent views alone.
+//! request ([`left_in`]), whether a field shown holds one
+//! ([`withhold_text`], given the chosen token too, [`withhold_tokens`],
+//! [`withheld`]), which tokens a flow holds ([`find`], and `flows show`'s
+//! header listing) and where the record redactor masks one
+//! (`crate::redact`, [`record_spans`]). Where a field shown or a text
+//! written out holds one, one map back ([`token_spans`]) says which bytes
+//! go.
 //!
 //! # Complete or not
 //!
@@ -109,10 +123,10 @@ pub const MAX_OCCURRENCES: usize = 32;
 /// Most bytes of one body searched: 1 MiB (the login body cap of
 /// `sessions capture`).
 pub const MAX_BODY_SCAN: usize = 1024 * 1024;
-/// Most rounds of percent-decoding a field is read in by [`find`].
+/// Most rounds of percent-decoding in the views [`find`] numbers in place.
 ///
-/// A field still changing after the last round is [`Gap::TooDeep`]. The
-/// search for a known token ([`left_in`]) goes to [`MAX_DECODE_DEPTH`].
+/// Every view past it is read by the one search, to [`MAX_DECODE_DEPTH`]
+/// steps, and its tokens are numbered after every other (bn-1d8ix).
 pub const MAX_DECODE_ROUNDS: usize = 4;
 /// Most bytes one message's decoding may produce: 4 times [`MAX_BODY_SCAN`].
 ///
@@ -168,8 +182,8 @@ pub enum Gap {
     JsonUnreadable(&'static str),
     /// The flow is not finished, or a body it has is not stored yet.
     BodyPending,
-    /// A field still percent-encoded after [`MAX_DECODE_ROUNDS`] rounds, or
-    /// (in [`left_in`]) still decoding after [`MAX_DECODE_DEPTH`] steps.
+    /// A part still decoding after [`MAX_DECODE_DEPTH`] steps of the one
+    /// search ([`Deep`]).
     TooDeep,
     /// Decoding one message would produce more than [`MAX_DECODED`] bytes.
     DecodeBudget,
@@ -197,7 +211,7 @@ impl Gap {
                 "the flow is still open, or a body of it is not stored yet".to_owned()
             }
             Self::TooDeep => format!(
-                "a part is still percent-encoded after {MAX_DECODE_ROUNDS} rounds of decoding, or still decoding after {MAX_DECODE_DEPTH} steps of percent, JSON and base64 decoding"
+                "a part is still decoding after {MAX_DECODE_DEPTH} steps of percent, JSON and base64 decoding"
             ),
             Self::DecodeBudget => format!(
                 "decoding the message would make more than {} MiB",
@@ -226,8 +240,29 @@ pub struct Found {
     /// each, at most [`MAX_OCCURRENCES`]. A credential like any other: kept
     /// only to be withheld from output ([`Found::other_texts`]).
     refused: Vec<Withheld>,
-    /// Bytes the current message's decoding made ([`MAX_DECODED`]).
+    /// Bytes the current message's percent views made ([`MAX_DECODED`]).
     spent: usize,
+    /// Bytes the current message's deeper views made ([`MAX_DECODED`]).
+    deep_spent: usize,
+    /// The tokens only a deeper view shows (`views_deep`), in the order
+    /// met: numbered after every other ([`find`]).
+    later: Vec<Later>,
+}
+
+/// A token only a deeper view shows, before it is numbered.
+#[derive(Clone)]
+struct Later {
+    at: String,
+    text: String,
+    token: Jwt,
+}
+
+impl fmt::Debug for Later {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Later")
+            .field("at", &self.at)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The text of a token that is only ever withheld. `Debug` shows none of it.
@@ -314,6 +349,22 @@ impl Found {
             at,
             token,
             text: text.to_owned(),
+        });
+        ControlFlow::Continue(())
+    }
+
+    /// Keeps a token only a deeper view shows, to be numbered after every
+    /// other ([`find`]), charging the cap with the ones numbered so far: the
+    /// one that would be the 33rd records [`Gap::TooMany`] and breaks.
+    fn later(&mut self, at: String, text: &str, token: Jwt) -> ControlFlow<()> {
+        if self.occurrences.len() + self.later.len() >= MAX_OCCURRENCES {
+            self.gap(Gap::TooMany);
+            return ControlFlow::Break(());
+        }
+        self.later.push(Later {
+            at,
+            text: text.to_owned(),
+            token,
         });
         ControlFlow::Continue(())
     }
@@ -494,6 +545,12 @@ enum Names {
 /// and adds its tokens to `found`. `base` is the location; a name read back
 /// before a token is added to it. A token met in two views of the field is
 /// one occurrence; met twice in one view, it is two (review cr-2k9x6g).
+///
+/// First its percent views (`views`), whose tokens are numbered in place;
+/// then every view of the one search ([`each_token`]: base64, JSON
+/// escapes, composed), whose tokens the percent views did not show are kept
+/// for later ([`Found::later`]) and numbered after every other
+/// (bn-1d8ix), at `<place>, encoded`.
 fn field(found: &mut Found, base: &str, bytes: &[u8], names: Names) {
     if found.stopped() {
         return;
@@ -504,7 +561,9 @@ fn field(found: &mut Found, base: &str, bytes: &[u8], names: Names) {
     // cr-2k9x6g round 3).
     let mut added: HashMap<String, usize> = HashMap::new();
     let (views, gap) = views(bytes, &mut found.spent);
-    if let Some(gap) = gap {
+    // A field still percent-encoded after the rounds of `views` is read on
+    // by the deeper search below, which says its own gap.
+    if let Some(gap) = gap.filter(|g| *g != Gap::TooDeep) {
         found.gap(gap);
     }
     for view in views {
@@ -544,6 +603,56 @@ fn field(found: &mut Found, base: &str, bytes: &[u8], names: Names) {
             return;
         }
     }
+    // The deeper views: a token none of the percent views showed in this
+    // field is listed once, after every other.
+    let mut spent = found.deep_spent;
+    let gap = each_token(
+        roots(base, bytes, names),
+        &mut spent,
+        |place, text, hit, depth| {
+            let token = match hit {
+                Ok(token) => token,
+                Err(refusal) => return found.refuse(refusal.error, text),
+            };
+            let have = added.entry(text.to_owned()).or_default();
+            if *have > 0 {
+                return ControlFlow::Continue(());
+            }
+            *have = 1;
+            let at = if depth > 0 {
+                format!("{place}, encoded")
+            } else {
+                place.to_owned()
+            };
+            found.later(at, text, token)
+        },
+    );
+    found.deep_spent = spent;
+    if let Some(gap) = gap {
+        found.gap(gap);
+    }
+}
+
+/// The roots the deeper search of a field starts from: for `name=value`
+/// pairs (a query, a cookie), each value under its name (`<base> <name>`,
+/// through [`wire_label`]), then the whole field (`base`).
+fn roots(base: &str, bytes: &[u8], names: Names) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    if matches!(names, Names::Pairs) {
+        for pair in bytes.split(|&b| matches!(b, b'&' | b';')) {
+            if let Some(eq) = pair.iter().position(|&b| b == b'=') {
+                let name = pair[..eq].trim_ascii();
+                if !name.is_empty() {
+                    out.push((
+                        format!("{base} {}", wire_label(name)),
+                        pair[eq + 1..].to_vec(),
+                    ));
+                }
+            }
+        }
+    }
+    out.push((base.to_owned(), bytes.to_vec()));
+    out
 }
 
 /// A body that is JSON, as its unescaped strings and keys, each its own
@@ -615,6 +724,7 @@ pub fn find(request: Message<'_>, response: Option<Message<'_>>) -> Found {
     for (side, message) in [("request", Some(request)), ("response", response)] {
         let Some(message) = message else { continue };
         found.spent = 0;
+        found.deep_spent = 0;
         if message.pending {
             found.gap(Gap::BodyPending);
         }
@@ -639,6 +749,13 @@ pub fn find(request: Message<'_>, response: Option<Message<'_>>) -> Found {
                 }
                 field(&mut found, &base, body, Names::Body);
             }
+        }
+    }
+    // The tokens only a deeper view shows, after every other: a number an
+    // older version gave (percent views only) names the same token.
+    for later in std::mem::take(&mut found.later) {
+        if found.push(later.at, &later.text, later.token).is_break() {
+            break;
         }
     }
     found
@@ -698,8 +815,8 @@ pub enum Left {
 /// and is never taken as clean: [`Left::Unchecked`] for a gap of [`find`]
 /// (a body cut, still encoded, open, past [`MAX_BODY_SCAN`], JSON that
 /// does not parse, more than [`MAX_OCCURRENCES`] tokens, a field still
-/// percent-encoded after [`MAX_DECODE_ROUNDS`] rounds when no copy is
-/// found), or of the decoding above. A token the decoder refuses for its
+/// decoding after [`MAX_DECODE_DEPTH`] steps when no copy is found), or of
+/// the decoding above. A token the decoder refuses for its
 /// JSON is another token, not this one, and does not count.
 ///
 /// # Errors
@@ -728,113 +845,134 @@ pub fn left_in(request: Message<'_>, text: &str) -> Result<(), Left> {
         .iter()
         .find(|g| !matches!(g, Gap::Refused(_)))
         .copied()
-        .or(deep.gap)
+        .or(deep.walk.gap)
         .map_or(Ok(()), |gap| Err(Left::Unchecked(gap)))
 }
 
-/// Most decoding steps, across every codec, the search for a known token
-/// follows one place through ([`left_in`]).
+/// Most decoding steps, across every codec, the search follows one place
+/// through ([`Deep`]).
 pub const MAX_DECODE_DEPTH: usize = 8;
 
 /// The one search of a text's views, for every decision of whether a text
-/// holds a token: [`left_in`] (is a known token left in a request), and the
+/// holds a token: [`left_in`] (is a known token left in a request), the
 /// display ([`withhold_text`], [`withhold_tokens`], [`withheld`]: is any
-/// token, or another candidate's text, in a field shown). Each decodes
-/// through every codec of the set [`left_in`] names; they differ only in
-/// what is looked for in each text reached ([`Look`]), never in which texts
-/// are reached (bn-13bjk: the display read percent views only, so a copy
-/// behind base64 or a JSON escape showed). It stops at the first hit.
-/// Breadth first: every place as it is, then everything one decoding step
-/// makes of them, and so on to [`MAX_DECODE_DEPTH`]. A text is searched
-/// once, at the least depth that reaches it, so the depth bound never cuts
-/// a text a shorter path reaches (a depth-first search, which met it first
-/// by a long path, did: bn-2dyp).
+/// token, or a known token's text, in a field shown), the listing ([`find`]
+/// and `flows show`'s header listing: which tokens a field holds) and the
+/// record redactor (`crate::redact`: where a token is in a text written
+/// out). Each decodes through every codec of the set [`left_in`] names
+/// ([`Walk`]); they differ only in what is looked for in each text reached,
+/// never in which texts are reached (bn-13bjk, bn-1d8ix). It stops at the
+/// first hit.
 struct Deep<'a> {
     /// What each text reached is searched for.
     look: Look<'a>,
-    /// The shortest base64 run decoded, white space left out: the base64
-    /// form of the shortest text looked for.
-    min_run: usize,
-    /// Decoded bytes made so far ([`MAX_DECODED`]).
-    spent: usize,
-    /// Every text searched already: one met again (another path to the same
-    /// bytes) is not searched or charged again. The search goes one depth at
-    /// a time, so a text is first met at the least depth any path gives it.
-    seen: std::collections::HashSet<Vec<u8>>,
+    /// The walk of the views.
+    walk: Walk,
     /// The first copy met, as [`Left::Copy`] names it.
     copy: Option<String>,
-    /// The first gap met.
-    gap: Option<Gap>,
 }
 
 /// What [`Deep`] looks for in each text it reaches.
-enum Look<'a> {
+struct Look<'a> {
     /// These bytes, each with what it is (`None`: a token's whole text):
     /// known tokens, and each one's signature on its own when that is at
     /// least [`crate::token::attack::MIN_PART`] characters.
-    Known(Vec<(&'a [u8], Option<&'static str>)>),
-    /// Any token, the text of none known: [`token_shaped`].
-    Any,
+    known: Vec<(&'a [u8], Option<&'static str>)>,
+    /// Any token too, the text of none known: [`token_shaped`].
+    any: bool,
 }
 
 /// The shortest text [`super::decode`] reads as a token, or refuses only
 /// for its JSON: a header and claims that are each a JSON object (`{}`,
 /// three characters: `e30`), two dots, and an empty signature. What the
-/// any-token search ([`Look::Any`]) decodes base64 runs down to.
+/// any-token search ([`Look::any`]) decodes base64 runs down to.
 const SHORTEST_TOKEN: usize = "e30.e30.".len();
 
 impl<'a> Deep<'a> {
     /// A search for each of `texts` (a known token's text) and its
     /// signature on its own.
     fn known(texts: &[&'a str]) -> Self {
-        let mut parts = Vec::new();
-        for text in texts.iter().filter(|t| !t.is_empty()) {
-            parts.push((text.as_bytes(), None));
-            if let Some(signature) = text.rsplit('.').next()
-                && signature.len() >= crate::token::attack::MIN_PART
-                && signature.len() < text.len()
-            {
-                parts.push((signature.as_bytes(), Some("its signature")));
-            }
-        }
-        let shortest = parts.iter().map(|(p, _)| p.len()).min().unwrap_or(0);
-        Self::with(Look::Known(parts), shortest)
+        Self::with(texts, false)
     }
 
     /// A search for any token ([`token_shaped`]).
     fn any() -> Self {
-        Self::with(Look::Any, SHORTEST_TOKEN)
+        Self::with(&[], true)
     }
 
-    fn with(look: Look<'a>, shortest: usize) -> Self {
-        Self {
-            look,
-            min_run: (shortest * 4).div_ceil(3).max(1),
-            spent: 0,
-            seen: std::collections::HashSet::new(),
-            copy: None,
-            gap: None,
+    /// A search for any token, and for each of `texts` and its signature on
+    /// its own: what a field shown beside a chosen token may not hold
+    /// ([`withhold_text`]).
+    fn shown(texts: &[&'a str]) -> Self {
+        Self::with(texts, true)
+    }
+
+    fn with(texts: &[&'a str], any: bool) -> Self {
+        let mut known = Vec::new();
+        for text in texts.iter().filter(|t| !t.is_empty()) {
+            known.push((text.as_bytes(), None));
+            if let Some(signature) = text.rsplit('.').next()
+                && signature.len() >= crate::token::attack::MIN_PART
+                && signature.len() < text.len()
+            {
+                known.push((signature.as_bytes(), Some("its signature")));
+            }
         }
+        let shortest = known
+            .iter()
+            .map(|(p, _)| p.len())
+            .chain(any.then_some(SHORTEST_TOKEN))
+            .min()
+            .unwrap_or(0);
+        Self {
+            look: Look { known, any },
+            walk: Walk::new(shortest),
+            copy: None,
+        }
+    }
+
+    /// The same search with at most `cap` decoded bytes in place of
+    /// [`MAX_DECODED`].
+    const fn capped(mut self, cap: usize) -> Self {
+        self.walk.cap = cap;
+        self
     }
 
     /// Whether `bytes`, in any view the search reaches, holds what it looks
     /// for, or has a part it cannot read whole (a gap: fail closed).
     fn holds(mut self, bytes: &[u8]) -> bool {
         self.search(vec![(String::new(), bytes.to_vec())]);
-        self.copy.is_some() || self.gap.is_some()
+        self.copy.is_some() || self.walk.gap.is_some()
     }
 
+    /// Searches every root (its place, its bytes) and what the codecs make
+    /// of it ([`Walk::run`]) until a copy is met.
+    fn search(&mut self, roots: Vec<(String, Vec<u8>)>) {
+        let look = &self.look;
+        let mut copy = None;
+        self.walk.run(roots, |place, bytes, depth| {
+            copy = look.met(bytes, place, depth);
+            if copy.is_some() {
+                Visit::Stop
+            } else {
+                Visit::Go
+            }
+        });
+        self.copy = copy;
+    }
+}
+
+impl Look<'_> {
     /// Whether `bytes`, met at `place` after `depth` decoding steps, holds
     /// what is looked for: the copy as [`Left::Copy`] names it (the place,
-    /// then what was met as [`Look::Known`] names it, then `encoded`).
+    /// then what was met as [`Look::known`] names it, then `encoded`).
     fn met(&self, bytes: &[u8], place: &str, depth: usize) -> Option<String> {
-        let what = match &self.look {
-            Look::Known(parts) => parts
-                .iter()
-                .find(|(part, _)| contains(bytes, part))
-                .map(|(_, what)| *what)?,
-            Look::Any => token_shaped(bytes).then_some(None)?,
-        };
+        let what = self
+            .known
+            .iter()
+            .find(|(part, _)| contains(bytes, part))
+            .map(|(_, what)| *what)
+            .or_else(|| (self.any && token_shaped(bytes)).then_some(None))?;
         Some(match (what, depth > 0) {
             (None, false) => place.to_owned(),
             (None, true) => format!("{place}, encoded"),
@@ -842,14 +980,60 @@ impl<'a> Deep<'a> {
             (Some(what), true) => format!("{place}, {what}, encoded"),
         })
     }
+}
+
+/// What a visit of [`Walk::run`] says to do next.
+enum Visit {
+    /// Stop the walk.
+    Stop,
+    /// Decode the text.
+    Go,
+    /// Decode the text with these ranges blanked out.
+    Without(Vec<std::ops::Range<usize>>),
+}
+
+/// The walk of a text's views under one search ([`Deep`], and the listing
+/// [`each_token`]): every place as it is, then everything one decoding step
+/// makes of them, and so on to [`MAX_DECODE_DEPTH`]. Breadth first: a text
+/// is visited once, at the least depth that reaches it, so the depth bound
+/// never cuts a text a shorter path reaches (a depth-first search, which
+/// met it first by a long path, did: bn-2dyp).
+struct Walk {
+    /// The shortest base64 run decoded, white space left out: the base64
+    /// form of the shortest text looked for.
+    min_run: usize,
+    /// Most decoded bytes ([`MAX_DECODED`] unless [`Deep::capped`]).
+    cap: usize,
+    /// Decoded bytes made so far.
+    spent: usize,
+    /// Every text visited already: one met again (another path to the same
+    /// bytes) is not visited or charged again. The walk goes one depth at a
+    /// time, so a text is first met at the least depth any path gives it.
+    seen: std::collections::HashSet<Vec<u8>>,
+    /// The first gap met.
+    gap: Option<Gap>,
+}
+
+impl Walk {
+    fn new(shortest: usize) -> Self {
+        Self {
+            min_run: (shortest * 4).div_ceil(3).max(1),
+            cap: MAX_DECODED,
+            spent: 0,
+            seen: std::collections::HashSet::new(),
+            gap: None,
+        }
+    }
 
     fn note(&mut self, gap: Gap) {
         self.gap.get_or_insert(gap);
     }
 
-    /// Charges `n` decoded bytes; false, and the gap, past [`MAX_DECODED`].
+    /// Charges `n` decoded bytes; false, and the gap, past the cap. Inside
+    /// a redaction they are charged to its work meter too
+    /// (`crate::redact::work`), so a redaction stays within its work.
     fn charge(&mut self, n: usize) -> bool {
-        if self.spent + n > MAX_DECODED {
+        if self.spent + n > self.cap || !crate::redact::work::charge(n) {
             self.note(Gap::DecodeBudget);
             return false;
         }
@@ -857,11 +1041,17 @@ impl<'a> Deep<'a> {
         true
     }
 
-    /// Searches every root (its place, its bytes), then what one decoding
-    /// step makes of each, and so on, until a copy is met, nothing decodes
-    /// any more, or a text still decodes at [`MAX_DECODE_DEPTH`] steps
-    /// ([`Gap::TooDeep`]: what it makes is not read).
-    fn search(&mut self, roots: Vec<(String, Vec<u8>)>) {
+    /// `visit(place, text, depth)` for every root (its place, its bytes),
+    /// then for what one decoding step makes of each, and so on, until the
+    /// visit stops, nothing decodes any more, or a text still decodes at
+    /// [`MAX_DECODE_DEPTH`] steps ([`Gap::TooDeep`]: what it makes is not
+    /// visited). A visit may keep ranges of the text from being decoded
+    /// ([`Visit::Without`]).
+    fn run(
+        &mut self,
+        roots: Vec<(String, Vec<u8>)>,
+        mut visit: impl FnMut(&str, &[u8], usize) -> Visit,
+    ) {
         let bases: Vec<String> = roots.iter().map(|(base, _)| base.clone()).collect();
         let mut level: Vec<(usize, Vec<u8>)> = roots
             .into_iter()
@@ -874,11 +1064,11 @@ impl<'a> Deep<'a> {
                 if self.seen.contains(&bytes) {
                     continue;
                 }
-                if let Some(copy) = self.met(&bytes, &bases[place], depth) {
-                    self.copy = Some(copy);
-                    return;
-                }
-                let outputs = self.step(&bytes, depth);
+                let outputs = match visit(&bases[place], &bytes, depth) {
+                    Visit::Stop => return,
+                    Visit::Go => self.step(&bytes, depth),
+                    Visit::Without(spans) => self.step(&blanked(&bytes, &spans), depth),
+                };
                 if !outputs.is_empty() {
                     if depth == MAX_DECODE_DEPTH {
                         self.note(Gap::TooDeep);
@@ -916,7 +1106,7 @@ impl<'a> Deep<'a> {
             if percent::escapes(&text) == 0 {
                 continue;
             }
-            let left = MAX_DECODED.saturating_sub(self.spent);
+            let left = self.cap.saturating_sub(self.spent);
             match percent::decode(&text, left) {
                 Ok(decoded) if self.charge(decoded.len()) => out.push(decoded),
                 Ok(_) => return out,
@@ -934,7 +1124,7 @@ impl<'a> Deep<'a> {
     }
 
     /// The unescaped text of each JSON string literal in `text`, wherever
-    /// it is: no JSON parse, so a copy in `Bearer {"t":"\u0065..."}`, in a
+    /// it is: no JSON parse, so a copy in `Bearer {"t":"e..."}`, in a
     /// `name=value` value, after a word or among junk is read like one in a
     /// body that is JSON whole. A candidate holds an escape and no raw
     /// control byte (RFC 8259 escapes them; and the binary a base64 run
@@ -1021,6 +1211,45 @@ impl<'a> Deep<'a> {
             }
         }
     }
+}
+
+/// Every token in any view of `roots` the search reads ([`Walk`]):
+/// `visit(place, text, token, depth)` for each window the decoder accepts
+/// (`Ok`) or refuses for its JSON (`Err`), in the order the walk meets
+/// them, `depth` the decoding steps that reached it (0: as written). The
+/// one listing of tokens behind an encoding: [`find`] and `flows show`'s
+/// header listing (`jwt::find_in_headers`). A token's own text is not
+/// decoded further: a token nested in another's claims is that token's
+/// content, shown with it, not a token of the flow. `spent` is the decoded
+/// bytes charged so far against [`MAX_DECODED`] (one budget per message);
+/// the gap, if a part could not be read whole.
+pub(crate) fn each_token(
+    roots: Vec<(String, Vec<u8>)>,
+    spent: &mut usize,
+    mut visit: impl FnMut(&str, &str, Result<Jwt, jwt::Refusal>, usize) -> ControlFlow<()>,
+) -> Option<Gap> {
+    let mut walk = Walk::new(SHORTEST_TOKEN);
+    walk.spent = *spent;
+    walk.run(roots, |place, view, depth| {
+        let mut tokens = Vec::new();
+        let flow = jwt::scan(view, MAX_TOKEN_TEXT, |start, text, hit| {
+            let hit = match hit {
+                Seen::Token(token) => Ok(token),
+                Seen::Refused(refusal) => Err(refusal),
+                // Longer than `token decode` reads, or not a token.
+                Seen::Long | Seen::Neither => return ControlFlow::Continue(()),
+            };
+            tokens.push(start..start + text.len());
+            visit(place, text, hit, depth)
+        });
+        match flow {
+            ControlFlow::Break(()) => Visit::Stop,
+            ControlFlow::Continue(()) if tokens.is_empty() => Visit::Go,
+            ControlFlow::Continue(()) => Visit::Without(tokens),
+        }
+    });
+    *spent = walk.spent;
+    walk.gap
 }
 
 /// The bytes a codec of [`left_in`]'s set reads past inside a run.
@@ -1124,21 +1353,25 @@ fn json_unescape(span: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Base64 characters of either alphabet as bytes, from the first: each
-/// whole group of four, then a last group of two or three. No padding is
-/// given (a run ends before it).
-fn b64_lenient(chars: &[u8]) -> Vec<u8> {
-    let value = |b: u8| match b {
+/// The six bits of a base64 character, either alphabet.
+const fn b64_value(b: u8) -> u8 {
+    match b {
         b'A'..=b'Z' => b - b'A',
         b'a'..=b'z' => b - b'a' + 26,
         b'0'..=b'9' => b - b'0' + 52,
         b'+' | b'-' => 62,
         _ => 63,
-    };
+    }
+}
+
+/// Base64 characters of either alphabet as bytes, from the first: each
+/// whole group of four, then a last group of two or three. No padding is
+/// given (a run ends before it).
+fn b64_lenient(chars: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(chars.len() / 4 * 3 + 2);
     let (mut acc, mut bits) = (0u32, 0u32);
     for &b in chars {
-        acc = (acc << 6) | u32::from(value(b));
+        acc = (acc << 6) | u32::from(b64_value(b));
         bits += 6;
         if bits >= 8 {
             bits -= 8;
@@ -1154,31 +1387,38 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && memchr::memmem::find(hay, needle).is_some()
 }
 
-/// Most places in one header segment [`token_shaped`] tries as the start of
-/// a header; past it the text counts as holding a token (fail closed).
+/// Most places in one header segment [`token_windows`] tries as the start
+/// of a header; past it the window counts as a token (fail closed).
 const MAX_HEADER_STARTS: usize = 64;
 
-/// Whether `bytes` holds a token's shape, wherever its edges are: in a run
-/// of token characters, a segment between two dots that decodes to a JSON
-/// object (the claims), and before the first dot a segment, or the end of
-/// one, that decodes to a JSON object too (the header). The signature is
-/// not read: anything may follow.
+/// Whether `bytes` holds a token's shape anywhere ([`token_windows`]).
 ///
-/// What [`Look::Any`] looks for in each text [`Deep`] reaches. Looser than
-/// the decoder ([`jwt::scan`]) on purpose: a token met in a decoded text
-/// has the bytes around it glued to it (base64 decoded from where the run
-/// starts, a word before it, junk after it), and a window of three whole
-/// segments would read that as no token. Every window [`jwt::scan`] meets
-/// is one, so a text with a token in it, at any place, is one. The JSON
-/// refusals of the decoder (a duplicate key, nesting too deep) count as
-/// objects.
+/// What [`Look::any`] looks for in each text [`Deep`] reaches.
 fn token_shaped(bytes: &[u8]) -> bool {
-    let object = |text: &[u8]| {
-        std::str::from_utf8(text)
-            .ok()
-            .and_then(|t| jwt::segment(t, super::MAX_SEGMENT).ok())
-            .is_some_and(|b| !matches!(jwt::object(&b), Err(jwt::PartError::NotObject)))
-    };
+    token_windows(bytes, |_| ControlFlow::Break(())).is_break()
+}
+
+/// Each token shape of `bytes`, wherever its edges are: in a run of token
+/// characters, a segment between two dots that opens a JSON object (the
+/// claims), and before the first dot a segment, or the end of one, that
+/// opens a JSON object too (the header) ([`opens_json_object`]: decoded as
+/// far as it goes, the first byte after JSON white space is `{`). The
+/// signature is not read: anything may follow. `visit` gets the range from
+/// the header's first character to the end of the signature (the next dot,
+/// or the end of the run).
+///
+/// Looser than the decoder ([`jwt::scan`]) on purpose. A token met in a
+/// decoded text has the bytes around it glued to it (base64 decoded from
+/// where the run starts, a word before it, junk after it), and a window of
+/// three whole segments would read that as no token; and a token cut short,
+/// or with JSON the decoder refuses or cannot parse, is still a token's
+/// text. Every window [`jwt::scan`] meets is one, and so is every text the
+/// record redactor's old `eyJ` pattern masked (two segments that start
+/// `eyJ`, the base64 of `{"`; bn-1d8ix).
+fn token_windows(
+    bytes: &[u8],
+    mut visit: impl FnMut(std::ops::Range<usize>) -> ControlFlow<()>,
+) -> ControlFlow<()> {
     let mut i = 0;
     while i < bytes.len() {
         if !in_token(bytes[i]) {
@@ -1193,17 +1433,54 @@ fn token_shaped(bytes: &[u8]) -> bool {
         let dots: Vec<usize> = memchr::memchr_iter(b'.', run).collect();
         for (n, pair) in dots.windows(2).enumerate() {
             let (header_end, claims_end) = (pair[0], pair[1]);
-            if !object(&run[header_end + 1..claims_end]) {
+            if !opens_json_object(&run[header_end + 1..claims_end]) {
                 continue;
             }
             let from = n.checked_sub(1).map_or(0, |p| dots[p] + 1);
+            let end = start + dots.get(n + 2).copied().unwrap_or(run.len());
             let header = &run[from..header_end];
             let mut tried = 0;
             for k in (0..header.len()).filter(|&k| opens_object(header[k])) {
                 tried += 1;
-                if tried > MAX_HEADER_STARTS || object(&header[k..]) {
-                    return true;
+                if tried > MAX_HEADER_STARTS {
+                    visit(start + from..end)?;
+                    break;
                 }
+                if opens_json_object(&header[k..]) {
+                    visit(start + from + k..end)?;
+                    break;
+                }
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+/// Whether a base64url segment opens a JSON object: decoded as far as it
+/// goes (to its first character that is not base64url, `=` padding
+/// included), it starts as an object does: `{`, then a key's `"` or the
+/// `}` of an empty one, with JSON white space before and between. It reads
+/// only that far, so a segment cut short after that, or one whose JSON
+/// does not parse, opens one too; a word such as `example`, whose first
+/// two characters decode to `{` alone, does not.
+fn opens_json_object(segment: &[u8]) -> bool {
+    let (mut acc, mut bits) = (0u32, 0u32);
+    let mut opened = false;
+    for &c in segment {
+        if !is_b64url(c) {
+            return false;
+        }
+        acc = (acc << 6) | u32::from(b64_value(c));
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            let byte = (acc >> bits) & 0xff;
+            acc &= (1 << bits) - 1;
+            match (byte, opened) {
+                (0x20 | 0x09 | 0x0a | 0x0d, _) => {}
+                (0x7b, false) => opened = true,
+                (0x22 | 0x7d, true) => return true,
+                _ => return false,
             }
         }
     }
@@ -1234,49 +1511,206 @@ fn holds_token(bytes: &[u8]) -> bool {
     Deep::any().holds(bytes)
 }
 
+/// Whether a byte ends a part of a field ([`token_spans`]): ASCII white
+/// space, `/ ? & ; = # ,`, a quote and a backslash, so a path segment, a
+/// query value, a word or a quoted string goes whole, and a part never
+/// holds a quote or a backslash (a redacted JSON string stays one).
+const fn splits_part(b: u8) -> bool {
+    skipped_inside_run(b)
+        || matches!(
+            b,
+            b'/' | b'?' | b'&' | b';' | b'=' | b'#' | b',' | b'"' | b'\'' | b'\\'
+        )
+}
+
+/// Whether a byte ends a coarse part ([`token_spans`]): as
+/// [`splits_part`], but `/ ? = #` stay inside, so a base64 text in the
+/// standard alphabet (`+`, `/`, `=` padding) goes whole.
+const fn splits_coarse(b: u8) -> bool {
+    skipped_inside_run(b) || matches!(b, b'&' | b';' | b',' | b'"' | b'\'' | b'\\')
+}
+
+/// The one map back from "this text holds a token in some view" to the
+/// bytes to hide: decode, judge, map back (bn-1d8ix). `holds` is the
+/// judge ([`Deep`]). Without a token, no range. Otherwise, with `windows`,
+/// first each token shape as written ([`token_windows`]); then, while the
+/// text with what is hidden so far blanked out still holds one, each part
+/// that holds one ([`splits_part`]), then the inside of each quoted string
+/// that holds one with its quotes (`quoted`: a token behind JSON escapes),
+/// then each coarse part ([`splits_coarse`]). A part is hidden whole or not
+/// at all: never a decoded remainder, and a token inside a base64 blob
+/// takes the whole part with it. No range holds a quote or a backslash
+/// that is not inside it whole. `None` when a token is still found after
+/// that (one written across a split): the caller hides the whole text,
+/// failing closed. The caller still judges what it shows (a mask text
+/// joined to the bytes around it is read again).
+fn token_spans(
+    text: &[u8],
+    holds: &dyn Fn(&[u8]) -> bool,
+    windows: bool,
+) -> Option<Vec<std::ops::Range<usize>>> {
+    if !holds(text) {
+        return Some(Vec::new());
+    }
+    let mut spans = Vec::new();
+    if windows {
+        let _ = token_windows(text, |range| {
+            spans.push(range);
+            ControlFlow::Continue(())
+        });
+    }
+    for level in [Level::Parts, Level::Quoted, Level::Coarse] {
+        let blank = blanked(text, &spans);
+        if !holds(&blank) {
+            return Some(spans);
+        }
+        match level {
+            Level::Quoted => {
+                for (open, close) in quoted(&blank) {
+                    if open + 1 < close && holds(&blank[open..=close]) {
+                        spans.push(open + 1..close);
+                    }
+                }
+            }
+            Level::Parts | Level::Coarse => {
+                let split = if matches!(level, Level::Parts) {
+                    splits_part
+                } else {
+                    splits_coarse
+                };
+                let mut from = 0;
+                for end in (0..=blank.len()).filter(|&i| i == blank.len() || split(blank[i])) {
+                    if from < end && holds(&blank[from..end]) {
+                        spans.push(from..end);
+                    }
+                    from = end + 1;
+                }
+            }
+        }
+    }
+    (!holds(&blanked(text, &spans))).then_some(spans)
+}
+
+/// The levels of [`token_spans`], in order.
+#[derive(Clone, Copy)]
+enum Level {
+    Parts,
+    Quoted,
+    Coarse,
+}
+
+/// The quoted strings of `text` as a JSON lexer reads them: a quote opens
+/// one, inside it a backslash escapes the next byte, a quote closes it.
+/// Each as the places of its two quotes.
+fn quoted(text: &[u8]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut open = None;
+    let mut i = 0;
+    while i < text.len() {
+        match (text[i], open) {
+            (b'\\', Some(_)) => i += 1,
+            (b'"', Some(from)) => {
+                out.push((from, i));
+                open = None;
+            }
+            (b'"', None) => open = Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+/// `text` with each range of `spans` blanked out: `!`, a byte no codec of
+/// the search reads and no token holds.
+fn blanked(text: &[u8], spans: &[std::ops::Range<usize>]) -> Vec<u8> {
+    let mut out = text.to_vec();
+    for span in spans {
+        out[span.clone()].fill(b'!');
+    }
+    out
+}
+
+/// `text` with each range of `spans` (merged where they overlap or touch)
+/// replaced by `mask`.
+pub(crate) fn masked(text: &[u8], spans: &[std::ops::Range<usize>], mask: &[u8]) -> Vec<u8> {
+    let mut spans = spans.to_vec();
+    spans.sort_by_key(|s| s.start);
+    let mut out = Vec::with_capacity(text.len());
+    let mut at = 0;
+    let mut i = 0;
+    while i < spans.len() {
+        let (start, mut end) = (spans[i].start, spans[i].end);
+        while i + 1 < spans.len() && spans[i + 1].start <= end {
+            i += 1;
+            end = end.max(spans[i].end);
+        }
+        if start >= at {
+            out.extend_from_slice(&text[at..start]);
+            out.extend_from_slice(mask);
+            at = end;
+        } else if end > at {
+            at = end;
+        }
+        i += 1;
+    }
+    out.extend_from_slice(&text[at..]);
+    out
+}
+
+/// The record redactor's judge (`crate::redact`, bn-1d8ix): whether
+/// `text` holds a token in any view [`Deep`] reads, failing closed. The
+/// decoded bytes may reach four times `text`'s length, at least
+/// [`MAX_DECODED`] (a text written out can be longer than a body searched
+/// here), and are charged to the redaction's work meter.
+pub(crate) fn record_holds(text: &[u8]) -> bool {
+    Deep::any()
+        .capped(MAX_DECODED.max(text.len().saturating_mul(4)))
+        .holds(text)
+}
+
+/// The record redactor's ranges to mask in `text` ([`token_spans`], token
+/// shapes as written first, judged by [`record_holds`]); `None` to mask it
+/// whole.
+pub(crate) fn record_spans(text: &[u8]) -> Option<Vec<std::ops::Range<usize>>> {
+    token_spans(text, &record_holds, true)
+}
+
 /// A field from the wire or the command line as output may show it.
 ///
 /// A path, a URL, a method, a location: every part of it in which the
 /// token search finds a token, in any view it reads (the views of
 /// [`left_in`]: a path segment with `%2E` for its dots, a token in base64
-/// or behind a JSON escape, and those composed), is [`TOKEN_SHOWN`]. A part
-/// is shown as written or not at all: never a decoded remainder, and a
-/// token inside a base64 blob takes the whole part with it.
+/// or behind a JSON escape, and those composed), is [`TOKEN_SHOWN`]. So is
+/// every part that holds one of `known` (the chosen token, from the command
+/// that shows the field), or its signature on its own, in any of those
+/// views ([`Deep::shown`]): a copy of the signature alone is not a token's
+/// shape, so only a search that knows the token finds it. A part is shown
+/// as written or not at all: never a decoded remainder, and a token inside
+/// a base64 blob takes the whole part with it ([`token_spans`], the one
+/// map back).
 ///
-/// Parts are split at `/ ? & ; = # ,` and white space, so a path segment
-/// or a query value goes whole. When a token is still found after that
-/// (one written across a split, a base64 text with `/` or `=` in it), the
+/// Parts are split at `/ ? & ; = # ,`, quotes, a backslash and white
+/// space, so a path segment or a query value goes whole; then, for what is
+/// still found, at quotes, a backslash, white space and `& ; ,` alone. When
+/// a token is still found after that (one written across a split), the
 /// whole field is [`FIELD_WITHHELD`]: fail closed. The one withholding
 /// function of `token attack`'s output (bn-1hvi review cr-1z5my4).
 #[must_use]
-pub fn withhold_text(text: &str) -> String {
-    if !holds_token(text.as_bytes()) {
+pub fn withhold_text(text: &str, known: &[&str]) -> String {
+    let holds = |bytes: &[u8]| Deep::shown(known).holds(bytes);
+    let Some(spans) = token_spans(text.as_bytes(), &holds, false) else {
+        return FIELD_WITHHELD.to_owned();
+    };
+    if spans.is_empty() {
         return text.to_owned();
     }
-    let split = |c: char| matches!(c, '/' | '?' | '&' | ';' | '=' | '#' | ',') || c.is_whitespace();
-    let mut out = String::with_capacity(text.len());
-    let mut part = String::new();
-    let flush = |part: &mut String, out: &mut String| {
-        if holds_token(part.as_bytes()) {
-            out.push_str(TOKEN_SHOWN);
-        } else {
-            out.push_str(part);
-        }
-        part.clear();
-    };
-    for c in text.chars() {
-        if split(c) {
-            flush(&mut part, &mut out);
-            out.push(c);
-        } else {
-            part.push(c);
-        }
-    }
-    flush(&mut part, &mut out);
-    if holds_token(out.as_bytes()) {
+    let out = masked(text.as_bytes(), &spans, TOKEN_SHOWN.as_bytes());
+    if holds(&out) {
         return FIELD_WITHHELD.to_owned();
     }
-    out
+    // Every range ends at an ASCII byte or the end, so the text stays UTF-8.
+    String::from_utf8(out).unwrap_or_else(|_| FIELD_WITHHELD.to_owned())
 }
 
 /// Why no one token was picked.
@@ -2544,14 +2978,15 @@ mod tests {
             in_body(&t, &format!("data={json}")),
             copy("request body, encoded")
         );
-        // JSON in JSON: the body is the first level, `find` reads it.
+        // JSON in JSON: the body is the first level, `find` reads it, and
+        // its listing reads each string of it eight steps deeper (bn-1d8ix).
         let mut nested = json;
         assert_eq!(in_body(&t, &nested), copy("request body json t"));
-        for levels in 2..=8 {
+        for levels in 2..=9 {
             nested = serde_json::json!({ "x": nested }).to_string();
             assert_eq!(
                 in_body(&t, &nested),
-                copy("request body, encoded"),
+                copy("request body json x, encoded"),
                 "{levels}"
             );
         }
@@ -2722,7 +3157,7 @@ mod tests {
         let encoded = t.replace('.', "%2E");
         let lower = t.replace('.', "%2e");
         for plain in ["/api/me?x=1", "GET", "request header authorization", ""] {
-            assert_eq!(withhold_text(plain), plain);
+            assert_eq!(withhold_text(plain, &[]), plain);
         }
         for (field, want) in [
             (format!("/api/{encoded}/x"), "/api/(token)/x"),
@@ -2737,12 +3172,13 @@ mod tests {
             ),
             (format!("/a,{t};b"), "/a,(token);b"),
         ] {
-            let shown = withhold_text(&field);
+            let shown = withhold_text(&field, &[]);
             assert_eq!(shown, want, "{field}");
             assert!(!holds_token(shown.as_bytes()), "{shown}");
         }
-        // A token the parts cannot cut out (padding read as `=`): the whole
-        // field is withheld.
+        // A token the parts cannot cut out (padding read as `=`) goes with
+        // its coarse part (bn-1d8ix: split at white space, quotes and
+        // `& ; ,` alone).
         // A 14-byte header is 19 characters: one `=` of padding.
         let odd = token(
             r#"{"alg":"none"}"#,
@@ -2752,7 +3188,27 @@ mod tests {
         let dot = odd.find('.').expect("dot");
         let padded = format!("{}=.{}", &odd[..dot], &odd[dot + 1..]);
         assert!(decode(&padded).is_ok());
-        assert_eq!(withhold_text(&format!("/x/{padded}")), FIELD_WITHHELD);
+        assert_eq!(
+            withhold_text(&format!("a /x/{padded} b"), &[]),
+            "a (token) b"
+        );
+        // A JSON string: its inside, the quotes stay.
+        let escaped: String = t.chars().fold(String::new(), |mut out, c| {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\u{:04x}", u32::from(c)));
+            out
+        });
+        assert_eq!(
+            withhold_text(&format!(r#"x {{"t":"{escaped}"}} y"#), &[]),
+            r#"x {"t":"(token)"} y"#
+        );
+        // One no part holds alone (base64 broken by white space, which the
+        // decoder reads past): the whole field is withheld.
+        let b64 = b64::encode(t.as_bytes(), true, 1 << 20).expect("small");
+        let (one, two) = b64.split_at(b64.len() / 2);
+        assert_eq!(
+            withhold_text(&format!("x {one} {two} y"), &[]),
+            FIELD_WITHHELD
+        );
     }
 
     // ---- bn-13bjk: the display reads every view the guard reads ----------
@@ -2832,7 +3288,7 @@ mod tests {
                 format!("flow 3 request header x-auth: {enc}, more"),
                 enc.clone(),
             ] {
-                let shown = withhold_text(&field);
+                let shown = withhold_text(&field, &[]);
                 assert!(!holds_token(shown.as_bytes()), "{case}: {shown}");
                 assert!(no_copy_left(&shown, &t), "{case}: {field} shows as {shown}");
                 assert!(
@@ -2840,11 +3296,17 @@ mod tests {
                     "{case}: {shown}"
                 );
             }
-            // A part with no `/ = +` in it goes whole, the rest stays.
+            // A part with no `/ = +` in it goes whole, the rest stays; a
+            // quoted string keeps its quotes (bn-1d8ix).
             if !enc.contains(['/', '=', '+', ',', ';', '&', '?', '#']) {
+                let want = if enc.starts_with('"') {
+                    "/api/\"(token)\"/me"
+                } else {
+                    "/api/(token)/me"
+                };
                 assert_eq!(
-                    withhold_text(&format!("/api/{enc}/me")),
-                    "/api/(token)/me",
+                    withhold_text(&format!("/api/{enc}/me"), &[]),
+                    want,
                     "{case}"
                 );
             }
@@ -2857,7 +3319,7 @@ mod tests {
             "aGVsbG8gd29ybGQsIHRoaXMgaXMgbm90IGEgdG9rZW4=",
             "%7B%22a%22%3A1%7D",
         ] {
-            assert_eq!(withhold_text(plain), plain);
+            assert_eq!(withhold_text(plain, &[]), plain);
         }
     }
 
@@ -2938,6 +3400,10 @@ mod tests {
             "e30..",
             "v1.2.3",
             "e30.bm9wZQ.x",
+            // bn-1d8ix: `ex`, `ew`, `ey` decode to `{` alone; a word is
+            // not an object's start.
+            "elsewhere.example.com",
+            "www.exyz.eyes.express",
         ] {
             assert!(!token_shaped(text.as_bytes()), "{text}");
         }
@@ -2947,5 +3413,229 @@ mod tests {
             assert!(opens_object(first), "{}", char::from(first));
         }
         assert_eq!(decode("e30.e30.").map(|_| ()), Ok(()));
+    }
+
+    // ---- bn-1d8ix ------------------------------------------------------
+
+    /// A field shown beside a chosen token withholds that token's signature
+    /// on its own, as written and behind every codec of the search; a
+    /// shape-only search (no token known) cannot see a lone signature.
+    #[test]
+    fn a_field_shown_withholds_the_chosen_tokens_signature_in_every_view() {
+        let t = deep_token();
+        let signature = t.rsplit('.').next().expect("signature");
+        assert!(signature.len() >= crate::token::attack::MIN_PART);
+        let mut cases = vec![("as written".to_owned(), signature.to_owned())];
+        cases.extend(encodings(signature));
+        for (case, enc) in cases {
+            for field in [
+                format!("/api/{enc}/me"),
+                format!("/api?a=1&s={enc}&b=2"),
+                format!("flow 3 request header x-sig: {enc}, more"),
+            ] {
+                // The guard finds the signature in it.
+                assert!(!no_copy_left(&field, &t), "{case}: {field}");
+                // Without the token known, nothing is token-shaped.
+                assert_eq!(withhold_text(&field, &[]), field, "{case}");
+                let shown = withhold_text(&field, &[&t]);
+                assert!(no_copy_left(&shown, &t), "{case}: {field} shows as {shown}");
+                assert!(
+                    shown.contains(TOKEN_SHOWN) || shown == FIELD_WITHHELD,
+                    "{case}: {shown}"
+                );
+            }
+        }
+        // A field with neither stays as it is.
+        let plain = "/api/v1/users/abcdefghijklmnopqrstuvwxyz0123456789/profile";
+        assert_eq!(withhold_text(plain, &[&t]), plain);
+    }
+
+    /// The listing reads every view the search reads: a token behind
+    /// base64, a JSON escape or both is a candidate, numbered after every
+    /// token the percent views show, so a number an older version gave
+    /// still names the same token; and it is one of the others withheld
+    /// from a chosen token's claims.
+    #[test]
+    fn a_token_behind_an_encoding_is_listed_after_the_others() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+        let plain = token(r#"{"alg":"HS256"}"#, r#"{"sub":"plain"}"#, b"sig-plain");
+        let blob = token(r#"{"alg":"HS256"}"#, r#"{"sub":"blob"}"#, b"sig-blob");
+        let jar = token(r#"{"alg":"HS256"}"#, r#"{"sub":"jar"}"#, b"sig-jar");
+        let escaped = token(r#"{"alg":"HS256"}"#, r#"{"sub":"esc"}"#, b"sig-esc");
+        let query = token(r#"{"alg":"HS256"}"#, r#"{"sub":"query"}"#, b"sig-query");
+        let escaped_json = json_escaped(&escaped);
+        let h = headers(&[
+            // Before the plain token on the wire, numbered after it.
+            ("X-Blob", &STANDARD.encode(&blob)),
+            ("Authorization", &format!("Bearer {plain}")),
+            (
+                "Cookie",
+                &format!(
+                    "a=1; jar={}",
+                    URL_SAFE_NO_PAD.encode(format!(r#"{{"jwt":"{jar}"}}"#))
+                ),
+            ),
+            ("X-Json", &format!(r#"{{"t":"{escaped_json}"}}"#)),
+        ]);
+        let target = format!("/p?q={}", percent_all(query.as_bytes()));
+        let found = find(request(&h, Some(target.as_bytes()), None), None);
+        assert!(found.complete(), "{:?}", found.gaps());
+        // What the percent views alone list, numbered as before.
+        assert_eq!(
+            at(&found),
+            [
+                "request header authorization",
+                "request query q",
+                "request header x-blob, encoded",
+                "request cookie jar, encoded",
+                "request header x-json, encoded",
+            ]
+        );
+        let texts: Vec<&str> = found.occurrences.iter().map(Occurrence::text).collect();
+        assert_eq!(texts, [&plain, &query, &blob, &jar, &escaped]);
+        assert_eq!(
+            pick(&found, Some(1)).map(Occurrence::text),
+            Ok(plain.as_str())
+        );
+        assert_eq!(
+            pick(&found, Some(3)).map(Occurrence::text),
+            Ok(blob.as_str())
+        );
+        assert_eq!(
+            pick(&found, None).map(|o| o.index),
+            Err(SelectError::Ambiguous { count: 5 })
+        );
+        // Each behind an encoding is one of the others withheld from the
+        // chosen token's claims, in any view.
+        let others = found.other_texts(&plain);
+        for t in [&blob, &jar, &escaped, &query] {
+            assert!(others.contains(t));
+        }
+        let others: Vec<&str> = others.iter().map(String::as_str).collect();
+        let mut claims = serde_json::Map::new();
+        claims.insert("a".into(), STANDARD.encode(&blob).into());
+        claims.insert("b".into(), "mine".into());
+        let shown = withhold_tokens(&claims, &others);
+        assert_eq!(shown["a"], WITHHELD);
+        assert_eq!(shown["b"], "mine");
+        // A token behind an encoding in a field the percent views list a
+        // token of is still listed once more only when its text differs.
+        let h = headers(&[("X-Both", &format!("{plain} {}", STANDARD.encode(&plain)))]);
+        let found = find(request(&h, None, None), None);
+        assert_eq!(at(&found), ["request header x-both"]);
+    }
+
+    /// A token only a deeper view shows counts against the cap like any
+    /// other: past it, nothing is taken.
+    #[test]
+    fn tokens_behind_an_encoding_count_against_the_cap() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        for i in 0..MAX_OCCURRENCES {
+            let t = token(r#"{"alg":"HS256"}"#, &format!(r#"{{"n":{i}}}"#), b"sig");
+            let value = if i % 2 == 0 { t } else { STANDARD.encode(&t) };
+            pairs.push((format!("x-{i}"), value));
+        }
+        let extra = token(r#"{"alg":"HS256"}"#, r#"{"n":"extra"}"#, b"sig");
+        pairs.push(("x-extra".to_owned(), STANDARD.encode(&extra)));
+        let refs: Vec<(&str, &str)> = pairs
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_str()))
+            .collect();
+        let h = headers(&refs);
+        let found = find(request(&h, None, None), None);
+        assert!(found.gaps().contains(&Gap::TooMany));
+        assert_eq!(found.occurrences.len(), MAX_OCCURRENCES);
+        assert_eq!(
+            pick(&found, Some(1)).map(|o| o.index),
+            Err(SelectError::TooMany {
+                count: MAX_OCCURRENCES
+            })
+        );
+    }
+
+    /// The search is bounded by construction on a large input: a body of 1
+    /// MiB that is one long base64 run, a body that nests base64 in itself
+    /// to the depth bound, and a header per kilobyte. Each search ends, and
+    /// says a gap when it stopped at a bound.
+    #[test]
+    fn a_large_input_stays_within_the_bounds() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+        let started = std::time::Instant::now();
+        let noise: Vec<u8> = (0..MAX_BODY_SCAN)
+            .map(|i| b"ABCDEFGHabcdefgh01234567+/"[(i * 7 + i / 13) % 26])
+            .collect();
+        let h = headers(&[("X-A", "1")]);
+        let found = find(request(&h, Some(b"/"), Some(&noise)), None);
+        assert!(found.occurrences.is_empty());
+        // Nested base64: each level a third larger, cut at the body cap.
+        let t = deep_token();
+        let mut nested = t.into_bytes();
+        while nested.len() < MAX_BODY_SCAN / 2 {
+            let mut padded = STANDARD.encode(&nested).into_bytes();
+            padded.extend_from_slice(&noise[..padded.len().min(4096)]);
+            nested = padded;
+        }
+        let found = find(request(&h, Some(b"/"), Some(&nested)), None);
+        assert!(
+            !found.occurrences.is_empty() || !found.complete(),
+            "found nothing and said nothing"
+        );
+        // Many headers of base64 noise share one budget per message.
+        let many: Vec<(String, String)> = (0..1024)
+            .map(|i| {
+                (
+                    format!("x-{i}"),
+                    String::from_utf8_lossy(&noise[i..i + 1024]).into_owned(),
+                )
+            })
+            .collect();
+        let refs: Vec<(&str, &str)> = many.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+        let many = headers(&refs);
+        let found = find(request(&many, Some(b"/"), None), None);
+        assert!(found.occurrences.is_empty());
+        // The record redactor's judge, over 4 MiB.
+        let big = noise.repeat(4);
+        let _ = record_holds(&big);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(120),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The map back cuts out each token by the smallest part that holds
+    /// it, and never takes a quote or a backslash it does not hold whole.
+    #[test]
+    fn a_token_is_cut_out_by_its_part() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+        let t = deep_token();
+        let mask = |text: &str| {
+            record_spans(text.as_bytes()).map(|spans| {
+                String::from_utf8(masked(text.as_bytes(), &spans, b"[M]")).expect("utf-8")
+            })
+        };
+        let std = STANDARD.encode(&t);
+        for (text, want) in [
+            (format!("a {t} b"), "a [M] b".to_owned()),
+            (format!("x_{t}.more"), "x_[M].more".to_owned()),
+            // Padding is a part of its own, and shows nothing.
+            (
+                format!("q={}&r=2", STANDARD.encode(&t)),
+                "q=[M]==&r=2".to_owned(),
+            ),
+            (format!("Basic {std}"), "Basic [M]==".to_owned()),
+            (
+                format!(r#"{{"t":"{}"}}"#, json_escaped(&t)),
+                r#"{"t":"[M]"}"#.to_owned(),
+            ),
+            ("nothing here".to_owned(), "nothing here".to_owned()),
+        ] {
+            assert_eq!(mask(&text).as_deref(), Some(want.as_str()), "{text}");
+        }
     }
 }
