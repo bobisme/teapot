@@ -730,6 +730,20 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
         "the message cutter itself: short text whole, a long one withheld when a cut could hide a value",
     ),
     ("teapot-core/src/redact.rs", "strip_userinfo", RECORDED),
+    // bn-3ds12: withholds the tail of a body that is not whole and redacts
+    // the rest; the redactor itself, and it only removes bytes.
+    ("teapot-core/src/redact.rs", "cut_body_bytes", RECORDED),
+    ("teapot-core/src/redact/cut.rs", "tail_start", RECORDED),
+    // bn-3ds12: the views of the cut rule slice at a place they measured
+    // (a partial escape, a word's start); no message.
+    ("teapot-core/src/redact/cut.rs", "live_start", SLICE),
+    ("teapot-core/src/redact/cut.rs", "trailing_word", SLICE),
+    (
+        "teapot-core/src/token/select.rs",
+        "token_could_start",
+        SLICE,
+    ),
+    ("teapot-core/src/redact/html.rs", "reference_view", SLICE),
     ("teapot-core/src/redact.rs", "text_url_at", RECORDED),
     ("teapot-core/src/redact.rs", "request_target", RECORDED),
     // bn-2k90: the markup readers slice at offsets they found (a BOM, a

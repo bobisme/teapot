@@ -1040,7 +1040,7 @@ impl<'a> Deep<'a> {
     fn search(&mut self, roots: Vec<(String, Vec<u8>)>) {
         let look = &self.look;
         let mut copy = None;
-        self.walk.run(roots, |place, bytes, depth, _| {
+        self.walk.run(roots, |place, bytes, depth, _, _| {
             copy = look.met(bytes, place, depth);
             if copy.is_some() {
                 Visit::Stop
@@ -1109,6 +1109,11 @@ struct Walk {
     seen: std::collections::HashSet<(Vec<u8>, u32, u32)>,
     /// The first gap met.
     gap: Option<Gap>,
+    /// The texts end at a cut ([`cut_views`], bn-3ds12): what is open at
+    /// the end may go on past it, so a base64 run that reaches the end is
+    /// decoded however short, and a JSON string still open at the end is
+    /// read to it.
+    cut: bool,
 }
 
 /// One text a decoding step made: its bytes and, when the walk keeps maps,
@@ -1116,6 +1121,8 @@ struct Walk {
 struct Decoded {
     bytes: Vec<u8>,
     map: Map,
+    /// Base64 made it.
+    base64: bool,
 }
 
 impl Walk {
@@ -1127,6 +1134,7 @@ impl Walk {
             maps: false,
             seen: std::collections::HashSet::new(),
             gap: None,
+            cut: false,
         }
     }
 
@@ -1146,27 +1154,28 @@ impl Walk {
         true
     }
 
-    /// `visit(place, text, depth, map)` for every root (its place, its
-    /// bytes), then for what one decoding step makes of each, and so on,
-    /// until the visit stops, nothing decodes any more, or a text still
+    /// `visit(place, text, depth, map, base64)` for every root (its place,
+    /// its bytes), then for what one decoding step makes of each, and so
+    /// on, until the visit stops, nothing decodes any more, or a text still
     /// decodes at [`MAX_DECODE_DEPTH`] steps ([`Gap::TooDeep`]: what it
     /// makes is not visited). A visit may keep ranges of the text from being
     /// decoded ([`Visit::Without`]). `map` is the text's [`Map`] to its root
-    /// when the walk keeps maps and the text is not a root.
+    /// when the walk keeps maps and the text is not a root; `base64`, whether
+    /// a base64 step is on the path from its root.
     fn run(
         &mut self,
         roots: Vec<(String, Vec<u8>)>,
-        mut visit: impl FnMut(&str, &[u8], usize, Option<&Map>) -> Visit,
+        mut visit: impl FnMut(&str, &[u8], usize, Option<&Map>, bool) -> Visit,
     ) {
         let bases: Vec<String> = roots.iter().map(|(base, _)| base.clone()).collect();
-        let mut level: Vec<(usize, Option<Map>, Vec<u8>)> = roots
+        let mut level: Vec<(usize, Option<Map>, Vec<u8>, bool)> = roots
             .into_iter()
             .enumerate()
-            .map(|(place, (_, bytes))| (place, None, bytes))
+            .map(|(place, (_, bytes))| (place, None, bytes, false))
             .collect();
         for depth in 0..=MAX_DECODE_DEPTH {
             let mut next = Vec::new();
-            for (place, map, bytes) in level {
+            for (place, map, bytes, base64) in level {
                 let (from, to) = match (&map, self.maps) {
                     (_, false) => (0, 0),
                     (None, true) => (0, offset(bytes.len())),
@@ -1177,7 +1186,7 @@ impl Walk {
                     continue;
                 }
                 let (bytes, ..) = &key;
-                let outputs = match visit(&bases[place], bytes, depth, map.as_ref()) {
+                let outputs = match visit(&bases[place], bytes, depth, map.as_ref(), base64) {
                     Visit::Stop => return,
                     Visit::Go => self.step(bytes, depth),
                     Visit::Without(spans) => self.step(&blanked(bytes, &spans), depth),
@@ -1189,7 +1198,7 @@ impl Walk {
                         let maps = self.maps;
                         next.extend(outputs.into_iter().map(|out| {
                             let map = maps.then(|| compose(map.as_ref(), out.map));
-                            (place, map, out.bytes)
+                            (place, map, out.bytes, base64 || out.base64)
                         }));
                     }
                 }
@@ -1235,6 +1244,7 @@ impl Walk {
             out.push(Decoded {
                 bytes: decoded,
                 map,
+                base64: false,
             });
         }
         // JSON strings, wherever they are in the text.
@@ -1271,6 +1281,7 @@ impl Walk {
     /// text from the same span is kept once.
     fn json_strings(&mut self, text: &[u8], charged: bool, out: &mut Vec<Decoded>) {
         let maps = self.maps;
+        let cut = self.cut;
         let mut decoded: Vec<Decoded> = Vec::new();
         let mut known: std::collections::HashSet<(usize, Vec<u8>)> =
             std::collections::HashSet::new();
@@ -1280,7 +1291,11 @@ impl Walk {
                 let mut map = Map::new();
                 let one = json_unescape(bytes, span.start, maps.then_some(&mut map));
                 if known.insert((span.start, one.clone())) {
-                    decoded.push(Decoded { bytes: one, map });
+                    decoded.push(Decoded {
+                        bytes: one,
+                        map,
+                        base64: false,
+                    });
                 }
             }
         };
@@ -1311,6 +1326,11 @@ impl Walk {
                 }
                 i += 1;
             }
+            // At a cut, a string still open may close past it: read to the
+            // end (bn-3ds12).
+            if cut && let Some(from) = open {
+                keep(from..text.len());
+            }
         }
         let total: usize = decoded.iter().map(|d| d.bytes.len()).sum();
         if total > 0 && (!charged || self.charge(total)) {
@@ -1324,8 +1344,18 @@ impl Walk {
     /// a part of the output from `p % 4`, so a run that starts after a word
     /// (`Basic <base64>`) is read too.
     fn base64(&mut self, view: &[u8], out: &mut Vec<Decoded>) {
+        // Where the run that reaches the end starts, at the latest.
+        let open_from = view.len()
+            - view
+                .iter()
+                .rev()
+                .take_while(|&&b| base64_char(b) || skipped_inside_run(b))
+                .count();
         for (start, chars) in base64_runs(view) {
-            if chars.len() < self.min_run {
+            // At a cut, a run that reaches the end may go on past it
+            // (bn-3ds12): decoded however short.
+            let open = self.cut && start >= open_from;
+            if chars.len() < self.min_run && !(open && chars.len() >= 2) {
                 continue;
             }
             let places = if self.maps {
@@ -1346,6 +1376,7 @@ impl Walk {
                 out.push(Decoded {
                     bytes: decoded,
                     map,
+                    base64: true,
                 });
             }
         }
@@ -1392,7 +1423,7 @@ pub(crate) fn each_token(
     walk.spent = *spent;
     walk.run(
         vec![(String::new(), text.to_vec())],
-        |_, view, depth, map| {
+        |_, view, depth, map, _| {
             let mut tokens = Vec::new();
             let flow = jwt::scan(view, max_text, |start, text, seen| {
                 let window = start..start + text.len();
@@ -1415,6 +1446,45 @@ pub(crate) fn each_token(
     );
     *spent = walk.spent;
     walk.gap
+}
+
+/// Every view the one search reads of each of `roots` ([`Walk`]: each as it
+/// is, then percent, JSON strings wherever they stand and base64 of either
+/// alphabet, composed to [`MAX_DECODE_DEPTH`] steps), for the cut rule of a
+/// body that is not whole (`crate::redact::cut`, bn-3ds12). The texts end
+/// at a cut, so what is open at their end is read too ([`Walk::cut`]).
+///
+/// `visit(root, view, base64, at)` gets the index of the root a view was
+/// decoded from, the view, whether base64 is on its path, and `at`, which
+/// gives the place in that root where the codecs read byte `k` of the view
+/// from (its first byte); it says whether to go on. False when the walk could not read every view (a gap, or the
+/// visit stopped it): the caller fails closed.
+pub(crate) fn cut_views(
+    roots: Vec<Vec<u8>>,
+    mut visit: impl FnMut(usize, &[u8], bool, &dyn Fn(usize) -> usize) -> bool,
+) -> bool {
+    let total: usize = roots.iter().map(Vec::len).sum();
+    let mut walk = Walk::new(SHORTEST_TOKEN);
+    walk.maps = true;
+    walk.cut = true;
+    walk.cap = MAX_DECODED.max(total.saturating_mul(4));
+    let roots = roots
+        .into_iter()
+        .enumerate()
+        .map(|(n, bytes)| (n.to_string(), bytes))
+        .collect();
+    let mut stopped = false;
+    walk.run(roots, |place, view, _, map, base64| {
+        let root = place.parse().unwrap_or(0);
+        let at = |k: usize| map.map_or(k, |m| back(m[k].0));
+        if visit(root, view, base64, &at) {
+            Visit::Go
+        } else {
+            stopped = true;
+            Visit::Stop
+        }
+    });
+    !stopped && walk.gap.is_none()
 }
 
 /// The bytes a codec of [`left_in`]'s set reads past inside a run.
@@ -1692,6 +1762,78 @@ fn opens_json_object(segment: &[u8]) -> bool {
 const fn opens_object(c: u8) -> bool {
     matches!(c, b'e' | b'I' | b'C' | b'D')
 }
+
+/// Whether a base64url segment could still open a JSON object as more of
+/// it comes ([`opens_json_object`] of the segment and anything after it):
+/// it opens one, or what it decodes to so far starts as one may (JSON white
+/// space, `{`, white space again) with nothing that rules it out.
+///
+/// It reads at most [`COULD_OPEN_READ`] characters; a segment still
+/// undecided there could (the safe side), so the cost of a start is fixed.
+fn could_open_json_object(segment: &[u8]) -> bool {
+    let (mut acc, mut bits) = (0u32, 0u32);
+    let mut opened = false;
+    for &c in segment.iter().take(COULD_OPEN_READ) {
+        if !is_b64url(c) {
+            return false;
+        }
+        acc = (acc << 6) | u32::from(b64_value(c));
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            let byte = (acc >> bits) & 0xff;
+            acc &= (1 << bits) - 1;
+            match (byte, opened) {
+                (0x20 | 0x09 | 0x0a | 0x0d, _) => {}
+                (0x7b, false) => opened = true,
+                (0x22 | 0x7d, true) => return true,
+                _ => return false,
+            }
+        }
+    }
+    // The bits held back are the top of the next byte: they may make any.
+    true
+}
+
+/// The earliest place in `view` from which a token shape ([`token_windows`])
+/// could still be completed by bytes after its end (the cut rule of a body
+/// that is not whole, `crate::redact::cut`, bn-3ds12): in the trailing run
+/// of token characters, a header start ([`opens_object`]) whose segment
+/// could still open a JSON object, and the segment after its dot too when
+/// there is one. A token shape whose window the view holds whole, or that
+/// cannot be one, is not live.
+pub(crate) fn token_could_start(view: &[u8]) -> Option<usize> {
+    let run = view.iter().rev().take_while(|&&b| in_token(b)).count();
+    let mut start = view.len() - run;
+    // One segment at a time: each header start in it, against the segment
+    // after its dot (read once), if there is one.
+    while start < view.len() {
+        let dot = memchr::memchr(b'.', &view[start..]).map_or(view.len(), |d| start + d);
+        let claims = (dot < view.len()).then(|| {
+            let after = &view[dot + 1..];
+            let end = memchr::memchr(b'.', after).unwrap_or(after.len());
+            could_open_json_object(&after[..end])
+        });
+        if claims != Some(false) {
+            for p in start..dot {
+                if !opens_object(view[p]) {
+                    continue;
+                }
+                // Past the work, a start counts as live (fail closed).
+                if !crate::redact::work::charge(COULD_OPEN_READ)
+                    || could_open_json_object(&view[p..dot])
+                {
+                    return Some(p);
+                }
+            }
+        }
+        start = dot + 1;
+    }
+    None
+}
+
+/// The most characters [`could_open_json_object`] reads of a segment.
+const COULD_OPEN_READ: usize = 64;
 
 /// What output shows in place of a part of a field that holds a token.
 pub const TOKEN_SHOWN: &str = "(token)";

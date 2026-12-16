@@ -35,6 +35,10 @@
 //!   document is redacted as one), never across its quotes. A coded body (gzip and the like) is
 //!   decoded first so the rules can see inside; one that cannot be decoded
 //!   completely is replaced whole, because it cannot be checked.
+//! - **Bodies that are not whole** (cut at capture or by a read bound): the
+//!   tail from the earliest place a detector could still match past the
+//!   cut is withheld, and the rest redacted ([`Redactor::cut_body_bytes`],
+//!   bn-3ds12).
 //! - **Secret formats**, anywhere in a header value, a URL or a body, whatever
 //!   the field name: JWTs (found by the token search, as written or behind
 //!   percent, base64 or JSON escapes: [`Redactor::formats`], bn-1d8ix), AWS
@@ -71,6 +75,7 @@ use regex::bytes::{Captures, Regex};
 
 use crate::flow::Headers;
 
+mod cut;
 mod html;
 pub mod literal;
 pub mod markup;
@@ -550,6 +555,31 @@ const FORMATS: &[&str] = &[
     r#"-----BEGIN [A-Z ]*PRIVATE KEY-----[^"]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)"#,
 ];
 
+/// The bytes before a cut that [`Redactor::cut_body_bytes`] withholds at
+/// least (bn-3ds12): a floor under its rule ([`cut`]).
+///
+/// Each built-in format, and the `Bearer`/`Basic` rule, is a fixed head and
+/// an open run (or a run that may end at the end of the text, as a PEM key
+/// does), so the bytes of a match before a cut are themselves matched once
+/// they are as long as the format's shortest match. The longest is a PEM
+/// key's head and the closing line it may have, 52 bytes; next is a Google
+/// API key (`AIza` and 35 more, 39 bytes). The floor is that, rounded up to
+/// 64; the test `cut_window_covers_every_format` reads each pattern's
+/// syntax. It is only a floor: what covers a secret of any length, in any
+/// spelling the redactor reads, is the rule of [`cut`] (review cr-2teoo3).
+pub const CUT_WINDOW: usize = 64;
+
+/// What takes the place of the withheld tail of a body that is not whole
+/// ([`Redactor::cut_body_bytes`], bn-3ds12).
+///
+/// The same words whether the capture or an export's read limit cut it;
+/// the export's note says which.
+pub const WITHHELD_NOT_WHOLE: &[u8] = b"[withheld: body not whole]";
+
+/// A `Bearer` or `Basic` credential in text: the scheme word, white space
+/// and at least 8 bytes of token.
+const SCHEME_CREDENTIAL: &str = r"(?i)\b(bearer|basic)([ \t]+)[A-Za-z0-9._~+/=-]{8,}";
+
 /// `sources` as one alternation.
 fn alternation<'a>(sources: impl IntoIterator<Item = &'a str>) -> String {
     sources
@@ -564,7 +594,7 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| {
     // tests, so the fallback never runs. It matches nothing.
     let re = |p: &str| Regex::new(p).unwrap_or_else(|_| never());
     Patterns {
-        scheme_credential: re(r"(?i)\b(bearer|basic)([ \t]+)[A-Za-z0-9._~+/=-]{8,}"),
+        scheme_credential: re(SCHEME_CREDENTIAL),
         // bn-13yf round 12: any `;name=value` path parameter; the name is
         // judged by `is_sensitive_name`, the one list.
         path_param: re(r";([A-Za-z0-9_.-]+)=([^;/?#\s]*)"),
@@ -1316,6 +1346,41 @@ impl Redactor {
                 MASK.to_vec()
             }
         })
+    }
+
+    /// Redacts the bytes of a body that is not whole (bn-3ds12): cut at
+    /// capture (truncated at the cap, interrupted, or still arriving) or
+    /// cut by a read bound. The bytes past the cut are gone, so a secret
+    /// that straddles the cut cannot be matched: `user:pass@host` that lost
+    /// its `@`, or half an AWS key, is left as it is by [`Self::body_bytes`].
+    ///
+    /// So a tail is withheld and [`WITHHELD_NOT_WHOLE`] put in its place,
+    /// and the bytes before it are redacted as [`Self::body_bytes`] does
+    /// (review cr-2teoo3, round 3). The tail starts at the earliest place
+    /// from which some detector of the redactor could still match if more
+    /// bytes followed, in every view the redactor reads (the bytes as they
+    /// are, decoded character references, form and percent decoding, the
+    /// token search's base64 and JSON views), mapped back to the stored
+    /// bytes; and at least [`CUT_WINDOW`] bytes back. The secret formats
+    /// are judged by one anchored DFA built from the redactor's own
+    /// patterns; the token search, user information, escapes cut in two
+    /// and open markup by rules of their own. The rule is applied again to
+    /// the bytes kept until nothing is live at their end. [`cut`] says how
+    /// each detector answers, and which need no answer.
+    ///
+    /// One rule for every export of a cut body: the HAR, `curl`, `HTTPie`
+    /// and raw exports with redaction, and the findings export with
+    /// `--bodies`, all redact a message body through
+    /// `teapot_store::export::redact`, which calls this for every body that
+    /// is not whole. A whole body is never given to it.
+    #[must_use]
+    pub fn cut_body_bytes(&self, headers: &Headers, bytes: &[u8]) -> Vec<u8> {
+        let end = cut::tail_start(self, headers, bytes);
+        let mut out = self.body_bytes(headers, &bytes[..end]);
+        if end < bytes.len() {
+            out.extend_from_slice(WITHHELD_NOT_WHOLE);
+        }
+        out
     }
 
     /// What the redactor's own readers read in `bytes` as a body under
@@ -2667,6 +2732,352 @@ mod tests {
                     prop_assert!(false, "{text}: {why}");
                 }
             }
+        }
+    }
+
+    /// bn-3ds12: the tail window of a body that is not whole.
+    mod cut_window {
+        use super::*;
+        use regex_syntax::hir::{Hir, HirKind};
+
+        /// The shortest match of the branch of `hir` that needs the most
+        /// bytes: an alternation counts as its longest branch, not its
+        /// shortest, so every format of one pattern is held to the bound.
+        fn need(hir: &Hir) -> usize {
+            match hir.kind() {
+                HirKind::Alternation(subs) => subs.iter().map(need).max().unwrap_or(0),
+                HirKind::Concat(subs) => subs.iter().map(need).sum(),
+                HirKind::Repetition(r) => usize::try_from(r.min)
+                    .map_or(usize::MAX, |min| min.saturating_mul(need(&r.sub))),
+                HirKind::Capture(c) => need(&c.sub),
+                _ => hir.properties().minimum_len().unwrap_or(0),
+            }
+        }
+
+        #[test]
+        fn cut_window_covers_every_format() {
+            let mut most = 0;
+            for pattern in FORMATS.iter().chain([&SCHEME_CREDENTIAL]) {
+                let hir = regex_syntax::parse(pattern).expect("a built-in pattern parses");
+                let n = need(&hir);
+                assert!(
+                    n <= CUT_WINDOW,
+                    "{pattern} needs {n} bytes, more than CUT_WINDOW ({CUT_WINDOW})"
+                );
+                most = most.max(n);
+            }
+            // The bound's own documentation says what the longest is.
+            assert_eq!(most, 52, "update CUT_WINDOW's documentation");
+        }
+
+        /// `text` as an HTML body cut at capture: the HTML reader reads a
+        /// cut page (a cut JSON or plain body is masked whole anyway).
+        fn cut(text: &str) -> String {
+            let out =
+                Redactor::standard().cut_body_bytes(&html(), format!("{PAGE}{text}").as_bytes());
+            String::from_utf8(out).expect("text")
+        }
+
+        fn html() -> Headers {
+            let mut headers = Headers::new();
+            headers.push("Content-Type", "text/html; charset=utf-8");
+            headers
+        }
+
+        const PAGE: &str = "<html><body><p>";
+
+        const FILLER: &str = "the quick brown fox jumps over the lazy dog. ";
+
+        const MARK: &str = "[withheld: body not whole]";
+
+        /// The first 4-byte piece of any of `secrets` in `out`.
+        fn piece(out: &str, secrets: &[&str]) -> Option<String> {
+            secrets
+                .iter()
+                .flat_map(|s| s.as_bytes().windows(4))
+                .find(|w| out.as_bytes().windows(4).any(|o| o == *w))
+                .map(|w| String::from_utf8_lossy(w).into_owned())
+        }
+
+        #[test]
+        fn the_tail_is_withheld_and_marked_and_a_whole_body_is_untouched() {
+            let head = FILLER.repeat(8);
+            let out = cut(&format!("{head}AKIAIOSFODNN7E"));
+            assert!(out.ends_with(MARK), "{out}");
+            assert!(!out.contains("AKIA") && !out.contains("ODNN"), "{out}");
+            // The floor: at least the last CUT_WINDOW bytes go.
+            let kept = format!("{PAGE}{}", &head[..head.len() + 14 - CUT_WINDOW]);
+            assert!(out.starts_with(&kept), "{out}");
+            let page = format!("{PAGE}{head}");
+            let whole = Redactor::standard().body_bytes(&html(), page.as_bytes());
+            assert_eq!(whole, page.as_bytes());
+        }
+
+        /// The trailing word: user information is read to a word's last
+        /// `@`, so a word cut by the end is live from its start.
+        #[test]
+        fn the_trailing_word_is_withheld_however_long() {
+            let password = "Sx7".repeat(100);
+            let out = cut(&format!("{}see https://admin:{password}", FILLER.repeat(4)));
+            assert!(out.ends_with(&format!("see {MARK}")), "{out}");
+            // No `:` is needed: a word may get one past the cut.
+            let word = "w".repeat(300);
+            let out = cut(&format!("{FILLER}{word}"));
+            assert!(out.ends_with(&format!("dog. {MARK}")), "{out}");
+        }
+
+        /// Review cr-2teoo3, th-3o24ad: a `:` spelled as a character
+        /// reference, and a mask the formats made inside a password.
+        #[test]
+        fn a_user_information_secret_in_any_spelling_or_split_by_a_mask_is_withheld() {
+            let password = "QXZJ".repeat(50);
+            for colon in ["&#58;", "&#x3A;", "&#37;3A", "&#x25;3A", ":"] {
+                let out = cut(&format!("https://admin{colon}{password}"));
+                assert_eq!(piece(&out, &[&password]), None, "{colon}: {out}");
+                assert!(out.ends_with(MARK), "{out}");
+            }
+            let password = "QXZJ".repeat(30);
+            let out = cut(&format!("https://admin:{password}AKIAQXZJVKQXZJVKQXZJ"));
+            assert_eq!(
+                piece(&out, &[&password, "AKIAQXZJVKQXZJVKQXZJ"]),
+                None,
+                "{out}"
+            );
+        }
+
+        /// Review cr-2teoo3, th-3fk913: an AWS key spelled with character
+        /// references, cut one character short, is longer than the floor.
+        #[test]
+        fn a_format_prefix_spelled_longer_than_the_floor_is_withheld() {
+            for q in ["&#81;", "&#x51;", "&#0081;"] {
+                let spelled = format!("AKIA{}", q.repeat(15));
+                assert!(spelled.len() > CUT_WINDOW);
+                let out = cut(&spelled);
+                assert_eq!(piece(&out, &[&spelled]), None, "{out}");
+                // Whole, the redactor masks the key.
+                let whole = format!("{PAGE}AKIA{}</p></body></html>", q.repeat(16));
+                let whole = Redactor::standard().body_bytes(&html(), whole.as_bytes());
+                assert_eq!(piece(&String::from_utf8_lossy(&whole), &["AKIA"]), None);
+            }
+        }
+
+        /// Review cr-2teoo3, th-1h4icn: a JWT cut inside its claims has one
+        /// dot, so the token search does not see a token.
+        #[test]
+        fn a_token_cut_in_its_claims_is_withheld() {
+            let header = "eyJhbGciOiJIUzI1NiJ9";
+            let claims = format!(r#"{{"secret":"{}"}}"#, "QXZJVK".repeat(24));
+            let claims = base64_url(claims.as_bytes());
+            assert!(claims.len() > 200);
+            for at in [10, 36, 100, claims.len() - 1] {
+                let out = cut(&format!("token {header}.{}", &claims[..at]));
+                assert_eq!(piece(&out, &[header, &claims[..at]]), None, "{at}: {out}");
+            }
+        }
+
+        fn base64_url(bytes: &[u8]) -> String {
+            use base64::Engine as _;
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+        }
+
+        /// A PEM key cut on any of its lines: the format's DFA is alive from
+        /// the opening line over every line, so it is withheld from there.
+        /// A quote after the opening line stops the format (`[^"]`), and
+        /// the whole-body redactor then masks no line either: the cut rule
+        /// withholds nothing the redactor would mask (review cr-2teoo3,
+        /// round 3; the opening-mark rule of round 2 is gone).
+        #[test]
+        fn a_pem_key_cut_on_any_line_is_withheld() {
+            let lines = [
+                "MIIEowIBAAKCAQEAQXZJVKqxzjvk0123QXZJVKqxzjvk",
+                "QXZJVKqxzjvkQXZJVKqxzjvkABCDEFQXZJVKqxzjvk01",
+                "VKqxzjvkQXZJVKqxzjvk9876QXZJVKqxzjvkQXZJVKqx",
+            ];
+            let key = format!("-----BEGIN RSA PRIVATE KEY-----\n{}\n", lines.join("\n"));
+            for (at, _) in key.char_indices().skip(40) {
+                let out = cut(&key[..at]);
+                assert_eq!(piece(&out, &lines), None, "{at}: {out}");
+            }
+            let quoted = key.replacen("KEY-----\n", "KEY-----\"\n", 1);
+            let whole = format!("{PAGE}{quoted}</p></body></html>");
+            let whole = Redactor::standard().body_bytes(&html(), whole.as_bytes());
+            assert!(piece(&String::from_utf8_lossy(&whole), &lines).is_some());
+        }
+
+        #[test]
+        fn the_tail_never_starts_inside_a_character() {
+            for pad in 0..4 {
+                let text = format!("{}{}", "x ".repeat(pad), "é".repeat(100));
+                let out = cut(&text);
+                assert!(out.ends_with(MARK), "{out}");
+            }
+        }
+
+        /// Review cr-2teoo3 round 2, th-2zbh3m: an apostrophe is a byte of
+        /// user information (an RFC 3986 sub-delimiter), and a word is read
+        /// to its `@` whatever stands in it, so a password cut before its
+        /// `@` is withheld from the start of its word, wherever the
+        /// apostrophe stands in it.
+        #[test]
+        fn a_password_with_an_apostrophe_cut_before_its_marker_is_withheld() {
+            let a = "QXZJ".repeat(50);
+            let b = "VKQX".repeat(50);
+            for password in [format!("{a}'{b}"), format!("'{a}{b}"), format!("{a}{b}'")] {
+                let url = format!("https://admin:{password}");
+                let whole = format!("{PAGE}{url}@db.test</p></body></html>");
+                let whole = Redactor::standard().body_bytes(&html(), whole.as_bytes());
+                let whole = String::from_utf8_lossy(&whole);
+                assert_eq!(piece(&whole, &[&a, &b]), None, "{whole}");
+                for at in "https://admin:".len()..=url.len() {
+                    let out = cut(&url[..at]);
+                    assert_eq!(piece(&out, &[&a, &b]), None, "{at}: {out}");
+                }
+            }
+        }
+
+        /// Review cr-2teoo3 round 2, th-2zbh3m: a JWT in standard base64
+        /// with white space the base64 view skips inside it, cut where its
+        /// first 200 characters decode to the header and one dot only.
+        #[test]
+        fn a_base64_wrapped_token_split_by_white_space_is_withheld() {
+            use base64::Engine as _;
+            let header = "eyJhbGciOiJIUzI1NiJ9";
+            let claims = format!(r#"{{"secret":"{}"}}"#, "QXZJVK".repeat(24));
+            let claims = base64_url(claims.as_bytes());
+            assert_eq!(claims.len(), 210);
+            let token = format!("{header}.{claims}.c2ln");
+            let e = base64::engine::general_purpose::STANDARD.encode(token);
+            // The vertical tab is among the bytes the view skips, but the
+            // HTML reader masks a page that holds one whole.
+            for space in ["\t", "\n", "\x0c", "\r", " ", "\x0b"] {
+                let wrapped = format!("{}{space}{}", &e[..100], &e[100..]);
+                let whole = format!("{PAGE}{wrapped}</p></body></html>");
+                let whole = Redactor::standard().body_bytes(&html(), whole.as_bytes());
+                let whole = String::from_utf8_lossy(&whole);
+                assert_eq!(piece(&whole, &[&e[..100]]), None, "{space:?}: {whole}");
+                let out = cut(&format!("{}{space}{}", &e[..100], &e[100..200]));
+                assert_eq!(piece(&out, &[&e[..200]]), None, "{space:?}: {out}");
+                for at in (0..wrapped.len()).step_by(7) {
+                    let out = cut(&wrapped[..at]);
+                    assert_eq!(piece(&out, &[&e]), None, "{space:?} {at}: {out}");
+                }
+            }
+        }
+
+        /// A sample of each detector the cut rule answers for: every
+        /// built-in format, `Bearer`, a token as written and in base64
+        /// split by a line break, user information with an apostrophe and
+        /// with its colon spelled as a reference. Each as its name, the
+        /// text placed in a body, and the secret in it.
+        fn samples() -> Vec<(&'static str, String, String)> {
+            use base64::Engine as _;
+            let s = "QXZJVKqxzjvk";
+            let header = "eyJhbGciOiJIUzI1NiJ9";
+            let claims = format!(r#"{{"secret":"{}"}}"#, "QXZJVK".repeat(12));
+            let token = format!("{header}.{}.c2lnbmF0dXJl", base64_url(claims.as_bytes()));
+            let e = base64::engine::general_purpose::STANDARD.encode(&token);
+            let pem = format!(
+                "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIB{s}{s}\n{s}{s}{s}\n-----END RSA PRIVATE KEY-----"
+            );
+            let one = |name, text: String| (name, text.clone(), text);
+            vec![
+                one("aws", "AKIAQXZJVKQXZJVKQXZJ".to_owned()),
+                one("github", format!("ghp_{s}{s}{s}")),
+                one("github pat", format!("github_pat_{s}_{s}")),
+                one("slack", format!("xoxb-{s}-{s}")),
+                one("stripe", format!("sk_live_{s}{s}")),
+                one("webhook", format!("whsec_{s}{s}")),
+                one("google", format!("AIza{s}{s}{s}")),
+                one("pem", pem),
+                ("bearer", format!("Bearer {s}{s}"), format!("{s}{s}")),
+                one("token", token),
+                one("base64 token", format!("{}\n{}", &e[..60], &e[60..])),
+                (
+                    "user information",
+                    format!("https://admin:{s}'{s}@db.test/x"),
+                    format!("{s}'{s}"),
+                ),
+                (
+                    "spelled colon",
+                    format!("https://admin&#58;{s}{s}@db.test/x"),
+                    format!("{s}{s}"),
+                ),
+            ]
+        }
+
+        /// `text` percent-encoded but for letters, digits and `-_.`.
+        fn form_encoded(text: &str) -> String {
+            text.bytes()
+                .map(|b| {
+                    if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+                        char::from(b).to_string()
+                    } else {
+                        format!("%{b:02X}")
+                    }
+                })
+                .collect()
+        }
+
+        /// Review cr-2teoo3 round 3: for every sample, in an HTML page and
+        /// in a form, cut at every offset, no 4-byte piece of its secret
+        /// that the whole-body redactor masks (and that stands nowhere else
+        /// in the body) is in the redacted cut body.
+        #[test]
+        fn no_cut_of_any_detectors_secret_keeps_what_the_whole_body_masks() {
+            let mut form = Headers::new();
+            form.push("Content-Type", "application/x-www-form-urlencoded");
+            let r = Redactor::standard();
+            let mut checked = 0;
+            for (name, text, secret) in samples() {
+                let bodies = [
+                    (
+                        "html",
+                        html(),
+                        format!("{PAGE}see me "),
+                        text.clone(),
+                        " the end.</p></body></html>".to_owned(),
+                    ),
+                    (
+                        "form",
+                        form.clone(),
+                        "a=1&note=see+me&v=".to_owned(),
+                        form_encoded(&text),
+                        "&b=2".to_owned(),
+                    ),
+                ];
+                for (kind, headers, head, written, tail) in bodies {
+                    let body = format!("{head}{written}{tail}");
+                    let whole = r.body_bytes(&headers, body.as_bytes());
+                    let elsewhere = format!("{head}{tail}");
+                    let spellings = [secret.clone(), form_encoded(&secret)];
+                    let pieces: BTreeSet<&[u8]> = spellings
+                        .iter()
+                        .flat_map(|s| s.as_bytes().windows(4))
+                        .filter(|w| !elsewhere.as_bytes().windows(4).any(|o| o == *w))
+                        .filter(|w| !whole.windows(4).any(|o| o == *w))
+                        .collect();
+                    if kind == "html" {
+                        assert!(
+                            pieces.len() > 4,
+                            "{name}: the whole page masks it: {}",
+                            String::from_utf8_lossy(&whole)
+                        );
+                    }
+                    for stored in 1..=body.len() {
+                        let out = r.cut_body_bytes(&headers, &body.as_bytes()[..stored]);
+                        assert!(out.ends_with(WITHHELD_NOT_WHOLE), "{name} {kind} {stored}");
+                        if let Some(w) = out.windows(4).find(|w| pieces.contains(w)) {
+                            panic!(
+                                "{name} in a {kind}, cut at {stored}: {:?} survives: {}",
+                                String::from_utf8_lossy(w),
+                                String::from_utf8_lossy(&out)
+                            );
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+            assert!(checked > 1000, "{checked}");
         }
     }
 }

@@ -856,7 +856,10 @@ fn body_json(msg: &Msg, body: &msg::BodyData) -> Value {
             return json!({ "included": false, "reason": why });
         }
     };
-    let truncated = bytes.len() > MAX_BODY_BYTES || body.cut;
+    // bn-3ds12: a body cut at capture is not whole either.
+    let truncated = bytes.len() > MAX_BODY_BYTES
+        || body.cut
+        || body.completeness != teapot_core::flow::Completeness::Complete;
     let kept = &bytes[..bytes.len().min(MAX_BODY_BYTES)];
     match std::str::from_utf8(kept) {
         Ok(text) => json!({

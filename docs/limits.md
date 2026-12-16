@@ -545,6 +545,25 @@ first challenge prints the command that does. See
   fixes (`bn-37b2`, `bn-4j5i`, `bn-f11l`) do not scrub earlier development
   rows. Inspect historical data before sharing. Size and expansion limits
   protect against malformed or hostile content and can leave partial data.
+  A body that is not whole (cut at the 20 MiB capture cap, ended early, still
+  arriving, or cut by an export's read limit) can end inside a secret the
+  redactor cannot match without its rest. A redacted export (the HAR, a
+  redacted `curl`, `HTTPie` or raw export, `findings export --bodies`)
+  therefore withholds the tail of such a body from the earliest place where
+  some rule of the redactor could still match if more bytes followed, and at
+  least the last 64 bytes. It looks in every form the redactor reads: the
+  bytes as they are, HTML character references and form escapes decoded,
+  and the percent, JSON and base64 views of the token search. The secret
+  formats are judged by one automaton built from the redactor's own
+  patterns. A token counts from where its shape could still complete, and
+  user information from the start of the last word (only white space ends a
+  word). An escape cut in two, and a tag left open, count from their first
+  byte. The bytes before the tail are redacted as a body of their own. A
+  body whose last word runs from its start (a form body, say) is withheld
+  whole. The tail is replaced by
+  `[withheld: body not whole]` and a note says why the body is not whole
+  (`bn-3ds12`). `flows show` and the TUI show stored bytes as they are,
+  unredacted, as they show a whole body.
   See [Capture](capture.md) and [M5 exit §9](../notes/m5-exit.md#9-decisions-and-deviations-of-m5).
 - TUI updates are scheduled around input and render ticks. The flow table
   displays up to the newest 100,000 matches for the current filter. Initial

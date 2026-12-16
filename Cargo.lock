@@ -3588,6 +3588,8 @@ dependencies = [
  "proptest",
  "publicsuffix",
  "regex",
+ "regex-automata",
+ "regex-syntax",
  "ring",
  "rustix",
  "saphyr-parser",

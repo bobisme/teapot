@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc f90e94bc00d7b7977d5240c66b87ad0ede3864d0d2c03b88a21753cd65e35674 # shrinks to credential = Credential { text: "https://admin:QXXzkJJQ@db.internal/x", secret: "QXXzkJJQ" }, html = true, filler = 177, cut = Truncated

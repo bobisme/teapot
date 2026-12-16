@@ -5,9 +5,9 @@
 //! Owner: bn-148.
 
 use teapot_core::decode::{Limits, decode_body};
-use teapot_core::flow::Headers;
+use teapot_core::flow::{Completeness, Headers};
 
-pub use teapot_core::redact::{MASK, Redactor};
+pub use teapot_core::redact::{CUT_WINDOW, MASK, Redactor, WITHHELD_NOT_WHOLE};
 
 use super::msg::{Line, Msg};
 
@@ -58,6 +58,17 @@ fn body(r: &Redactor, msg: &mut Msg) -> bool {
     let Some(body) = &mut msg.body else {
         return false;
     };
+    // bn-3ds12: bytes that are not the whole body (cut at capture, or by
+    // the read bound) end at a cut a secret may straddle; the redactor
+    // withholds that tail ([`Redactor::cut_body_bytes`]). Why, for the note
+    // (review cr-2teoo3: the capture and the read limit are told apart).
+    let why = match body.completeness {
+        Completeness::Truncated => Some("it was cut at the capture cap"),
+        Completeness::Interrupted => Some("it ended early when captured"),
+        Completeness::Partial => Some("it was still arriving when read"),
+        Completeness::Complete if body.cut => Some("the export's read limit cut it"),
+        Completeness::Complete => None,
+    };
     let Some(bytes) = body.bytes.take() else {
         return false;
     };
@@ -82,7 +93,23 @@ fn body(r: &Redactor, msg: &mut Msg) -> bool {
             }
         }
     }
-    body.bytes = Some(r.body_bytes(&msg.headers, &bytes));
+    body.bytes = Some(if let Some(why) = why {
+        let out = r.cut_body_bytes(&msg.headers, &bytes);
+        if out.ends_with(WITHHELD_NOT_WHOLE) {
+            let side = if matches!(msg.line, Line::Response { .. }) {
+                "response"
+            } else {
+                "request"
+            };
+            msg.notes.push(format!(
+                "the {side} body is not whole: {why}; its tail before the cut is withheld, for a secret cut there cannot be found ({})",
+                String::from_utf8_lossy(WITHHELD_NOT_WHOLE)
+            ));
+        }
+        out
+    } else {
+        r.body_bytes(&msg.headers, &bytes)
+    });
     decoded
 }
 

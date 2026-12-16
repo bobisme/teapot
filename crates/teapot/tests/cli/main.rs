@@ -8,6 +8,7 @@ mod browser;
 mod browser_tests_guard;
 mod browser_tests_verdict;
 mod ca;
+mod capture_cut;
 mod child_spawns;
 mod fake_renderer;
 mod flow_selectors;

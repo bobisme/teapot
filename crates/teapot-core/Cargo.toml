@@ -30,6 +30,9 @@ libc = "0.2"
 memchr.workspace = true
 publicsuffix.workspace = true
 regex.workspace = true
+# bn-3ds12: the cut rule's DFA of the redactor's patterns (redact/cut).
+regex-automata.workspace = true
+regex-syntax.workspace = true
 # bn-2znx (M6.5): `token sign` (core/token/sign) signs with a supplied key.
 ring.workspace = true
 # bn-3hnr (M6.5): the YAML event parser of core/api_doc (`api import`).

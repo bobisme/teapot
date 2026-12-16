@@ -833,6 +833,65 @@ fn decode(text: &str, attribute: bool, references: &Budget) -> Option<String> {
     Some(out)
 }
 
+/// `body` with each character reference [`decode`] reads decoded, wherever
+/// it stands (text, attribute value or tag), and where each decoded byte
+/// starts in `body`: its reference, or itself (bn-3ds12, the cut rule's
+/// view of a markup body, [`super::cut`]). A reference [`decode`] does not
+/// decode, or a numeric one to a character it refuses, stays as written:
+/// the reader masks a body that holds one whole, so the view need not read
+/// it.
+pub(super) fn reference_view(body: &[u8]) -> (Vec<u8>, Vec<u32>) {
+    let at = |i: usize| u32::try_from(i).unwrap_or(u32::MAX);
+    let mut out = Vec::with_capacity(body.len());
+    let mut map = Vec::with_capacity(body.len());
+    let mut i = 0;
+    while i < body.len() {
+        let mut push = |bytes: &[u8], from: usize| {
+            out.extend_from_slice(bytes);
+            map.extend(std::iter::repeat_n(at(from), bytes.len()));
+        };
+        if body[i] != b'&' {
+            push(&body[i..=i], i);
+            i += 1;
+            continue;
+        }
+        let after = &body[i + 1..];
+        let decoded = if after.first() == Some(&b'#') {
+            let (digits, radix, skip) = match after.get(1) {
+                Some(b'x' | b'X') => (&after[2..], 16, 2),
+                _ => (&after[1..], 10, 1),
+            };
+            let len = digits
+                .iter()
+                .position(|b| !char::from(*b).is_digit(radix))
+                .unwrap_or(digits.len());
+            (len > 0 && len <= 8 && digits.get(len) == Some(&b';'))
+                .then(|| std::str::from_utf8(&digits[..len]).ok())
+                .flatten()
+                .and_then(|d| u32::from_str_radix(d, radix).ok())
+                .and_then(reference_char)
+                .map(|c| (c, 1 + skip + len + 1))
+        } else {
+            let len = after
+                .iter()
+                .position(|b| !b.is_ascii_alphanumeric())
+                .unwrap_or(after.len());
+            (after.get(len) == Some(&b';'))
+                .then(|| NAMED.iter().find(|(n, _)| n.as_bytes() == &after[..len]))
+                .flatten()
+                .map(|&(_, c)| (c, 1 + len + 1))
+        };
+        if let Some((c, width)) = decoded {
+            push(c.encode_utf8(&mut [0; 4]).as_bytes(), i);
+            i += width;
+        } else {
+            push(b"&", i);
+            i += 1;
+        }
+    }
+    (out, map)
+}
+
 /// The character a numeric reference stands for, when it is one a browser
 /// keeps as it is: not NUL, a surrogate, past Unicode, a C1 code (which
 /// browsers map to Windows-1252), another control, or a noncharacter.
