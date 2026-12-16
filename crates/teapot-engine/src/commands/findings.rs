@@ -954,9 +954,32 @@ fn page(d: &FindingDetail) -> String {
     } else if d.detail.as_object().is_some_and(|m| !m.is_empty()) {
         section(&mut page, "Detail", &compact(&d.detail));
     }
+    callbacks_section(&mut page, &d.detail);
     reproduction_section(&mut page, d);
     evidence_section(&mut page, d);
     page
+}
+
+/// bn-bpe4: a blind finding's callbacks: every one counted, the first few
+/// kept (as the detail holds them, scrubbed).
+fn callbacks_section(page: &mut String, detail: &serde_json::Value) {
+    if let Some(callbacks) = teapot_store::export::findings::Callbacks::of(detail) {
+        let _ = writeln!(page, "\nCallbacks");
+        let head = format!(
+            "{} in all, the first {} kept:",
+            callbacks.count,
+            callbacks.kept.len()
+        );
+        let kept = callbacks
+            .kept
+            .iter()
+            .map(|k| format!("- {}", teapot_store::export::findings::Callbacks::line(k)));
+        for line in std::iter::once(head).chain(kept) {
+            for part in wrap(&plain(&line), WIDTH - 2) {
+                let _ = writeln!(page, "  {part}");
+            }
+        }
+    }
 }
 
 fn reproduction_section(page: &mut String, d: &FindingDetail) {

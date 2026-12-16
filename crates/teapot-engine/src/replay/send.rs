@@ -723,6 +723,44 @@ struct Outbound {
     /// The transport may have emitted more than the recorded wire prefix.
     wire_unknown: bool,
     recorded_at: OffsetDateTime,
+    /// bn-bpe4: when the whole request was written (HTTP/1: the last byte
+    /// written and flushed; HTTP/2: the frame that ended the stream
+    /// written), on the engine's clock. `None` when it was not written
+    /// whole or the transport cannot tell when (the alternate transport,
+    /// which counts no bytes).
+    whole_at: Option<OffsetDateTime>,
+}
+
+impl Outbound {
+    /// bn-bpe4: this attempt's report to the send's [`super::WriteClock`].
+    const fn write_report(&self) -> super::Written {
+        match self.whole_at {
+            Some(at) => super::Written::Whole(at),
+            None if self.written > 0 || self.wire_unknown => super::Written::Part,
+            None => super::Written::Nothing,
+        }
+    }
+}
+
+/// bn-bpe4: one attempt's report to the send's [`super::WriteClock`]: an
+/// attempt that ends before it reports (its future dropped mid-write) wrote
+/// an unknown part.
+struct Attempt<'a>(Option<&'a super::WriteClock>);
+
+impl Attempt<'_> {
+    fn report(mut self, written: super::Written) {
+        if let Some(clock) = self.0.take() {
+            clock.report(written);
+        }
+    }
+}
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        if let Some(clock) = self.0.take() {
+            clock.report(super::Written::Part);
+        }
+    }
 }
 
 struct Exchanged {
@@ -1046,6 +1084,8 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         {
             emission_lease = Self::acquire_clearance(leg, conn.alpn_offer())?;
         }
+        // bn-bpe4: from here bytes of the request may leave.
+        let attempt = Attempt(leg.written);
         let exchanged = match connected {
             Transport::Http1(conn) => {
                 Box::pin(self.exchange_http1(
@@ -1087,6 +1127,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             released_step,
             release_ambiguous,
         } = exchanged;
+        attempt.report(outbound.write_report());
         let written = outbound.written;
         let sent_bytes_known = !outbound.wire_unknown;
         let kept_sent = keep.then_some(outbound.sent);
@@ -1809,6 +1850,10 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             "wire-unknown without Started or ResponseHead evidence"
         );
         let sent_at = self.clock.now_utc();
+        // bn-bpe4: whole only when every byte was written and flushed with
+        // nothing failing, on a transport that counts what it wrote.
+        let whole_at = (failed.is_none() && !wire_unknown && written == prepared.bytes.len())
+            .then_some(sent_at);
         let mut sent = prepared.sent.clone();
         let head_len = prepared.head_len.min(prepared.bytes.len());
         sent.raw_head = WireBytes(prepared.bytes[..written.min(head_len)].to_vec());
@@ -1827,6 +1872,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             sent_complete: written == prepared.bytes.len(),
             wire_unknown,
             recorded_at: sent_at,
+            whole_at,
         };
         // Every request byte (including a held race's release byte) has
         // crossed or the bounded write failed. Response reading is outside
@@ -1910,6 +1956,9 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 sent_complete: wire.body_done,
                 wire_unknown: wire.open_evidence == h2::OpenEvidence::PossibleEmission,
                 recorded_at: self.clock.now_utc(),
+                whole_at: wire
+                    .body_done_at
+                    .filter(|_| wire.body_done && wire.open_evidence == h2::OpenEvidence::Counted),
             },
             answer,
             read,

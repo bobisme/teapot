@@ -623,6 +623,22 @@ impl Recorder {
         self
     }
 
+    /// bn-bpe4: `value` as a finding's detail is written: sensitive keys
+    /// masked, strings scrubbed, bounded ([`clean::Cleaner::object`]). For
+    /// a part added to a stored detail later (a blind finding's kept
+    /// interactions, `crate::oob_blind`).
+    #[must_use]
+    pub fn clean_detail(&self, value: &serde_json::Value) -> serde_json::Value {
+        self.cleaner.object(value, MAX_JSON).0
+    }
+
+    /// bn-bpe4 (review th-zpzef8): `text` redacted whole by the rules every
+    /// detail is cleaned with, nothing cut ([`clean::Cleaner::scrub`]).
+    #[must_use]
+    pub fn scrub_text(&self, text: &str) -> String {
+        self.cleaner.scrub(text)
+    }
+
     /// Open findings by severity, as of the last write or refresh.
     #[must_use]
     pub fn counts(&self) -> FindingCounts {

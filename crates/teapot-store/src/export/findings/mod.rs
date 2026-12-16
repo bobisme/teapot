@@ -71,6 +71,65 @@ use crate::query::{FlowReader, QueryError};
 /// The name of the JSON document and of the SARIF run's `properties.teapot`.
 pub const SCHEMA_NAME: &str = "teapot.findings-export";
 
+/// bn-bpe4: a blind finding's callbacks as its detail keeps them.
+///
+/// The engine's `oob_blind` counts every one (`interaction_count`) and keeps
+/// the first few (`interactions`, each scrubbed with the rest of the
+/// detail).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Callbacks {
+    /// How many interactions the finding was matched from.
+    pub count: u64,
+    /// The first of them, as kept.
+    pub kept: Vec<Value>,
+}
+
+impl Callbacks {
+    /// The callbacks `detail` names; `None` for a finding that is not a
+    /// blind one (no `interactions` list).
+    #[must_use]
+    pub fn of(detail: &Value) -> Option<Self> {
+        let kept = detail.get("interactions")?.as_array()?.clone();
+        let count = detail
+            .get("interaction_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(kept.len() as u64);
+        Some(Self { count, kept })
+    }
+
+    /// One kept interaction in words: its protocol, source and time, and
+    /// whether the source is a claim. Its text is as the detail holds it
+    /// (scrubbed); the caller makes it safe for its format.
+    #[must_use]
+    pub fn line(kept: &Value) -> String {
+        let field = |name: &str| kept.get(name).and_then(Value::as_str).unwrap_or("?");
+        let claim = match kept.get("source_verified").and_then(Value::as_bool) {
+            Some(true) => "",
+            Some(false) => " (source a claim: unverified)",
+            None => " (source not reported as verified)",
+        };
+        let question = kept
+            .get("dns")
+            .and_then(|d| {
+                Some(format!(
+                    " {} {}",
+                    d.get("type_name")?.as_str()?,
+                    d.get("name")?.as_str()?
+                ))
+            })
+            .unwrap_or_default();
+        format!(
+            "{} {}{} from {}{} at {}",
+            field("id"),
+            field("protocol"),
+            question,
+            field("source"),
+            claim,
+            field("received_at")
+        )
+    }
+}
+
 /// The version of the JSON document and of the properties teapot adds to the
 /// SARIF and Markdown outputs. A change that breaks a reader raises it.
 pub const EXPORT_VERSION: u32 = 1;

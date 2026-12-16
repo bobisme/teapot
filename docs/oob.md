@@ -213,9 +213,17 @@ not apply to the server: it is not a target.
 
 Four active checks prove a flaw only by a callback to the server. They run
 in a scan (`teapot scan start`) of a project that names an `[oob]` server.
-Without one they are not planned, and the scan result's `oob` says why
-(`state: not-configured` and the reason); when `--checks` names one, the
-advice says it too (`oob-not-planned`).
+The scan result has an `oob` part only when the scan selects a blind
+check:
+
+- With `[oob]`, a scan that plans one has the part (`state: ready`).
+- Without `[oob]`, a scan whose `--checks` selects one does not plan it.
+  The part says why (`state: not-configured` and the reason), and so does
+  the advice (`oob-not-planned`). The scan runs its other checks. Not
+  running the blind ones does not make it incomplete.
+- Without `[oob]`, a scan with no `--checks` (the profile's checks, the
+  blind ones among them) leaves the blind checks out and has no `oob` part.
+- A scan that selects no blind check has no `oob` part.
 
 | Check | Points | Payloads (each holds the label) |
 | --- | --- | --- |
@@ -234,8 +242,18 @@ Each check mints one label per insertion point, check and scan
 mint`. The label is recorded with the job, the check, the endpoint's flow,
 the point, the address the server saw the mint come from (teapot's own
 egress) and the mint's three times. A send whose payload holds the label is
-recorded with its flow and the time it was admitted, before anything of it
-was written. If a label cannot be minted (the server is unreachable, the
+recorded with its flow and its write time: when the sender finished writing
+the request that carried the label (the last byte of its body over
+HTTP/1.1, the end of its stream's body over HTTP/2, on the engine's clock).
+That time is the lower bound of the send window: "the first send" below is
+the first such write. A retry of the same send (after a login, a challenge
+or an unknown outcome) does not move it: the first write that went out
+whole counts. Every send that carries a blind label sets it the same way:
+a payload, a payload sent through a macro's link, the control's own
+request, and the control sent through a link. A send whose write time is
+not known (its write failed midway, or its transport does not say when it
+ended, as the impersonating transport does not) is recorded without one,
+and its label gives no finding (`write-unknown`). If a label cannot be minted (the server is unreachable, the
 pin or the secret is refused, the pass does not allow it), the run sends
 nothing and is unevaluated; every later run of that scan refuses at once
 with the same reason, and the result's `oob` is `state: unavailable` with
@@ -318,12 +336,15 @@ decides:
 1. `control`: an interaction of a control label. It makes the point's
    interactions `path-fetch`.
 2. `no-send`: no send that carried the label was recorded.
-3. `no-control`: a send of the label did not carry its control, or the
+3. `write-unknown`: a send that carried the label has no write time, so
+   the window has no lower bound. Inconclusive: it fails closed, never a
+   finding.
+4. `no-control`: a send of the label did not carry its control, or the
    control's own request was not recorded (a label minted by an older
    teapot). Inconclusive.
-4. `path-fetch`: the point's control label was called. Inconclusive.
-5. `unknown-source`: the source address does not read.
-6. `source-excluded`: it came from the excluded set, over a verified
+5. `path-fetch`: the point's control label was called. Inconclusive.
+6. `unknown-source`: the source address does not read.
+7. `source-excluded`: it came from the excluded set, over a verified
    source (see below):
    - the address the server saw the mint come from. That is teapot
      itself, or a target that shares teapot's egress: one on the same host,
@@ -352,20 +373,42 @@ decides:
    becomes a finding, the finding says the source is a claim
    (`source_claim`) and which excluded address it claims (`excluded_claim`:
    `egress` or `excluded-sources`).
-7. `before-send`: it came certainly before the first send that carried the
+8. `before-send`: it came certainly before the first send that carried the
    label (see [The clock](#the-clock)).
-8. `after-window`: it came more than `--oob-window` seconds after the
+9. `after-window`: it came more than `--oob-window` seconds after the
    first send that carried the label (see [The window](#the-window)). The
    window is kept with the label, so a later `teapot oob poll` applies the
    same bound.
-9. Otherwise it is the check's finding at the endpoint and point, once the
-   point is decided (see [Deciding](#deciding)); until then it is
-   `pending`. Its evidence is the sends that carried the label and can
-   have come before the interaction. Its detail names the label, its
-   control, the window, the first send's flow and time, the interaction
-   (id, protocol, source, time, method, target, host, raw SHA-256 and
-   length), the egress and the excluded networks kept with the label. The
-   client secret is never in it.
+10. Otherwise it is the check's finding at the endpoint and point, once the
+    point is decided (see [Deciding](#deciding)); until then it is
+    `pending`. Its evidence is the sends that carried the label and can
+    have come before the interaction. Its detail names the label, its
+    control, the window, the first send's flow and write time, the
+    callbacks (below), the egress and the excluded networks kept with the
+    label. The client secret is never in it.
+
+A label can be called back many times: a command run after each of five
+separators, a name looked up and then fetched, a resolver that asks again.
+All its callbacks that are findings make one finding. Its detail counts
+every one (`interaction_count`) and keeps the first 8 judged
+(`interactions`): each with its id, protocol, source, `source_verified`
+and `source_claim`, time, method, target, host, SNI, DNS question, note,
+raw SHA-256 and length. Each text field is scrubbed whole first (secret
+formats, URL user information), and only then cut to its own bound (256
+bytes for the target, host, SNI, note and DNS name), as written in JSON.
+A cut never comes first: it could split a password from the `@` that marks
+it. A field over 16 KiB is not scrubbed in parts: it is withheld whole
+(`[withheld: too long]`), and so is a cut text that scrubbing again would
+change. `shortened` names the fields cut or withheld. So one kept
+interaction is at most 4096 bytes and the list at most 32 KiB, half of
+what a detail may hold. The engine copies each interaction whole: a
+listed time, protocol or address longer than the project keeps is
+refused (`oob-interaction-too-large`), never cut.
+`findings show` (JSON and text, a `Callbacks` section) and every export
+show the count and the kept ones (the detail in JSON, `callbacks` in the
+SARIF result's properties, a `Callbacks:` line in Markdown). A finding
+recorded before this (one `interaction`) becomes a list of it when its
+label is called again.
 
 `oob.matched` counts each verdict. `findings` counts distinct findings: a
 callback that merges into a finding already counted is not counted again,

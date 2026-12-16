@@ -167,6 +167,13 @@ fn result(f: &Exported, rule_index: Option<usize>) -> Value {
     {
         properties.insert("doubt".into(), json!(doubt));
     }
+    // bn-bpe4: a blind finding's callbacks: the count and the kept ones.
+    if let (Some(callbacks), Some(Value::Object(properties))) = (
+        super::Callbacks::of(&row.detail),
+        result.get_mut("properties"),
+    ) {
+        properties.insert("callbacks".into(), json!(callbacks));
+    }
     Value::Object(result)
 }
 

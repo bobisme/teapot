@@ -1411,6 +1411,71 @@ fn an_expired_session_gets_one_login_and_one_retry() {
     });
 }
 
+/// bn-bpe4: the sender reports when it wrote the request whole
+/// (`Send::written`), the lower bound a blind check's send window needs: a
+/// send answered logged out, then retried after a login, reports its first
+/// write (before the retry began), which the retry never moves; a send
+/// written whole and then dropped by the peer reports its write, the time
+/// its flow says the request was written.
+#[test]
+fn a_send_reports_when_it_wrote_its_request_whole_whatever_ran_first() {
+    seeds(|seed| {
+        let run = world(seed, ALICE, |cx, ctl| async move {
+            let written = |mut replay: Replay| {
+                let clock = teapot_engine::replay::WriteClock::default();
+                replay.written = Some(clock.clone());
+                (replay, clock)
+            };
+            let sent_at = |s: &SessionSent| {
+                s.replayed
+                    .hops
+                    .first()
+                    .and_then(|h| h.answer.as_ref())
+                    .and_then(|a| a.request_sent.timing.body_done)
+            };
+            let started = |s: &SessionSent| {
+                s.replayed
+                    .hops
+                    .first()
+                    .and_then(|h| h.answer.as_ref())
+                    .map(|a| a.request_sent.timing.start)
+            };
+            // Logged in first (no cookie yet): the write is this request's.
+            let asked = ctl.clock.now_utc();
+            let (replay, first_clock) = written(send(APP, "GET", "/app/api/me", None, &[]));
+            let first = as_alice(&cx, &ctl.sender, replay).await.expect("sent");
+            let first_at = first_clock.whole_at();
+            let first_ok = first.relogin.as_ref().is_some_and(|r| r.retried)
+                && first_at.is_some()
+                && first_at >= Some(asked)
+                && first_at <= started(&first);
+            as_alice(
+                &cx,
+                &ctl.sender,
+                send(APP, "POST", "/app/_expire", None, &[]),
+            )
+            .await
+            .expect("expired");
+            // Logged out, a login, one retry: the first write stands.
+            let (replay, retry_clock) = written(send(APP, "GET", "/app/api/me", None, &[]));
+            let retried = as_alice(&cx, &ctl.sender, replay).await.expect("sent");
+            let retry_at = retry_clock.whole_at();
+            let retry_ok = retried.relogin.as_ref().is_some_and(|r| r.retried)
+                && retry_at.is_some()
+                && retry_at <= started(&retried);
+            // Written whole, then the peer dropped the connection.
+            let (replay, dropped_clock) = written(send(APP, "GET", "/app/api/act-drop", None, &[]));
+            let dropped = as_alice(&cx, &ctl.sender, replay).await;
+            let dropped_ok = word(&dropped) == "unknown"
+                && dropped_clock.whole_at().is_some()
+                && dropped_clock.whole_at() == dropped.as_ref().ok().and_then(sent_at);
+            (first_ok, retry_ok, dropped_ok)
+        });
+        assert_eq!(run.output.out, (true, true, true));
+        run
+    });
+}
+
 /// A login that does not log in: one retry, then the session is paused
 /// with the evidence, and the next send is refused before anything is sent.
 #[test]

@@ -1883,9 +1883,6 @@ async fn send_message(
         Ok(admission) => admission,
         Err(refusal) => return Ok(refusal),
     };
-    // bn-283t: when a payload that carries a blind check's label was
-    // admitted: before anything of it was written to the target.
-    let admitted_ns = crate::commands::oob::nanos(engine.clock.now_utc());
     {
         let mut st = state(call);
         match kind {
@@ -1907,6 +1904,12 @@ async fn send_message(
     }
     send.tags = vec![TAG.to_owned(), format!("check:{}", run.check.id)];
     send.job = Some(job.id());
+    // bn-bpe4: a payload's or control's send asks the sender when it wrote
+    // the request whole: the time a blind check's label reached the target
+    // (`record_carried`). Every retry of the send reports to the same clock.
+    let written =
+        matches!(kind, Kind::Payload | Kind::Control).then(crate::replay::WriteClock::default);
+    send.written.clone_from(&written);
     let mut options = SendOptions::default().in_job(job.clone());
     if !target.set_by_caller.is_empty() {
         options = options.set_by_caller(target.set_by_caller.iter().cloned());
@@ -1971,8 +1974,9 @@ async fn send_message(
         return Ok(r);
     };
     state(call).own(hop.flow);
-    if matches!(kind, Kind::Payload | Kind::Control) {
-        Box::pin(record_carried(cx, engine, call, hop.flow, admitted_ns)).await;
+    if let Some(written) = &written {
+        let written_ns = written.whole_at().map(crate::commands::oob::nanos);
+        Box::pin(record_carried(cx, engine, call, hop.flow, written_ns)).await;
     }
     let mut r = hop_response(call, job, hop, blocked.as_ref())?;
     // bn-3bhm: a read-back answered logged out is not a page read: no
@@ -1987,15 +1991,21 @@ async fn send_message(
     Ok(r)
 }
 
-/// bn-283t: records that payload `flow`, admitted at `admitted_ns`, carried
-/// the run's label, when it did. A send that carried it and is not
-/// recorded (no flow, the store refused) leaves the run unevaluated.
+/// bn-283t: records that payload `flow` carried the run's label, when it
+/// did. A send that carried it and is not recorded (no flow, the store
+/// refused) leaves the run unevaluated.
+///
+/// bn-bpe4: `written_ns` is when the sender finished writing the request
+/// (engine clock, [`crate::replay::WriteClock`]): the lower bound of the
+/// label's send window. `None` (the write failed midway, or the transport
+/// does not tell) is recorded as unknown, and the label then makes no
+/// finding (`oob_blind`, rule `write-unknown`).
 async fn record_carried(
     cx: &Cx,
     engine: &EngineCtx,
     call: &Active,
     flow: Option<FlowId>,
-    admitted_ns: i64,
+    written_ns: Option<i64>,
 ) {
     let Some(carried) = state(call).carrying.clone() else {
         return;
@@ -2008,7 +2018,7 @@ async fn record_carried(
             job,
             &carried.labels,
             flow.0,
-            admitted_ns,
+            written_ns,
             carried.control,
         )
         .await

@@ -10,8 +10,8 @@
 //! process, and then only toward the loopback addresses it names: an HTTP
 //! URL whose host is a literal `ip:port` on that list is fetched (one `GET`
 //! of its path, `Connection: close`), and a DNS name is looked up with one
-//! `A` query sent to the one configured DNS address. Names are never
-//! resolved, no shell runs, no XML parser runs, no template is evaluated,
+//! `A` query sent to the one configured DNS address (`resolve` sends it as
+//! a recursive resolver would). Names are never resolved, no shell runs, no XML parser runs, no template is evaluated,
 //! and every answer is the same `ok`, so only the callback tells a flaw.
 //! Each call goes out from the configured source address (a test binds
 //! `127.0.0.2`, so a callback is told from the engine's own `127.0.0.1`).
@@ -37,9 +37,12 @@
 //! | `POST /app/blind/jsonscan` | The same for JSON bodies: every `http://` URL anywhere in the body is fetched |
 //! | `GET /app/blind/hdrscan` | The same for headers: every `http://` URL in any header's value is fetched, the query never |
 //! | `GET /app/blind/unfurlfirst` | An unfurler whose queue reorders (review th-3jbqc1): the URL of the first query field is fetched at once, the URLs of the other fields are queued until `flush`, whatever `defer` says |
+//! | `GET /app/blind/fetchcred` | PLANTED SSRF that leaks a credential (review th-zpzef8): fetches the query field `url` twice, its query each time padded with `x` so that a URL password of the target's own (`https://alice:TopSecret123@host/`, then with `%40` for the `@`) ends at the 256th byte of the request target |
+//! | `GET /app/blind/resolve` | PLANTED SSRF by name (bn-bpe4): the host name of the query field `url` (an `http://` or `https://` URL, or a bare name) is looked up as a recursive resolver asks: one `A` query with a random id, no recursion asked, an EDNS0 OPT record and the name in mixed case; a literal address is not looked up and nothing is fetched |
 
 use std::io::{self, Read as _, Write as _};
 use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -110,6 +113,18 @@ pub const ROUTES: &[AppRoute] = &[
         "unfurlfirst",
         "fetches the first query field's URL, queues the others",
     ),
+    AppRoute::new(
+        "GET",
+        "/app/blind/fetchcred",
+        "fetchcred",
+        "PLANTED SSRF: fetches url twice with a credential of its own",
+    ),
+    AppRoute::new(
+        "GET",
+        "/app/blind/resolve",
+        "resolve",
+        "PLANTED SSRF by name: resolves the host name of url",
+    ),
 ];
 
 /// Most bytes of a field or body read.
@@ -141,8 +156,17 @@ pub struct Blind {
 /// One call the fixtures make.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Callback {
-    Fetch { to: SocketAddr, path: String },
-    Lookup { name: String },
+    Fetch {
+        to: SocketAddr,
+        path: String,
+    },
+    Lookup {
+        name: String,
+    },
+    /// bn-bpe4: the query a recursive resolver sends for `name`.
+    Resolve {
+        name: String,
+    },
 }
 
 #[derive(Default)]
@@ -241,7 +265,7 @@ fn call_or_queue(call: Callback, queue: bool) {
     };
     let allowed = match &call {
         Callback::Fetch { to, .. } => blind.allow.contains(to),
-        Callback::Lookup { .. } => blind.dns.is_some(),
+        Callback::Lookup { .. } | Callback::Resolve { .. } => blind.dns.is_some(),
     };
     if !allowed {
         return;
@@ -263,6 +287,11 @@ fn make(blind: &Blind, call: &Callback) {
         Callback::Lookup { name } => blind
             .dns
             .map_or(Ok(()), |dns| lookup(blind.from, dns, name)),
+        Callback::Resolve { name } => blind.dns.map_or(Ok(()), |dns| {
+            resolver_query(name, query_id())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a bad name"))
+                .and_then(|query| send_query(blind.from, dns, &query))
+        }),
     };
     if done.is_ok() {
         config(|c| c.made += 1);
@@ -301,18 +330,105 @@ fn fetch(from: IpAddr, to: SocketAddr, path: &str) -> io::Result<()> {
 /// One DNS `A` query for `name` to `dns` from `from`, answer read or not.
 fn lookup(from: IpAddr, dns: SocketAddr, name: &str) -> io::Result<()> {
     let mut query = vec![0x28, 0x3b, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    push_name(&mut query, name)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a bad name"))?;
+    query.extend_from_slice(&[0, 1, 0, 1]);
+    send_query(from, dns, &query)
+}
+
+/// `name` as DNS labels, ended by the root label; `None` for a label that
+/// is empty or longer than 63 bytes.
+fn push_name(query: &mut Vec<u8>, name: &str) -> Option<()> {
     for part in name.trim_end_matches('.').split('.') {
         let len = u8::try_from(part.len())
             .ok()
-            .filter(|n| (1..=63).contains(n))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a bad name"))?;
+            .filter(|n| (1..=63).contains(n))?;
         query.push(len);
         query.extend_from_slice(part.as_bytes());
     }
-    query.extend_from_slice(&[0, 0, 1, 0, 1]);
+    query.push(0);
+    Some(())
+}
+
+/// bn-bpe4: an id that differs from query to query, as a resolver's does
+/// (not a secret here: the server matches no answer).
+fn query_id() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let [a, b, ..] = nanos.to_le_bytes();
+    u16::from_le_bytes([a, b]) ^ NEXT.fetch_add(0x9e37, Ordering::Relaxed)
+}
+
+/// bn-bpe4: the `A` query a recursive resolver sends to an authoritative
+/// server for `name`: the id given, no recursion asked (RD clear), the
+/// name in mixed case (0x20: every other letter upper case) and an EDNS0
+/// OPT record (a 1232-byte payload, no flags). `None` for a bad name.
+fn resolver_query(name: &str, id: u16) -> Option<Vec<u8>> {
+    let mut query = id.to_be_bytes().to_vec();
+    // Flags 0 (a standard query, RD clear); one question, one additional.
+    query.extend_from_slice(&[0x00, 0x00, 0, 1, 0, 0, 0, 0, 0, 1]);
+    let mut upper = false;
+    let mixed: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphabetic() {
+                upper = !upper;
+                if upper {
+                    c.to_ascii_uppercase()
+                } else {
+                    c.to_ascii_lowercase()
+                }
+            } else {
+                c
+            }
+        })
+        .collect();
+    push_name(&mut query, &mixed)?;
+    query.extend_from_slice(&[0, 1, 0, 1]);
+    // OPT: the root name, type 41, class = the UDP payload size, TTL 0
+    // (extended rcode, version 0, no DO), no data.
+    query.extend_from_slice(&[0, 0, 41]);
+    query.extend_from_slice(&1232_u16.to_be_bytes());
+    query.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    Some(query)
+}
+
+/// bn-bpe4: the host name of `value` (an `http://` or `https://` URL, or a
+/// bare name), lowercase; `None` for a literal address or anything that is
+/// not a host name of letters, digits, `-` and `.`.
+fn host_name(value: &str) -> Option<String> {
+    let host = match value
+        .strip_prefix("http://")
+        .or_else(|| value.strip_prefix("https://"))
+    {
+        Some(rest) => {
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+            let authority = authority.rsplit('@').next().unwrap_or(authority);
+            if authority.starts_with('[') {
+                return None;
+            }
+            authority.split(':').next().unwrap_or(authority)
+        }
+        None => value,
+    };
+    let host = host.trim_end_matches('.');
+    let name = !host.is_empty()
+        && host.len() <= 253
+        && host.parse::<IpAddr>().is_err()
+        && host.chars().any(|c| c.is_ascii_alphabetic())
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'));
+    name.then(|| host.to_ascii_lowercase())
+}
+
+/// Sends `query` to `dns` from `from` over UDP, answer read or not.
+fn send_query(from: IpAddr, dns: SocketAddr, query: &[u8]) -> io::Result<()> {
     let socket = UdpSocket::bind(SocketAddr::new(from, 0))?;
     socket.set_read_timeout(Some(CALL_TIMEOUT))?;
-    socket.send_to(&query, dns)?;
+    socket.send_to(query, dns)?;
     let mut buf = [0_u8; 512];
     let _ = socket.recv_from(&mut buf);
     Ok(())
@@ -376,6 +492,21 @@ fn urls_in(text: &str) -> Vec<&str> {
         }
     }
     out
+}
+
+/// Review th-zpzef8: the password the `fetchcred` fixture leaks in its
+/// callbacks, never sent by the client.
+pub const LEAKED_PASSWORD: &str = "TopSecret123";
+
+/// Review th-zpzef8: the request target `fetchcred` calls for `path` with
+/// `tail` (a URL that holds [`LEAKED_PASSWORD`]): the query padded so the
+/// password ends at the 256th byte.
+fn padded_target(path: &str, tail: &str) -> String {
+    let before = tail
+        .find(LEAKED_PASSWORD)
+        .map_or(0, |at| at + LEAKED_PASSWORD.len());
+    let pad = 256_usize.saturating_sub(path.len() + "?q=".len() + before);
+    format!("{path}?q={}{tail}", "x".repeat(pad))
 }
 
 fn fetch_all(text: &str) {
@@ -444,6 +575,24 @@ fn handle(id: &str, req: &Request, body: &[u8]) -> Out {
             }
         }
         "lookup" => simulate_shell(&field(query, "host")),
+        "fetchcred" => {
+            if let Some((to, path)) = http_target(&field(query, "url")) {
+                for tail in [
+                    "/https://alice:TopSecret123@host/",
+                    "/https://alice:TopSecret123%40host/",
+                ] {
+                    call(Callback::Fetch {
+                        to,
+                        path: padded_target(&path, tail),
+                    });
+                }
+            }
+        }
+        "resolve" => {
+            if let Some(name) = host_name(&field(query, "url")) {
+                call(Callback::Resolve { name });
+            }
+        }
         "xmlscan" | "jsonscan" => {
             fetch_all(&String::from_utf8_lossy(&body[..body.len().min(MAX_INPUT)]));
         }
@@ -565,6 +714,58 @@ mod tests {
         assert_eq!(http_target("http://localhost:8080/"), None);
         assert_eq!(http_target("https://127.0.0.1:8080/"), None);
         assert_eq!(http_target("file:///etc/passwd"), None);
+    }
+
+    /// Review th-zpzef8: the leaked password ends at the 256th byte of the
+    /// target `fetchcred` calls, whatever the path's length.
+    #[test]
+    fn fetchcred_puts_the_password_at_the_cut() {
+        for path in ["/", "/abcdefghijklmnopqrstuvwxyz/"] {
+            for tail in [
+                "/https://alice:TopSecret123@host/",
+                "/https://alice:TopSecret123%40host/",
+            ] {
+                let target = padded_target(path, tail);
+                let end = target.find(LEAKED_PASSWORD).expect("password") + LEAKED_PASSWORD.len();
+                assert_eq!(end, 256, "{target}");
+                assert!(target.bytes().all(|b| b.is_ascii_graphic()));
+            }
+        }
+    }
+
+    /// bn-bpe4: `resolve` takes the host name of a URL or a bare name,
+    /// never a literal address.
+    #[test]
+    fn resolve_takes_a_host_name_never_an_address() {
+        for (value, name) in [
+            ("http://AbC.oob.test:8080/x/", Some("abc.oob.test")),
+            ("https://u@abc.oob.test/", Some("abc.oob.test")),
+            ("abc.oob.test.", Some("abc.oob.test")),
+            ("http://127.0.0.1:1/x/", None),
+            ("127.0.0.1", None),
+            ("http://[::1]:1/", None),
+            ("a b.test", None),
+            ("", None),
+        ] {
+            assert_eq!(host_name(value).as_deref(), name, "{value}");
+        }
+    }
+
+    /// bn-bpe4: the query is a recursive resolver's: the id given, RD
+    /// clear, one question in mixed case for the name, and one EDNS0 OPT
+    /// record.
+    #[test]
+    fn resolve_asks_as_a_recursive_resolver_does() {
+        let q = resolver_query("abcdef.oob.test", 0xbeef).expect("a query");
+        assert_eq!(&q[..2], &[0xbe, 0xef]);
+        assert_eq!(q[2] & 0x01, 0, "RD clear");
+        assert_eq!(&q[4..12], &[0, 1, 0, 0, 0, 0, 0, 1]);
+        let name = &q[12..12 + 17];
+        assert_eq!(name, b"\x06AbCdEf\x03OoB\x04tEsT\x00");
+        assert!(name.iter().any(u8::is_ascii_uppercase));
+        let rest = &q[12 + 17..];
+        assert_eq!(rest, &[0, 1, 0, 1, 0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(resolver_query("a..b", 1), None);
     }
 
     fn hex(text: &str) -> String {

@@ -310,6 +310,80 @@ pub struct Send {
     /// Job sends leave this unset because their login runs nested in the
     /// existing job member.
     pub run: Option<RunAttribution>,
+    /// bn-bpe4: where the sender reports when it finished writing the
+    /// request ([`WriteClock`]); `None`: nobody asks. Only the request
+    /// itself reports, never a redirect hop. A clone (a retry after a
+    /// login, a challenge or an unknown outcome) shares it, so every write
+    /// of the request reports to the same clock.
+    pub written: Option<WriteClock>,
+}
+
+/// bn-bpe4: when a send's request was first written whole, on the engine's
+/// clock, as the sender reports it ([`Send::written`]).
+///
+/// Each attempt to write the request reports once, in order: written whole
+/// (the last byte left, and on HTTP/1 the flush returned), nothing written,
+/// or written in part (some bytes, or an unknown count: a write that failed
+/// midway, or a transport that does not count what it wrote). The first
+/// attempt that wrote anything decides: whole gives its time, in part gives
+/// no time, and later attempts change nothing (they came after it).
+#[derive(Debug, Clone, Default)]
+pub struct WriteClock(Arc<std::sync::Mutex<Written>>);
+
+/// Two clocks are equal when they are the same clock (a send and its
+/// clones), as [`Send`]'s equality needs.
+impl PartialEq for WriteClock {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for WriteClock {}
+
+/// What a [`WriteClock`] holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Written {
+    /// No attempt wrote anything yet.
+    #[default]
+    Nothing,
+    /// The first attempt that wrote anything wrote the whole request; it
+    /// finished then (engine clock).
+    Whole(time::OffsetDateTime),
+    /// The first attempt that wrote anything wrote only part of it, or an
+    /// unknown count: when the request was whole at the target is unknown.
+    Part,
+}
+
+impl WriteClock {
+    /// What the clock holds now.
+    #[must_use]
+    pub fn get(&self) -> Written {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The time the request was first written whole; `None` when it was not
+    /// or that is not known.
+    #[must_use]
+    pub fn whole_at(&self) -> Option<time::OffsetDateTime> {
+        match self.get() {
+            Written::Whole(at) => Some(at),
+            Written::Nothing | Written::Part => None,
+        }
+    }
+
+    /// One attempt's report (type docs).
+    pub(crate) fn report(&self, attempt: Written) {
+        let mut held = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *held == Written::Nothing {
+            *held = attempt;
+        }
+    }
 }
 
 /// What a session does to each request a send writes (bn-wef0,
@@ -521,6 +595,7 @@ impl Send {
             wire_check: WireCheck::Any,
             units: UnitSource::Shared,
             run: None,
+            written: None,
         }
     }
 }
@@ -682,6 +757,8 @@ pub(crate) struct Leg<'a> {
     pub(crate) backend: Option<teapot_core::flow::connection::UpstreamBackend>,
     /// [`Send::pinned_addr`].
     pub(crate) pinned_addr: Option<SocketAddr>,
+    /// bn-bpe4: [`Send::written`], on the request's own leg only.
+    pub(crate) written: Option<&'a WriteClock>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1144,6 +1221,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 .for_hop(clearance.as_ref()),
             backend: send.backend,
             pinned_addr: send.pinned_addr,
+            written: send.written.as_ref(),
         };
         let ticket = Arc::new(ticket);
         let hop = Box::pin(self.exchange(cx, &leg, &ticket, &mut units, &permit)).await?;
@@ -1481,6 +1559,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             offer: UpstreamOffer::from(send.http2),
             backend: send.backend,
             pinned_addr: send.pinned_addr,
+            written: send.written.as_ref(),
         };
         let hop = self.leg(cx, send, &first, units, reserve).await?;
         Ok(self.follow(cx, send, prepared, hop).await)
@@ -1543,6 +1622,8 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 // A diagnostic never follows redirects; do not let a future
                 // caller carry an address pin to another destination.
                 pinned_addr: None,
+                // bn-bpe4: a redirect hop is another request.
+                written: None,
             };
             let hop = self.leg(cx, send, &leg, &mut None, 1).await;
             match hop {

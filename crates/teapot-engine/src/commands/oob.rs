@@ -857,15 +857,17 @@ async fn fetched(
             "the server listed a time that is not RFC 3339",
         )
     })?;
-    let clip = |s: &str, n: usize| display_safe(s).chars().take(n).collect::<String>();
+    // bn-bpe4 (review th-zpzef8): `check_listed` refused a short field
+    // past its column's bound, so each is kept whole, never cut.
+    let whole = |s: &str| display_safe(s).into_owned();
     Ok(InteractionRow {
         id: id.to_owned(),
         label: listed.label.clone(),
-        received_at: clip(&listed.received_at, 64),
+        received_at: whole(&listed.received_at),
         received_ns: nanos(received),
-        protocol: clip(&listed.protocol, 16),
-        source: clip(&listed.source, 64),
-        local: clip(&listed.local, 64),
+        protocol: whole(&listed.protocol),
+        source: whole(&listed.source),
+        local: whole(&listed.local),
         method: listed_text(&listed.method),
         target: listed_text(&listed.target),
         host: listed.host.as_deref().map(listed_text),
@@ -1003,6 +1005,26 @@ fn check_listed(listed: &wire::Interaction, id: &str) -> Result<(), CommandError
     // (`wire::escaped`), so a row it wrote is never refused here.
     if line > wire::MAX_REQUEST_TEXT || short.iter().any(|f| f.len() > wire::MAX_SHORT_TEXT) {
         return Err(too_large(id, "a field is longer than the server writes"));
+    }
+    // bn-bpe4 (review th-zpzef8): the short fields as the project keeps
+    // them (`oob_interactions`' checks: a time and a source or local
+    // address at most 64 characters, a protocol at most 16). A longer one
+    // is refused here, never cut: a finding's detail scrubs what it keeps
+    // whole, so nothing may be cut before it is read.
+    let kept = [
+        (&listed.received_at, 64),
+        (&listed.protocol, 16),
+        (&listed.source, 64),
+        (&listed.local, 64),
+    ];
+    if kept
+        .iter()
+        .any(|(f, n)| display_safe(f).chars().count() > *n)
+    {
+        return Err(too_large(
+            id,
+            "a time, protocol or address is longer than the project keeps",
+        ));
     }
     // bn-gg3q: the fields past the HTTP request, as the server writes
     // them (and as `oob_interactions`' checks take them). A value outside
@@ -1625,12 +1647,24 @@ mod tests {
         at_most.head = "A".repeat(wire::base64_len(wire::MAX_HEAD));
         at_most.body = "A".repeat(wire::base64_len(wire::MAX_BODY));
         assert!(check_listed(&at_most, id).is_ok());
-        let past: [fn(&mut wire::Interaction); 5] = [
+        // bn-bpe4 (review th-zpzef8): a short field at its column's bound
+        // is kept whole; the longest real source, an IPv6 one, fits.
+        let mut at_bound = listed();
+        at_bound.source = "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535".to_owned();
+        at_bound.local = "a".repeat(64);
+        at_bound.protocol = "a".repeat(16);
+        assert!(check_listed(&at_bound, id).is_ok());
+        let past: [fn(&mut wire::Interaction); 9] = [
             |l| l.raw_len = wire::MAX_RAW as u64 + 1,
             |l| l.head = "A".repeat(wire::base64_len(wire::MAX_HEAD) + 4),
             |l| l.body = "A".repeat(wire::base64_len(wire::MAX_BODY) + 4),
             |l| l.target = "a".repeat(wire::MAX_HEAD + 1),
             |l| l.source = "a".repeat(257),
+            // bn-bpe4: past the column, refused, never cut.
+            |l| l.source = "a".repeat(65),
+            |l| l.local = "a".repeat(65),
+            |l| l.protocol = "a".repeat(17),
+            |l| l.received_at = "a".repeat(65),
         ];
         for change in past {
             let mut l = listed();

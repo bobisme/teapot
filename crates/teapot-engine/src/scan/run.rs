@@ -1692,10 +1692,13 @@ pub async fn run_in_job(
         link: macro_link.clone(),
     };
     // bn-76hd: the labels the blind checks mint carry the scan's window.
-    if let Some(oob) = p.report.oob.as_mut() {
+    // bn-bpe4: the job's label cache lives as long as this run: the guard
+    // drops it however the run ends (returns, its future is dropped, or a
+    // panic unwinds).
+    let labels = p.report.oob.as_mut().map(|oob| {
         oob.window_secs = oob_window.as_secs();
-        crate::oob_blind::begin(job.id().0, oob_window);
-    }
+        crate::oob_blind::begin(job.id().0, oob_window)
+    });
     if let Some(filter) = passive {
         "passive".clone_into(&mut p.report.stage);
         live.set(&p.report);
@@ -1758,24 +1761,24 @@ pub async fn run_in_job(
     }
     // bn-283t: the blind checks' callbacks, after a bounded wait, judged
     // before the reproductions so their findings are the scan's.
-    if active
-        && p.report
-            .oob
-            .as_ref()
-            .is_some_and(|o| o.state != "not-configured")
-    {
+    if let Some(labels) = labels.as_ref().filter(|_| {
+        active
+            && p.report
+                .oob
+                .as_ref()
+                .is_some_and(|o| o.state != "not-configured")
+    }) {
         "collecting".clone_into(&mut p.report.stage);
         live.set(&p.report);
         let mut oob = p.report.oob.take().unwrap_or_default();
         Box::pin(crate::oob_blind::end_stage(
-            cx, engine, job, oob_wait, &mut oob,
+            cx, engine, job, labels, oob_wait, &mut oob,
         ))
         .await;
         p.report.oob = Some(oob);
         live.set(&p.report);
-    } else {
-        crate::oob_blind::forget(job.id().0);
     }
+    drop(labels);
     // bn-zjj3: reproductions at scan end, inside this job's budget.
     // bn-3w0b: not after an earlier macro step failed (the scan stopped).
     let link_failed = p.link.as_ref().is_some_and(|l| l.failure().is_some());

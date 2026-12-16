@@ -57,6 +57,10 @@
 //! `doubt` (a path-fetch control called after the finding was recorded),
 //! a control label's `late_checked_ns` (its points' findings were searched
 //! once) and the `oob_labels_control` index the search reads.
+//! Version 20 is `sql/v20_oob_write_time.sql` (bn-bpe4, plan 9.12): a
+//! blind send's write time (`oob_sends.written_ns`, NULL when unknown) and
+//! the verdict word `write-unknown`; `oob_verdicts` is made again with its
+//! rows.
 //!
 //! Migrations run only under the engine lock (plan 5.1): see
 //! [`crate::project::ProjectDir::acquire`]. Every connection checks the result
@@ -196,6 +200,12 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 19,
         sql: &[include_str!("../sql/v19_oob_doubt.sql")],
+    },
+    // bn-bpe4 (plan 9.12): a blind send's write time and the verdict word
+    // `write-unknown` (tests/schema_v20.rs).
+    Migration {
+        version: 20,
+        sql: &[include_str!("../sql/v20_oob_write_time.sql")],
     },
 ];
 

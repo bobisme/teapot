@@ -39,6 +39,9 @@ pub enum OobStoreError {
     /// A finding's doubt could not be written.
     #[error("a finding's doubt: {0}")]
     Doubt(#[from] crate::findings::FindingError),
+    /// bn-bpe4: a finding's detail could not be written again.
+    #[error("a finding's detail: {0}")]
+    Detail(String),
 }
 
 type Result<T> = std::result::Result<T, OobStoreError>;
@@ -564,18 +567,25 @@ pub fn interactions(
 pub struct SendRow {
     /// Its flow.
     pub flow: u64,
-    /// When it started, on the engine's clock (Unix nanos).
-    pub sent_ns: i64,
+    /// bn-bpe4: when the sender finished writing its request, on the
+    /// engine's clock (Unix nanos): the lower bound of the label's send
+    /// window. `None` when that is not known (store v20; a send recorded
+    /// before keeps its admission time).
+    pub written_ns: Option<i64>,
 }
 
-/// Records that `flow` carried `label`, sent at `sent_ns`. A second record
-/// of the same flow changes nothing.
+/// Records that `flow` carried `label`, written at `send.written_ns`. A
+/// second record of the same flow changes nothing.
+///
+/// bn-bpe4: `sent_ns` (store v16), the admission time, is kept as the
+/// write time when there is one and as the time of the record otherwise;
+/// nothing reads it as a bound.
 ///
 /// # Errors
 ///
 /// [`OobStoreError::UnknownLabel`] when the label is not this project's,
 /// SQLite errors.
-pub fn insert_send(conn: &Connection, label: &str, send: SendRow) -> Result<()> {
+pub fn insert_send(conn: &Connection, label: &str, send: SendRow, recorded_ns: i64) -> Result<()> {
     let ours = conn
         .prepare_cached("SELECT 1 FROM oob_labels WHERE label = ?1")?
         .exists([label])?;
@@ -583,14 +593,20 @@ pub fn insert_send(conn: &Connection, label: &str, send: SendRow) -> Result<()> 
         return Err(OobStoreError::UnknownLabel);
     }
     conn.execute(
-        "INSERT INTO oob_sends (label, flow, sent_ns) VALUES (?1, ?2, ?3) \
-         ON CONFLICT (label, flow) DO NOTHING",
-        params![label, opt_i64(Some(send.flow)), send.sent_ns],
+        "INSERT INTO oob_sends (label, flow, sent_ns, written_ns) \
+         VALUES (?1, ?2, coalesce(?3, ?4), ?3) ON CONFLICT (label, flow) DO NOTHING",
+        params![
+            label,
+            opt_i64(Some(send.flow)),
+            send.written_ns,
+            recorded_ns
+        ],
     )?;
     Ok(())
 }
 
-/// The sends that carried `label`, earliest first.
+/// The sends that carried `label`: those with a write time earliest
+/// first, then those without, by flow.
 ///
 /// # Errors
 ///
@@ -598,12 +614,13 @@ pub fn insert_send(conn: &Connection, label: &str, send: SendRow) -> Result<()> 
 pub fn sends(conn: &Connection, label: &str) -> Result<Vec<SendRow>> {
     let rows = conn
         .prepare_cached(
-            "SELECT flow, sent_ns FROM oob_sends WHERE label = ?1 ORDER BY sent_ns, flow",
+            "SELECT flow, written_ns FROM oob_sends WHERE label = ?1 \
+             ORDER BY written_ns IS NULL, written_ns, flow",
         )?
         .query_map([label], |r| {
             Ok(SendRow {
                 flow: opt_u64(r.get(0)?).unwrap_or(0),
-                sent_ns: r.get(1)?,
+                written_ns: r.get(1)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -817,6 +834,74 @@ pub fn insert_verdict(conn: &Connection, row: &VerdictRow) -> Result<bool> {
         ],
     )?;
     Ok(written == 1)
+}
+
+/// bn-bpe4: adds interaction `entry` (an object with its `id`) to the
+/// detail of blind finding `finding`.
+///
+/// `interaction_count` grows by one and, while `interactions` holds fewer
+/// than `keep`, `entry` is appended. Nothing changes when the list already holds an entry with its id (the
+/// finding was made from it), when the finding is gone, or when its detail
+/// has no list (the recorder cut it whole). A detail from before store v20
+/// (one `interaction`) becomes a list of it, counted once. Returns whether
+/// the detail changed.
+///
+/// Called once per interaction, in the write of its verdict, so an
+/// interaction is counted once however many collections judged it.
+///
+/// # Errors
+///
+/// SQLite errors; a detail that is not JSON.
+pub fn keep_interaction(
+    conn: &Connection,
+    finding: i64,
+    entry: &serde_json::Value,
+    keep: usize,
+) -> Result<bool> {
+    use serde_json::Value;
+    let detail: Option<String> = conn
+        .prepare_cached("SELECT detail FROM findings WHERE id = ?1")?
+        .query_row([finding], |r| r.get(0))
+        .optional()?;
+    let Some(detail) = detail else {
+        return Ok(false);
+    };
+    let Ok(Value::Object(mut detail)) = serde_json::from_str::<Value>(&detail) else {
+        return Ok(false);
+    };
+    if !detail.contains_key("interactions") {
+        let Some(old) = detail.remove("interaction") else {
+            return Ok(false);
+        };
+        detail.insert("interactions".to_owned(), Value::Array(vec![old]));
+        detail.insert("interaction_count".to_owned(), Value::from(1_u64));
+    }
+    let Some(Value::Array(list)) = detail.get("interactions") else {
+        return Ok(false);
+    };
+    let id = entry.get("id");
+    if id.is_some() && list.iter().any(|kept| kept.get("id") == id) {
+        return Ok(false);
+    }
+    let held = list.len() as u64;
+    let count = detail
+        .get("interaction_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(held)
+        .saturating_add(1);
+    if let Some(Value::Array(list)) = detail.get_mut("interactions")
+        && list.len() < keep
+    {
+        list.push(entry.clone());
+    }
+    detail.insert("interaction_count".to_owned(), Value::from(count));
+    let text = serde_json::to_string(&Value::Object(detail))
+        .map_err(|e| OobStoreError::Detail(e.to_string()))?;
+    conn.execute(
+        "UPDATE findings SET detail = ?2 WHERE id = ?1",
+        params![finding, text],
+    )?;
+    Ok(true)
 }
 
 /// The verdicts on `label`'s interactions, in the order they were written.
@@ -1060,8 +1145,9 @@ mod tests {
             L1,
             SendRow {
                 flow: 9,
-                sent_ns: 20,
+                written_ns: Some(20),
             },
+            0,
         )
         .expect("send");
         insert_send(
@@ -1069,8 +1155,9 @@ mod tests {
             L1,
             SendRow {
                 flow: 8,
-                sent_ns: 10,
+                written_ns: Some(10),
             },
+            0,
         )
         .expect("send");
         insert_send(
@@ -1078,8 +1165,9 @@ mod tests {
             L1,
             SendRow {
                 flow: 8,
-                sent_ns: 10,
+                written_ns: Some(10),
             },
+            0,
         )
         .expect("again");
         assert!(matches!(
@@ -1088,8 +1176,9 @@ mod tests {
                 "a".repeat(26).as_str(),
                 SendRow {
                     flow: 1,
-                    sent_ns: 1
-                }
+                    written_ns: Some(1)
+                },
+                0
             ),
             Err(OobStoreError::UnknownLabel)
         ));
@@ -1098,11 +1187,11 @@ mod tests {
             [
                 SendRow {
                     flow: 8,
-                    sent_ns: 10
+                    written_ns: Some(10)
                 },
                 SendRow {
                     flow: 9,
-                    sent_ns: 20
+                    written_ns: Some(20)
                 }
             ]
         );

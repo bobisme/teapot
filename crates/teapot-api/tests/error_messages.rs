@@ -1488,11 +1488,16 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ("teapot-engine/src/scan/readback.rs", "path_of", SLICE),
     // bn-a4rr: the oob client reads the server's answer head at the blank
     // line it found and the status at its fixed place; the server's minted
-    // time and an interaction's listed fields are its data, capped to the
-    // store's column bounds.
+    // time is its data, capped to the store's column bound. (bn-bpe4: an
+    // interaction's listed fields are no longer cut: one past its column is
+    // refused.)
     ("teapot-engine/src/oob.rs", "read_answer", SLICE),
     ("teapot-engine/src/commands/oob.rs", "mint_label", CAP),
-    ("teapot-engine/src/commands/oob.rs", "fetched", CAP),
+    // bn-bpe4: a blind finding keeps each interaction's text fields cut to
+    // their own bounds (bytes as written in JSON), so the kept list stays
+    // bounded; only text already scrubbed whole is cut (`kept_text`,
+    // review th-zpzef8), and the cut fields are named in `shortened`.
+    ("teapot-engine/src/oob_blind.rs", "json_cut", CAP),
     // bn-3mc2: a failed start's refusal is its final line, found by its
     // newline in the end of the capture; the parts are whole lines, and one
     // over the bound is withheld whole, never cut.

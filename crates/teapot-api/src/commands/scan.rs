@@ -313,8 +313,10 @@ pub const OOB_WINDOW_MAX: u64 = 86_400;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ScanOob {
     /// `ready` (the project names an `[oob]` server), `not-configured`
-    /// (it does not: the blind checks were not planned), `unavailable` (a
-    /// label could not be minted: the runs after it sent nothing).
+    /// (it does not, and `--checks` selected a blind check: the blind
+    /// checks were not planned, which alone does not make the scan
+    /// incomplete), `unavailable` (a label could not be minted: the runs
+    /// after it sent nothing).
     pub state: String,
     /// The blind checks selected, planned or not.
     pub checks: Vec<String>,

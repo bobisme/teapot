@@ -994,9 +994,12 @@ fn a_full_disk_stops_capture_and_the_proxy_keeps_relaying() {
         tmp.path(),
         "[proxy]\nport = 0\n[budget]\nmin-free-mib = 16\n[log]\nlevel = \"warn\"\n",
     );
-    // 2,048 blocks: 1 MiB (POSIX sh) or 2 MiB (1 KiB blocks); the fresh
-    // project is about 200 KiB, the CA and log a few KiB.
-    let child = scratch.spawn_role("kill::role_full_disk", Some(2048));
+    // 4,096 blocks: 2 MiB (POSIX sh) or 4 MiB (1 KiB blocks). The largest
+    // file of a fresh project is its write-ahead log, which the migrations
+    // grow to about 1.04 MiB (schema 20) before the first checkpoint: the
+    // limit must leave room for it and for the migrations still to come,
+    // or the engine never starts. The CA and log are a few KiB.
+    let child = scratch.spawn_role("kill::role_full_disk", Some(4096));
     let out = child.wait_with_output().expect("role");
     let text = format!(
         "{}{}",

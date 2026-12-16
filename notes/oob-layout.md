@@ -1231,3 +1231,155 @@ for the blind checks.
 | SSRF-05 | Yes, with bounds narrowed by the server's work on the mint. |
 | SSRF-06 | No: needs an identity probe (above). |
 | SSRF-02 | Yes; a control called after the finding now marks it doubtful. |
+
+## 18. As built (bn-bpe4)
+
+Scourge's follow-ups for the blind checks, with the lead's design calls.
+
+- **Send time.** The lower bound of a label's send window is when the
+  sender finished writing the request that carried it, not when the send
+  was admitted (admission came before a login, a connect and the write).
+  One mechanism: `replay::Send::written` holds a `WriteClock` (a shared
+  cell). The sender reports each attempt to it in `replay::send`
+  (`Attempt`, armed before the exchange, so a dropped or failed attempt
+  reports a part write): `Written::Whole(at)` when the whole request went
+  out, `Part` when some of it did or the transport does not count bytes,
+  `Nothing` when none did. The first report other than `Nothing` sticks,
+  so a retry (relogin, unknown outcome, challenge, clearance: each clones
+  the `Send` and so shares the cell) never moves it. HTTP/1.1: `Whole` at
+  `sent_at` when no write failed and every prepared byte was written.
+  HTTP/2: `Whole` at the time the stream's body was done
+  (`h2::upstream::Sent::body_done_at`, stamped by `WireRecorder` with the
+  engine clock), only when the stream's opening was counted. The
+  impersonating transport counts no bytes (`wire_unknown`), so its sends
+  are `Part`: unknown. The redirect leg of a `follow` reports nothing (it
+  carries no new payload).
+  `check::send_message` gives a clock to every send of `Kind::Payload` or
+  `Kind::Control` and records the send with `whole_at` after the hop
+  (`record_carried`). The paths that carry a blind label, all through
+  `send_message`: a payload sent direct; a payload through a macro's link
+  (`via_link`, `Kind::Payload`); the control's own request direct
+  (`control_first`, `Kind::Control`); the control through a link. Not
+  recorded, as before: a link's control-phase resend (`Kind::Baseline`)
+  and timing probes; neither carries the label as a payload.
+  Store v20 (`sql/v20_oob_write_time.sql`): `oob_sends.written_ns`
+  (NULL when unknown; a v19 row takes its `sent_ns`, the bound it had),
+  and `sent_ns` is the write time when known, else the record time.
+  **Decision** (lead): an unknown write time fails closed. `verdict` gives
+  `write-unknown` (rule 3, after `no-send`, before `no-control`):
+  inconclusive, never a finding; `OobBlind::write_unknown` counts it.
+  `oob_blind::first_write` is the one reader (`NoSend`, `Unknown`,
+  `At(ns)`); `decide_after` needs `At`. Lab test
+  `a_send_reports_when_it_wrote_its_request_whole_whatever_ran_first`
+  (relogin retry, expiry, a peer that drops after the write); CLI test
+  `many_callbacks_...` checks the finding's `sent.at` is not before its
+  evidence flow's request began. With admission time it failed: the send
+  was recorded 0.76 ms before its request started.
+- **Name callbacks end to end.** The testbed's `/app/blind/resolve` looks
+  up the host name of `url` (a URL or a bare name) as a recursive resolver
+  asks an authoritative server: a varying id, RD clear, an EDNS0 OPT
+  record (1232 bytes), the name in 0x20 mixed case; it fetches nothing.
+  CLI test `a_resolvers_query_for_the_labels_name_is_the_finding_and_its_source_is_a_claim`:
+  `ssrf.oob` there gives one finding from two DNS queries over UDP
+  (`A`), the name as asked (mixed case), `source_verified` false and a
+  `source_claim` (bn-9ys7f).
+- **The label cache of a scan job.** `oob_blind::begin(job, window)`
+  makes the job's cache entry and returns `JobLabels`, which removes it on
+  drop. `scan::run` holds it for the job, so the entry goes however the
+  run ends: done, failed, cancelled (the future dropped) or panicked.
+  `label_for` never makes an entry: a job with none gets the refusal
+  `oob-no-scan` (also when the entry goes during a mint).
+  `forget` is gone. Unit test
+  `a_scan_jobs_label_cache_goes_however_the_run_ends` covers the four
+  exits. The class: process-wide maps keyed by job.
+  `lua::payload::PAYLOAD_JOBS` already has its drop guard (`Marked`);
+  `lua::ops::check::CALLS` holds active calls. `scan::run::LIVE` and the
+  crawl's `LIVE` are removed only on the normal end (`Live::unregister`):
+  the same class, left as a follow-up.
+- **The oob part.** `commands::scan::blind_checks`: the part is there only
+  when the scan selects a blind check. With `[oob]`, a planned one gives
+  `ready`. Without `[oob]`, a `--checks` that selects one keeps
+  `not-configured` with the `oob-not-planned` advice, and the meaning is
+  unchanged: the blind checks did not run, which does not make the scan
+  incomplete. Without `[oob]` and with no `--checks`, the profile's blind
+  checks leave the plan with no part and no advice: the scan never asked
+  for them. **Decision** (worker): "selects" means `--checks` names one;
+  a profile default does not. Snapshots `m5_guide` (`scan.*-json`) lost
+  the not-configured part.
+- **Many callbacks for one label.** They merge into one finding, as
+  before; now the detail says so. `interactions` keeps the first
+  `KEPT_INTERACTIONS` (8) judged and `interaction_count` counts all.
+  `interaction_detail` cuts each text field to its own bound in bytes as
+  written in JSON (`json_cut`): target, host, SNI, note and DNS name 256,
+  the rest smaller, each named in `shortened`. One entry is at most
+  `MAX_KEPT_BYTES` (4096), so the list is at most 32 KiB, half of
+  `findings::MAX_JSON` (a compile-time assertion). `settle` adds each later
+  finding interaction in the same write as its verdict
+  (`store::keep_interaction`), cleaned by the recorder's cleaner
+  (`Recorder::clean_detail`), so an interaction counts once (the verdict's
+  primary key) and is scrubbed like the rest. A v19 detail's single
+  `interaction` becomes a list of it. `findings show` (a `Callbacks`
+  section), JSON and SARIF (`properties.callbacks`) and Markdown (a
+  `Callbacks:` line and one line per kept one) show it.
+- **Fixed on the way.** CLI test
+  `kill::a_full_disk_stops_capture_and_the_proxy_keeps_relaying` ran its
+  engine under `ulimit -f 2048` (1 MiB). A fresh project's write-ahead log
+  already reached 1,042,392 bytes at v19 (6 KB of room); v20's table
+  rebuild adds 41 KB and the engine could not start. It now runs under
+  4096 blocks (2 MiB), which leaves room for later migrations.
+
+### Round 2 (review cr-2vs52l)
+
+- **Scrub, then cut (th-zpzef8, risk:high).** Round 1 cut each kept field
+  to its bound before the recorder's cleaner saw it. A target padded so
+  its URL password ends at the 256th byte lost the `@` to the cut, and
+  the redactor, which needs the `@`, left the password in the detail and
+  every export; the first callback and the later ones alike.
+  **Decision** (lead): redact first, then cut, in one function.
+  `oob_blind::kept_text` makes every kept field: a value over
+  `SCRUB_WHOLE` (16 KiB, four times the cleaner's string bound) is
+  withheld whole (`WITHHELD`); otherwise it is scrubbed whole with the
+  recorder's redactor (`Recorder::scrub_text`, `Cleaner::scrub`, the
+  rules `clean_detail` uses), and only the scrubbed text is cut
+  (`json_cut`). A result that scrubbing again would change is withheld
+  too, so the later `clean_detail` leaves each kept field as it is and
+  the entry bound holds. `interaction_detail` takes the scrubber; `record`
+  (the first callback) and `settle` (the later ones) pass the recorder's.
+- **Every cut before a scrub in the oob code, and what it does now:**
+  - `interaction_detail`: all 14 text fields (id, protocol, source,
+    received_at, method, target, host, raw_sha256, SNI, DNS name, type and
+    transport, note, the server's `cut` names) go through `kept_text`.
+  - `commands::oob::fetched` clipped the listed time, protocol, source and
+    local address to their column bounds (64, 16, 64, 64 characters)
+    before anything read them. `check_listed` now refuses a longer one
+    (`oob-interaction-too-large`), before anything is fetched, and
+    `fetched` keeps each whole. The server writes an address as
+    `ip:port` (at most 47 characters) and the time is RFC 3339, so a
+    real row is never refused.
+  - `oob_blind::cut` (a check's title, description, remediation; the
+    inconclusive list's endpoint and point), the label's point and the
+    mint's purpose use `cut_for_message`, which withholds a text with
+    anything a credential hides in whole: no cut before a scrub.
+  - `shortened` holds field names only. `Callbacks::line` (Markdown,
+    `findings show`) shows the id, protocol, DNS question, source and
+    time, as kept; `code` and `wrap` cut nothing. The doubt's `source`
+    is copied whole. `store::keep_interaction` stores the entry as given.
+  - Not oob: `findings::clean::Cleaner::text` cuts a text over four
+    times its bound roughly (at a space) before it redacts. No string of
+    a blind detail reaches that size (every kept field is at most 256
+    bytes before it), so it does not apply here; it is a follow-up for
+    the cleaner itself.
+- **Tests.** Unit: the reviewer's padding (`@` and `%40`) masks the
+  password, and the entry is final under a second cleaning; a field over
+  `SCRUB_WHOLE` is withheld; a proptest puts a URL password or an AWS key
+  after 0 to 399 filler characters (`x`, `"`, a control character, `é`,
+  space) in the target, host, note, SNI, method or DNS name, and no
+  4-byte piece of the secret is in the kept field. `check_listed` refuses
+  a time, protocol or address past its column. CLI:
+  `a_callback_credential_at_the_cut_bound_is_in_no_view_of_the_finding`
+  with the testbed's `/app/blind/fetchcred`, which calls back twice with
+  a password of its own at the 256th byte (`@`, then `%40`): neither is in
+  the stored detail, `findings show` (JSON and text) or the three
+  exports. With round 1's order (cut, then scrub) the three unit tests
+  and the CLI test fail (proptest's smallest case: 236 spaces before the
+  URL in the target).

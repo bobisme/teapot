@@ -872,8 +872,15 @@ fn checks(
 pub const OOB_NOT_PLANNED: &str = "oob-not-planned";
 
 /// bn-283t: the blind checks selected (`oob = true`). Without a whole
-/// `[oob]` binding they leave the plan (`specs`, `by_id`) and the report
-/// says why; the advice says it when `--checks` named one.
+/// `[oob]` binding they leave the plan (`specs`, `by_id`).
+///
+/// bn-bpe4: the report's oob part is there only when the scan selects a
+/// blind check: it plans one (`ready`), or `--checks` selected one and
+/// `[oob]` is not whole (`not-configured`, with the advice). A scan that
+/// takes the profile's checks without `[oob]` (the blind ones among them)
+/// has no oob part: it never meant to test out of band. `not-configured`
+/// keeps its meaning: the blind checks were not run, and that alone does
+/// not make the scan incomplete (`scan::run::conclude`).
 fn blind_checks(
     ctx: &EngineCtx,
     active: bool,
@@ -901,18 +908,18 @@ fn blind_checks(
     };
     specs.retain(|s| !ids.contains(&s.id));
     by_id.retain(|id, _| !ids.contains(id));
-    let named = wanted.is_some_and(|w| !w.trim().is_empty());
-    let advice = named.then(|| {
-        Advice::new(
-            AdviceLevel::Warn,
-            OOB_NOT_PLANNED,
-            format!(
-                "{} need the project's out-of-band server and were not planned: {}",
-                ids.iter().map(|id| clip(id)).collect::<Vec<_>>().join(", "),
-                failure.error.message()
-            ),
-        )
-    });
+    if wanted.is_none_or(|w| w.trim().is_empty()) {
+        return (None, None);
+    }
+    let advice = Some(Advice::new(
+        AdviceLevel::Warn,
+        OOB_NOT_PLANNED,
+        format!(
+            "{} need the project's out-of-band server and were not planned: {}",
+            ids.iter().map(|id| clip(id)).collect::<Vec<_>>().join(", "),
+            failure.error.message()
+        ),
+    ));
     (
         Some(ScanOob {
             state: "not-configured".to_owned(),

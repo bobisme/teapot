@@ -195,7 +195,7 @@ use asupersync::Cx;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use teapot_api::commands::oob::{BLIND_LISTED, OobBlind, OobInconclusive};
-use teapot_api::commands::scan::{OOB_WAIT_MARGIN, OOB_WAIT_MAX, OOB_WINDOW_DEFAULT, ScanOob};
+use teapot_api::commands::scan::{OOB_WAIT_MARGIN, OOB_WAIT_MAX, ScanOob};
 use teapot_api::registry::{Advice, AdviceLevel, CommandError};
 use teapot_core::findings::{
     Confidence, Endpoint, Evidence, EvidenceRole, FindingSource, PointRef, Severity,
@@ -292,6 +292,8 @@ pub enum Verdict {
     Control,
     /// bn-76hd: the label has no sent control.
     NoControl,
+    /// bn-bpe4: a send that carried the label has no known write time.
+    WriteUnknown,
 }
 
 impl Verdict {
@@ -308,6 +310,7 @@ impl Verdict {
             Self::PathFetch => "path-fetch",
             Self::Control => "control",
             Self::NoControl => "no-control",
+            Self::WriteUnknown => "write-unknown",
         }
     }
 
@@ -316,7 +319,7 @@ impl Verdict {
     pub const fn inconclusive(self) -> bool {
         matches!(
             self,
-            Self::SourceExcluded(_) | Self::PathFetch | Self::NoControl
+            Self::SourceExcluded(_) | Self::PathFetch | Self::NoControl | Self::WriteUnknown
         )
     }
 }
@@ -449,6 +452,33 @@ fn controlled(sends: &[SendRow], control: &[SendRow]) -> bool {
     sends.iter().all(|s| flows.contains(&s.flow)) && control.iter().any(|c| !own.contains(&c.flow))
 }
 
+/// bn-bpe4: when the first send that carried a label was written whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstWrite {
+    /// No send carried the label.
+    NoSend,
+    /// A send that carried it has no write time: the window has no lower
+    /// bound.
+    Unknown,
+    /// The earliest write time of its sends (engine clock, Unix nanos).
+    At(i64),
+}
+
+/// bn-bpe4: the lower bound of a label's send window from its `sends`
+/// (module docs, "Sends"): the earliest write time, when every send has
+/// one.
+#[must_use]
+pub fn first_write(sends: &[SendRow]) -> FirstWrite {
+    let mut first = None;
+    for s in sends {
+        match s.written_ns {
+            None => return FirstWrite::Unknown,
+            Some(at) => first = Some(first.map_or(at, |f: i64| f.min(at))),
+        }
+    }
+    first.map_or(FirstWrite::NoSend, FirstWrite::At)
+}
+
 /// bn-76hd: what a collection can decide (module docs, "Deciding").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Decide {
@@ -472,8 +502,9 @@ pub const fn decided(listed_ns: i64, at: i64) -> bool {
 /// The point's label is `label`, with recorded sends `sends` and window
 /// `window_ns`, on a server whose storage delay is `delay_ns`:
 /// `first send + (most - least) + window + delay` (module docs,
-/// "Deciding"). `None` when the label lacks its times, its window or its
-/// sends (none of its interactions is then a finding).
+/// "Deciding"). `None` when the label lacks its times, its window, its
+/// sends or (bn-bpe4) a send's write time (none of its interactions is
+/// then a finding).
 #[must_use]
 pub fn decide_after(
     label: &LabelRow,
@@ -481,7 +512,9 @@ pub fn decide_after(
     window_ns: Option<i64>,
     delay_ns: i64,
 ) -> Option<i64> {
-    let first = sends.iter().map(|s| s.sent_ns).min()?;
+    let FirstWrite::At(first) = first_write(sends) else {
+        return None;
+    };
     let spread = most_ahead(label)?.saturating_sub(least_ahead(label)?);
     Some(
         first
@@ -588,8 +621,10 @@ pub fn verdict(
     if control == ControlState::IsControl {
         return Verdict::Control;
     }
-    let Some(first) = sends.iter().map(|s| s.sent_ns).min() else {
-        return Verdict::NoSend;
+    let first = match first_write(sends) {
+        FirstWrite::NoSend => return Verdict::NoSend,
+        FirstWrite::Unknown => return Verdict::WriteUnknown,
+        FirstWrite::At(first) => first,
     };
     match control {
         ControlState::IsControl | ControlState::Quiet => {}
@@ -712,31 +747,95 @@ pub struct Labels {
 }
 
 /// What one scan job minted and sent.
-#[derive(Default)]
 struct JobState {
     /// The first refusal: every later `ctx:oob` of the job gives it.
     refused: Option<(String, String)>,
     /// The labels by check, flow and point.
     labels: HashMap<(String, u64, String), Arc<Labels>>,
     /// bn-76hd: `--oob-window`, set when the scan starts ([`begin`]).
-    window: Option<Duration>,
+    window: Duration,
     minted: u64,
     sends: u64,
     controls: u64,
     uncontrolled: u64,
 }
 
+/// The label caches of the running scan jobs. bn-bpe4: an entry exists only
+/// while its job's [`JobLabels`] does: [`begin`] makes it and the guard's
+/// drop removes it, so the map holds at most one entry per live scan job.
 static JOBS: LazyLock<Mutex<HashMap<u64, JobState>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn with_job<R>(job: u64, f: impl FnOnce(&mut JobState) -> R) -> R {
-    let mut jobs = JOBS.lock().unwrap_or_else(PoisonError::into_inner);
-    f(jobs.entry(job).or_default())
+fn jobs() -> std::sync::MutexGuard<'static, HashMap<u64, JobState>> {
+    JOBS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// bn-76hd: the window of job `job`'s callbacks (`scan start
-/// --oob-window`): the labels it mints carry it.
-pub fn begin(job: u64, window: Duration) {
-    with_job(job, |s| s.window = Some(window));
+/// `f` on job `job`'s cache; `None` when the job holds none (it never
+/// began, or its [`JobLabels`] was dropped). Never makes an entry.
+fn with_job<R>(job: u64, f: impl FnOnce(&mut JobState) -> R) -> Option<R> {
+    jobs().get_mut(&job).map(f)
+}
+
+/// bn-bpe4: the refusal of a `ctx:oob` whose scan job holds no label
+/// cache: it ended (its [`JobLabels`] was dropped) or never began one.
+pub const NO_SCAN: &str = "oob-no-scan";
+
+/// bn-bpe4: scan job `job`'s label cache (module docs, "Labels"), owned by
+/// the scan job (`scan::run::run_in_job` holds it for its whole run).
+///
+/// Dropping it removes the cache, on every way the job's run ends: it
+/// returns (done, failed, stopped), its future is dropped (a hard cancel),
+/// or it panics (the unwind drops it). Before, the entry was removed only
+/// at the scan's oob stage, so a cancelled or panicked scan left it until
+/// the process exited.
+#[derive(Debug)]
+#[must_use = "dropping it forgets the job's labels"]
+pub struct JobLabels {
+    job: u64,
+}
+
+impl JobLabels {
+    /// What the job minted, sent and was refused so far.
+    #[must_use]
+    pub fn tally(&self) -> JobTally {
+        with_job(self.job, |s| JobTally {
+            minted: s.minted,
+            sends: s.sends,
+            controls: s.controls,
+            uncontrolled: s.uncontrolled,
+            refused: s.refused.as_ref().map(|(reason, _)| reason.clone()),
+        })
+        .unwrap_or_default()
+    }
+}
+
+impl Drop for JobLabels {
+    fn drop(&mut self) {
+        jobs().remove(&self.job);
+    }
+}
+
+/// Starts job `job`'s label cache (bn-76hd: its labels carry `window`,
+/// `scan start --oob-window`). The cache lives as long as the guard.
+pub fn begin(job: u64, window: Duration) -> JobLabels {
+    jobs().insert(
+        job,
+        JobState {
+            refused: None,
+            labels: HashMap::new(),
+            window,
+            minted: 0,
+            sends: 0,
+            controls: 0,
+            uncontrolled: 0,
+        },
+    );
+    JobLabels { job }
+}
+
+/// bn-bpe4: whether job `job` holds a label cache now.
+#[must_use]
+pub fn has_cache(job: u64) -> bool {
+    jobs().contains_key(&job)
 }
 
 /// bn-76hd: a point of job `job` whose control could not be written or
@@ -758,22 +857,6 @@ pub struct JobTally {
     pub uncontrolled: u64,
     /// The first refusal's word.
     pub refused: Option<String>,
-}
-
-/// Takes job `job`'s tally and forgets the job.
-pub fn forget(job: u64) -> JobTally {
-    let state = JOBS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(&job)
-        .unwrap_or_default();
-    JobTally {
-        minted: state.minted,
-        sends: state.sends,
-        controls: state.controls,
-        uncontrolled: state.uncontrolled,
-        refused: state.refused.map(|(reason, _)| reason),
-    }
 }
 
 /// What a `ctx:oob` mints for.
@@ -814,10 +897,18 @@ pub async fn label_for(
         }
         s.labels.get(&key).map(|l| Ok(Arc::clone(l)))
     });
-    if let Some(known) = known {
-        return known;
+    let no_scan = || {
+        (
+            NO_SCAN.to_owned(),
+            "the scan job that would own this label has no label cache (it ended)".to_owned(),
+        )
+    };
+    match known {
+        None => return Err(no_scan()),
+        Some(Some(known)) => return known,
+        Some(None) => {}
     }
-    let window = with_job(job, |s| s.window).unwrap_or(Duration::from_secs(OOB_WINDOW_DEFAULT));
+    let window = with_job(job, |s| s.window).ok_or_else(no_scan)?;
     let window_ns = i64::try_from(window.as_nanos()).unwrap_or(i64::MAX);
     let minted = async {
         let control = mint(cx, engine, ask, None, window_ns).await?;
@@ -825,12 +916,14 @@ pub async fn label_for(
         Ok::<_, CommandError>(Labels { label, control })
     };
     match minted.await {
+        // bn-bpe4: a job whose cache went while the mint ran keeps nothing.
         Ok(labels) => with_job(job, |s| {
             s.minted += 1;
             let labels = Arc::new(labels);
             s.labels.insert(key, Arc::clone(&labels));
             Ok(labels)
-        }),
+        })
+        .unwrap_or_else(|| Err(no_scan())),
         Err(error) => {
             let (reason, message) = (error.reason().to_owned(), error.message().to_owned());
             tracing::debug!(job, %reason, "a blind check's label was refused");
@@ -902,8 +995,9 @@ pub fn carries(payload: &[u8], label: &str) -> bool {
 
 /// Records that `flow` of job `job` carried `labels`, in one write.
 ///
-/// The send was admitted at `sent_ns` (engine clock). A payload's carries
-/// the point's label and its control's (module docs, "Sends"); `control`
+/// bn-bpe4: the sender finished writing the request at `written_ns`
+/// (engine clock), `None` when that is not known (module docs, "Sends").
+/// A payload's carries the point's label and its control's; `control`
 /// marks the control's own request.
 ///
 /// # Errors
@@ -915,13 +1009,14 @@ pub async fn record_send(
     job: u64,
     labels: &[String],
     flow: u64,
-    sent_ns: i64,
+    written_ns: Option<i64>,
     control: bool,
 ) -> Result<(), CommandError> {
     let labels = labels.to_vec();
+    let recorded_ns = nanos(engine.clock.now_utc());
     write_in(cx, engine, move |tx| {
         for label in &labels {
-            store::insert_send(tx, label, SendRow { flow, sent_ns })
+            store::insert_send(tx, label, SendRow { flow, written_ns }, recorded_ns)
                 .map_err(|e| store_error(&e))?;
         }
         Ok(())
@@ -993,6 +1088,7 @@ impl Tally {
             Verdict::PathFetch => out.path_fetch += 1,
             Verdict::Control => out.control += 1,
             Verdict::NoControl => out.no_control += 1,
+            Verdict::WriteUnknown => out.write_unknown += 1,
         }
     }
 
@@ -1195,8 +1291,25 @@ pub async fn settle(
                 late,
                 at: nanos(ctx.clock.now_utc()),
             };
+            // bn-bpe4: a callback merged into a finding is counted and,
+            // among its first `KEPT_INTERACTIONS`, kept in its detail,
+            // scrubbed as the detail is, once: in the verdict's own write.
+            let kept = finding.map(|id| {
+                (
+                    id,
+                    ctx.findings
+                        .clean_detail(&interaction_detail(&interaction, &|t| {
+                            ctx.findings.scrub_text(t)
+                        })),
+                )
+            });
             let written = write_in(cx, ctx, move |tx| {
-                store::insert_verdict(tx, &row).map_err(|e| store_error(&e))
+                let written = store::insert_verdict(tx, &row).map_err(|e| store_error(&e))?;
+                if written && let Some((id, entry)) = &kept {
+                    store::keep_interaction(tx, *id, entry, KEPT_INTERACTIONS)
+                        .map_err(|e| store_error(&e))?;
+                }
+                Ok(written)
             })
             .await?;
             if !written {
@@ -1302,20 +1415,147 @@ pub const SOURCE_CLAIM: &str = "the source address is a claim, not proof: a DNS 
 /// report whether its interaction's source is verified (an older server).
 pub const SOURCE_UNREPORTED: &str = "source not reported by the server: it did not say whether the source address was verified, so it is unknown, not a claim";
 
+/// bn-bpe4: most interactions a blind finding's detail keeps. Every
+/// interaction of the finding is counted (`interaction_count`); the first
+/// this many judged are kept (`interactions`).
+pub const KEPT_INTERACTIONS: usize = 8;
+
+/// bn-bpe4: most bytes of one kept interaction, written as JSON, whatever
+/// the server sent.
+///
+/// Each text field is scrubbed whole and then cut to its own bound in
+/// written (escaped) bytes ([`kept_text`]), the rest are numbers, flags and
+/// fixed words. With [`KEPT_INTERACTIONS`] that is at most 32 KiB of the 64 KiB a
+/// detail may hold (`teapot_store::findings::MAX_JSON`), so the list never
+/// pushes the detail past its bound. Test
+/// `a_kept_interaction_is_bounded_whatever_the_server_sent`.
+pub const MAX_KEPT_BYTES: usize = 4096;
+// The list at its most, with the rest of a detail, stays far under the
+// detail's bound.
+const _: () = assert!(KEPT_INTERACTIONS * MAX_KEPT_BYTES <= teapot_store::findings::MAX_JSON / 2);
+
+/// bn-bpe4: written bytes a kept interaction's longer text fields (method,
+/// target, host, SNI, note, DNS name) keep at most. The whole request is in
+/// the raw export (`teapot oob show --raw`), named by `raw_sha256`.
+const KEPT_TEXT: usize = 256;
+
+/// bn-bpe4: the bytes `c` takes in a JSON string as `serde_json` writes it.
+const fn json_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\r' | '\t' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
+
+/// bn-bpe4 (review th-zpzef8): longest text a kept field is scrubbed from
+/// whole.
+///
+/// Past it the field is withheld ([`WITHHELD`]), never cut first: a cut
+/// can split a credential from the delimiter the redactor needs
+/// (`user:secret@host` cut before its `@`). Four times the cleaner's
+/// string bound (`findings::clean::MAX_STRING`), the most it scans whole.
+/// The server's longest field, a target, is under 24 KiB; a host is at
+/// most 8 KiB.
+pub const SCRUB_WHOLE: usize = 16 * 1024;
+
+/// bn-bpe4 (review th-zpzef8): what takes the place of a kept field that
+/// could not be scrubbed whole and then cut (cut to the field's bound when
+/// that is shorter). The field is named in `shortened`.
+pub const WITHHELD: &str = "[withheld: too long]";
+
+/// bn-bpe4 (review th-zpzef8): one text field of a kept interaction, and
+/// whether it was shortened. The one way every kept field is made:
+///
+/// 1. A value longer than [`SCRUB_WHOLE`] is withheld whole.
+/// 2. Otherwise it is scrubbed whole (`scrub`, the recorder's redactor),
+///    and only the scrubbed text is cut to `max` written bytes
+///    ([`json_cut`]).
+/// 3. A result that scrubbing again would change (a cut at the edge of a
+///    mask) is withheld too. So the detail's later cleaning leaves every
+///    kept field as it is, and the entry stays within its bound.
+///
+/// Never cut, then scrub.
+fn kept_text(scrub: &dyn Fn(&str) -> String, value: &str, max: usize) -> (String, bool) {
+    let withheld = || (json_cut(WITHHELD, max).0, true);
+    if value.len() > SCRUB_WHOLE {
+        return withheld();
+    }
+    let clean = scrub(value);
+    let (kept, cut) = json_cut(&clean, max);
+    if scrub(&kept) != kept {
+        return withheld();
+    }
+    (kept, cut)
+}
+
+/// bn-bpe4: `text` cut so that, written as a JSON string, its content takes
+/// at most `max` bytes; whether it was cut. Only [`kept_text`] calls it,
+/// on scrubbed text.
+fn json_cut(text: &str, max: usize) -> (String, bool) {
+    let mut used = 0;
+    for (at, c) in text.char_indices() {
+        used += json_len(c);
+        if used > max {
+            return (text[..at].to_owned(), true);
+        }
+    }
+    (text.to_owned(), false)
+}
+
 /// bn-gg3q: a finding's record of its interaction: every field the server
 /// gave, and, when the source is not verified (DNS over UDP), that it is a
 /// claim ([`SOURCE_CLAIM`]), or when the server did not say, that it is
 /// unknown ([`SOURCE_UNREPORTED`]).
-fn interaction_detail(i: &InteractionRow) -> serde_json::Value {
+///
+/// bn-bpe4: one entry of the detail's `interactions`, at most
+/// [`MAX_KEPT_BYTES`] written: each text field is scrubbed whole with
+/// `scrub` and then cut to a bound ([`kept_text`]), and `shortened` names
+/// the fields cut or withheld here (`cut` names those the server cut).
+fn interaction_detail(i: &InteractionRow, scrub: &dyn Fn(&str) -> String) -> serde_json::Value {
+    let mut shortened: Vec<&'static str> = Vec::new();
+    let mut text = |name: &'static str, value: &str, max: usize| {
+        let (kept, cut) = kept_text(scrub, value, max);
+        if cut {
+            shortened.push(name);
+        }
+        kept
+    };
+    let id = text("id", &i.id, 32);
+    let protocol = text("protocol", &i.protocol, 16);
+    let source = text("source", &i.source, 64);
+    let received_at = text("received_at", &i.received_at, 64);
+    let method = text("method", &i.method, KEPT_TEXT);
+    let target = text("target", &i.target, KEPT_TEXT);
+    let host = i.host.as_deref().map(|h| text("host", h, KEPT_TEXT));
+    let raw_sha256 = text("raw_sha256", &i.raw_sha256, 64);
+    let sni = i.sni.as_deref().map(|v| text("sni", v, KEPT_TEXT));
+    let dns = i.dns.as_ref().map(|d| {
+        json!({
+            "name": text("dns.name", &d.name, KEPT_TEXT),
+            "qtype": d.qtype,
+            "type_name": text("dns.type_name", &d.type_name, 16),
+            "qclass": d.qclass,
+            "transport": text("dns.transport", &d.transport, 8),
+        })
+    });
+    let note = i.note.as_deref().map(|v| text("note", v, KEPT_TEXT));
+    let cut: Vec<String> = i
+        .cut
+        .iter()
+        .take(teapot_oob::wire::CUT_FIELDS.len())
+        .map(|c| text("cut", c, 16))
+        .collect();
+    shortened.dedup();
     json!({
-        "id": i.id,
-        "protocol": i.protocol,
-        "source": i.source,
-        "received_at": i.received_at,
-        "method": i.method,
-        "target": i.target,
-        "host": i.host,
-        "raw_sha256": i.raw_sha256,
+        "id": id,
+        "protocol": protocol,
+        "source": source,
+        "received_at": received_at,
+        "method": method,
+        "target": target,
+        "host": host,
+        "raw_sha256": raw_sha256,
         "raw_len": i.raw_len,
         "source_verified": i.source_verified,
         "source_claim": match i.source_verified {
@@ -1323,18 +1563,13 @@ fn interaction_detail(i: &InteractionRow) -> serde_json::Value {
             Some(false) => Some(SOURCE_CLAIM),
             None => Some(SOURCE_UNREPORTED),
         },
-        "sni": i.sni,
-        "dns": i.dns.as_ref().map(|d| json!({
-            "name": d.name,
-            "qtype": d.qtype,
-            "type_name": d.type_name,
-            "qclass": d.qclass,
-            "transport": d.transport,
-        })),
-        "note": i.note,
+        "sni": sni,
+        "dns": dns,
+        "note": note,
         "no_request": i.no_request,
         "request_unmatched": i.request_unmatched,
-        "cut": i.cut,
+        "cut": cut,
+        "shortened": shortened,
     })
 }
 
@@ -1349,13 +1584,15 @@ async fn record(
     late: bool,
 ) -> Result<i64, CommandError> {
     let info = blind.info()?;
-    // A finding's label has its times (`verdict`).
+    // A finding's label has its times and (bn-bpe4) every send its write
+    // time (`verdict`).
     let least = least_ahead(label).unwrap_or(i64::MAX);
-    let mut before: Vec<&SendRow> = sends
+    let mut before: Vec<(u64, i64)> = sends
         .iter()
-        .filter(|s| may_precede(s.sent_ns, least, i.received_ns))
+        .filter_map(|s| s.written_ns.map(|w| (s.flow, w)))
+        .filter(|&(_, w)| may_precede(w, least, i.received_ns))
         .collect();
-    before.sort_by_key(|s| (s.sent_ns, s.flow));
+    before.sort_by_key(|&(flow, w)| (w, flow));
     let first = before.first().copied();
     let at = |ns: i64| {
         time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ns))
@@ -1372,18 +1609,19 @@ async fn record(
     report.evidence = before
         .iter()
         .take(MAX_EVIDENCE)
-        .map(|s| Evidence {
-            flow: Some(teapot_core::flow::FlowId(s.flow)),
+        .map(|&(flow, written)| Evidence {
+            flow: Some(teapot_core::flow::FlowId(flow)),
             role: EvidenceRole::Evidence,
-            note: json!({"carried": "label", "sent_at": at(s.sent_ns)}),
+            note: json!({"carried": "label", "sent_at": at(written)}),
         })
         .collect();
     report.detail = json!({
         "label": label.label,
         "point": blind.point.id,
-        "sent": first.map(|s| json!({"flow": s.flow, "at": at(s.sent_ns)})),
+        "sent": first.map(|(flow, written)| json!({"flow": flow, "at": at(written)})),
         "sends": sends.len(),
-        "interaction": interaction_detail(i),
+        "interactions": [interaction_detail(i, &|t| ctx.findings.scrub_text(t))],
+        "interaction_count": 1,
         "egress": label.egress,
         "excluded_sources": blind.excluded,
         "excluded_claim": match exclusion(label, &blind.excluded, i) {
@@ -1632,10 +1870,11 @@ pub async fn end_stage(
     cx: &Cx,
     engine: &EngineCtx,
     job: &JobRef,
+    labels: &JobLabels,
     wait: Option<Duration>,
     oob: &mut ScanOob,
 ) {
-    let tally = forget(job.id().0);
+    let tally = labels.tally();
     oob.labels = tally.minted;
     oob.sends = tally.sends;
     oob.controls = tally.controls;
@@ -1750,6 +1989,11 @@ mod tests {
         }
     }
 
+    /// The recorder's redactor, whole (`Recorder::scrub_text`).
+    fn scrub(text: &str) -> String {
+        crate::findings::clean::Cleaner::standard().scrub(text)
+    }
+
     const SECOND: i64 = 1_000_000_000;
     const WINDOW: Option<i64> = Some(60 * SECOND);
 
@@ -1777,11 +2021,11 @@ mod tests {
         let sends = [
             SendRow {
                 flow: 7,
-                sent_ns: 200 * SECOND,
+                written_ns: Some(200 * SECOND),
             },
             SendRow {
                 flow: 8,
-                sent_ns: 300 * SECOND,
+                written_ns: Some(300 * SECOND),
             },
         ];
         let v = |control, window, source: &str, at| {
@@ -1855,7 +2099,7 @@ mod tests {
         let l = mint5();
         let sends = [SendRow {
             flow: 7,
-            sent_ns: 200 * SECOND,
+            written_ns: Some(200 * SECOND),
         }];
         // No send recorded: nothing the scan did can have caused it.
         assert_eq!(
@@ -1920,7 +2164,7 @@ mod tests {
         );
         let sends = [SendRow {
             flow: 7,
-            sent_ns: 200 * SECOND,
+            written_ns: Some(200 * SECOND),
         }];
         let v = |at| {
             verdict(
@@ -1945,7 +2189,7 @@ mod tests {
         let l = mint5();
         let sends = [SendRow {
             flow: 7,
-            sent_ns: 200 * SECOND,
+            written_ns: Some(200 * SECOND),
         }];
         let listed: Vec<SourceNet> = ["10.9.0.0/16", "2001:db8::/32"]
             .iter()
@@ -2071,7 +2315,7 @@ mod tests {
         let l = mint5();
         let sends = [SendRow {
             flow: 7,
-            sent_ns: 200 * SECOND,
+            written_ns: Some(200 * SECOND),
         }];
         let listed: Vec<SourceNet> = vec!["10.9.0.0/16".parse().expect("net")];
         for verified in [Some(false), None] {
@@ -2119,7 +2363,7 @@ mod tests {
         two.replied_ns = Some(105 * SECOND + MS / 4 + 3 * MS / 2);
         let sends = [SendRow {
             flow: 7,
-            sent_ns: 200 * SECOND,
+            written_ns: Some(200 * SECOND),
         }];
         let spread = |l: &LabelRow| most_ahead(l).expect("most") - least_ahead(l).expect("least");
         assert_eq!(spread(&one), 2 * MS + US);
@@ -2205,7 +2449,7 @@ mod tests {
         let l = mint5();
         let sends = [SendRow {
             flow: 7,
-            sent_ns: 200 * SECOND,
+            written_ns: Some(200 * SECOND),
         }];
         let good = hit("10.0.0.9:4000", 206 * SECOND);
         let v = |control| verdict(&l, &sends, control, WINDOW, &[], &good);
@@ -2292,7 +2536,7 @@ mod tests {
             qclass: 1,
             transport: "udp".to_owned(),
         });
-        let detail = interaction_detail(&udp);
+        let detail = interaction_detail(&udp, &scrub);
         assert_eq!(detail["source_verified"], false);
         assert_eq!(detail["source_claim"], SOURCE_CLAIM);
         assert_eq!(detail["dns"]["transport"], "udp");
@@ -2302,14 +2546,14 @@ mod tests {
         if let Some(d) = tcp.dns.as_mut() {
             d.transport = "tcp".to_owned();
         }
-        let detail = interaction_detail(&tcp);
+        let detail = interaction_detail(&tcp, &scrub);
         assert_eq!(detail["source_verified"], true);
         assert!(detail["source_claim"].is_null(), "{detail:#}");
         // Review th-1nz0xr: a server that did not say is unknown, not a
         // claim.
         let mut unreported = hit("192.0.2.9:80", 0);
         unreported.source_verified = None;
-        let detail = interaction_detail(&unreported);
+        let detail = interaction_detail(&unreported, &scrub);
         assert!(detail["source_verified"].is_null(), "{detail:#}");
         assert_eq!(detail["source_claim"], SOURCE_UNREPORTED);
         assert!(SOURCE_UNREPORTED.starts_with("source not reported by the server"));
@@ -2318,7 +2562,7 @@ mod tests {
         https.sni = Some("x.oob.test".to_owned());
         https.request_unmatched = true;
         https.note = Some("n".to_owned());
-        let detail = interaction_detail(&https);
+        let detail = interaction_detail(&https, &scrub);
         assert_eq!(
             (
                 &detail["sni"],
@@ -2406,11 +2650,11 @@ mod tests {
         let sends = [
             SendRow {
                 flow: 8,
-                sent_ns: 300 * SECOND,
+                written_ns: Some(300 * SECOND),
             },
             SendRow {
                 flow: 7,
-                sent_ns: 200 * SECOND,
+                written_ns: Some(200 * SECOND),
             },
         ];
         // most - least = 5.001001 s - 4.999 s.
@@ -2454,7 +2698,10 @@ mod tests {
     /// its control and the control had its own request too.
     #[test]
     fn every_send_of_a_label_carries_its_control() {
-        let send = |flow| SendRow { flow, sent_ns: 1 };
+        let send = |flow| SendRow {
+            flow,
+            written_ns: Some(1),
+        };
         assert!(controlled(
             &[send(2), send(3)],
             &[send(1), send(2), send(3)]
@@ -2546,5 +2793,299 @@ mod tests {
         );
         assert_eq!(default_wait(s(1), 3 * SECOND), s(1 + 3 + OOB_WAIT_MARGIN));
         assert_eq!(default_wait(s(600), 12 * SECOND), s(OOB_WAIT_MAX));
+    }
+    // ---- bn-bpe4 ----------------------------------------------------------------
+
+    /// bn-bpe4 (item 1): a send with no write time leaves the window with
+    /// no lower bound: `write-unknown`, never a finding, and no decide time,
+    /// whatever its other sends say. Every write time known: the earliest
+    /// is the bound.
+    #[test]
+    fn a_send_with_no_write_time_makes_no_finding() {
+        let l = mint5();
+        let known = SendRow {
+            flow: 3,
+            written_ns: Some(200 * SECOND),
+        };
+        let unknown = SendRow {
+            flow: 4,
+            written_ns: None,
+        };
+        let after = hit("10.0.0.9:4000", 205 * SECOND + 500 * MS);
+        let quiet = ControlState::Quiet;
+        assert_eq!(
+            verdict(&l, &[known], quiet, WINDOW, &[], &after),
+            Verdict::Finding
+        );
+        for sends in [vec![unknown], vec![known, unknown], vec![unknown, known]] {
+            assert_eq!(first_write(&sends), FirstWrite::Unknown);
+            assert_eq!(
+                verdict(&l, &sends, quiet, WINDOW, &[], &after),
+                Verdict::WriteUnknown,
+                "{sends:?}"
+            );
+            assert_eq!(decide_after(&l, &sends, WINDOW, SECOND), None);
+        }
+        assert!(Verdict::WriteUnknown.inconclusive());
+        assert_eq!(Verdict::WriteUnknown.as_str(), "write-unknown");
+        assert_eq!(first_write(&[]), FirstWrite::NoSend);
+        let later = SendRow {
+            flow: 5,
+            written_ns: Some(150 * SECOND),
+        };
+        assert_eq!(first_write(&[known, later]), FirstWrite::At(150 * SECOND));
+        let mut t = Tally::default();
+        t.verdict(Verdict::WriteUnknown);
+        assert_eq!(t.out.write_unknown, 1);
+    }
+
+    /// bn-bpe4 (item 1): the write time, not the admission, is the bound. A
+    /// callback between the admission and the write (here: a login of
+    /// 300 ms ran between them) is before the send.
+    #[test]
+    fn the_write_time_is_the_lower_bound_of_the_window() {
+        let l = mint5();
+        let admitted = 200 * SECOND;
+        let written = admitted + 300 * MS;
+        let between = hit("10.0.0.9:4000", 205 * SECOND + 100 * MS);
+        let sends = [SendRow {
+            flow: 3,
+            written_ns: Some(written),
+        }];
+        assert_eq!(
+            verdict(&l, &sends, ControlState::Quiet, WINDOW, &[], &between),
+            Verdict::BeforeSend
+        );
+    }
+
+    const JOB_DONE: u64 = u64::MAX - 1;
+    const JOB_FAILED: u64 = u64::MAX - 2;
+    const JOB_CANCELLED: u64 = u64::MAX - 3;
+    const JOB_PANICKED: u64 = u64::MAX - 4;
+    const JOB_NONE: u64 = u64::MAX - 5;
+
+    /// A scan job's run as far as the cache goes: it holds the guard, as
+    /// `scan::run::run_in_job` does, and counts one uncontrolled point.
+    async fn scan_run(job: u64, end: &str) -> Result<(), ()> {
+        let labels = begin(job, Duration::from_secs(60));
+        uncontrolled(job);
+        assert_eq!(labels.tally().uncontrolled, 1);
+        assert!(has_cache(job));
+        match end {
+            "failed" => Err(()),
+            "cancelled" => std::future::pending::<Result<(), ()>>().await,
+            "panicked" => panic!("a scan run panicked"),
+            _ => Ok(()),
+        }
+    }
+
+    fn poll_once<F: std::future::Future>(f: F) -> std::task::Poll<F::Output> {
+        let mut f = std::pin::pin!(f);
+        f.as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+    }
+
+    /// bn-bpe4 (item 3): a scan job's label cache goes on every exit path:
+    /// done, failed, cancelled (its future dropped mid-run) and panicked.
+    #[test]
+    fn a_scan_jobs_label_cache_goes_however_the_run_ends() {
+        assert_eq!(
+            poll_once(scan_run(JOB_DONE, "done")),
+            std::task::Poll::Ready(Ok(()))
+        );
+        assert!(!has_cache(JOB_DONE), "done");
+        assert_eq!(
+            poll_once(scan_run(JOB_FAILED, "failed")),
+            std::task::Poll::Ready(Err(()))
+        );
+        assert!(!has_cache(JOB_FAILED), "failed");
+        let run = Box::pin(scan_run(JOB_CANCELLED, "cancelled"));
+        let mut run = run;
+        assert!(poll_once(&mut run).is_pending());
+        assert!(has_cache(JOB_CANCELLED), "held while the run is live");
+        drop(run);
+        assert!(!has_cache(JOB_CANCELLED), "cancelled");
+        let panicked = std::panic::catch_unwind(|| poll_once(scan_run(JOB_PANICKED, "panicked")));
+        assert!(panicked.is_err());
+        assert!(!has_cache(JOB_PANICKED), "panicked");
+    }
+
+    /// bn-bpe4 (item 3): only the guard makes an entry. A count for a job
+    /// with no cache (its run ended, a straggler task reports) makes none,
+    /// so the map holds no more entries than live scan jobs.
+    #[test]
+    fn a_job_with_no_cache_gets_none_made() {
+        uncontrolled(JOB_NONE);
+        assert!(!has_cache(JOB_NONE));
+        assert_eq!(with_job(JOB_NONE, |s| s.minted), None);
+    }
+
+    /// bn-bpe4 (item 5): one kept interaction is at most `MAX_KEPT_BYTES`
+    /// written, whatever the server sent: every text field at its stored
+    /// bound and made of the characters JSON writes longest.
+    #[test]
+    fn a_kept_interaction_is_bounded_whatever_the_server_sent() {
+        let worst = |n: usize| "\u{1}".repeat(n);
+        let mut i = hit(&worst(64), 0);
+        i.id = worst(26);
+        i.protocol = worst(16);
+        i.received_at = worst(64);
+        i.method = worst(teapot_oob::wire::MAX_METHOD_TEXT);
+        i.target = worst(teapot_oob::wire::MAX_TARGET_TEXT);
+        i.host = Some(worst(teapot_oob::wire::MAX_HOST_TEXT));
+        i.raw_sha256 = worst(64);
+        i.raw_len = u64::MAX;
+        i.sni = Some(worst(teapot_oob::wire::MAX_SNI_TEXT));
+        i.note = Some(worst(teapot_oob::wire::MAX_NOTE_TEXT));
+        i.source_verified = None;
+        i.dns = Some(teapot_store::oob::DnsRow {
+            name: worst(teapot_oob::wire::MAX_DNS_NAME_TEXT),
+            qtype: u16::MAX,
+            type_name: worst(16),
+            qclass: u16::MAX,
+            transport: worst(16),
+        });
+        i.no_request = true;
+        i.request_unmatched = true;
+        i.cut = vec![worst(64); 64];
+        let detail = interaction_detail(&i, &scrub);
+        let bytes = serde_json::to_string(&detail).expect("json").len();
+        assert!(bytes <= MAX_KEPT_BYTES, "{bytes} bytes");
+        assert!(
+            detail["shortened"]
+                .as_array()
+                .is_some_and(|s| s.contains(&json!("target")))
+        );
+        // A field under its bound is kept whole, and `shortened` is empty.
+        let plain = interaction_detail(&hit("10.0.0.9:4000", 0), &scrub);
+        assert_eq!(plain["target"], "/");
+        assert_eq!(plain["shortened"], json!([]));
+    }
+
+    #[test]
+    fn a_json_cut_counts_written_bytes() {
+        assert_eq!(json_cut("abc", 3), ("abc".to_owned(), false));
+        assert_eq!(json_cut("abcd", 3), ("abc".to_owned(), true));
+        // A quote takes 2, a control character 6, a multi-byte one its
+        // length; the cut is on a character boundary.
+        assert_eq!(json_cut("a\"b", 3), ("a\"".to_owned(), true));
+        assert_eq!(json_cut("\u{1}x", 6), ("\u{1}".to_owned(), true));
+        assert_eq!(json_cut("é", 1), (String::new(), true));
+    }
+
+    /// Review th-zpzef8: a callback text, its secret and the part of it
+    /// that must never be shown.
+    const SECRETS: &[(&str, &str)] = &[
+        ("/https://alice:TopSecret123@host/", "TopSecret123"),
+        ("/https://alice:TopSecret123%40host/", "TopSecret123"),
+        (" AKIAIOSFODNN7EXAMPLE ", "AKIAIOSFODNN7EXAMPLE"),
+    ];
+
+    /// Every 4-byte piece of `secret` that `shown` holds.
+    fn pieces_of(secret: &str, shown: &str) -> Vec<String> {
+        secret
+            .as_bytes()
+            .windows(4)
+            .filter_map(|w| std::str::from_utf8(w).ok())
+            .filter(|w| shown.contains(w))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Review th-zpzef8, the reviewer's reproducer: a callback target whose
+    /// first 256 written bytes end just after a URL's password. Cut first,
+    /// the `@` the redactor needs is gone and the password stays; scrubbed
+    /// whole first, it is masked, and only then cut.
+    #[test]
+    fn a_credential_at_the_cut_bound_is_scrubbed_before_the_cut() {
+        for (tail, secret) in &SECRETS[..2] {
+            let mut i = hit("10.0.0.9:4000", 0);
+            i.target = format!("/{}/?q={}{tail}", "a".repeat(26), "x".repeat(198));
+            // The password ends at the 256th byte: the round-1 cut kept it
+            // and dropped its `@`.
+            let end = i.target.find(secret).expect("secret") + secret.len();
+            assert!(end <= KEPT_TEXT && end + 4 > KEPT_TEXT, "{end}");
+            assert!(
+                !scrub(&i.target).contains(secret),
+                "the rules mask it whole"
+            );
+            let detail = interaction_detail(&i, &scrub);
+            let target = detail["target"].as_str().expect("target");
+            assert!(pieces_of(secret, target).is_empty(), "{target}");
+            assert!(target.len() <= KEPT_TEXT, "{target}");
+            assert!(target.contains("[REDACTED]"), "{target}");
+            // The entry is final: cleaning it again changes nothing.
+            let cleaned = crate::findings::clean::Cleaner::standard()
+                .object(&detail, teapot_store::findings::MAX_JSON)
+                .0;
+            assert_eq!(cleaned, detail);
+        }
+    }
+
+    /// Review th-zpzef8: a field too long to scrub whole is withheld whole,
+    /// never cut and then scrubbed.
+    #[test]
+    fn a_field_too_long_to_scrub_whole_is_withheld() {
+        let mut i = hit("10.0.0.9:4000", 0);
+        i.target = format!(
+            "/?q={}/https://alice:TopSecret123@host/",
+            "x".repeat(SCRUB_WHOLE)
+        );
+        let detail = interaction_detail(&i, &scrub);
+        assert_eq!(detail["target"], WITHHELD, "{detail:#}");
+        assert_eq!(detail["shortened"], json!(["target"]), "{detail:#}");
+        // A field whose bound is shorter than the mark gets the mark cut.
+        assert_eq!(
+            kept_text(&scrub, &"x".repeat(SCRUB_WHOLE + 1), 8).0,
+            "[withhel"
+        );
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
+
+        /// Review th-zpzef8: whatever comes before it (any length, letters
+        /// JSON writes long or short, multi-byte ones) and so wherever the
+        /// cut falls, before, inside or after it, no piece of a secret the
+        /// rules mask whole is in any kept text field.
+        #[test]
+        fn no_piece_of_a_secret_survives_the_cut_at_any_offset(
+            pad in 0_usize..400,
+            filler in proptest::sample::select(vec!['x', '"', '\u{1}', 'é', ' ']),
+            which in 0_usize..SECRETS.len(),
+            field in 0_usize..6,
+        ) {
+            let (tail, secret) = SECRETS[which];
+            let text = format!("{}{tail}", filler.to_string().repeat(pad));
+            proptest::prop_assume!(!scrub(&text).contains(secret));
+            let mut i = hit("10.0.0.9:4000", 0);
+            let name = match field {
+                0 => { i.target.clone_from(&text); "target" }
+                1 => { i.host = Some(text.clone()); "host" }
+                2 => { i.note = Some(text.clone()); "note" }
+                3 => { i.sni = Some(text.clone()); "sni" }
+                4 => { i.method.clone_from(&text); "method" }
+                _ => {
+                    i.dns = Some(teapot_store::oob::DnsRow {
+                        name: text.clone(),
+                        qtype: 1,
+                        type_name: "A".to_owned(),
+                        qclass: 1,
+                        transport: "udp".to_owned(),
+                    });
+                    "dns"
+                }
+            };
+            let detail = interaction_detail(&i, &scrub);
+            let shown = if name == "dns" {
+                detail["dns"]["name"].clone()
+            } else {
+                detail[name].clone()
+            };
+            let shown = shown.as_str().expect("a text");
+            proptest::prop_assert!(pieces_of(secret, shown).is_empty(), "{name}: {shown}");
+            let written = serde_json::to_string(shown).expect("json").len() - 2;
+            proptest::prop_assert!(written <= KEPT_TEXT, "{written}");
+        }
     }
 }

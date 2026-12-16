@@ -94,6 +94,14 @@ impl Cleaner {
         (clean, cut || rough.len() < text.len())
     }
 
+    /// bn-bpe4 (review th-zpzef8): `text` redacted whole, nothing cut. The
+    /// caller bounds the length first (withholds a text too long to scrub
+    /// whole) and cuts only what this returns.
+    #[must_use]
+    pub fn scrub(&self, text: &str) -> String {
+        self.redactor.text(text)
+    }
+
     /// A JSON value redacted, bounded in depth, nodes, array length and
     /// string length. An object stays an object. `keys` says whether the
     /// value of a sensitive key is masked. The flag is true when anything

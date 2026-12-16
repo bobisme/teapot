@@ -459,6 +459,12 @@ pub struct OobBlind {
     /// Their ids (the first 50). Absent when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub doubted_ids: Vec<i64>,
+    /// A send that carried the label has no known write time (its
+    /// write failed midway, or the transport does not say when it ended),
+    /// so the send window has no lower bound: never a finding
+    /// (`inconclusive`).
+    #[serde(default)]
+    pub write_unknown: u64,
     /// The points that could not be decided (the first 50), once
     /// per label and verdict.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

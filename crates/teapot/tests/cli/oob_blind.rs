@@ -511,7 +511,7 @@ fn assert_blind_finding(w: &World, oob: &Oob, check_id: &str, protocol: Option<&
     let sent = detail["sent"]["flow"].as_u64().expect("the send's flow");
     assert!(evidence.contains(&sent), "{evidence:?} {detail:#}");
     assert!(w.sends().contains(&sent));
-    let interaction = &detail["interaction"];
+    let interaction = &detail["interactions"][0];
     assert!(
         interaction["source"]
             .as_str()
@@ -713,9 +713,9 @@ fn assert_blind_finding_each(w: &World, oob: &Oob, check_id: &str, late: bool) {
     for (detail, evidence) in w.findings(check_id) {
         let sent = detail["sent"]["flow"].as_u64().expect("the send's flow");
         assert!(evidence.contains(&sent), "{detail:#}");
-        assert_eq!(detail["interaction"]["protocol"], "http", "{detail:#}");
+        assert_eq!(detail["interactions"][0]["protocol"], "http", "{detail:#}");
         assert!(
-            detail["interaction"]["source"]
+            detail["interactions"][0]["source"]
                 .as_str()
                 .is_some_and(|s| s.starts_with("127.0.0.2:")),
             "{detail:#}"
@@ -1667,7 +1667,7 @@ fn a_udp_query_that_claims_teapots_egress_cannot_hide_a_callback() {
     let found = w.findings("cmdi.oob");
     assert_eq!(found.len(), 1, "{found:#?}");
     let (detail, _) = &found[0];
-    let interaction = &detail["interaction"];
+    let interaction = &detail["interactions"][0];
     assert_eq!(interaction["protocol"], "dns", "{detail:#}");
     assert_eq!(interaction["dns"]["transport"], "udp", "{detail:#}");
     assert!(
@@ -1882,4 +1882,323 @@ fn the_mint_answer_narrows_the_clock_bounds_by_the_servers_work() {
     );
     let one_time = t.first_send + round_trip + us + 1_000_000_000 + 3_000_000_000;
     assert_eq!(one_time - expect, t.replied - t.arrived);
+}
+
+// ---- bn-bpe4: write time, name callbacks, the oob part, many callbacks ---------------
+
+impl World {
+    /// bn-bpe4: when `flow`'s request began to be written (engine nanos):
+    /// the latest start of its request messages.
+    fn request_started(&self, flow: u64) -> i64 {
+        self.store()
+            .query_row(
+                "SELECT max(started_at) FROM messages \
+                 WHERE flow_id = ?1 AND kind IN ('request', 'request_sent')",
+                [i64::try_from(flow).expect("flow")],
+                |r| r.get(0),
+            )
+            .expect("the flow's request")
+    }
+}
+
+/// bn-bpe4: a label called back many times is one finding. The command
+/// injection fixture runs each of the payload's five commands, so one
+/// label gets ten callbacks (five lookups, five fetches): the finding
+/// counts them all (`interaction_count`), keeps the first eight with
+/// distinct ids, and `findings show` (JSON and text) and every export show
+/// the count and the kept ones. The send's time is when its request was
+/// written: never before the evidence flow's request began (it was the
+/// time the send was admitted, before the connection was even made).
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one finding followed through every view of its callbacks"
+)]
+fn many_callbacks_for_one_label_are_one_finding_that_counts_them_and_keeps_the_first_eight() {
+    let oob = Oob::start();
+    oob.callbacks_from(TARGET, false);
+    let w = World::new(Some(&oob), "");
+    let flow = w.import("GET", "/app/blind/lookup?host=example.test", None);
+    let scan = w.scan(
+        &flow,
+        "cmdi.oob",
+        &["--points", "query", "--oob-window", "1", "--oob-wait", "6"],
+    );
+    let matched = &scan["oob"]["matched"];
+    assert_eq!(matched["findings"], 1, "{scan:#}");
+    let judged = w
+        .verdicts()
+        .iter()
+        .filter(|v| v.0 == "cmdi.oob" && v.2 == "finding")
+        .count();
+    assert!(judged > 8, "{judged}: {:?}", w.verdicts());
+    let found = w.findings("cmdi.oob");
+    assert_eq!(found.len(), 1, "{found:#?}");
+    let (detail, evidence) = &found[0];
+    assert_eq!(detail["interaction_count"], judged, "{detail:#}");
+    assert!(detail.get("interaction").is_none(), "{detail:#}");
+    let kept = detail["interactions"].as_array().expect("kept");
+    assert_eq!(kept.len(), 8, "{detail:#}");
+    let mut ids: Vec<&str> = kept
+        .iter()
+        .map(|i| i["id"].as_str().expect("an id"))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 8, "{detail:#}");
+    for i in kept {
+        assert!(
+            i["source"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("127.0.0.2:")),
+            "{detail:#}"
+        );
+    }
+    assert!(!detail.to_string().contains(&oob.secret));
+
+    // The send's time is its request's write, not its admission.
+    let sent = detail["sent"]["flow"].as_u64().expect("the send's flow");
+    assert!(evidence.contains(&sent), "{detail:#}");
+    let sent_at = OffsetDateTime::parse(detail["sent"]["at"].as_str().expect("at"), &Rfc3339)
+        .expect("a time");
+    let sent_ns = i64::try_from(sent_at.unix_timestamp_nanos()).expect("ns");
+    let started = w.request_started(sent);
+    assert!(
+        sent_ns >= started,
+        "sent {sent_ns} before its request began {started}: {detail:#}"
+    );
+
+    // findings show, JSON and text.
+    let id = matched["finding_ids"][0].as_i64().expect("finding id");
+    let (exit, shown) = w.json(&["findings", "show", &id.to_string()]);
+    assert_eq!(exit, 0, "{shown:#}");
+    assert_eq!(
+        shown["finding"]["detail"]["interaction_count"], judged,
+        "{shown:#}"
+    );
+    let summary = format!("{judged} in all, the first 8 kept");
+    let page = shown["finding"]["text"].as_str().expect("page");
+    assert!(page.contains("Callbacks"), "{page}");
+    assert!(page.contains(&summary), "{page}");
+    assert!(page.contains(ids[0]), "{page}");
+    let text = stdout(&w.run(&["findings", "show", &id.to_string()]));
+    assert!(text.contains(&summary), "{text}");
+
+    // Every export.
+    let json_export = w.run(&["findings", "export", "--as", "json"]);
+    assert_eq!(code(&json_export), 0, "{}", stderr(&json_export));
+    let doc: Value = serde_json::from_str(&stdout(&json_export)).expect("json export");
+    let exported = doc["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .find(|f| f["id"] == id)
+        .expect("the finding");
+    assert_eq!(
+        exported["detail"]["interaction_count"], judged,
+        "{exported:#}"
+    );
+    assert_eq!(
+        exported["detail"]["interactions"].as_array().map(Vec::len),
+        Some(8),
+        "{exported:#}"
+    );
+    let sarif = w.run(&["findings", "export", "--as", "sarif"]);
+    assert_eq!(code(&sarif), 0, "{}", stderr(&sarif));
+    let sarif: Value = serde_json::from_str(&stdout(&sarif)).expect("sarif");
+    let callbacks = sarif["runs"][0]["results"]
+        .as_array()
+        .expect("results")
+        .iter()
+        .find_map(|r| r["properties"].get("callbacks"))
+        .expect("the callbacks");
+    assert_eq!(callbacks["count"], judged, "{callbacks:#}");
+    assert_eq!(
+        callbacks["kept"].as_array().map(Vec::len),
+        Some(8),
+        "{callbacks:#}"
+    );
+    let markdown = stdout(&w.run(&["findings", "export", "--as", "markdown"]));
+    assert!(
+        markdown.contains(&format!("- Callbacks: {judged}, the first 8 kept")),
+        "{markdown}"
+    );
+    assert!(markdown.contains(ids[0]), "{markdown}");
+}
+
+/// bn-bpe4: a callback that is only a DNS query for the label's name, sent
+/// to the server's DNS listener as a recursive resolver sends it (a random
+/// id, no recursion asked, an EDNS0 OPT record, the name in mixed case).
+/// The fixture resolves the host of the URL it is given and fetches
+/// nothing, so the label host URL and the bare name each make one query:
+/// one finding, a DNS interaction over UDP for an `A` record, and its
+/// source is a claim (UDP), never verified.
+#[test]
+fn a_resolvers_query_for_the_labels_name_is_the_finding_and_its_source_is_a_claim() {
+    let oob = Oob::start();
+    oob.callbacks_from(TARGET, false);
+    let w = World::new(Some(&oob), "");
+    let flow = w.import(
+        "GET",
+        "/app/blind/resolve?url=https%3A%2F%2Fexample.test%2F",
+        None,
+    );
+    let scan = w.scan(
+        &flow,
+        "ssrf.oob",
+        &["--points", "query", "--oob-window", "1", "--oob-wait", "6"],
+    );
+    let matched = &scan["oob"]["matched"];
+    assert_eq!(matched["findings"], 1, "{scan:#}");
+    let verdicts = w.verdicts();
+    assert!(
+        verdicts.iter().all(|v| v.1 == "dns" && v.2 == "finding"),
+        "{verdicts:?}"
+    );
+    assert_blind_finding(&w, &oob, "ssrf.oob", Some("dns"), false);
+    let (detail, _) = &w.findings("ssrf.oob")[0];
+    assert_eq!(detail["interaction_count"], 2, "{detail:#}");
+    let label = detail["label"].as_str().expect("label");
+    for interaction in detail["interactions"].as_array().expect("kept") {
+        let dns = &interaction["dns"];
+        assert_eq!(dns["transport"], "udp", "{detail:#}");
+        assert_eq!(dns["type_name"], "A", "{detail:#}");
+        let name = dns["name"].as_str().expect("the name");
+        // The name as the resolver asked: mixed case, the label's name.
+        assert!(
+            name.trim_end_matches('.')
+                .eq_ignore_ascii_case(&format!("{label}.{DOMAIN}")),
+            "{detail:#}"
+        );
+        assert!(name.bytes().any(|b| b.is_ascii_uppercase()), "{detail:#}");
+        assert_eq!(interaction["source_verified"], false, "{detail:#}");
+        assert!(interaction["source_claim"].is_string(), "{detail:#}");
+    }
+}
+
+/// bn-bpe4: the scan's oob part is there only when it selects a blind
+/// check. A scan of the profile's checks without `[oob]` has none (and no
+/// advice about it); a scan with `[oob]` that selects no blind check has
+/// none either. Naming a blind check without `[oob]` keeps the
+/// `not-configured` part (`without_an_oob_server_...`).
+#[test]
+fn a_scan_that_selects_no_blind_check_has_no_oob_part() {
+    let w = World::new(None, "");
+    let flow = w.import(
+        "GET",
+        "/app/blind/safe?url=https%3A%2F%2Fexample.test%2F",
+        None,
+    );
+    let (exit, reply) = w.json(&[
+        "scan", "start", &flow, "--points", "query", "--wait", "--yes",
+    ]);
+    assert_eq!(exit, 0, "{reply:#}");
+    assert!(reply["scan"]["oob"].is_null(), "{reply:#}");
+    assert!(
+        !advice_types(&reply).iter().any(|t| t.starts_with("oob-")),
+        "{reply:#}"
+    );
+
+    let oob = Oob::start();
+    let w = World::new(Some(&oob), "");
+    let flow = w.import(
+        "GET",
+        "/app/blind/safe?url=https%3A%2F%2Fexample.test%2F",
+        None,
+    );
+    let (exit, reply) = w.json(&[
+        "scan",
+        "start",
+        &flow,
+        "--checks",
+        "xss.reflected",
+        "--points",
+        "query",
+        "--wait",
+        "--yes",
+    ]);
+    assert_eq!(exit, 0, "{reply:#}");
+    assert!(reply["scan"]["oob"].is_null(), "{reply:#}");
+}
+
+/// Review th-zpzef8 (cr-2vs52l): a target leaks a URL password of its own
+/// in its callbacks, padded so the password ends at the 256th byte of the
+/// request target, where a kept field is cut. Twice: with `@`, then with
+/// `%40`. One callback makes the finding and the other is kept in it
+/// later. Each kept field is scrubbed whole before it is cut, so the
+/// password is in no view: the stored detail, `findings show` (JSON and
+/// text) and every export.
+#[test]
+fn a_callback_credential_at_the_cut_bound_is_in_no_view_of_the_finding() {
+    let oob = Oob::start();
+    oob.callbacks_from(TARGET, false);
+    let w = World::new(Some(&oob), "");
+    let flow = w.import(
+        "GET",
+        "/app/blind/fetchcred?url=https%3A%2F%2Fexample.test%2F",
+        None,
+    );
+    let scan = w.scan(
+        &flow,
+        "ssrf.oob",
+        &["--points", "query", "--oob-window", "1", "--oob-wait", "6"],
+    );
+    let matched = &scan["oob"]["matched"];
+    assert_eq!(matched["findings"], 1, "{scan:#}");
+    let secret = blind::LEAKED_PASSWORD;
+    let pieces = ["TopS", "Secret", "t123"];
+    let hidden = |what: &str, text: &str| {
+        for piece in pieces {
+            assert!(!text.contains(piece), "{what} shows {piece}: {text}");
+        }
+    };
+    // The callbacks themselves carried it: the raw rows hold it whole.
+    let raw: Vec<String> = {
+        let conn = w.store();
+        let mut stmt = conn
+            .prepare("SELECT target FROM oob_interactions ORDER BY id")
+            .expect("prepare");
+        stmt.query_map([], |r| r.get(0))
+            .expect("query")
+            .map(|r| r.expect("row"))
+            .collect()
+    };
+    assert_eq!(
+        raw.iter().filter(|t| t.contains(secret)).count(),
+        2,
+        "{raw:#?}"
+    );
+
+    let found = w.findings("ssrf.oob");
+    assert_eq!(found.len(), 1, "{found:#?}");
+    let (detail, _) = &found[0];
+    assert_eq!(detail["interaction_count"], 2, "{detail:#}");
+    let kept = detail["interactions"].as_array().expect("kept");
+    assert_eq!(kept.len(), 2, "{detail:#}");
+    for i in kept {
+        let target = i["target"].as_str().expect("target");
+        assert!(target.contains("[REDACTED]"), "{detail:#}");
+        assert!(target.len() <= 256, "{target}");
+    }
+    hidden("the stored detail", &detail.to_string());
+
+    let id = matched["finding_ids"][0].as_i64().expect("finding id");
+    let (exit, shown) = w.json(&["findings", "show", &id.to_string()]);
+    assert_eq!(exit, 0, "{shown:#}");
+    hidden("findings show --json", &shown.to_string());
+    hidden(
+        "findings show",
+        &stdout(&w.run(&["findings", "show", &id.to_string()])),
+    );
+    for format in ["json", "sarif", "markdown"] {
+        let out = w.run(&["findings", "export", "--as", format]);
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+        let text = stdout(&out);
+        // JSON and SARIF carry the kept targets, masked; Markdown lists
+        // each callback without its target.
+        if format != "markdown" {
+            assert!(text.contains("[REDACTED]"), "{format}: {text}");
+        }
+        hidden(format, &text);
+    }
 }

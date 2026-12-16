@@ -404,6 +404,9 @@ pub(crate) struct Sent {
     pub wire_bytes: u64,
     pub body_bytes: usize,
     pub body_done: bool,
+    /// bn-bpe4: when the frame that ended the request was written (the
+    /// engine's clock): the request is whole at the peer's side then.
+    pub body_done_at: Option<time::OffsetDateTime>,
     pub head_done: bool,
     pub open_evidence: OpenEvidence,
     pub trailers: Option<Headers>,
@@ -430,6 +433,8 @@ struct WireRequest {
 struct WireRecorder {
     opening: Option<WireRequest>,
     by_id: BTreeMap<u32, WireRequest>,
+    /// bn-bpe4: the engine's clock, for [`Sent::body_done_at`].
+    clock: Option<SharedClock>,
 }
 
 impl Recorder for WireRecorder {
@@ -473,6 +478,7 @@ impl WireRecorder {
             sent.body_bytes += written.saturating_sub(9);
         }
         if complete {
+            let was_done = sent.body_done;
             match frame.frame_type() {
                 0 if frame.flags() & 1 != 0 => sent.body_done = true,
                 1 if frame.flags() & 1 != 0 => {
@@ -481,6 +487,9 @@ impl WireRecorder {
                 }
                 9 if sent.closing_headers && frame.flags() & 4 != 0 => sent.body_done = true,
                 _ => {}
+            }
+            if sent.body_done && !was_done {
+                sent.body_done_at = self.clock.as_ref().map(|c| c.now_utc());
             }
         }
     }
@@ -868,8 +877,11 @@ impl Connection {
         let owner_retired = retired.clone();
         cx.spawn(move |cx| {
             crate::browser::gate::gated(ticket, async move {
-                let mut driver =
-                    Driver::client(io, limits, clock, WireRecorder::default(), AllowAll);
+                let recorder = WireRecorder {
+                    clock: Some(clock.clone()),
+                    ..WireRecorder::default()
+                };
+                let mut driver = Driver::client(io, limits, clock, recorder, AllowAll);
                 driver.enable_bounded_streaming();
                 driver.preserve_field_bytes();
                 driver.set_bounded_write_timeout(WRITE_TIMEOUT);

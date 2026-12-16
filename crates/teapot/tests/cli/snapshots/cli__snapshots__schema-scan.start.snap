@@ -612,6 +612,13 @@ expression: pretty(schema)
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "write_unknown": {
+            "default": 0,
+            "description": "A send that carried the label has no known write time (its\nwrite failed midway, or the transport does not say when it ended),\nso the send window has no lower bound: never a finding\n(`inconclusive`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
@@ -984,7 +991,7 @@ expression: pretty(schema)
             "type": "integer"
           },
           "state": {
-            "description": "`ready` (the project names an `[oob]` server), `not-configured`\n(it does not: the blind checks were not planned), `unavailable` (a\nlabel could not be minted: the runs after it sent nothing).",
+            "description": "`ready` (the project names an `[oob]` server), `not-configured`\n(it does not, and `--checks` selected a blind check: the blind\nchecks were not planned, which alone does not make the scan\nincomplete), `unavailable` (a label could not be minted: the runs\nafter it sent nothing).",
             "type": "string"
           },
           "uncontrolled": {

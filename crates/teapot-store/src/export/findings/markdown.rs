@@ -238,6 +238,23 @@ fn target(host: &str, port: u64) -> String {
     }
 }
 
+/// bn-bpe4: a blind finding's callbacks (its detail's count and kept
+/// interactions): one line with the count, then one per kept interaction.
+fn callbacks_lines(out: &mut dyn Write, detail: &serde_json::Value) -> Result<(), ExportError> {
+    if let Some(callbacks) = super::Callbacks::of(detail) {
+        writeln!(
+            out,
+            "- Callbacks: {}, the first {} kept",
+            callbacks.count,
+            callbacks.kept.len()
+        )?;
+        for kept in &callbacks.kept {
+            writeln!(out, "  - {}", code(&super::Callbacks::line(kept)))?;
+        }
+    }
+    Ok(())
+}
+
 fn finding_section(out: &mut dyn Write, f: &Exported) -> Result<(), ExportError> {
     let row = &f.row;
     writeln!(out, "### {}. {}\n", row.id, text(&row.title))?;
@@ -289,6 +306,7 @@ fn finding_section(out: &mut dyn Write, f: &Exported) -> Result<(), ExportError>
             code(&doubt.interaction)
         )?;
     }
+    callbacks_lines(out, &row.detail)?;
     writeln!(out, "- Reproduction: {}", text(&row.repro_state))?;
     // bn-26qq: a race finding's reproduction is the command that re-runs it.
     if let Some(command) = row
