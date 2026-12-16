@@ -639,7 +639,7 @@ fn check_spec(spec: &CommandSpec) -> Result<(), RegistryError> {
         return Err(RegistryError::BadWorkflow(name, prefix));
     }
     if let Some(why) = spec.engine_only
-        && (matches!(spec.effect, super::Effect::Mutating) || spec.offline || why.trim().is_empty())
+        && (spec.offline || why.trim().is_empty())
     {
         return Err(RegistryError::BadEngineOnly(name));
     }

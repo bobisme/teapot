@@ -187,7 +187,7 @@ pub struct WsDecision {
 }
 
 macro_rules! decision_command {
-    ($type:ident, $name:literal, $summary:literal, $collection:literal, $about:literal, $example:literal) => {
+    ($type:ident, $name:literal, $summary:literal, $collection:literal, $about:literal, $example:literal, $why:literal) => {
         #[derive(Debug)]
         pub struct $type;
         impl Command for $type {
@@ -196,6 +196,7 @@ macro_rules! decision_command {
             const SPEC: CommandSpec = CommandSpec::new($name, $summary, $collection)
                 .about($about)
                 .mutating()
+                .needs_engine($why)
                 .args(&[ArgHint::positional("id").value_name("ID")])
                 .columns(DECISION_COLUMNS)
                 .examples(&[Example::new($summary, $example)])
@@ -215,7 +216,8 @@ decision_command!(
     "Forward a paused WebSocket message",
     "forwarded",
     "Forwards the paused post-Lua message unchanged. This explicit bypass does not reinterpret an out-of-scope connection as originated traffic. Needs a running engine.",
-    "teapot intercept ws forward 1"
+    "teapot intercept ws forward 1",
+    "forwards a paused WebSocket message, and only a running engine pauses them"
 );
 decision_command!(
     WsDrop,
@@ -223,7 +225,8 @@ decision_command!(
     "Drop a paused WebSocket message",
     "dropped",
     "Drops the paused data message without writing it to its peer. Needs a running engine and is recorded in the audit log.",
-    "teapot intercept ws drop 1"
+    "teapot intercept ws drop 1",
+    "drops a paused WebSocket message, and only a running engine pauses them"
 );
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -244,7 +247,9 @@ impl Command for WsEdit {
     type Output = WsDecision;
     const SPEC: CommandSpec = CommandSpec::new("intercept.ws.edit", "Edit and forward a paused WebSocket message", "edited")
         .about("Replaces one paused data-message payload and forwards it. Text messages require UTF-8. A client-to-server edit rechecks current scope and pass before release. A policy refusal exits 4 and leaves the message paused. Content edits spend no request unit.")
-        .mutating().args(&[ArgHint::positional("id").value_name("ID"), ArgHint::flag("text").value_name("TEXT").redact(Redaction::Body), ArgHint::flag("file").value_name("FILE").path(PathForm::File)])
+        .mutating()
+        .needs_engine("edits a paused WebSocket message, and only a running engine pauses them")
+        .args(&[ArgHint::positional("id").value_name("ID"), ArgHint::flag("text").value_name("TEXT").redact(Redaction::Body), ArgHint::flag("file").value_name("FILE").path(PathForm::File)])
         .columns(DECISION_COLUMNS)
         .examples(&[Example::new("Replace text", "teapot intercept ws edit 1 --text replacement"), Example::new("Replace binary", "teapot intercept ws edit 1 --file payload.bin")])
         .workflow(&[Example::new("Read the paused payload", "teapot intercept ws queue show 1 --json"), Example::new("Replace and forward it", "teapot intercept ws edit 1 --text replacement --json")]);

@@ -654,6 +654,7 @@ impl Command for QueueResume {
          `Content-Encoding` header the response had, as the new body is plain.",
     )
     .mutating()
+    .needs_engine("resumes a paused flow, and only a running engine pauses flows")
     .args(&[
         ArgHint::positional("id").value_name("ID"),
         ArgHint::flag("set")
@@ -732,6 +733,7 @@ impl Command for QueueDrop {
                  Needs a running engine. Recorded in the audit log.",
             )
             .mutating()
+            .needs_engine("drops a paused flow, and only a running engine pauses flows")
             .args(&[ArgHint::positional("id").value_name("ID")])
             .columns(DECISION_COLUMNS)
             .examples(&[Example::new("Drop it", "teapot intercept queue drop 1")])

@@ -744,11 +744,8 @@ fn detail(held: &HeldFlow, now: Option<time::OffsetDateTime>) -> PausedDetail {
     }
 }
 
-fn show(
-    ctx: &impl InterceptCtx,
-    args: &QueueTargetArgs,
-) -> Result<Reply<PausedDetail>, CommandError> {
-    let live = ctx.live().ok_or_else(|| engine_not_running("show"))?;
+fn show(ctx: &EngineCtx, args: &QueueTargetArgs) -> Result<Reply<PausedDetail>, CommandError> {
+    let live = &ctx.intercept;
     let held = held(live, args.id)?;
     let reply = Reply::new(detail(&held, ctx.now_utc()));
     Ok(if held.snapshot.direction == Held::Request {
@@ -1067,10 +1064,10 @@ fn resume_response(
 
 #[allow(clippy::too_many_lines)]
 fn resume(
-    ctx: &impl InterceptCtx,
+    ctx: &EngineCtx,
     args: &QueueResumeArgs,
 ) -> Result<Reply<QueueResumeReceipt>, CommandError> {
-    let live = ctx.live().ok_or_else(|| engine_not_running("resume"))?;
+    let live = &ctx.intercept;
     let held = held(live, args.id)?;
     let id = HoldId(args.id);
     if held.snapshot.direction == Held::Response {
@@ -1174,10 +1171,10 @@ fn resume(
 }
 
 fn drop_held(
-    ctx: &impl InterceptCtx,
+    ctx: &EngineCtx,
     args: &QueueTargetArgs,
 ) -> Result<Reply<QueueDecision>, CommandError> {
-    let live = ctx.live().ok_or_else(|| engine_not_running("drop"))?;
+    let live = &ctx.intercept;
     let held = held(live, args.id)?;
     live.queue()
         .drop_held(HoldId(args.id))
@@ -1251,36 +1248,38 @@ macro_rules! intercept_handlers {
                 ready(status(ctx))
             }
         }
-        impl Handler<$ctx> for QueueResume {
-            fn run(
-                ctx: &$ctx,
-                args: QueueResumeArgs,
-            ) -> impl Future<Output = Result<Reply<QueueResumeReceipt>, CommandError>> + Send {
-                ready(resume(ctx, &args))
-            }
-        }
-        impl Handler<$ctx> for QueueDrop {
-            fn run(
-                ctx: &$ctx,
-                args: QueueTargetArgs,
-            ) -> impl Future<Output = Result<Reply<QueueDecision>, CommandError>> + Send {
-                ready(drop_held(ctx, &args))
-            }
-        }
     };
 }
 
 intercept_handlers!(Offline);
 intercept_handlers!(EngineCtx);
 
-// bn-gg3q: engine only (`QueueShow::SPEC.needs_engine`); an offline
-// registry refuses it without a handler.
+// bn-gg3q, bn-152oa: engine only (`needs_engine` on each spec); an offline
+// registry refuses them without a handler.
 impl Handler<EngineCtx> for QueueShow {
     fn run(
         ctx: &EngineCtx,
         args: QueueTargetArgs,
     ) -> impl Future<Output = Result<Reply<PausedDetail>, CommandError>> + Send {
         ready(show(ctx, &args))
+    }
+}
+
+impl Handler<EngineCtx> for QueueResume {
+    fn run(
+        ctx: &EngineCtx,
+        args: QueueResumeArgs,
+    ) -> impl Future<Output = Result<Reply<QueueResumeReceipt>, CommandError>> + Send {
+        ready(resume(ctx, &args))
+    }
+}
+
+impl Handler<EngineCtx> for QueueDrop {
+    fn run(
+        ctx: &EngineCtx,
+        args: QueueTargetArgs,
+    ) -> impl Future<Output = Result<Reply<QueueDecision>, CommandError>> + Send {
+        ready(drop_held(ctx, &args))
     }
 }
 
@@ -1422,7 +1421,6 @@ mod tests {
 
     #[test]
     fn the_queue_needs_an_engine() {
-        let (_tmp, ctx) = project();
         let listed = list_offline(&QueueListArgs::default()).expect("list");
         assert_eq!(listed.value.len(), 0);
         let wait = QueueListArgs {
@@ -1441,7 +1439,5 @@ mod tests {
             list_offline(&bad).expect_err("0").reason(),
             reason::INVALID_ARGUMENTS
         );
-        let err = resume(&ctx, &QueueResumeArgs::forward(1)).expect_err("resume");
-        assert_eq!(err.reason(), "engine-not-running");
     }
 }

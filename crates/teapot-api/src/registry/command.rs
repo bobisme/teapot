@@ -749,8 +749,9 @@ pub struct CommandSpec {
     /// a running engine unless this is set. See [`CommandSpec::runs_offline`].
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub offline: bool,
-    /// bn-gg3q: a read-only command that works only in an engine, and why,
-    /// as the rest of a sentence after `teapot <words>` ("talks to attached
+    /// bn-gg3q: a command that works only in an engine (a read of what only
+    /// an engine holds, or, bn-152oa, a change of it), and why, as the rest
+    /// of a sentence after `teapot <words>` ("talks to attached
     /// TUIs"). The one place that says a command needs an engine: with it
     /// [`CommandSpec::runs_offline`] is false, so the CLI refuses the
     /// command with [`CommandSpec::engine_refusal`] when no engine runs, an
@@ -930,7 +931,7 @@ impl CommandSpec {
         self
     }
 
-    /// bn-gg3q: a read-only command that works only in an engine; `why`
+    /// bn-gg3q: a command that works only in an engine; `why`
     /// ends the sentence `teapot <words> ...; no engine runs for this
     /// project` ([`CommandSpec::engine_only`]).
     #[must_use]
@@ -939,8 +940,8 @@ impl CommandSpec {
         self
     }
 
-    /// Whether the command can run with no engine: read-only and not
-    /// [`CommandSpec::needs_engine`], or declared [`CommandSpec::offline`].
+    /// Whether the command can run with no engine: read-only or declared
+    /// [`CommandSpec::offline`], and not [`CommandSpec::needs_engine`].
     #[must_use]
     pub const fn runs_offline(&self) -> bool {
         self.engine_only.is_none() && (matches!(self.effect, Effect::ReadOnly) || self.offline)

@@ -289,19 +289,6 @@ fn inject_error(error: InjectError) -> CommandError {
     }
 }
 
-impl Handler<Offline> for FlowsWsSend {
-    fn run(
-        _: &Offline,
-        _: FlowsWsSendArgs,
-    ) -> impl Future<Output = Result<Reply<WsSendResult>, CommandError>> {
-        std::future::ready(Err(CommandError::system(
-            "engine-not-running",
-            "flows ws send needs a running engine",
-        )
-        .with_fix("teapot proxy start")))
-    }
-}
-
 impl Handler<EngineCtx> for FlowsWsSend {
     fn run(
         _ctx: &EngineCtx,

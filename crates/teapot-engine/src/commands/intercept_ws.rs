@@ -286,13 +286,6 @@ fn paused_row(ctx: &impl InterceptCtx, held: &PausedWebSocket) -> PausedWsRow {
         retained_bytes: held.retained_bytes,
     }
 }
-fn engine_not_running(verb: &str) -> CommandError {
-    CommandError::system(
-        "engine-not-running",
-        format!("intercept ws {verb} needs a running engine"),
-    )
-    .with_fix("teapot proxy start")
-}
 fn not_held(error: &WebSocketQueueError) -> CommandError {
     CommandError::usage("not-held", error.to_string()).with_fix("teapot intercept ws queue list")
 }
@@ -378,14 +371,6 @@ impl Handler<EngineCtx> for WsQueueShow {
     }
 }
 
-impl Handler<Offline> for WsForward {
-    fn run(
-        _: &Offline,
-        _: WsQueueTargetArgs,
-    ) -> impl Future<Output = Result<Reply<WsDecision>, CommandError>> {
-        std::future::ready(Err(engine_not_running("forward")))
-    }
-}
 impl Handler<EngineCtx> for WsForward {
     fn run(
         ctx: &EngineCtx,
@@ -398,14 +383,6 @@ impl Handler<EngineCtx> for WsForward {
             Ok(Reply::new(decision(&held, "forwarded")).next("teapot intercept ws queue list"))
         });
         std::future::ready(result)
-    }
-}
-impl Handler<Offline> for WsDrop {
-    fn run(
-        _: &Offline,
-        _: WsQueueTargetArgs,
-    ) -> impl Future<Output = Result<Reply<WsDecision>, CommandError>> {
-        std::future::ready(Err(engine_not_running("drop")))
     }
 }
 impl Handler<EngineCtx> for WsDrop {
@@ -479,14 +456,6 @@ fn edit_error(error: WebSocketEditError) -> CommandError {
         WebSocketEditError::StopUnavailable => {
             CommandError::system("stop-unavailable", error.to_string())
         }
-    }
-}
-impl Handler<Offline> for WsEdit {
-    fn run(
-        _: &Offline,
-        _: WsEditArgs,
-    ) -> impl Future<Output = Result<Reply<WsDecision>, CommandError>> {
-        std::future::ready(Err(engine_not_running("edit")))
     }
 }
 impl Handler<EngineCtx> for WsEdit {

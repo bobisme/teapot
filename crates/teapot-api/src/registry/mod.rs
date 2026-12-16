@@ -423,6 +423,20 @@ impl<C: Sync + 'static> Registry<C> {
             .collect()
     }
 
+    /// bn-152oa: the commands registered with a handler that runs, and the
+    /// ones registered to be refused ([`Registry::register_engine_only`]):
+    /// `(with handler, refused)`. The front end's routing test sorts both
+    /// against `CommandSpec::runs_offline`, so a handler no caller can
+    /// reach fails a test, whichever bone adds it.
+    #[must_use]
+    pub fn offline_sides(&self) -> (Vec<&CommandInfo>, Vec<&CommandInfo>) {
+        let (refused, handled): (Vec<_>, Vec<_>) = self.commands.values().partition(|e| e.refuses);
+        (
+            handled.into_iter().map(|e| &e.info).collect(),
+            refused.into_iter().map(|e| &e.info).collect(),
+        )
+    }
+
     fn insert(&mut self, entry: Entry<C>) -> Result<(), RegistryError> {
         let name = entry.info.name();
         if self.commands.contains_key(name) {

@@ -154,6 +154,7 @@ impl Command for FlowsWsSend {
     const SPEC: CommandSpec = CommandSpec::new("flows.ws.send", "Inject a message into a live WebSocket flow", "sent")
         .about("Injects one complete text or binary message into an existing live WebSocket connection; it never opens a connection. Server-bound injection is originated traffic: current scope, pass, exact connected address, stop state and one request unit are checked before enqueue. It is level 2 and needs `--yes` off a terminal. Client-bound injection spends no request unit. `--dry-run` validates arguments and live-flow identity but sends nothing.")
         .mutating().destructive(Destructive::Confirm)
+        .needs_engine("injects into a live WebSocket connection, and only a running engine holds one")
         .args(&[ArgHint::positional("flow").flow().value_name("FLOW"), ArgHint::flag("text").value_name("TEXT").redact(Redaction::Body), ArgHint::flag("file").value_name("FILE").path(PathForm::File), ArgHint::flag("to").value_name("server|client")])
         .columns(SEND_COLUMNS)
         .examples(&[Example::new("Preview a server-bound message", "teapot flows ws send @last --text ping --to server --dry-run"), Example::new("Send confirmed text", "teapot flows ws send 42 --text ping --to server --yes"), Example::new("Send a binary file to the client", "teapot flows ws send 42 --file reply.bin --to client")])

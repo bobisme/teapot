@@ -1007,18 +1007,23 @@ replies are typed, and engine-only commands say so in their help.
   carry the mark, and `issue_to_reply(` is called only in their handlers
   and in the front end's `oob client add`, once each.
 - **Engine-only commands.** `CommandSpec::needs_engine(why)` marks a read
-  that only a running engine can answer. `runs_offline()` is then false,
-  so the help says "Read-only; needs a running engine." and `route::select`
+  that only a running engine can answer, or (bn-152oa) a change that only a
+  running engine can make. `runs_offline()` is then false,
+  so the help says "Read-only; needs a running engine." (or "Changes state;
+  needs a running engine.") and `route::select`
   refuses it with `CommandSpec::engine_refusal()`. The offline registry
   registers it with `register_engine_only` (no handler; the same refusal),
   and `offline_registry` fails if one has a handler. Marked: `oob status`,
   `clients attach`, `clients select`, `flows tail`, `intercept queue show`,
   `intercept ws queue show`. `flows tail` with a bad filter and no engine
   is now exit 2 (engine-not-running), not exit 1.
-- **Not done.** The mutating engine commands (`flows ws send`, `intercept
-  queue resume|drop`, `intercept ws forward|drop|edit`) still have offline
-  handlers the front end never reaches (it refuses them first); their
-  messages differ from `engine_refusal()`.
+- **Mutating engine commands (bn-152oa).** `flows ws send`, `intercept
+  queue resume|drop` and `intercept ws forward|drop|edit` are marked too;
+  their offline handlers are gone. The test
+  `route::tests::an_offline_handler_is_one_the_front_end_reaches` sorts the
+  offline registry against `select` for every command, so a handler the
+  front end never reaches (or a command registered to be refused that it
+  runs) fails it.
 
 ### Round 2 (review cr-1vg7pc)
 

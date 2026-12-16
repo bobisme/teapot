@@ -905,6 +905,68 @@ mod tests {
         assert!(select(&info, None, &NoEngine, || Ok(in_process())).is_ok());
     }
 
+    /// bn-152oa: the offline registry and the front end's routing agree, for
+    /// every command the registry holds (so for one a later bone adds): a
+    /// command with an offline handler is one `select` runs in this process
+    /// when no engine runs, and a command registered to be refused
+    /// (`Registry::register_engine_only`) is one `select` refuses with its
+    /// own `engine_refusal`. A handler `select` never reaches is dead code
+    /// with its own error text, which this test fails on.
+    #[test]
+    fn an_offline_handler_is_one_the_front_end_reaches() {
+        let registry = teapot_engine::commands::offline_registry(None).expect("offline registry");
+        let (handled, refused) = registry.offline_sides();
+        assert!(handled.len() > 100, "{} handlers", handled.len());
+        assert!(refused.len() > 5, "{} refusals", refused.len());
+        let dead: Vec<&str> = handled
+            .iter()
+            .copied()
+            .filter(|info| select(info, None, &NoEngine, || Ok(in_process())).is_err())
+            .map(teapot_api::registry::CommandInfo::name)
+            .collect();
+        assert!(
+            dead.is_empty(),
+            "offline handlers the front end never reaches (no engine runs, and `runs_offline` is false): {dead:?}; \
+             mark the command `needs_engine` and register it with `register_engine_only`, or make it `.offline()`"
+        );
+        let leaked: Vec<&str> = refused
+            .iter()
+            .copied()
+            .filter(|info| select(info, None, &NoEngine, || Ok(in_process())).is_ok())
+            .map(teapot_api::registry::CommandInfo::name)
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "registered to be refused, but the front end runs them offline: {leaked:?}"
+        );
+        // The other way: a command that runs offline (`proxy start`,
+        // `browser` and `run` start an engine instead) has a handler there,
+        // or the CLI would answer "unknown command".
+        let handlers: std::collections::BTreeSet<&str> = handled
+            .iter()
+            .copied()
+            .map(teapot_api::registry::CommandInfo::name)
+            .collect();
+        let unhandled: Vec<&str> = teapot_api::commands::all()
+            .expect("valid")
+            .iter()
+            .filter(|info| info.spec().runs_offline())
+            .map(teapot_api::registry::CommandInfo::name)
+            .filter(|name| !handlers.contains(name))
+            .collect();
+        assert!(
+            unhandled.is_empty(),
+            "the front end runs these offline, but the offline registry has no handler: {unhandled:?}"
+        );
+        for info in refused {
+            let err = select(info, None, &NoEngine, || Ok(in_process()))
+                .err()
+                .expect("refused");
+            assert_eq!(err.reason(), "engine-not-running", "{}", info.name());
+            assert_eq!(err.fix(), Some("teapot proxy start"), "{}", info.name());
+        }
+    }
+
     struct Answers(Vec<&'static str>);
 
     impl Prompt for Answers {
