@@ -54,15 +54,26 @@ use crate::route::{
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().collect();
     let env = Env::from_process();
+    // bn-4u95v: a detached engine masks its own standard output and error
+    // before anything else runs: the process that started it shows that
+    // text, and only this process knows the secrets it registers.
+    teapot_engine::obs::stderr_mask::install(&env.vars);
+    let code = main_with(&args, &env);
+    teapot_engine::obs::stderr_mask::finish();
+    code
+}
+
+/// [`main`] once the standard streams are set up.
+fn main_with(args: &[OsString], env: &Env) -> ExitCode {
     // bn-1zne: under the tests, end with the test that started this process
     // (debug builds, and only when TEAPOT_TEST_OWNER is set).
     teapot_engine::test_owner::watch(&env.vars);
     // bn-3czy: `teapot engine pipe`, before anything that may reach an
     // engine; standard output carries only the protocol.
-    if engine_pipe::wanted(&args) {
+    if engine_pipe::wanted(args) {
         let exit = engine_pipe::run(
-            &args,
-            &env,
+            args,
+            env,
             std::io::stdin(),
             &mut std::io::stdout(),
             &mut std::io::stderr(),
@@ -71,16 +82,16 @@ fn main() -> ExitCode {
     }
     // bn-gwy8: `teapot oob ...`, the out-of-band server and its clients;
     // never an engine.
-    if oob::wanted(&args) {
-        let exit = oob::run(&args, &env, &mut std::io::stdout(), &mut std::io::stderr());
+    if oob::wanted(args) {
+        let exit = oob::run(args, env, &mut std::io::stdout(), &mut std::io::stderr());
         return ExitCode::from(exit.code());
     }
     // bn-1nb: `teapot` (with only start flags) at a terminal opens the TUI.
     if env.stdout_tty
         && env.stdin_tty
-        && let Some(tui_args) = tui::wants_tui(&args)
+        && let Some(tui_args) = tui::wants_tui(args)
     {
-        let style = globals::prescan(&args, &env);
+        let style = globals::prescan(args, env);
         let vars = std::env::vars_os().collect();
         return ExitCode::from(tui::run(&tui_args, &vars, &mut std::io::stderr(), &style));
     }
@@ -91,8 +102,8 @@ fn main() -> ExitCode {
         )
     });
     let exit = run(
-        &args,
-        &env,
+        args,
+        env,
         &mut std::io::stdout(),
         &mut std::io::stderr(),
         &SocketEngines::from_process(),

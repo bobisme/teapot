@@ -8,6 +8,8 @@
 //!   ones (bn-mnt4).
 //! * [`counters`]: the engine's lock-free counters.
 //! * [`status`]: the health snapshot `proxy status --json` prints.
+//! * [`stderr_mask`]: a detached engine masks its own standard output and
+//!   error before the text leaves the process (bn-4u95v).
 //!
 //! Owner: bn-1du.
 
@@ -17,3 +19,4 @@ pub mod log;
 pub mod log_file;
 pub mod mask;
 pub mod status;
+pub mod stderr_mask;

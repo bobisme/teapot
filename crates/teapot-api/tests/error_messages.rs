@@ -936,6 +936,7 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ("teapot-engine/src/obs/mask.rs", "fmt", SLICE),
     ("teapot-engine/src/obs/mask.rs", "path", SLICE),
     ("teapot-engine/src/obs/log_file.rs", "write_line", LOG),
+    ("teapot-engine/src/obs/stderr_mask.rs", "pass_masked", SLICE),
     (
         "teapot-engine/src/checks/passive.rs",
         "run_registered_checks",

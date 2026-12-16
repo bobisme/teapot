@@ -18,7 +18,11 @@
 //!   chunks as one [`Stream`], and the audit insert of the commands that run
 //!   without an engine (`teapot_store::audit::insert`);
 //! - the log writers, for every finished line of the log file and of
-//!   standard error (`teapot_engine::obs::mask::sanitize_line`).
+//!   standard error (`teapot_engine::obs::mask::sanitize_line`);
+//! - a detached engine's standard output and error, line by line, before
+//!   the text leaves its process for the one that started it
+//!   (`teapot_engine::obs::stderr_mask`, bn-4u95v): the list is this
+//!   process's, so the reader of that text cannot mask for it.
 //!
 //! # One process-wide list
 //!

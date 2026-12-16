@@ -44,7 +44,10 @@ What teapot prints while a detached engine starts (the listener, the
 project path) is not in the log. It goes to a capture file that the start
 reads, shows in the error if the start fails, and removes. What it shows is
 the last lines only, at most 8 KiB, and each line is masked like a log line:
-control characters are written out and every registered secret is hidden. A
+control characters are written out and every registered secret is hidden.
+The engine masks each line before it leaves its own process, since only the
+engine knows the secrets it registered; the start masks it again with its
+own. A secret the engine printed before it registered it is not hidden. A
 line longer than 8 KiB is left out. The 8 KiB only limits what is shown: the
 start's exit code and error class come from the engine's own exit status and
 refusal, the last thing the engine said, which is read whole up to 64 KiB

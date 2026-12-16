@@ -36,7 +36,8 @@ rustls.workspace = true
 rustls-native-certs.workspace = true
 rustls-pki-types.workspace = true
 # getuid() for the CA owner check (bn-2t4); same version as teapot-store.
-rustix = { version = "1.1.6", default-features = false, features = ["std", "process", "fs", "event", "stdio"] }
+# bn-4u95v: "pipe" for a detached engine's masked standard streams.
+rustix = { version = "1.1.6", default-features = false, features = ["std", "process", "fs", "event", "stdio", "pipe"] }
 serde.workspace = true
 serde_json.workspace = true
 sha1 = "0.11.0"

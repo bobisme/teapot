@@ -312,8 +312,11 @@ fn detach(
     // --project PROJECT` shows where.
     drop(reader);
     detach_log.finish(false);
+    // The demo masked its line with its own secrets (bn-4u95v); this
+    // process's are masked here too.
+    let line = teapot_engine::obs::mask::sanitize_line(line.as_bytes());
     if stdout
-        .write_all(line.as_bytes())
+        .write_all(&line)
         .and_then(|()| stdout.flush())
         .is_err()
     {

@@ -197,6 +197,9 @@ pub fn pidfd_supported() -> bool {
 /// One line on stderr, then exit 1: the owner cannot be watched.
 fn refuse(why: &str) -> ! {
     eprintln!("teapot: {TEST_OWNER_ENV} set but {why}; refusing to run");
+    // A detached engine's standard error is masked on a thread: let it
+    // pass the line on before the exit (bn-4u95v).
+    crate::obs::stderr_mask::finish();
     std::process::exit(EXIT_UNWATCHABLE);
 }
 

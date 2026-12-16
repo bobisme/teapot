@@ -1400,9 +1400,15 @@ fn write_inner_result(dir: &ProjectDir, path: &Path, result: &Result<Envelope, C
         Ok(envelope) => envelope.to_value(),
         Err(e) => e.to_envelope().to_value(),
     };
+    // bn-4u95v: the launcher prints this, and it is another process: the
+    // secrets this engine registered are masked here, where they are known.
+    let Ok(mut text) = serde_json::to_string(&body) else {
+        return;
+    };
+    teapot_core::redact::literal::mask_string(&mut text);
     let write = || -> std::io::Result<()> {
         let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer(staged.as_file_mut(), &body)?;
+        staged.as_file_mut().write_all(text.as_bytes())?;
         staged.persist_noclobber(path)?;
         Ok(())
     };
@@ -1425,6 +1431,9 @@ fn read_inner_result(path: &Path) -> Option<Result<Envelope, CommandError>> {
     if text.len() as u64 > MAX_INNER_RESULT {
         return None;
     }
+    // The inner engine masked it with its secrets; this is the launcher's
+    // own second layer.
+    teapot_core::redact::literal::mask_string(&mut text);
     let envelope = Envelope::from_value(serde_json::from_str(&text).ok()?).ok()?;
     Some(CommandError::from_envelope(&envelope).map_or(Ok(envelope), Err))
 }
@@ -1727,10 +1736,15 @@ fn startup_error(tail: &str, tui: bool) -> Option<CommandError> {
 ///   control character becomes six bytes), and whole lines are kept from the
 ///   end while they fit in [`STDERR_TAIL`] bytes: a line that does not fit
 ///   is not shown, and nothing before it.
-/// - **Masked.** Every line passes through [`crate::obs::mask::sanitize_line`],
-///   the function the engine's log writers use: control characters and
-///   bidirectional overrides are escaped and every registered secret is
-///   masked. The capture was never in the log; this is its only way out.
+/// - **Masked twice.** The engine wrote each line through
+///   [`crate::obs::stderr_mask`], which masks the secrets *it* registered:
+///   the registry is one per process, and this process does not know them
+///   (bn-4u95v). Here every line passes again through
+///   [`crate::obs::mask::sanitize_line`], the function the engine's log
+///   writers use: control characters and bidirectional overrides are escaped
+///   and every secret registered in this process is masked. A secret the
+///   engine wrote before it registered it is masked by neither. The capture
+///   was never in the log; this is its only way out.
 ///
 /// An empty string when the file cannot be read.
 #[must_use]
