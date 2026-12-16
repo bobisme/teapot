@@ -22,6 +22,7 @@ use teapot_engine::crawl::browser::driver::{
     MAX_SELECTOR, MAX_URL, Pace, PageDriver as _, RouteChangeKind, SCRIPT, SCRIPT_BUDGET, SameSite,
 };
 use teapot_lab::clock::{DEFAULT_BASE, ManualClock};
+use teapot_test_support::pipe::{DRAIN_BOUND, join_within};
 
 /// Virtual time per idle look.
 const TICK: Duration = Duration::from_millis(100);
@@ -171,7 +172,7 @@ impl Peer {
     fn finish(mut self, driver: Driver) {
         drop(driver);
         if let Some(thread) = self.thread.take() {
-            thread.join().expect("peer");
+            join_within(thread, DRAIN_BOUND, "the fake browser's peer");
         }
     }
 }

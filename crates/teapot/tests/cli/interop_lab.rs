@@ -60,7 +60,6 @@
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{BufRead as _, BufReader};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -76,6 +75,7 @@ use teapot_engine::browser::gate::SANDBOX_UNVERIFIED;
 /// The tag of a flow whose request as sent is a lower bound: more than the
 /// record may have crossed (`relay::http1::sent::LOWER_BOUND_TAG`).
 const SENT_LOWER_BOUND: &str = "request-sent-lower-bound";
+use teapot_test_support::pipe::{Line, LineReader};
 use teapot_testbed::server::{Options, Testbed};
 
 use crate::exit_codes::{code, stderr, stdout};
@@ -892,12 +892,11 @@ fn lab_body(dir: &Path) -> Value {
         .stderr(Stdio::null())
         .spawn()
         .expect("browser");
-    let mut lines = BufReader::new(client.stdout.take().expect("stdout")).lines();
-    let launched: Value = lines
-        .next()
-        .and_then(Result::ok)
-        .and_then(|l| serde_json::from_str(&l).ok())
-        .unwrap_or(Value::Null);
+    let lines = LineReader::spawn(client.stdout.take().expect("stdout"));
+    let launched: Value = match lines.recv_until(Instant::now() + GUARD) {
+        Line::Text(line) => serde_json::from_str(&line).unwrap_or(Value::Null),
+        _ => Value::Null,
+    };
     let profile = PathBuf::from(launched["profile"].as_str().unwrap_or("/nonexistent"));
     let browser_pid = launched["pid"].as_u64().unwrap_or(0);
     let ticks_before = testbed.recorder().request_count();

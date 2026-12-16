@@ -37,6 +37,7 @@ use teapot_engine::replay::{Message, Send};
 use teapot_store::open::open_read;
 use teapot_store::project::ProjectDir;
 use teapot_test_support::pipe::{Line, LineReader};
+use teapot_test_support::sock::bounded_within;
 use teapot_testbed::server::Testbed;
 
 /// A hang guard for every wait in this file, not a performance bound.
@@ -475,8 +476,8 @@ fn trace_origin() -> SocketAddr {
     let addr = listener.local_addr().expect("addr");
     std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
-            let _ = stream.set_read_timeout(Some(GUARD));
+            let Ok(stream) = stream else { continue };
+            let mut stream = bounded_within(stream, GUARD);
             let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone"));
             let mut line = String::new();
             if reader.read_line(&mut line).is_err() {

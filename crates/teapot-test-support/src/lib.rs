@@ -53,6 +53,21 @@
 //! `LineReader` cuts a line at a cap and stops at a cap on all its text, so a
 //! child that never stops writing cannot grow memory. Do not write a
 //! `BufReader::lines` thread that sends `String`s down a channel (bn-3m07e).
+//! `ChunkReader`, `PipeReader` and `read_all` stop at the same budget
+//! (bn-wy4s4).
+//!
+//! # A read that waits for a peer has a bound (bn-wy4s4)
+//!
+//! A test reads a child's pipe through [`pipe::LineReader`] or
+//! [`pipe::ChunkReader`] (or [`pipe::first_line`], [`pipe::read_all`] and
+//! [`pipe::PipeReader`]), and a socket through [`sock::bounded`], never with a
+//! bare `BufReader` or `read_line` that waits as long as the peer is silent.
+//! A first line is `LineReader::expect_line`. A socket's bound is one deadline
+//! for all the reads and writes through the wrapper (`sock::Bounded`), not a
+//! timeout per read, which a peer that sends a byte at a time never trips.
+//! The line and text readers decode lossily (a byte that is not UTF-8 becomes
+//! U+FFFD), so a `contains` check can match malformed output; read bytes with
+//! `ChunkReader` to reject it.
 //!
 //! # A holder that exits (bn-7v4mk)
 //!
@@ -117,6 +132,7 @@ pub mod printed;
 pub mod procs;
 pub mod refused;
 pub mod shadow;
+pub mod sock;
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;

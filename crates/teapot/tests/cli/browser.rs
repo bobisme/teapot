@@ -15,7 +15,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
-use teapot_test_support::pipe::read_all;
+use teapot_test_support::pipe::{read_all, read_all_within};
 
 use serde_json::Value;
 use teapot_store::lock::EngineLock;
@@ -1163,13 +1163,7 @@ fn the_browser_listener_refuses_its_own_calls_and_only_there() {
 
     // The session ends: its listener closes, the count stays in the total.
     fs::write(run.join("go"), "").expect("go");
-    let mut out = String::new();
-    client
-        .stdout
-        .take()
-        .expect("stdout")
-        .read_to_string(&mut out)
-        .expect("read");
+    let out = read_all_within(client.stdout.take().expect("stdout"), GUARD);
     let status = client.wait().expect("wait");
     assert!(status.success(), "{out}");
     let result = json_lines(&out).pop().expect("envelope")["browser"].clone();
@@ -1591,13 +1585,7 @@ fn an_unknown_own_call_is_refused_and_page_traffic_is_relayed() {
     );
 
     fs::write(run.join("go"), "").expect("go");
-    let mut out = String::new();
-    client
-        .stdout
-        .take()
-        .expect("stdout")
-        .read_to_string(&mut out)
-        .expect("read");
+    let out = read_all_within(client.stdout.take().expect("stdout"), GUARD);
     assert!(client.wait().expect("wait").success(), "{out}");
     let envelope = json_lines(&out).pop().expect("envelope");
     let result = &envelope["browser"];

@@ -11,7 +11,7 @@
 //! the server, and that the client secret is in no output, audit row or log.
 
 use std::fs;
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use teapot_test_support::pipe::{LineReader, read_all};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -183,17 +184,13 @@ impl Server {
             .stderr(Stdio::piped())
             .spawn()
             .expect("serve runs");
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().expect("stdout"))
-            .read_line(&mut line)
-            .expect("the start line");
+        let line =
+            LineReader::spawn(child.stdout.take().expect("stdout")).expect_line("the start line");
         let value: Value = serde_json::from_str(&line).unwrap_or_else(|_| {
-            let mut err = String::new();
-            let _ = child
-                .stderr
-                .take()
-                .expect("stderr")
-                .read_to_string(&mut err);
+            // Stopped first: a server that is still running holds its stderr.
+            let _ = child.kill();
+            let _ = child.wait();
+            let err = read_all(child.stderr.take().expect("stderr"));
             panic!("serve did not start: {line} {err}")
         });
         let addr = |k: &str| {

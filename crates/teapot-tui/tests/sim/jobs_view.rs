@@ -1813,7 +1813,7 @@ fn race_grid_accepts_keyboard_and_mouse_on_a_pty() {
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut seen = String::new();
         let mut stage = 0;
-        // `Eof` (the child is gone) and `TimedOut` both end the loop.
+        // `Eof` (the child is gone), `TimedOut` and `Overflow` all end the loop.
         while let Chunk::Data(bytes) = output.recv_until(deadline) {
             seen.push_str(&String::from_utf8_lossy(&bytes));
             if stage == 0 && seen.contains("race-pty-0-0") {

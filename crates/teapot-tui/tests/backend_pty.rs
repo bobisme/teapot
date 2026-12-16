@@ -222,7 +222,9 @@ fn a_key_buffered_after_a_capability_reply_is_acted_on() {
                 recovered = contains_bytes(&seen, PROBE_KEY_MARKER.as_bytes());
                 break;
             }
-            Chunk::TimedOut => break,
+            // No more is coming: a deadline, or a child that wrote past the
+            // reader's budget. The asserts below fail with what was seen.
+            Chunk::TimedOut | Chunk::Overflow => break,
         }
         if !sent_probe && contains_bytes(&seen, SYNC_QUERY) {
             // This one write is the regression: BufReader used to return the

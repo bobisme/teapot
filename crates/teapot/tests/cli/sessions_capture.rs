@@ -23,6 +23,7 @@ use serde_json::Value;
 use teapot_core::cookie::CookieRequest;
 use teapot_core::session::SessionName;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::pipe::read_all;
 
 use crate::exit_codes::{code, stderr, stdout};
 
@@ -600,13 +601,7 @@ fn wait_takes_the_first_login_after_it_started_and_times_out_with_a_reason() {
         log_in(&listener, origin, "alice", PASSWORD);
         std::thread::sleep(Duration::from_millis(100));
     };
-    let mut out = String::new();
-    child
-        .stdout
-        .take()
-        .expect("stdout")
-        .read_to_string(&mut out)
-        .expect("read");
+    let out = read_all(child.stdout.take().expect("stdout"));
     assert!(status.success(), "{out}");
     let v: Value = serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("{e}: {out}"));
     check_schema(0, &v);

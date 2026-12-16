@@ -5,12 +5,12 @@
 //! system resolver (crates/teapot-oob/tests/domain.rs tests it with an
 //! injected one).
 
-use std::io::{BufRead as _, BufReader};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde_json::Value;
+use teapot_test_support::pipe::LineReader;
 
 use crate::exit_codes::{code, stderr};
 
@@ -148,10 +148,8 @@ fn serve_with_https_prints_the_domain_and_its_listener() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("serve runs");
-    let mut line = String::new();
-    BufReader::new(child.stdout.take().expect("stdout"))
-        .read_line(&mut line)
-        .expect("the start line");
+    let line =
+        LineReader::spawn(child.stdout.take().expect("stdout")).expect_line("the start line");
     let _ = child.kill();
     let _ = child.wait();
     let value: Value = serde_json::from_str(&line).expect("json");

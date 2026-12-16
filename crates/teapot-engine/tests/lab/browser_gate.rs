@@ -28,6 +28,7 @@ use teapot_engine::browser::launch::{
 use teapot_engine::browser::profile::Profile;
 use teapot_engine::browser::sandbox::SandboxGate;
 use teapot_engine::clock::SystemClock;
+use teapot_test_support::sock::bounded;
 
 use crate::crawl_driver::real::disk_tempdir;
 
@@ -51,8 +52,11 @@ fn proxy(gate: &SandboxGate) -> (SocketAddr, Seen) {
             let record = Arc::clone(&record);
             let gate = gate.clone();
             std::thread::spawn(move || {
+                let stream = bounded(stream);
                 let mut reader = BufReader::new(stream.try_clone().expect("clone"));
                 loop {
+                    // One deadline for each request, not for the connection.
+                    stream.restart();
                     let mut first = String::new();
                     if reader.read_line(&mut first).unwrap_or(0) == 0 {
                         return;

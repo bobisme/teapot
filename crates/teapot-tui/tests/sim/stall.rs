@@ -56,6 +56,7 @@ use teapot_api::socket::protocol::Hello;
 use teapot_core::dirs::Env;
 use teapot_engine::engine::{self, EngineOptions};
 use teapot_store::project::ProjectDir;
+use teapot_test_support::pipe::{Line, LineReader};
 use teapot_tui::app::App;
 use teapot_tui::app::attach::{Attachment, Endpoint};
 use teapot_tui::app::client::SharedClient;
@@ -492,9 +493,18 @@ impl WriteLock {
                 .expect("stdin")
                 .write_all(b".bail on\n.timeout 30000\nBEGIN IMMEDIATE;\nSELECT 'held';\n")
                 .expect("write");
-            let mut out = BufReader::new(child.stdout.take().expect("stdout"));
-            let mut line = String::new();
-            let _ = out.read_line(&mut line);
+            let out = LineReader::spawn(child.stdout.take().expect("stdout"));
+            // The shell's own `.timeout` is 30 s: the bound is for a shell
+            // that neither says `held` nor ends.
+            let line = match out.recv_until(began + HANG) {
+                Line::Text(line) => line,
+                Line::TimedOut => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("the write lock was never taken: the shell said nothing");
+                }
+                Line::Eof | Line::Overflow => String::new(),
+            };
             if line.trim() == "held" {
                 return Self(child);
             }

@@ -4,7 +4,7 @@
 //! poll and raw export, `client remove` taking effect at once, a second
 //! `serve` refused, and a clean stop on SIGINT. No engine is started.
 
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use teapot_oob::cert::{Pin, SERVER_NAME, pinned_client_config};
+use teapot_test_support::pipe::{LineReader, read_all};
 
 use crate::exit_codes::{code, stderr, stdout};
 
@@ -81,17 +82,13 @@ impl Serving {
             .stderr(Stdio::piped())
             .spawn()
             .expect("serve runs");
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().expect("stdout"))
-            .read_line(&mut line)
-            .expect("the start line");
+        let line =
+            LineReader::spawn(child.stdout.take().expect("stdout")).expect_line("the start line");
         let value: Value = serde_json::from_str(&line).unwrap_or_else(|_| {
-            let mut err = String::new();
-            let _ = child
-                .stderr
-                .take()
-                .expect("stderr")
-                .read_to_string(&mut err);
+            // Stopped first: a server that is still running holds its stderr.
+            let _ = child.kill();
+            let _ = child.wait();
+            let err = read_all(child.stderr.take().expect("stderr"));
             panic!("serve did not start: {line} {err}")
         });
         let addr = |k: &str| {

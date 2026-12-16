@@ -6,7 +6,7 @@
 //! test stops its engine and checks that no process it started is left.
 
 use std::fs;
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -21,7 +21,7 @@ use teapot_api::socket::protocol::{
 };
 use teapot_store::lock::EngineLock;
 use teapot_store::project::ProjectDir;
-use teapot_test_support::pipe::{DRAIN_BOUND, Line, LineReader, read_all};
+use teapot_test_support::pipe::{DRAIN_BOUND, Line, LineReader, first_line, read_all};
 
 use crate::exit_codes::{code, stderr, stdout};
 
@@ -543,16 +543,17 @@ fn a_slow_reader_holds_the_pipe_to_its_buffers() {
         .expect("spawn");
     let pid = child.id();
     let mut stdin = child.stdin.take().expect("stdin");
-    // Nothing reads the pipe's stdout until the end of the stall.
-    let mut out = BufReader::new(child.stdout.take().expect("stdout"));
+    // Nothing reads the pipe's stdout until the end of the stall: only the
+    // welcome is taken (a byte at a time, so nothing past it), and a reader
+    // thread starts after the stall.
+    let stdout = child.stdout.take().expect("stdout");
     let hello = encode(
         &ClientFrame::Hello(Hello::new(ClientKind::Cli, None)),
         MAX_CLIENT_FRAME,
     )
     .expect("hello");
     stdin.write_all(&hello).expect("hello");
-    let mut line = String::new();
-    out.read_line(&mut line).expect("welcome");
+    let (line, stdout) = first_line(stdout, GUARD, "the welcome");
     assert!(line.contains("\"welcome\""), "{line}");
     // Each answer is the whole schema list, about 28 KiB: together far more
     // than the pipe's buffers and the kernel's.
@@ -582,12 +583,13 @@ fn a_slow_reader_holds_the_pipe_to_its_buffers() {
         grown < 2 * CHUNK + 512 * 1024,
         "the pipe grew by {grown} bytes while its reader did not read (RSS {before}, peak {peak})"
     );
+    let lines = LineReader::spawn_capped(stdout, MAX_SERVER_FRAME + 1);
     let mut bytes = 0u64;
     for id in 1..=REQUESTS {
-        line.clear();
-        out.read_line(&mut line).expect("a frame");
-        bytes += line.len() as u64;
-        let frame = decode(line.trim_end().as_bytes(), MAX_SERVER_FRAME).expect("a frame");
+        let line = lines.expect_line_before(Instant::now() + GUARD, "a frame");
+        // The newline the reader took off counts as before.
+        bytes += line.len() as u64 + 1;
+        let frame = decode(line.as_bytes(), MAX_SERVER_FRAME).expect("a frame");
         let (exit, body) = done(frame, id);
         assert_eq!(exit, 0, "{body:#}");
     }
@@ -604,8 +606,11 @@ fn a_slow_reader_holds_the_pipe_to_its_buffers() {
         assert!(Instant::now() < deadline, "the pipe did not end");
         std::thread::sleep(Duration::from_millis(10));
     };
-    line.clear();
-    assert_eq!(out.read_line(&mut line).expect("end"), 0, "{line}");
+    assert_eq!(
+        lines.recv_until(Instant::now() + GUARD),
+        Line::Eof,
+        "more on stdout after the last answer"
+    );
     let err = read_all(child.stderr.take().expect("stderr"));
     assert_eq!((status.code(), err.as_str()), (Some(0), ""));
     world.stop();
@@ -649,9 +654,8 @@ fn a_reader_that_goes_away_ends_the_pipe_cleanly() {
     )
     .expect("hello");
     stdin.write_all(&hello).expect("hello");
-    let mut out = BufReader::new(child.stdout.take().expect("stdout"));
-    let mut welcome = String::new();
-    out.read_line(&mut welcome).expect("welcome");
+    // The welcome, then the reader goes away: the pipe is closed, not read on.
+    let (welcome, out) = first_line(child.stdout.take().expect("stdout"), GUARD, "the welcome");
     assert!(welcome.contains("\"welcome\""), "{welcome}");
     drop(out);
     let request = encode(

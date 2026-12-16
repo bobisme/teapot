@@ -28,9 +28,10 @@
 //!   blocking `read` loop on the test thread has no such bound. After the
 //!   child is killed or gone, [`ChunkReader::drain`] takes the rest (bounded)
 //!   in place of a `join_within` on a reader thread of the test's own.
-//!   Past its deadline `recv_until` returns nothing, even a queued chunk. Its
-//!   memory is not capped: a test that keeps what it reads from a child that
-//!   never stops writing keeps it until the deadline.
+//!   Past its deadline `recv_until` returns nothing, even a queued chunk. The
+//!   chunks in all are held to the same budget as lines (below): each is
+//!   charged its bytes plus [`CHUNK_COST`], and a pipe that never stops
+//!   writing ends in [`Chunk::Overflow`] (bn-wy4s4).
 //!
 //! - [`LineReader`]: the same for a child that prints one line at a time (a
 //!   `READY <port>` line, a JSON frame per line). A reader thread frames the
@@ -39,10 +40,24 @@
 //!   takes the rest (bounded). A wait returns nothing once its deadline has
 //!   passed, even with lines queued, so a child that never stops writing
 //!   cannot keep a loop going; a line is cut at a cap and the lines in all are
-//!   held to a budget of their text plus a charge for each, so it cannot grow the test's memory either (bn-3m07e). Use it in
-//!   place of a hand-written
+//!   held to a budget of their text plus a charge for each, so it cannot grow
+//!   the test's memory either (bn-3m07e). Use it in place of a hand-written
 //!   `BufReader::lines` thread, whose wait is `recv_timeout` on a channel
 //!   with no `drain` after the child exits.
+//!
+//! One budget serves all three readers ([`MAX_TOTAL`]): what a reader holds
+//! is charged item by item (the size it is stored at, after decoding, plus a
+//! fixed cost for the item itself), and a pipe that would pass it is closed.
+//! [`PipeReader`] (the collected text) and [`read_all`] (stderr) are held to
+//! it too: past it, [`PipeReader::drain`] fails. [`PipeReader::text`] and a
+//! reader's failure message copy what is held (a message shows only its last
+//! 2000 bytes).
+//!
+//! Text is decoded lossily: a byte that is not UTF-8 becomes U+FFFD, and a
+//! character split across two reads becomes two of them. So a test's
+//! `contains` on a line or on the text can match output that was not valid
+//! UTF-8 (`tui-1\xff` contains `tui-1`). A test that must reject malformed
+//! output reads bytes with [`ChunkReader`] and checks them itself.
 //!
 //! A reader that sends lines down a channel and is read until
 //! `RecvTimeoutError::Disconnected` (or `rx.iter()`) needs neither: the
@@ -50,6 +65,7 @@
 //! `try_iter` after the child exits do not wait: use [`LineReader`].
 
 use std::io::{BufRead, BufReader, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -62,11 +78,65 @@ use std::time::{Duration, Instant};
 /// parallel check.
 pub const DRAIN_BOUND: Duration = Duration::from_secs(20);
 
+/// What a reader charges against its budget for each chunk, on top of its bytes.
+///
+/// The same fixed charge as a line ([`LINE_COST`], 64 bytes): a chunk is a
+/// `Vec<u8>` (24 bytes) in the channel (a slot and its link) and the
+/// allocator's header.
+pub const CHUNK_COST: usize = LINE_COST;
+
+/// How much of a reader's text a failure message shows.
+const TAIL: usize = 2000;
+
+/// The last [`TAIL`] bytes of `text` (from a character boundary), so that a
+/// message about a flood is short.
+fn tail(text: &str) -> &str {
+    let mut from = text.len().saturating_sub(TAIL);
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    &text[from..]
+}
+
+/// The budget of a reader: what it holds, each item charged the size it is
+/// stored at and a fixed cost, against a total. The one mechanism of
+/// [`LineReader`], [`ChunkReader`] and [`PipeReader`].
+///
+/// The size is that of the representation kept, after any decoding: the bytes
+/// of a chunk, the text of a line or of the collected output. Charged before
+/// decoding, a pipe of invalid UTF-8 would hold three times its budget.
+struct Budget {
+    total: usize,
+    so_far: usize,
+}
+
+impl Budget {
+    const fn new(total: usize) -> Self {
+        Self { total, so_far: 0 }
+    }
+
+    /// Charges an item of `size` bytes and `cost` more. False, with nothing
+    /// charged, when that would pass the total: the reader stops then.
+    const fn charge(&mut self, size: usize, cost: usize) -> bool {
+        let next = self.so_far.saturating_add(size).saturating_add(cost);
+        if next > self.total {
+            return false;
+        }
+        self.so_far = next;
+        true
+    }
+}
+
 /// The text a child's pipe delivered so far, read on a thread of its own.
 ///
 /// Dropping it does not stop the thread: it ends when the pipe closes.
+///
+/// The text is held to the reader's budget ([`MAX_TOTAL`] unless set): each
+/// chunk is charged its bytes plus [`CHUNK_COST`], and a pipe that would pass
+/// it is closed and [`PipeReader::overflowed`] is true. The text so far stays.
 pub struct PipeReader {
     text: Arc<Mutex<String>>,
+    overflowed: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -75,6 +145,13 @@ impl PipeReader {
     #[must_use]
     pub fn spawn(pipe: impl Read + Send + 'static) -> Self {
         Self::spawn_with(pipe, || {})
+    }
+
+    /// [`PipeReader::spawn`] with a budget of the caller's choice (see
+    /// [`CHUNK_COST`]).
+    #[must_use]
+    pub fn spawn_limited(pipe: impl Read + Send + 'static, total: usize) -> Self {
+        Self::start(pipe, total, || {})
     }
 
     /// [`PipeReader::spawn`] with `before_store` run before each chunk is
@@ -87,27 +164,52 @@ impl PipeReader {
     /// The reader thread panics when the text's lock is poisoned.
     #[must_use]
     pub fn spawn_with(
+        pipe: impl Read + Send + 'static,
+        before_store: impl FnMut() + Send + 'static,
+    ) -> Self {
+        Self::start(pipe, MAX_TOTAL, before_store)
+    }
+
+    fn start(
         mut pipe: impl Read + Send + 'static,
+        total: usize,
         mut before_store: impl FnMut() + Send + 'static,
     ) -> Self {
         let text = Arc::new(Mutex::new(String::new()));
+        let overflowed = Arc::new(AtomicBool::new(false));
         let sink = Arc::clone(&text);
+        let over = Arc::clone(&overflowed);
         let thread = std::thread::spawn(move || {
+            let mut budget = Budget::new(total);
             let mut buf = [0_u8; 4096];
             while let Ok(n) = pipe.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
+                // What is held is the decoded text (a byte that is not UTF-8
+                // becomes three), so that is what is charged, before it is
+                // stored.
+                let piece = String::from_utf8_lossy(&buf[..n]);
+                if !budget.charge(piece.len(), CHUNK_COST) {
+                    over.store(true, Ordering::SeqCst);
+                    break;
+                }
                 before_store();
-                sink.lock()
-                    .expect("lock")
-                    .push_str(&String::from_utf8_lossy(&buf[..n]));
+                sink.lock().expect("lock").push_str(&piece);
             }
         });
         Self {
             text,
+            overflowed,
             thread: Some(thread),
         }
+    }
+
+    /// True when the pipe passed the reader's budget: the reader stopped and
+    /// closed the pipe, and the text ends where the budget did.
+    #[must_use]
+    pub fn overflowed(&self) -> bool {
+        self.overflowed.load(Ordering::SeqCst)
     }
 
     /// The text so far.
@@ -127,7 +229,7 @@ impl PipeReader {
     ///
     /// # Panics
     ///
-    /// When the pipe is still open after the bound.
+    /// When the pipe is still open after the bound, or passed the budget.
     pub fn drain(&mut self) {
         self.drain_within(DRAIN_BOUND);
     }
@@ -137,7 +239,7 @@ impl PipeReader {
     ///
     /// # Panics
     ///
-    /// When the pipe is still open after `bound`.
+    /// When the pipe is still open after `bound`, or passed the budget.
     pub fn drain_within(&mut self, bound: Duration) {
         let Some(thread) = self.thread.take() else {
             return;
@@ -147,12 +249,18 @@ impl PipeReader {
             assert!(
                 Instant::now() < deadline,
                 "the child's output did not reach end of file within {bound:?} \
-                 (something still holds the pipe); collected so far: {:?}",
-                self.text()
+                 (something still holds the pipe); the last of what was collected: {:?}",
+                tail(&self.text())
             );
             std::thread::sleep(Duration::from_millis(1));
         }
         thread.join().expect("the pipe reader panicked");
+        let collected = self.text.lock().expect("lock").len();
+        assert!(
+            !self.overflowed(),
+            "the child's output passed the reader's budget (total cap); \
+             {collected} bytes collected"
+        );
     }
 }
 
@@ -228,6 +336,16 @@ pub enum Chunk {
     Eof,
     /// The deadline passed with the pipe open and nothing to read.
     TimedOut,
+    /// The chunks delivered, each charged its bytes and [`CHUNK_COST`], would
+    /// pass the budget ([`MAX_TOTAL`]): the reader stopped and closed the
+    /// pipe, and this chunk and every later one are lost. Then [`Chunk::Eof`].
+    Overflow,
+}
+
+/// What the chunk reader thread sends: a chunk, or the end it makes of a flood.
+enum SentChunk {
+    Data(Vec<u8>),
+    Overflow,
 }
 
 /// A child's pipe read on a thread that sends each chunk down a channel.
@@ -237,18 +355,35 @@ pub enum Chunk {
 /// The thread ends at end of file, or when the reader is dropped and the
 /// next chunk finds the channel closed.
 pub struct ChunkReader {
-    rx: Queue<Vec<u8>>,
+    rx: Queue<SentChunk>,
 }
 
 impl ChunkReader {
-    /// Reads `pipe` on a new thread, one chunk (up to 4096 bytes) at a time.
+    /// Reads `pipe` on a new thread, one chunk (up to 4096 bytes) at a time,
+    /// [`MAX_TOTAL`] bytes in all (each chunk charged [`CHUNK_COST`] too).
     #[must_use]
-    pub fn spawn(mut pipe: impl Read + Send + 'static) -> Self {
+    pub fn spawn(pipe: impl Read + Send + 'static) -> Self {
+        Self::spawn_limited(pipe, MAX_TOTAL)
+    }
+
+    /// [`ChunkReader::spawn`] with a budget of the caller's choice: when the
+    /// chunks sent (each charged its bytes and [`CHUNK_COST`]) would pass
+    /// `total`, the reader sends [`Chunk::Overflow`] instead and stops.
+    #[must_use]
+    pub fn spawn_limited(mut pipe: impl Read + Send + 'static, total: usize) -> Self {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
+            let mut budget = Budget::new(total);
             let mut buf = [0_u8; 4096];
             while let Ok(n) = pipe.read(&mut buf) {
-                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                if n == 0 {
+                    break;
+                }
+                if !budget.charge(n, CHUNK_COST) {
+                    let _ = tx.send(SentChunk::Overflow);
+                    break;
+                }
+                if tx.send(SentChunk::Data(buf[..n].to_vec())).is_err() {
                     break;
                 }
             }
@@ -263,7 +398,8 @@ impl ChunkReader {
     #[must_use]
     pub fn recv_until(&self, deadline: Instant) -> Chunk {
         match self.rx.next_before(deadline) {
-            Next::Item(bytes) => Chunk::Data(bytes),
+            Next::Item(SentChunk::Data(bytes)) => Chunk::Data(bytes),
+            Next::Item(SentChunk::Overflow) => Chunk::Overflow,
             Next::Closed => Chunk::Eof,
             Next::Late => Chunk::TimedOut,
         }
@@ -276,8 +412,8 @@ impl ChunkReader {
     ///
     /// # Panics
     ///
-    /// When the pipe is still open after `bound` (something else holds it);
-    /// the message has the bytes that did arrive.
+    /// When the pipe is still open after `bound` (something else holds it)
+    /// or the reader overflowed; the message has the bytes that did arrive.
     #[must_use]
     pub fn drain(&self, bound: Duration) -> Vec<u8> {
         let deadline = Instant::now() + bound;
@@ -288,8 +424,13 @@ impl ChunkReader {
                 Chunk::Eof => return rest,
                 Chunk::TimedOut => panic!(
                     "the child's output did not reach end of file within {bound:?} \
-                     (something still holds the pipe); collected so far: {:?}",
-                    String::from_utf8_lossy(&rest)
+                     (something still holds the pipe); the last of what was collected: {:?}",
+                    tail(&String::from_utf8_lossy(&rest))
+                ),
+                Chunk::Overflow => panic!(
+                    "the child's output passed the reader's budget (total cap); \
+                     {} bytes so far",
+                    rest.len()
                 ),
             }
         }
@@ -409,6 +550,14 @@ impl LineReader {
         }
     }
 
+    /// [`LineReader::recv_until`] with a deadline `wait` from now, for a
+    /// caller that holds no clock of its own (the engine's sources may not
+    /// read one, even in their tests).
+    #[must_use]
+    pub fn recv_within(&self, wait: Duration) -> Line {
+        self.recv_until(Instant::now() + wait)
+    }
+
     /// Every line the pipe still delivers until end of file, in at most
     /// `bound`: call it after the child is killed or has exited, so the
     /// reader thread has ended and its last lines are in hand (bn-16vk).
@@ -448,6 +597,137 @@ impl LineReader {
     }
 }
 
+/// How long a test waits for a line of a child it started (its `READY` line,
+/// the first line of its output), when it has no better bound: 30 s, a hang
+/// guard sized for a machine under a parallel check.
+pub const LINE_WAIT: Duration = Duration::from_secs(30);
+
+impl LineReader {
+    /// The next line, waiting at most [`LINE_WAIT`]: the first line of a
+    /// child (`what` names it for the failure message).
+    ///
+    /// # Panics
+    ///
+    /// When the pipe ended, or the wait passed, or the reader overflowed,
+    /// before a line came.
+    #[must_use]
+    pub fn expect_line(&self, what: &str) -> String {
+        self.expect_line_before(Instant::now() + LINE_WAIT, what)
+    }
+
+    /// [`LineReader::expect_line`] against a deadline of the caller's choice,
+    /// for a loop that takes one line after another under one deadline.
+    ///
+    /// # Panics
+    ///
+    /// As [`LineReader::expect_line`].
+    #[must_use]
+    pub fn expect_line_before(&self, deadline: Instant, what: &str) -> String {
+        match self.recv_until(deadline) {
+            Line::Text(line) => line,
+            Line::Eof => panic!("the child's output ended before {what}"),
+            Line::TimedOut => panic!("no line of the child's output for {what} in time"),
+            Line::Overflow => panic!("the child's output passed the reader's budget for {what}"),
+        }
+    }
+
+    /// The first line that contains `needle`, waiting at most [`LINE_WAIT`] in
+    /// all. For a child that prints other lines first (libtest prints a test's
+    /// name on the same line as a role's first output).
+    ///
+    /// # Panics
+    ///
+    /// As [`LineReader::expect_line`].
+    #[must_use]
+    pub fn expect_line_with(&self, needle: &str, what: &str) -> String {
+        let deadline = Instant::now() + LINE_WAIT;
+        loop {
+            let line = self.expect_line_before(deadline, what);
+            if line.contains(needle) {
+                return line;
+            }
+        }
+    }
+}
+
+/// One line of `pipe` read within `bound`, and the pipe, with nothing past the
+/// line taken from it.
+///
+/// For a test that must not have a reader on a child's pipe: it reads the
+/// first line (a welcome), then lets the pipe fill, or closes it, or hands it
+/// to a reader later. A [`LineReader`] reads on as long as the child writes, so
+/// it cannot do that. The read is on a thread, a byte at a time (the line is
+/// short; a buffer could take bytes past it), and the wait for it is bounded,
+/// so a child that never writes fails the test.
+///
+/// The line is framed as [`LineReader`] frames it: it has no `\n` (nor a `\r`
+/// before it), a last line with no newline comes too, and a line over
+/// [`MAX_LINE`] bytes is cut there and ends in [`CUT_MARK`]. The state the pipe
+/// is left in is the same in every case: just past the line's newline, or at
+/// end of file. A cut line is read to its newline, the rest dropped, so the
+/// next read starts at the next line (a line of exactly [`MAX_LINE`] bytes is
+/// not cut). Decoding is lossy; the text kept is at most [`MAX_LINE`] bytes.
+///
+/// # Panics
+///
+/// When the line did not come within `bound`, or the pipe ended before a
+/// single byte (the message names `what`).
+#[must_use]
+pub fn first_line<R: Read + Send + 'static>(pipe: R, bound: Duration, what: &str) -> (String, R) {
+    first_line_capped(pipe, bound, what, MAX_LINE)
+}
+
+/// [`first_line`] with a cap of the caller's choice.
+///
+/// # Panics
+///
+/// As [`first_line`].
+#[must_use]
+pub fn first_line_capped<R: Read + Send + 'static>(
+    mut pipe: R,
+    bound: Duration,
+    what: &str,
+    cap: usize,
+) -> (String, R) {
+    let thread = std::thread::spawn(move || {
+        let mut line = Vec::new();
+        let mut byte = [0_u8; 1];
+        let mut any = false;
+        let mut cut = false;
+        while matches!(pipe.read(&mut byte), Ok(1)) {
+            any = true;
+            if byte[0] == b'\n' {
+                break;
+            }
+            if line.len() < cap {
+                line.push(byte[0]);
+            } else {
+                cut = true;
+            }
+        }
+        if !cut && line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        let mut text = String::from_utf8_lossy(&line).into_owned();
+        // Decoding can grow a line (a byte that is not UTF-8 becomes three).
+        if text.len() > cap {
+            let mut end = cap;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+            cut = true;
+        }
+        if cut {
+            text.push_str(CUT_MARK);
+        }
+        (any, text, pipe)
+    });
+    let (any, line, pipe) = join_within(thread, bound, what);
+    assert!(any, "the child's output ended before {what}");
+    (line, pipe)
+}
+
 /// The body of the reader thread: frames `pipe` into lines of at most `cap`
 /// bytes and sends them until end of file, an error, a closed channel or
 /// `total` bytes charged (then it sends [`Sent::Overflow`] and returns, which
@@ -456,12 +736,11 @@ fn send_lines(pipe: impl Read, cap: usize, total: usize, tx: &mpsc::Sender<Sent>
     let mut pipe = BufReader::new(pipe);
     let mut line: Vec<u8> = Vec::new();
     let mut cut = false;
-    let mut so_far = 0_usize;
+    let mut budget = Budget::new(total);
     // Sends the line in `line`; false when the reader should stop.
     let mut send = |line: &mut Vec<u8>, cut: &mut bool, newline: bool| {
         let text = finish_line(line, cut, newline);
-        so_far = so_far.saturating_add(text.len() + LINE_COST);
-        if so_far > total {
+        if !budget.charge(text.len(), LINE_COST) {
             let _ = tx.send(Sent::Overflow);
             return false;
         }
@@ -516,8 +795,20 @@ fn finish_line(line: &mut Vec<u8>, cut: &mut bool, newline: bool) -> String {
 /// When the pipe is still open after the bound.
 #[must_use]
 pub fn read_all(pipe: impl Read + Send + 'static) -> String {
+    read_all_within(pipe, DRAIN_BOUND)
+}
+
+/// [`read_all`] with a bound of the caller's choice: for a pipe whose child
+/// is still running and ends it later (a client that exits when a file
+/// appears), where [`DRAIN_BOUND`] is not the wait the test needs.
+///
+/// # Panics
+///
+/// When the pipe is still open after `bound`, or passed the budget.
+#[must_use]
+pub fn read_all_within(pipe: impl Read + Send + 'static, bound: Duration) -> String {
     let mut reader = PipeReader::spawn(pipe);
-    reader.drain();
+    reader.drain_within(bound);
     reader.text()
 }
 
@@ -697,10 +988,221 @@ mod tests {
                 Chunk::Data(bytes) => got.extend(bytes),
                 Chunk::Eof => break,
                 Chunk::TimedOut => panic!("timed out: {got:?}"),
+                Chunk::Overflow => panic!("overflow: {got:?}"),
             }
         }
         child.wait().expect("the child exits");
         assert_eq!(got, b"hello world");
+    }
+
+    /// The message of the panic `run` ends in.
+    fn panic_message(run: impl FnOnce()) -> String {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+            .expect_err("the call must fail")
+            .downcast::<String>()
+            .map(|message| *message)
+            .expect("a formatted message")
+    }
+
+    /// The chunk budget is charged per chunk (bytes plus `CHUNK_COST`): a pipe
+    /// read a byte at a time costs 65 a byte, and ends at `Overflow` after
+    /// `total / 65` chunks, then `Eof`. Before (a deadline, no budget), every
+    /// byte was queued at about that cost and nothing stopped them.
+    #[test]
+    fn chunk_reader_stops_at_the_total_cap() {
+        const TOTAL: usize = 1000;
+        let chunks = TOTAL / (1 + CHUNK_COST);
+        let reader = ChunkReader::spawn_limited(steps(&b"x".repeat(5000), 1), TOTAL);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut held = 0;
+        let ended = loop {
+            match reader.recv_until(deadline) {
+                Chunk::Data(bytes) => held += bytes.len() + CHUNK_COST,
+                other => break other,
+            }
+        };
+        assert_eq!(ended, Chunk::Overflow);
+        assert_eq!(
+            held,
+            chunks * (1 + CHUNK_COST),
+            "every chunk the budget holds"
+        );
+        assert!(held <= TOTAL);
+        assert_eq!(reader.recv_until(deadline), Chunk::Eof, "then it ended");
+
+        // A child that never stops writing: the reader closes the pipe and
+        // the child dies of it.
+        let mut child = floods();
+        let reader = ChunkReader::spawn_limited(child.stdout.take().expect("stdout"), TOTAL);
+        let ended = loop {
+            match reader.recv_until(deadline) {
+                Chunk::Data(_) => {}
+                other => break other,
+            }
+        };
+        assert_eq!(ended, Chunk::Overflow);
+        let status = child.wait().expect("the child ended");
+        assert!(!status.success(), "closed pipe, dead child: {status:?}");
+
+        // `drain` fails an overflowed reader, with the bytes it holds.
+        let reader = ChunkReader::spawn_limited(steps(&b"x".repeat(5000), 1), TOTAL);
+        let message = panic_message(|| {
+            let _ = reader.drain(Duration::from_secs(20));
+        });
+        assert!(message.contains("total cap"), "{message}");
+        assert!(
+            message.contains(&format!("{chunks} bytes so far")),
+            "{message}"
+        );
+    }
+
+    /// The default budget is the same 64 MiB for chunks as for lines.
+    #[test]
+    fn chunk_reader_default_budget_ends_a_flood() {
+        let reader = ChunkReader::spawn(std::io::repeat(b'x'));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut bytes = 0;
+        let ended = loop {
+            match reader.recv_until(deadline) {
+                Chunk::Data(chunk) => bytes += chunk.len(),
+                other => break other,
+            }
+        };
+        assert_eq!(ended, Chunk::Overflow);
+        assert!(bytes <= MAX_TOTAL, "{bytes} bytes held");
+    }
+
+    /// `PipeReader` keeps the text up to its budget, then stops and closes the
+    /// pipe; `drain` fails an overflowed reader (a reader that dropped the
+    /// rest silently would let a test pass on a short text).
+    #[test]
+    fn pipe_reader_stops_at_its_budget() {
+        const TOTAL: usize = 1000;
+        let mut reader = PipeReader::spawn_limited(steps(&b"x".repeat(5000), 1), TOTAL);
+        let message = panic_message(|| reader.drain());
+        assert!(message.contains("total cap"), "{message}");
+        assert!(reader.overflowed());
+        assert_eq!(reader.text().len(), TOTAL / (1 + CHUNK_COST));
+
+        // Under the budget nothing is lost and nothing is flagged.
+        let mut reader = PipeReader::spawn_limited(steps(b"hello", 2), TOTAL);
+        reader.drain();
+        assert!(!reader.overflowed());
+        assert_eq!(reader.text(), "hello");
+    }
+
+    /// The budget is of what is held, after decoding: 4096 bytes that are not
+    /// UTF-8 decode to 12288 bytes of text. Charged before decoding (the
+    /// round-1 code), `PipeReader` took the chunk under a budget of 4200 and
+    /// held three times that. Lines and chunks are charged what they hold too.
+    #[test]
+    fn readers_are_charged_what_they_hold_after_decoding() {
+        const TOTAL: usize = 4200;
+        let bytes = vec![0xff_u8; 4096];
+
+        let mut reader = PipeReader::spawn_limited(std::io::Cursor::new(bytes.clone()), TOTAL);
+        let message = panic_message(|| reader.drain());
+        assert!(message.contains("total cap"), "{message}");
+        assert!(reader.overflowed());
+        assert!(
+            reader.text().len() <= TOTAL,
+            "{} bytes held",
+            reader.text().len()
+        );
+
+        // The default budget: a flood of such bytes stops with what is held
+        // under 64 MiB, not three times that.
+        let mut reader = PipeReader::spawn(std::io::repeat(0xff));
+        let message = panic_message(|| reader.drain());
+        assert!(message.contains("total cap"), "{message}");
+        assert!(
+            reader.text().len() <= MAX_TOTAL,
+            "{} bytes held",
+            reader.text().len()
+        );
+        assert!(
+            message.len() < 4000,
+            "a short message: {} bytes",
+            message.len()
+        );
+
+        // A line is charged its decoded text; a chunk its bytes (it is stored
+        // as they are).
+        let reader = LineReader::spawn_limited(
+            std::io::Cursor::new([bytes.clone(), b"\n".to_vec()].concat()),
+            8192,
+            TOTAL,
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        assert_eq!(reader.recv_until(deadline), Line::Overflow);
+        let reader = ChunkReader::spawn_limited(std::io::Cursor::new(bytes), TOTAL);
+        assert_eq!(
+            reader.recv_until(deadline),
+            Chunk::Data(vec![0xff_u8; 4096]),
+            "4096 bytes and the cost fit 4200"
+        );
+        assert_eq!(reader.recv_until(deadline), Chunk::Eof);
+    }
+
+    /// A line over the cap is cut and marked, as `LineReader` cuts it, and the
+    /// pipe is left just past its newline: the next read is the next line.
+    /// A line of exactly the cap is not cut. Before, the loop stopped at the
+    /// cap without a mark and left the newline in the pipe.
+    #[test]
+    fn first_line_cuts_a_line_over_the_cap_and_consumes_its_newline() {
+        let wait = Duration::from_secs(20);
+        let mut data = b"abcdefgh".to_vec();
+        data.extend_from_slice(b"\nnext\n");
+        let (line, mut rest) = first_line_capped(std::io::Cursor::new(data), wait, "a line", 4);
+        assert_eq!(line, format!("abcd{CUT_MARK}"));
+        let mut tail = String::new();
+        rest.read_to_string(&mut tail).expect("the rest");
+        assert_eq!(tail, "next\n");
+
+        // Exactly the cap: whole, newline consumed.
+        let (line, mut rest) = first_line_capped(
+            std::io::Cursor::new(b"abcd\nnext\n".to_vec()),
+            wait,
+            "a line",
+            4,
+        );
+        assert_eq!(line, "abcd");
+        let mut tail = String::new();
+        rest.read_to_string(&mut tail).expect("the rest");
+        assert_eq!(tail, "next\n");
+
+        // A cut line at end of file (no newline) is cut too; and a line that
+        // is long once decoded is cut on a character boundary.
+        let (line, _) =
+            first_line_capped(std::io::Cursor::new(b"abcdef".to_vec()), wait, "a line", 4);
+        assert_eq!(line, format!("abcd{CUT_MARK}"));
+        let (line, _) = first_line_capped(
+            std::io::Cursor::new(vec![0xff, 0xff, b'\n']),
+            wait,
+            "a line",
+            4,
+        );
+        assert_eq!(line, format!("\u{fffd}{CUT_MARK}"));
+
+        // The real cap, with the same shape as the reviewer's reproducer.
+        let mut data = b"\"welcome\"".to_vec();
+        data.resize(MAX_LINE, b' ');
+        data.extend_from_slice(b"\nnext\n");
+        let (line, mut rest) = first_line(std::io::Cursor::new(data), wait, "the welcome");
+        assert!(line.starts_with("\"welcome\"") && !line.ends_with(CUT_MARK));
+        let mut tail = String::new();
+        rest.read_to_string(&mut tail).expect("the rest");
+        assert_eq!(tail, "next\n");
+    }
+
+    /// `read_all` is held to the default budget: a pipe that never ends
+    /// (here an endless `repeat`) fails instead of filling memory.
+    #[test]
+    fn read_all_fails_a_pipe_that_passes_the_budget() {
+        let message = panic_message(|| {
+            let _ = read_all(std::io::repeat(b'x'));
+        });
+        assert!(message.contains("total cap"), "{message}");
     }
 
     /// A pipe that hands out at most `step` bytes per read, so a line (and a
@@ -1030,6 +1532,120 @@ mod tests {
         child.wait().expect("the child exits");
         assert_eq!(reader.drain(Duration::from_secs(20)), ["a", "b", "c"]);
         assert_eq!(reader.drain(Duration::from_millis(1)), Vec::<String>::new());
+    }
+
+    /// The first line comes with nothing past it taken, and the pipe comes
+    /// back to read on: a welcome read before a stall, or before a reader
+    /// that starts later.
+    #[test]
+    fn first_line_leaves_the_rest_of_the_pipe_unread() {
+        let (line, mut rest) = first_line(steps(b"one\r\ntwo\nthree", 4096), LINE_WAIT, "a line");
+        assert_eq!(line, "one");
+        let mut tail = String::new();
+        rest.read_to_string(&mut tail).expect("the rest");
+        assert_eq!(tail, "two\nthree");
+        // A last line with no newline comes, and an empty line is a line.
+        assert_eq!(first_line(steps(b"x", 1), LINE_WAIT, "a line").0, "x");
+        assert_eq!(first_line(steps(b"\nx\n", 1), LINE_WAIT, "a line").0, "");
+    }
+
+    /// A child that never writes fails at the bound, naming what was waited
+    /// for, and a pipe that ends with nothing is a failure too (a blank line
+    /// is not the end).
+    #[test]
+    fn first_line_fails_a_child_that_never_writes_and_a_pipe_that_ends() {
+        let mut child = Command::new("sh")
+            .args(["-c", "exec sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("sh runs");
+        let began = Instant::now();
+        let pipe = child.stdout.take().expect("stdout");
+        let message = panic_message(|| {
+            let _ = first_line(pipe, Duration::from_millis(200), "the welcome");
+        });
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(message.contains("the welcome"), "{message}");
+        assert!(began.elapsed() < Duration::from_secs(10), "bounded");
+
+        let message = panic_message(|| {
+            let _ = first_line(std::io::Cursor::new(Vec::new()), LINE_WAIT, "the welcome");
+        });
+        assert!(message.contains("ended before the welcome"), "{message}");
+    }
+
+    /// `expect_line` and its kin: the line, the first line with a needle
+    /// (others before it are skipped), and a failure at the deadline or at
+    /// the end of the pipe with what was waited for in the message.
+    #[test]
+    fn expect_line_returns_a_line_and_fails_with_what_it_waited_for() {
+        let reader = LineReader::spawn(steps(b"noise\nTEST HOLDER 7\nlast\n", 5));
+        assert_eq!(reader.expect_line("the first line"), "noise");
+        assert_eq!(
+            reader.expect_line_with("HOLDER ", "the holder line"),
+            "TEST HOLDER 7"
+        );
+        assert_eq!(reader.expect_line("the last line"), "last");
+        let ended = panic_message(|| {
+            let _ = reader.expect_line("a line after the last");
+        });
+        assert!(
+            ended.contains("ended before a line after the last"),
+            "{ended}"
+        );
+
+        let mut child = Command::new("sh")
+            .args(["-c", "exec sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("sh runs");
+        let reader = LineReader::spawn(child.stdout.take().expect("stdout"));
+        let late = panic_message(|| {
+            let _ =
+                reader.expect_line_before(Instant::now() + Duration::from_millis(200), "a line");
+        });
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(late.contains("for a line in time"), "{late}");
+    }
+
+    /// `read_all_within` takes the whole pipe of a child that ends it a
+    /// little later, and fails one that does not at its bound.
+    #[test]
+    fn read_all_within_waits_for_its_bound_and_no_longer() {
+        let mut child = Command::new("sh")
+            .args(["-c", "printf done; sleep 0.3"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("sh runs");
+        let text = read_all_within(
+            child.stdout.take().expect("stdout"),
+            Duration::from_secs(20),
+        );
+        child.wait().expect("the child exits");
+        assert_eq!(text, "done");
+
+        let mut child = Command::new("sh")
+            .args(["-c", "printf partial; exec sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("sh runs");
+        let pipe = child.stdout.take().expect("stdout");
+        let message = panic_message(|| {
+            let _ = read_all_within(pipe, Duration::from_millis(200));
+        });
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(message.contains("did not reach end of file"), "{message}");
     }
 
     #[test]

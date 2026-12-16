@@ -39,7 +39,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use teapot_test_support::pipe::read_all;
+use teapot_test_support::pipe::{LINE_WAIT, Line, LineReader, read_all};
 
 use serde_json::Value;
 use teapot_core::dirs::Env;
@@ -715,23 +715,15 @@ impl WriteLockHolder {
             .write_all(b".bail on\n.timeout 30000\nBEGIN IMMEDIATE;\nSELECT 'held';\n")
             .expect("write");
         stdin.flush().expect("flush");
-        let mut line = [0_u8; 5];
-        if child
-            .stdout
-            .as_mut()
-            .expect("stdout")
-            .read_exact(&mut line)
-            .is_err()
-        {
-            let mut err = String::new();
-            let _ = child
-                .stderr
-                .as_mut()
-                .expect("stderr")
-                .read_to_string(&mut err);
-            panic!("sqlite3 could not take the write lock: {err}");
+        let lines = LineReader::spawn(child.stdout.take().expect("stdout"));
+        let said = lines.recv_until(Instant::now() + LINE_WAIT);
+        if said != Line::Text("held".to_owned()) {
+            // Stopped first: a shell that is still running holds its stderr.
+            let _ = child.kill();
+            let _ = child.wait();
+            let err = read_all(child.stderr.take().expect("stderr"));
+            panic!("sqlite3 could not take the write lock ({said:?}): {err}");
         }
-        assert_eq!(&line, b"held\n", "the write lock is held");
         Self(child)
     }
 }

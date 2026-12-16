@@ -24,6 +24,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use teapot_store::lock::EngineLock;
+use teapot_test_support::sock::{Bounded, bounded_within};
 use time::OffsetDateTime;
 
 use super::client::{ClientConfig, ClientError, Connection};
@@ -319,23 +320,27 @@ fn connect(paths: &SocketPaths, holder: &LockHolder, project: &str) -> Connectio
 }
 
 /// A raw line-oriented connection for hostile and low-level tests.
+///
+/// Every frame sent or received has the whole of the bound (a deadline for the
+/// operation, not for the connection).
 struct Raw {
-    stream: UnixStream,
-    reader: BufReader<UnixStream>,
+    stream: Bounded<UnixStream>,
+    reader: BufReader<Bounded<UnixStream>>,
 }
 
 impl Raw {
     fn open(path: &Path) -> Self {
-        let stream = UnixStream::connect(path).expect("connect");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .expect("timeout");
+        let stream = bounded_within(
+            UnixStream::connect(path).expect("connect"),
+            Duration::from_secs(10),
+        );
         let reader = BufReader::new(stream.try_clone().expect("clone"));
         Self { stream, reader }
     }
 
     fn send(&mut self, frame: &ClientFrame) {
         let bytes = encode(frame, MAX_CLIENT_FRAME).expect("encode");
+        self.stream.restart();
         self.stream.write_all(&bytes).expect("write");
     }
 
@@ -350,6 +355,7 @@ impl Raw {
     /// The next frame, or `None` at end of stream.
     fn recv(&mut self) -> Option<ServerFrame> {
         let mut line = String::new();
+        self.stream.restart();
         match self.reader.read_line(&mut line) {
             Ok(0) => None,
             Ok(_) => Some(decode(line.trim_end().as_bytes(), MAX_SERVER_FRAME).expect("frame")),

@@ -294,6 +294,8 @@ pub fn sweep(cache: &Path) -> Vec<PathBuf> {
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
+    use teapot_test_support::pipe::{Line, LineReader};
+
     use super::*;
 
     fn mode(path: &Path) -> u32 {
@@ -384,19 +386,9 @@ mod tests {
             .expect("sh, flock(1) and sleep are needed");
         // Wait (a 30 s hang guard) for that line; end of file means the
         // shell exited without it.
-        let stdout = holder.stdout.take().expect("piped");
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            use std::io::BufRead as _;
-            let mut line = String::new();
-            let read = std::io::BufReader::new(stdout).read_line(&mut line);
-            let _ = tx.send((read.is_ok(), line));
-        });
-        let said = rx.recv_timeout(std::time::Duration::from_secs(30));
-        if !said
-            .as_ref()
-            .is_ok_and(|(ok, line)| *ok && line == "ready\n")
-        {
+        let lines = LineReader::spawn(holder.stdout.take().expect("piped"));
+        let said = lines.recv_within(std::time::Duration::from_secs(30));
+        if said != Line::Text("ready".to_owned()) {
             let _ = holder.kill();
             let _ = holder.wait();
             panic!("the holder did not take the lock and say ready: {said:?}");

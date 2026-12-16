@@ -336,9 +336,11 @@ fn write_holder(file: &mut File, holder: &Holder) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead as _, BufReader};
     use std::os::unix::fs::PermissionsExt as _;
     use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    use teapot_test_support::pipe::{LINE_WAIT, LineReader};
 
     use super::*;
 
@@ -377,12 +379,12 @@ mod tests {
     /// Reads the child's stdout up to its "locked" line; returns the
     /// grandchild pid if it printed one.
     fn wait_locked(child: &mut std::process::Child) -> Option<u32> {
-        let mut out = BufReader::new(child.stdout.take().expect("stdout"));
+        let lines = LineReader::spawn(child.stdout.take().expect("stdout"));
+        let deadline = Instant::now() + LINE_WAIT;
         let mut grandchild = None;
         let mut line = String::new();
         while !line.contains("locked") {
-            line.clear();
-            assert!(out.read_line(&mut line).expect("read") > 0, "child ended");
+            line = lines.expect_line_before(deadline, "the line `locked`");
             // libtest may print the test name on the same line first.
             if let Some((_, pid)) = line.trim().split_once("grandchild ") {
                 grandchild = Some(pid.parse().expect("pid"));
@@ -532,7 +534,7 @@ mod tests {
     /// goes nowhere, so only the watch can end it; then the lock is free.
     #[test]
     fn a_lock_holder_ends_when_its_launcher_is_killed() {
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("lock");
         let mut launcher = teapot_test_support::role_command("lock::tests::launcher_of_a_holder")
@@ -547,19 +549,11 @@ mod tests {
         // Kept until the end (`Child::wait` would close it): the holder's
         // stdin.
         let stdin = launcher.stdin.take();
-        let mut out = BufReader::new(launcher.stdout.take().expect("stdout"));
-        let mut line = String::new();
-        let holder: u32 = loop {
-            line.clear();
-            assert!(
-                out.read_line(&mut line).expect("read") > 0,
-                "launcher ended"
-            );
-            // libtest may print the test name on the same line first.
-            if let Some((_, pid)) = line.trim().split_once("HOLDER ") {
-                break pid.parse().expect("pid");
-            }
-        };
+        let lines = LineReader::spawn(launcher.stdout.take().expect("stdout"));
+        let line = lines.expect_line_with("HOLDER ", "the launcher's HOLDER line");
+        // libtest may print the test name on the same line first.
+        let (_, pid) = line.trim().split_once("HOLDER ").expect("the line has it");
+        let holder: u32 = pid.parse().expect("pid");
         // Hang guards below, not durations under test: the watch wakes when
         // the launcher exits.
         let deadline = Instant::now() + Duration::from_secs(30);

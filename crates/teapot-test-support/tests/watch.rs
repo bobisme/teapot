@@ -3,10 +3,10 @@
 //! child or a grandchild behind a shell, and a bound role that cannot watch
 //! its launcher refuses to run.
 
-use std::io::{BufRead as _, BufReader};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use teapot_test_support::pipe::{Line, LineReader, first_line};
 use teapot_test_support::{
     EXIT_UNWATCHED, PARENT_ENV, binding_for, command, exit_with_parent, role_command, test_binary,
 };
@@ -36,16 +36,21 @@ fn is_role() -> bool {
 }
 
 /// The first line of `child`'s stdout that starts with `prefix`, without it.
+///
+/// A line at a time, and the pipe is left unread after the line: the reader
+/// is gone once the line is found, and the watch must still end the role.
 fn read_line(child: &mut Child, prefix: &str) -> String {
-    let out = child.stdout.take().expect("stdout");
-    for line in BufReader::new(out).lines() {
-        let line = line.expect("read");
+    let mut out = child.stdout.take().expect("stdout");
+    let deadline = Instant::now() + GUARD;
+    while Instant::now() < deadline {
+        let (line, rest) = first_line(out, GUARD, &format!("the role printed {prefix}"));
+        out = rest;
         // libtest may print the test name on the same line first.
         if let Some((_, rest)) = line.split_once(prefix) {
             return rest.trim().to_owned();
         }
     }
-    panic!("the role ended before printing {prefix}");
+    panic!("the role did not print {prefix} within {GUARD:?}");
 }
 
 fn wait_exit(child: &mut Child) -> ExitStatus {
@@ -170,11 +175,21 @@ fn bound(value: Option<&str>) -> (ExitStatus, bool) {
         None => c.env_remove(PARENT_ENV),
     };
     let mut child = c.spawn().expect("spawn");
-    let out = child.stdout.take().expect("stdout");
-    let ran = BufReader::new(out)
-        .lines()
-        .map_while(Result::ok)
-        .any(|line| line.contains("RAN "));
+    let lines = LineReader::spawn(child.stdout.take().expect("stdout"));
+    // `RAN`, or the end of the role's output (it was refused and exited).
+    let deadline = Instant::now() + GUARD;
+    let ran = loop {
+        match lines.recv_until(deadline) {
+            Line::Text(line) if line.contains("RAN ") => break true,
+            Line::Text(_) => {}
+            Line::Eof => break false,
+            other => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the role neither printed RAN nor ended: {other:?}");
+            }
+        }
+    };
     if ran {
         let _ = child.kill();
     }

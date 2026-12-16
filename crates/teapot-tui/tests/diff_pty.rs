@@ -79,7 +79,7 @@ fn u_switches_request_form_on_a_real_pty() {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut seen = String::new();
     let mut sent = false;
-    // `Eof` (the child is gone) and `TimedOut` both end the loop.
+    // `Eof` (the child is gone), `TimedOut` and `Overflow` all end the loop.
     while let Chunk::Data(bytes) = output.recv_until(deadline) {
         seen.push_str(&String::from_utf8_lossy(&bytes));
         if !sent && seen.contains("sent-upstream-witness") {

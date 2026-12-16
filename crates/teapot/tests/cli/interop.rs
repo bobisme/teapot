@@ -21,7 +21,6 @@
 //! started is left.
 
 use std::fs;
-use std::io::{BufRead as _, BufReader};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -30,6 +29,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use teapot_store::lock::EngineLock;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::pipe::LineReader;
 use teapot_test_support::procs;
 use teapot_testbed::endpoints::plain::HELLO;
 use teapot_testbed::server::Testbed;
@@ -703,9 +703,10 @@ fn an_engine_killed_with_sigkill_leaves_its_browser_and_the_next_launch_sweeps_t
         .stderr(Stdio::piped())
         .spawn()
         .expect("browser");
-    let mut lines = BufReader::new(client.stdout.take().expect("stdout")).lines();
+    let lines = LineReader::spawn(client.stdout.take().expect("stdout"));
     let launched: Value =
-        serde_json::from_str(&lines.next().expect("a launch line").expect("read")).expect("json");
+        serde_json::from_str(&lines.expect_line_before(Instant::now() + GUARD, "the launch line"))
+            .expect("json");
     let profile = PathBuf::from(launched["profile"].as_str().expect("profile"));
     let browser_pid = launched["pid"].as_u64().expect("browser pid");
     wait_for("the browser to navigate", || {

@@ -134,6 +134,10 @@ fn mouse_reports_on_a_pty_reach_update_with_the_region() {
                 break;
             }
             Chunk::TimedOut => break,
+            Chunk::Overflow => {
+                result = Err("output passed the reader's budget");
+                break;
+            }
         }
         if !sent && seen.contains("mouse-pty-ready") {
             // SGR reports are 1-based: column 3, row 4 is cell (2, 3), the

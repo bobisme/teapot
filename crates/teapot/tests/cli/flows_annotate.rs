@@ -7,13 +7,13 @@
 //! lock, and then against a real engine on a control socket, so the writes go
 //! through the engine's one store writer.
 
-use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use serde_json::Value;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::pipe::LineReader;
 
 use crate::exit_codes::{code, stderr, stdout};
 use crate::flows::{Spec, project, spec};
@@ -349,10 +349,8 @@ fn attached_selection_resolves_in_flow_lists<F, P>(
         attach.env(k, v);
     }
     let mut attach = attach.spawn().expect("attach client");
-    let mut first = String::new();
-    std::io::BufReader::new(attach.stdout.take().expect("attach stdout"))
-        .read_line(&mut first)
-        .expect("attached item");
+    let first = LineReader::spawn(attach.stdout.take().expect("attach stdout"))
+        .expect_line("the attached item");
     assert!(first.contains("tui-1"), "{first}");
 
     let missing = cli(&["flows", "tag", "1,@sel", "todo"]);

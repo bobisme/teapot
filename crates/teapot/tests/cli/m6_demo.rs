@@ -1,13 +1,14 @@
 //! bn-3pxi: Demo project, loopback origin, containment and shutdown.
 
 use std::fs;
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt as _;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use teapot_test_support::pipe::{LineReader, read_all};
 
 use crate::exit_codes::{code, stderr, stdout};
 use crate::m6_surface::{Surface, command_args, guide_commands, run_line};
@@ -163,9 +164,8 @@ fn print_url_answers_through_the_proxy_has_exact_scope_and_stops_cleanly() {
         .expect("start demo");
     let mut demo_process = DemoProcess(child);
     let stdout_pipe = demo_process.0.stdout.take().expect("stdout");
-    let mut stdout_reader = BufReader::new(stdout_pipe);
-    let mut line = String::new();
-    stdout_reader.read_line(&mut line).expect("startup line");
+    let stdout_lines = LineReader::spawn(stdout_pipe);
+    let line = stdout_lines.expect_line("the startup line");
     let started: Value = serde_json::from_str(line.trim()).expect("startup envelope");
     let demo = &started["demo"];
     let url = demo["url"].as_str().expect("url");
@@ -239,15 +239,8 @@ fn print_url_answers_through_the_proxy_has_exact_scope_and_stops_cleanly() {
         std::thread::sleep(Duration::from_millis(20));
     };
     assert!(status.success(), "{status}");
-    drop(stdout_reader);
-    let mut errors = String::new();
-    demo_process
-        .0
-        .stderr
-        .take()
-        .expect("stderr")
-        .read_to_string(&mut errors)
-        .expect("read stderr");
+    drop(stdout_lines);
+    let errors = read_all(demo_process.0.stderr.take().expect("stderr"));
     assert!(errors.is_empty(), "{errors}");
     assert!(
         TcpStream::connect(origin.0).is_err(),

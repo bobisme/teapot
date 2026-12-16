@@ -784,6 +784,14 @@ fn run_findings_pty() {
                     String::from_utf8_lossy(&bytes)
                 );
             }
+            Chunk::Overflow => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "pty child wrote past the reader's budget at step {next}; last output: {:?}",
+                    String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(2000)..])
+                );
+            }
         }
     }
     let status = child.wait().expect("wait for the findings pty child");

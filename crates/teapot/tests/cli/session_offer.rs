@@ -9,6 +9,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 
 use serde_json::Value;
+use teapot_test_support::sock::bounded;
 
 use crate::exit_codes::{stderr, stdout};
 use crate::sessions_capture::{World, bare, log_in, send, wait_for};
@@ -279,7 +280,7 @@ fn path_login_site(count: usize) -> (SocketAddr, std::thread::JoinHandle<()>) {
     let site = std::thread::spawn(move || {
         for n in 0..count {
             let (stream, _) = listener.accept().expect("accept");
-            let mut reader = BufReader::new(stream);
+            let mut reader = BufReader::new(bounded(stream));
             let mut length = 0usize;
             loop {
                 let mut line = String::new();
@@ -554,7 +555,7 @@ fn stand_in_site_with(
     let site = std::thread::spawn(move || {
         for _ in 0..count {
             let (stream, _) = listener.accept().expect("accept");
-            let mut reader = BufReader::new(stream);
+            let mut reader = BufReader::new(bounded(stream));
             let mut first = String::new();
             reader.read_line(&mut first).expect("line");
             let mut length = 0usize;

@@ -9,10 +9,9 @@
 //! neutral name, and `bearer` plus its token as two separate words.
 
 use std::fmt::Write as _;
-use std::io::{BufReader, Read as _};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
-use teapot_test_support::pipe::{DRAIN_BOUND, Line, LineReader};
+use teapot_test_support::pipe::{DRAIN_BOUND, Line, LineReader, read_all};
 
 use serde_json::Value;
 
@@ -292,8 +291,7 @@ pub fn observe_stream(
         stdout_text.push_str(&line);
         stdout_text.push('\n');
     }
-    let mut stderr_text = String::new();
-    let _ = BufReader::new(err).read_to_string(&mut stderr_text);
+    let stderr_text = read_all(err);
     assert!(
         stdout_text.contains(until),
         "{args:?}: no `{until}` in the stream:\n{}\n{stderr_text}",
