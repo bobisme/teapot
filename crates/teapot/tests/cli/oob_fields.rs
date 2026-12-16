@@ -19,6 +19,7 @@ use time::OffsetDateTime;
 
 use crate::exit_codes::{code, stderr, stdout};
 use crate::oob_binding::{Project, Setup};
+use teapot_test_support::sock::{Bounded, bounded_within};
 
 const DOMAIN: &str = "oob.test";
 
@@ -112,7 +113,7 @@ impl Full {
 }
 
 /// A TCP connection from 127.0.0.2.
-fn target_tcp(to: SocketAddr) -> TcpStream {
+fn target_tcp(to: SocketAddr) -> Bounded<TcpStream> {
     let socket =
         socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).expect("socket");
     socket
@@ -120,10 +121,7 @@ fn target_tcp(to: SocketAddr) -> TcpStream {
         .expect("bind 127.0.0.2");
     socket.connect(&to.into()).expect("connect");
     let stream: TcpStream = socket.into();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("timeout");
-    stream
+    bounded_within(stream, Duration::from_secs(10))
 }
 
 /// Sends `request` on `stream` and reads until the server closes it.

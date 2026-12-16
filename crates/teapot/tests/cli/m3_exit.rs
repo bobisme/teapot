@@ -26,6 +26,7 @@ use serde_json::json;
 
 use crate::exit_codes::{code, stderr, stdout};
 use crate::scripts_trust::{GUARD, PHRASE, World};
+use teapot_test_support::sock::bounded_within;
 
 /// The Lua block of plan section 8.1, exactly as the plan prints it.
 fn plan_8_1_script() -> String {
@@ -57,10 +58,10 @@ fn origin(ip: &str) -> (SocketAddr, Seen) {
     let kept = Arc::clone(&seen);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let Ok(mut s) = stream else { continue };
+            let Ok(s) = stream else { continue };
             let kept = Arc::clone(&kept);
             std::thread::spawn(move || {
-                let _ = s.set_read_timeout(Some(GUARD));
+                let mut s = bounded_within(s, GUARD);
                 let mut buf = Vec::new();
                 let mut chunk = [0_u8; 4096];
                 let (head, body) = loop {
@@ -100,8 +101,7 @@ fn origin(ip: &str) -> (SocketAddr, Seen) {
 
 /// One request through the proxy at `proxy`: the response's status.
 fn through(proxy: &str, method: &str, origin: SocketAddr, path: &str, body: &str) -> u16 {
-    let mut s = TcpStream::connect(proxy).expect("proxy");
-    s.set_read_timeout(Some(GUARD)).expect("hang guard");
+    let mut s = bounded_within(TcpStream::connect(proxy).expect("proxy"), GUARD);
     write!(
         s,
         "{method} http://{origin}{path} HTTP/1.1\r\nHost: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

@@ -68,6 +68,7 @@ use teapot_engine::ca::authority::CERT_MODE;
 use crate::exit_codes::{code, stderr, stdout};
 use crate::leakage_m4::{forms, squash};
 use crate::macros_run::{GUARD, SECRET_MARK, World};
+use teapot_test_support::sock::bounded_within;
 
 /// The `Authorization` header of the session.
 const BEARER: &str = "LK5bearer-3f9a1c7e5b2d8a64";
@@ -220,9 +221,9 @@ impl Drop for App {
     }
 }
 
-fn serve_one(mut stream: TcpStream, seen: &Seen) {
+fn serve_one(stream: TcpStream, seen: &Seen) {
     stream.set_nonblocking(false).expect("blocking");
-    stream.set_read_timeout(Some(GUARD)).expect("timeout");
+    let mut stream = bounded_within(stream, GUARD);
     let mut got = Vec::new();
     let mut buf = [0_u8; 4096];
     loop {

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use teapot_test_support::sock::bounded_within;
 use teapot_testbed::endpoints::app::challenge::{CLEARANCE_COOKIE, CLEARANCE_TTL, FIXED_NOW};
 use teapot_testbed::server::Testbed;
 
@@ -54,8 +55,7 @@ fn request(method: &str, path: &str, host: &str, ua: Option<&str>, extra: &str) 
 }
 
 fn plain(addr: SocketAddr, req: &[u8]) -> Response {
-    let mut socket = TcpStream::connect(addr).expect("connect");
-    socket.set_read_timeout(Some(TIMEOUT)).expect("timeout");
+    let mut socket = bounded_within(TcpStream::connect(addr).expect("connect"), TIMEOUT);
     socket.write_all(req).expect("write");
     let mut bytes = Vec::new();
     socket.read_to_end(&mut bytes).expect("read");
@@ -113,8 +113,7 @@ impl rustls::crypto::SecureRandom for SeedRandom {
 }
 
 fn tls(addr: SocketAddr, config: Arc<rustls::ClientConfig>, req: &[u8]) -> Response {
-    let socket = TcpStream::connect(addr).expect("connect");
-    socket.set_read_timeout(Some(TIMEOUT)).expect("timeout");
+    let socket = bounded_within(TcpStream::connect(addr).expect("connect"), TIMEOUT);
     let name = rustls_pki_types::ServerName::try_from("localhost".to_owned()).expect("name");
     let conn = rustls::ClientConnection::new(config, name).expect("client");
     let mut stream = rustls::StreamOwned::new(conn, socket);

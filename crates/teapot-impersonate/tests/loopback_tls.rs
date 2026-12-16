@@ -15,6 +15,7 @@ use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use teapot_impersonate::{
     AuthorizationGate, BrowserProfile, ImpersonateClient, Request, RequestScope,
 };
+use teapot_test_support::sock::bounded_within;
 
 const FIREFOX_UA: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:151.0) Gecko/20100101 Firefox/151.0";
 const CHROME_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
@@ -66,9 +67,7 @@ fn serve_tls_once(server: Arc<ServerConfig>) -> (SocketAddr, thread::JoinHandle<
     let address = listener.local_addr().expect("TLS listener address");
     let worker = thread::spawn(move || {
         let (stream, _) = listener.accept().expect("accept TLS client");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .expect("set TLS read timeout");
+        let stream = bounded_within(stream, Duration::from_secs(2));
         let connection = ServerConnection::new(server).expect("server connection");
         let mut stream = StreamOwned::new(connection, stream);
         let mut request = Vec::new();
@@ -133,11 +132,9 @@ fn capture_client_hello(run: impl FnOnce(SocketAddr)) -> Vec<u8> {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback TLS listener");
     let checked_addr = listener.local_addr().expect("listener address");
     let capture = thread::spawn(move || {
-        let (mut stream, peer) = listener.accept().expect("accept one TLS connection");
+        let (stream, peer) = listener.accept().expect("accept one TLS connection");
         assert_eq!(peer.ip(), checked_addr.ip());
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .expect("set read timeout");
+        let mut stream = bounded_within(stream, Duration::from_secs(2));
         let mut record_header = [0_u8; 5];
         stream
             .read_exact(&mut record_header)

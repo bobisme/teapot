@@ -15,6 +15,7 @@ use asupersync::Cx;
 use asupersync::io::{AsyncReadExt, AsyncWriteExt};
 use asupersync::net::tcp::{VirtualTcpListener, VirtualTcpStream};
 use teapot_lab::driver::{Lab, name_task};
+use teapot_test_support::sock::bounded_within;
 use teapot_testbed::endpoints::app::active::sim::MAX_SLEEP;
 use teapot_testbed::endpoints::app::state;
 use teapot_testbed::server::{self, Recorder, Testbed};
@@ -31,8 +32,7 @@ fn turn() -> MutexGuard<'static, ()> {
 }
 
 fn raw(addr: SocketAddr, method: &str, target: &str, extra: &str) -> String {
-    let mut s = TcpStream::connect(addr).expect("connect");
-    s.set_read_timeout(Some(TIMEOUT)).expect("timeout");
+    let mut s = bounded_within(TcpStream::connect(addr).expect("connect"), TIMEOUT);
     let req = format!(
         "{method} {target} HTTP/1.1\r\nHost: testbed\r\n{extra}Content-Length: 0\r\nConnection: close\r\n\r\n"
     );

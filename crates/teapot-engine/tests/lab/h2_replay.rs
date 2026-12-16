@@ -33,6 +33,7 @@ use teapot_store::project::ProjectDir;
 use teapot_store::query::FlowReader;
 use teapot_store::record::{FlowEnd, FlowStart, MessageHead, MessageKind, Record};
 use teapot_store::writer::{Writer, WriterConfig};
+use teapot_test_support::sock::{Bounded, bounded_within};
 
 const GUARD: Duration = Duration::from_secs(60);
 const T0: time::OffsetDateTime = time::macros::datetime!(2026-11-25 00:00:00 UTC);
@@ -73,9 +74,11 @@ impl Peer {
     }
 }
 
-fn tls(stream: TcpStream, config: Arc<ServerConfig>) -> StreamOwned<ServerConnection, TcpStream> {
-    stream.set_read_timeout(Some(GUARD)).expect("read guard");
-    stream.set_write_timeout(Some(GUARD)).expect("write guard");
+fn tls(
+    stream: TcpStream,
+    config: Arc<ServerConfig>,
+) -> StreamOwned<ServerConnection, Bounded<TcpStream>> {
+    let stream = bounded_within(stream, GUARD);
     StreamOwned::new(
         ServerConnection::new(config).expect("server connection"),
         stream,

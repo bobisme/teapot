@@ -28,6 +28,7 @@ use teapot_api::socket::protocol::{
     encode,
 };
 use teapot_store::project::{Acquired, ProjectDir};
+use teapot_test_support::sock::bounded;
 
 use crate::exit_codes::{code, stderr, stdout};
 use crate::flows::{project, spec};
@@ -187,8 +188,12 @@ fn talk(mut stream: std::os::unix::net::UnixStream, fake: Fake, welcome: &Welcom
     let mut decoder = FrameDecoder::new(MAX_CLIENT_FRAME);
     let mut buf = [0u8; 4096];
     let mut welcomed = false;
+    // Each frame has one bound for all of its bytes: the deadline starts again
+    // only once a whole frame is in, so a peer that drips the bytes of one
+    // frame cannot keep the read alive. Writes are not bounded.
+    let mut reader = bounded(stream.try_clone().expect("clone"));
     loop {
-        let Ok(n) = stream.read(&mut buf) else { return };
+        let Ok(n) = reader.read(&mut buf) else { return };
         if n == 0 {
             return;
         }
@@ -196,6 +201,7 @@ fn talk(mut stream: std::os::unix::net::UnixStream, fake: Fake, welcome: &Welcom
             return;
         }
         while let Ok(Some(frame)) = decoder.next_frame() {
+            reader.restart();
             let Ok(frame) = decode::<ClientFrame>(&frame, MAX_CLIENT_FRAME) else {
                 return;
             };

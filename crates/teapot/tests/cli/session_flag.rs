@@ -26,6 +26,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::exit_codes::{code, stderr, stdout};
+use teapot_test_support::sock::{Bounded, bounded_within};
 
 /// Hang guard for one read.
 const GUARD: Duration = Duration::from_secs(30);
@@ -57,8 +58,8 @@ impl Peer {
                 if halt.load(Ordering::SeqCst) {
                     break;
                 }
-                let Ok(mut stream) = stream else { continue };
-                stream.set_read_timeout(Some(GUARD)).expect("timeout");
+                let Ok(stream) = stream else { continue };
+                let mut stream = bounded_within(stream, GUARD);
                 let head = read_head(&mut stream);
                 if head.is_empty() {
                     continue;
@@ -102,7 +103,7 @@ impl Drop for Peer {
     }
 }
 
-fn read_head(stream: &mut TcpStream) -> String {
+fn read_head(stream: &mut Bounded<TcpStream>) -> String {
     let mut got = Vec::new();
     let mut buf = [0_u8; 2048];
     while !got.windows(4).any(|w| w == b"\r\n\r\n") {

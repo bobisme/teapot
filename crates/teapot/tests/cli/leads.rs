@@ -39,6 +39,7 @@ use crate::flows::{project, spec};
 use crate::json_schema::check;
 use crate::m5_surface::{Case, Surface};
 use crate::test_support::LockedWrongEngine;
+use teapot_test_support::sock::bounded_within;
 
 /// The surface of `leads list|show|dismiss|promote` (`m5_surface.rs`).
 pub const SURFACE: Surface = Surface {
@@ -1153,10 +1154,10 @@ impl Held {
         let (asked_tx, asked) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel::<()>();
         let thread = std::thread::spawn(move || {
-            let Ok((mut stream, _)) = listener.accept() else {
+            let Ok((stream, _)) = listener.accept() else {
                 return;
             };
-            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(60)));
+            let mut stream = bounded_within(stream, std::time::Duration::from_secs(60));
             let mut head = Vec::new();
             let mut byte = [0u8; 1];
             while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
@@ -1207,10 +1208,10 @@ fn hold_a_flow(w: &World) -> (Held, std::thread::JoinHandle<()>) {
         let target = format!("http://{}/held", held.addr);
         let host = held.addr.to_string();
         move || {
-            let mut stream = std::net::TcpStream::connect(listener).expect("connect");
-            stream
-                .set_read_timeout(Some(std::time::Duration::from_secs(120)))
-                .expect("hang guard");
+            let mut stream = bounded_within(
+                std::net::TcpStream::connect(listener).expect("connect"),
+                std::time::Duration::from_secs(120),
+            );
             write!(
                 stream,
                 "GET {target} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n\r\n"

@@ -1410,6 +1410,7 @@ pub mod real_engine {
     use teapot_engine::lua::health::DISABLED;
     use teapot_lua::access::ScriptStore;
     use teapot_store::project::ProjectDir;
+    use teapot_test_support::sock::{bounded, bounded_within};
 
     use super::{HANG_GUARD, lua_path, wait_until};
 
@@ -1479,8 +1480,10 @@ pub mod real_engine {
         /// A request through the proxy to `up`, on a new connection; the
         /// whole reply.
         pub fn get(&self, up: SocketAddr, path: &str) -> String {
-            let mut s = TcpStream::connect(self.started.listener).expect("connect");
-            s.set_read_timeout(Some(HANG_GUARD)).expect("timeout");
+            let mut s = bounded_within(
+                TcpStream::connect(self.started.listener).expect("connect"),
+                HANG_GUARD,
+            );
             write!(
                 s,
                 "GET http://{up}{path} HTTP/1.1\r\nHost: {up}\r\nConnection: close\r\n\r\n"
@@ -1501,7 +1504,8 @@ pub mod real_engine {
         let seen = Arc::clone(&heads);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { return };
+                let Ok(stream) = stream else { return };
+                let mut stream = bounded(stream);
                 let mut head = Vec::new();
                 let mut buf = [0_u8; 1024];
                 while !head.windows(4).any(|w| w == b"\r\n\r\n") {

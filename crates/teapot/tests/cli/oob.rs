@@ -16,6 +16,7 @@ use teapot_oob::cert::{Pin, SERVER_NAME, pinned_client_config};
 use teapot_test_support::pipe::{LineReader, read_all};
 
 use crate::exit_codes::{code, stderr, stdout};
+use teapot_test_support::sock::bounded_within;
 
 /// Hang guard for one wait.
 const GUARD: Duration = Duration::from_secs(30);
@@ -113,7 +114,7 @@ impl Serving {
         let name = rustls::pki_types::ServerName::try_from(SERVER_NAME).expect("name");
         let conn = rustls::ClientConnection::new(config, name).expect("client");
         let sock = TcpStream::connect(self.api).expect("connect");
-        sock.set_read_timeout(Some(GUARD)).expect("timeout");
+        let sock = bounded_within(sock, GUARD);
         let mut tls = rustls::StreamOwned::new(conn, sock);
         let request = format!(
             "{method} {target} HTTP/1.1\r\nHost: oob\r\nAuthorization: Bearer {secret}\r\n\
@@ -200,8 +201,8 @@ fn client_add_serve_mint_callback_poll_and_raw_export() {
         .bind(&"127.0.0.2:0".parse::<SocketAddr>().expect("addr").into())
         .expect("bind");
     socket.connect(&serving.http.into()).expect("connect");
-    let mut target: TcpStream = socket.into();
-    target.set_read_timeout(Some(GUARD)).expect("timeout");
+    let target: TcpStream = socket.into();
+    let mut target = bounded_within(target, GUARD);
     target.write_all(sent.as_bytes()).expect("send");
     let want = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok";
     let mut reply = Vec::new();
@@ -300,8 +301,8 @@ fn unmatched_shows_the_kept_requests_while_serve_runs() {
         .bind(&"127.0.0.2:0".parse::<SocketAddr>().expect("addr").into())
         .expect("bind");
     socket.connect(&serving.http.into()).expect("connect");
-    let mut target: TcpStream = socket.into();
-    target.set_read_timeout(Some(GUARD)).expect("timeout");
+    let target: TcpStream = socket.into();
+    let mut target = bounded_within(target, GUARD);
     target.write_all(sent).expect("send");
     let mut reply = [0_u8; 256];
     assert!(target.read(&mut reply).expect("reply") > 0);

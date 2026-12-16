@@ -41,6 +41,7 @@ use teapot_test_support::pipe::PipeReader;
 
 use crate::exit_codes::{code, stderr, stdout};
 use crate::fake_ssh::FakeSsh;
+use teapot_test_support::sock::bounded;
 
 /// Hang guard for one wait.
 const GUARD: Duration = Duration::from_secs(45);
@@ -993,7 +994,8 @@ fn origin() -> String {
     let address = listener.local_addr().expect("addr").to_string();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { return };
+            let Ok(stream) = stream else { return };
+            let mut stream = bounded(stream);
             let mut buf = [0_u8; 4096];
             let _ = stream.read(&mut buf);
             let _ = stream
@@ -1039,7 +1041,7 @@ fn a_real_ssh_session_attaches_the_cli_and_the_tui() {
     let mut tui = Tui::open(&world, &sshd);
     tui.wait_for("fixture:my proj");
     let origin = origin();
-    let mut stream = TcpStream::connect(&listener).expect("proxy");
+    let mut stream = bounded(TcpStream::connect(&listener).expect("proxy"));
     write!(
         stream,
         "GET http://{origin}/over-ssh-event HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"
@@ -1421,7 +1423,7 @@ fn a_tui_attach_under_debug3_logs_to_pipes_only() {
     let dir = attached(&world, &sshd, &tui, 3);
     let origin = origin();
     for i in 0..150 {
-        let mut stream = TcpStream::connect(&listener).expect("proxy");
+        let mut stream = bounded(TcpStream::connect(&listener).expect("proxy"));
         write!(
             stream,
             "GET http://{origin}/debug3-{i} HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"

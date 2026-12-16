@@ -48,6 +48,7 @@ use teapot_lua::handoff::{HookEvent, HookOutcome, HookRef};
 use teapot_lua::hook::chunk;
 use teapot_lua::script::Generation;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::sock::bounded_within;
 use teapot_testbed::server::Testbed;
 
 /// A hang guard, not a bound.
@@ -352,8 +353,10 @@ impl Rig {
 
     /// One GET through the proxy, the whole reply as text.
     fn get(&self, path: &str) -> String {
-        let mut stream = TcpStream::connect(self.started.listener).expect("connect");
-        stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+        let mut stream = bounded_within(
+            TcpStream::connect(self.started.listener).expect("connect"),
+            GUARD,
+        );
         write!(
             stream,
             "GET {} HTTP/1.1\r\nhost: {}\r\nconnection: close\r\n\r\n",

@@ -20,6 +20,7 @@ use teapot_api::socket::dir::ProjectKey;
 use teapot_core::dirs::Env;
 use teapot_engine::engine::{self, EngineOptions};
 use teapot_store::project::ProjectDir;
+use teapot_test_support::sock::bounded_within;
 use teapot_testbed::server::Testbed;
 use teapot_tui::app::attach::{Attachment, Endpoint};
 use teapot_tui::bridge::Bridge;
@@ -89,8 +90,7 @@ fn two_tuis_at_sel_needs_client_and_then_resolves() {
     let testbed = Testbed::start().expect("testbed");
     let origin = testbed.http_addr();
     for path in ["/one", "/two"] {
-        let mut stream = TcpStream::connect(started.listener).expect("proxy");
-        stream.set_read_timeout(Some(HANG)).expect("guard");
+        let mut stream = bounded_within(TcpStream::connect(started.listener).expect("proxy"), HANG);
         write!(
             stream,
             "GET http://{origin}{path} HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"

@@ -65,6 +65,12 @@
 //! A first line is `LineReader::expect_line`. A socket's bound is one deadline
 //! for all the reads and writes through the wrapper (`sock::Bounded`), not a
 //! timeout per read, which a peer that sends a byte at a time never trips.
+//! So a test sets no `set_read_timeout` on a TCP or Unix socket of its own
+//! (bn-2x8ek), and a helper that reads a socket takes `&mut Bounded<..>`, so
+//! the compiler asks every caller
+//! to bound the stream. A connection that serves many requests calls
+//! `restart` before each; a stand-in that polls with a short read timeout to
+//! look at a stop flag is the one case `sock` does not serve.
 //! The line and text readers decode lossily (a byte that is not UTF-8 becomes
 //! U+FFFD), so a `contains` check can match malformed output; read bytes with
 //! `ChunkReader` to reject it.

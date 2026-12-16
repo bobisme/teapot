@@ -39,6 +39,7 @@ use teapot_tui::overlays::request_editor::{self, send_call};
 use teapot_tui::render_backend::{Event, Key, KeyCode, LogBuffer, Simulator};
 
 use super::support::{LARGE, SMALL, assert_snapshot, done, long_scope_refusal};
+use teapot_test_support::sock::bounded_within;
 
 /// Hang guard for every wait: never a performance bound.
 const HANG: Duration = Duration::from_secs(60);
@@ -711,8 +712,10 @@ impl Running {
 
     /// POSTs an order to `origin` through the proxy.
     fn post(&self, origin: SocketAddr, body: &str) {
-        let mut stream = TcpStream::connect(self.started.listener).expect("connect");
-        stream.set_read_timeout(Some(HANG)).expect("hang guard");
+        let mut stream = bounded_within(
+            TcpStream::connect(self.started.listener).expect("connect"),
+            HANG,
+        );
         write!(
             stream,
             "POST http://{origin}/v1/orders HTTP/1.1\r\nhost: {origin}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -963,8 +966,8 @@ fn recording_origin_on(ip: &str, count: usize) -> (SocketAddr, Seen, JoinHandle<
     let record = Arc::clone(&seen);
     let thread = thread::spawn(move || {
         for stream in listener.incoming().take(count) {
-            let Ok(mut stream) = stream else { continue };
-            let _ = stream.set_read_timeout(Some(HANG));
+            let Ok(stream) = stream else { continue };
+            let mut stream = bounded_within(stream, HANG);
             let mut bytes = Vec::new();
             let mut byte = [0_u8; 1];
             while !bytes.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {

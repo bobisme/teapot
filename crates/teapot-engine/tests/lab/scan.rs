@@ -46,6 +46,7 @@ use teapot_engine::lua::ops::flows;
 use teapot_lua::ops::OpValue;
 use teapot_store::open::open_read;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::sock::bounded_within;
 use teapot_testbed::server::Testbed;
 
 /// A hang guard for every wait in this file, not a performance bound.
@@ -253,8 +254,10 @@ impl Lab {
             extra.push_str("\r\n");
         }
         let before = self.query("SELECT count(*) FROM flows");
-        let mut stream = TcpStream::connect(self.started.listener).expect("connect");
-        stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+        let mut stream = bounded_within(
+            TcpStream::connect(self.started.listener).expect("connect"),
+            GUARD,
+        );
         let head = if body.is_empty() {
             extra
         } else {
@@ -808,8 +811,7 @@ fn a_reported_verify_condition_is_kept_in_the_findings_detail() {
 const AUTHZ_MARK: &str = "MARKER-authz-idor-6d0b2f";
 
 fn exchange(at: std::net::SocketAddr, request: &str) -> String {
-    let mut stream = TcpStream::connect(at).expect("connect");
-    stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+    let mut stream = bounded_within(TcpStream::connect(at).expect("connect"), GUARD);
     stream.write_all(request.as_bytes()).expect("write");
     let mut got = Vec::new();
     stream.read_to_end(&mut got).expect("read");
@@ -3207,8 +3209,10 @@ fn a_plain_http_host_that_challenges_every_answer_gets_no_solve_and_the_report_s
     // A second host (by name: the job's host key has no port) that answers.
     let other = Peer::start_with_delay(Duration::ZERO);
     for name in ["x", "y"] {
-        let mut stream = TcpStream::connect(lab.started.listener).expect("connect");
-        stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+        let mut stream = bounded_within(
+            TcpStream::connect(lab.started.listener).expect("connect"),
+            GUARD,
+        );
         let port = other.addr().port();
         write!(
             stream,

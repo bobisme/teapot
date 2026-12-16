@@ -11,6 +11,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde_json::Value;
+use teapot_test_support::sock::bounded_within;
 use teapot_testbed::endpoints::app::planted::{
     self, DEFAULT_CHALLENGED, Kind, PARTIAL_HEAD, PLANTED, WHO, Who,
 };
@@ -67,8 +68,7 @@ impl Reply {
 
 /// The raw bytes of one request over a fresh connection, read to the end.
 fn raw(addr: SocketAddr, method: &str, target: &str, extra: &str, body: &str) -> Vec<u8> {
-    let mut s = TcpStream::connect(addr).expect("connect");
-    s.set_read_timeout(Some(TIMEOUT)).expect("timeout");
+    let mut s = bounded_within(TcpStream::connect(addr).expect("connect"), TIMEOUT);
     let req = format!(
         "{method} {target} HTTP/1.1\r\nHost: testbed\r\n{extra}Content-Length: {}\r\n\r\n{body}",
         body.len()

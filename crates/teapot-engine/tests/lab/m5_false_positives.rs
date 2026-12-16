@@ -77,6 +77,7 @@ use teapot_engine::lua::ops::flows;
 use teapot_lua::ops::OpValue;
 use teapot_store::open::open_read;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::sock::bounded_within;
 use teapot_testbed::catalogue;
 use teapot_testbed::endpoints::app::active;
 use teapot_testbed::server::Testbed;
@@ -292,8 +293,10 @@ impl Lab {
     /// As [`Self::send`], to the testbed listening at `origin`.
     fn send_to(&self, origin: SocketAddr, ask: &Ask) -> FlowId {
         let before = self.query("SELECT coalesce(max(id), 0) FROM flows");
-        let mut stream = TcpStream::connect(self.started.listener).expect("connect");
-        stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+        let mut stream = bounded_within(
+            TcpStream::connect(self.started.listener).expect("connect"),
+            GUARD,
+        );
         let mut head = format!(
             "{} http://{origin}{} HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n",
             ask.method, ask.target
@@ -335,8 +338,10 @@ impl Lab {
     /// `ask` straight to the testbed (not through the proxy): the answer's
     /// body.
     fn raw(&self, ask: &Ask) -> String {
-        let mut stream = TcpStream::connect(self.testbed.http_addr()).expect("connect");
-        stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+        let mut stream = bounded_within(
+            TcpStream::connect(self.testbed.http_addr()).expect("connect"),
+            GUARD,
+        );
         let mut head = format!(
             "{} {} HTTP/1.1\r\nhost: testbed\r\nconnection: close\r\ncontent-length: {}\r\n",
             ask.method,
@@ -464,8 +469,7 @@ impl Lab {
 /// switches), with that listener's own `Host` (the jitter's lane): the JSON
 /// answer.
 fn testbed_at(origin: SocketAddr, method: &str, target: &str) -> Value {
-    let mut stream = TcpStream::connect(origin).expect("connect");
-    stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+    let mut stream = bounded_within(TcpStream::connect(origin).expect("connect"), GUARD);
     write!(
     stream,
     "{method} {target} HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"

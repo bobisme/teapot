@@ -72,6 +72,7 @@ mod real {
     use teapot_engine::crawl::browser::explore::{
         AvoidList, Budget, ExploreConfig, Explorer, Forms, PageReport, StateStatus,
     };
+    use teapot_test_support::sock::{Bounded, bounded_within};
 
     use crate::crawl_driver::real::{disk_tempdir, driver_for, end, launch};
     use teapot_engine::crawl::browser::driver::{
@@ -97,7 +98,7 @@ mod real {
         thread: Option<std::thread::JoinHandle<()>>,
     }
 
-    fn read_head(stream: &mut TcpStream) -> Option<Vec<u8>> {
+    fn read_head(stream: &mut Bounded<TcpStream>) -> Option<Vec<u8>> {
         let mut head = Vec::new();
         let mut byte = [0_u8; 1];
         while head.len() < 64 * 1024 && !head.ends_with(b"\r\n\r\n") {
@@ -109,8 +110,8 @@ mod real {
         Some(head)
     }
 
-    fn forward(mut client: TcpStream, testbed: SocketAddr, log: &Mutex<Vec<String>>) {
-        let _ = client.set_read_timeout(Some(Duration::from_secs(10)));
+    fn forward(client: TcpStream, testbed: SocketAddr, log: &Mutex<Vec<String>>) {
+        let mut client = bounded_within(client, Duration::from_secs(10));
         let Some(head) = read_head(&mut client) else {
             return;
         };
@@ -155,10 +156,10 @@ mod real {
         if client.read_exact(&mut body).is_err() {
             return;
         }
-        let Ok(mut upstream) = TcpStream::connect(testbed) else {
+        let Ok(upstream) = TcpStream::connect(testbed) else {
             return;
         };
-        let _ = upstream.set_read_timeout(Some(Duration::from_secs(10)));
+        let mut upstream = bounded_within(upstream, Duration::from_secs(10));
         let mut bytes = out.into_bytes();
         bytes.extend_from_slice(&body);
         if upstream.write_all(&bytes).is_err() {
@@ -224,9 +225,10 @@ mod real {
         extra: &str,
         body: &str,
     ) -> (String, String) {
-        let mut s = TcpStream::connect(addr).expect("connect");
-        s.set_read_timeout(Some(Duration::from_secs(30)))
-            .expect("timeout");
+        let mut s = bounded_within(
+            TcpStream::connect(addr).expect("connect"),
+            Duration::from_secs(30),
+        );
         let req = format!(
             "{method} {target} HTTP/1.1\r\nHost: testbed\r\nConnection: close\r\n{extra}Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()

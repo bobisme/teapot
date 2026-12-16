@@ -45,6 +45,7 @@ use crate::exit_codes::{code, stderr, stdout};
 use crate::scripts_trust::{
     GUARD, PHRASE, World, mark_loaded, marking, next, trust_audit, wait_for,
 };
+use teapot_test_support::sock::bounded_within;
 
 // ---- Helpers --------------------------------------------------------------------------
 
@@ -212,10 +213,10 @@ fn state_dir(w: &World) -> PathBuf {
 
 /// One GET through the engine's listener to `origin`: the status line.
 fn relayed_get(listener: &str, origin: SocketAddr, path: &str) -> String {
-    let mut stream = TcpStream::connect(listener).expect("connect");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .expect("hang guard");
+    let mut stream = bounded_within(
+        TcpStream::connect(listener).expect("connect"),
+        Duration::from_secs(30),
+    );
     write!(
         stream,
         "GET http://{origin}{path} HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"

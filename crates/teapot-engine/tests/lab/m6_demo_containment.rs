@@ -39,6 +39,7 @@ use teapot_lab::peer::Peer;
 use teapot_lab::resolver::{ScriptedResolver, Step};
 use teapot_lab::vnet::VirtualNet;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::sock::bounded_within;
 use time::OffsetDateTime;
 
 const EXTERNAL_V4: &str = "192.0.2.10:80";
@@ -423,10 +424,10 @@ fn runtime_backend_override_cannot_weaken_demo_containment() {
 }
 
 fn request_engine(listener: SocketAddr, request: &str) -> String {
-    let mut stream = std::net::TcpStream::connect(listener).expect("connect to demo engine");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .expect("hang guard");
+    let mut stream = bounded_within(
+        std::net::TcpStream::connect(listener).expect("connect to demo engine"),
+        Duration::from_secs(30),
+    );
     stream.write_all(request.as_bytes()).expect("write request");
     let mut reply = Vec::new();
     stream.read_to_end(&mut reply).expect("read reply");
@@ -434,10 +435,10 @@ fn request_engine(listener: SocketAddr, request: &str) -> String {
 }
 
 fn request_socks_engine(listener: SocketAddr) -> [u8; 10] {
-    let mut stream = std::net::TcpStream::connect(listener).expect("connect to demo SOCKS engine");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .expect("hang guard");
+    let mut stream = bounded_within(
+        std::net::TcpStream::connect(listener).expect("connect to demo SOCKS engine"),
+        Duration::from_secs(30),
+    );
     stream.write_all(&[5, 1, 0]).expect("SOCKS greeting");
     let mut method = [0_u8; 2];
     stream.read_exact(&mut method).expect("SOCKS method reply");

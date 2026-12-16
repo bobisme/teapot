@@ -667,7 +667,8 @@ mod tests {
         let server = std::thread::spawn(move || {
             let mut paths = Vec::new();
             for _ in 0..5 {
-                let (mut s, peer) = listener.accept().expect("accept");
+                let (s, peer) = listener.accept().expect("accept");
+                let mut s = teapot_test_support::sock::bounded(s);
                 let mut buf = [0_u8; 1024];
                 let n = s.read(&mut buf).expect("read");
                 let line = String::from_utf8_lossy(&buf[..n])

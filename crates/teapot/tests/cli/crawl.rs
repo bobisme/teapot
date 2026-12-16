@@ -46,6 +46,7 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::exit_codes::{code, stderr, stdout};
 use crate::json_schema::check;
+use teapot_test_support::sock::bounded_within;
 
 /// Hang guard for one exchange with the testbed.
 const GUARD: Duration = Duration::from_secs(30);
@@ -318,8 +319,7 @@ impl Drop for World {
 
 /// One request to the testbed; the response as text.
 fn exchange(at: SocketAddr, request: &str) -> String {
-    let mut stream = TcpStream::connect(at).expect("connect");
-    stream.set_read_timeout(Some(GUARD)).expect("timeout");
+    let mut stream = bounded_within(TcpStream::connect(at).expect("connect"), GUARD);
     stream.write_all(request.as_bytes()).expect("write");
     let mut got = Vec::new();
     stream.read_to_end(&mut got).expect("read");
@@ -372,8 +372,8 @@ fn hostile_origin() -> SocketAddr {
     let at = listener.local_addr().expect("addr");
     std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
-            let _ = stream.set_read_timeout(Some(GUARD));
+            let Ok(stream) = stream else { continue };
+            let mut stream = bounded_within(stream, GUARD);
             let mut head = Vec::new();
             let mut chunk = [0_u8; 1024];
             while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 65_536 {

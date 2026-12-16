@@ -32,6 +32,7 @@ use teapot_tui::bridge::Bridge;
 use teapot_tui::render_backend::{Key, LogBuffer, Simulator};
 
 use crate::support::{self, FakeClient};
+use teapot_test_support::sock::bounded_within;
 
 /// Hang guard for every wait: never a performance bound.
 const HANG: Duration = Duration::from_secs(60);
@@ -42,8 +43,8 @@ fn origin(count: usize) -> (SocketAddr, JoinHandle<()>) {
     let addr = listener.local_addr().expect("addr");
     let thread = thread::spawn(move || {
         for stream in listener.incoming().take(count) {
-            let Ok(mut stream) = stream else { continue };
-            let _ = stream.set_read_timeout(Some(HANG));
+            let Ok(stream) = stream else { continue };
+            let mut stream = bounded_within(stream, HANG);
             let mut head = Vec::new();
             let mut byte = [0_u8; 1];
             while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
@@ -124,8 +125,7 @@ impl Running {
         self.cli("intercept.on", &json!({})).expect("on");
         let proxy = self.started.listener;
         let sender = thread::spawn(move || {
-            let mut stream = TcpStream::connect(proxy).expect("connect");
-            stream.set_read_timeout(Some(HANG)).expect("hang guard");
+            let mut stream = bounded_within(TcpStream::connect(proxy).expect("connect"), HANG);
             write!(
                 stream,
                 "GET http://{origin}/held HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"

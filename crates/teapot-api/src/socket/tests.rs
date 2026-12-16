@@ -1153,9 +1153,10 @@ fn unsafe_directories_are_refused_by_engine_and_client() {
 fn raw_wire_bytes_are_ndjson() {
     let f = fixture(PROJECT);
     let engine = Engine::start(&f.paths, PROJECT, "inst-1", ServerConfig::default());
-    let mut s = UnixStream::connect(f.paths.socket()).expect("connect");
-    s.set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("timeout");
+    let mut s = bounded_within(
+        UnixStream::connect(f.paths.socket()).expect("connect"),
+        Duration::from_secs(10),
+    );
     s.write_all(
         concat!(
             r#"{"type":"hello","protocol":2,"build":"x","client":"socket"}"#,

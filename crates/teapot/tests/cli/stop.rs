@@ -20,6 +20,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::exit_codes::{code, stderr, stdout};
+use teapot_test_support::sock::bounded_within;
 
 /// Hang guard for one wait.
 const GUARD: Duration = Duration::from_secs(45);
@@ -242,8 +243,8 @@ fn origin() -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
     let addr = listener.local_addr().expect("addr");
     let handle = std::thread::spawn(move || {
         for stream in listener.incoming().take(2) {
-            let Ok(mut s) = stream else { continue };
-            let _ = s.set_read_timeout(Some(GUARD));
+            let Ok(s) = stream else { continue };
+            let mut s = bounded_within(s, GUARD);
             let mut buf = [0_u8; 4096];
             let mut seen = Vec::new();
             while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -260,8 +261,7 @@ fn origin() -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
 }
 
 fn get_via(proxy: &str, origin: std::net::SocketAddr) -> String {
-    let mut s = TcpStream::connect(proxy).expect("proxy");
-    s.set_read_timeout(Some(GUARD)).expect("timeout");
+    let mut s = bounded_within(TcpStream::connect(proxy).expect("proxy"), GUARD);
     write!(
         s,
         "GET http://{origin}/ HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\r\n"

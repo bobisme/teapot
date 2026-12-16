@@ -50,6 +50,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::exit_codes::{code, stderr, stdout};
+use teapot_test_support::sock::bounded_within;
 
 /// Hang guard for one exchange.
 const GUARD: Duration = Duration::from_secs(30);
@@ -100,9 +101,9 @@ impl Peer {
             let (connections, heads) = (Arc::clone(&connections), Arc::clone(&heads));
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
-                    let Ok(mut stream) = stream else { continue };
+                    let Ok(stream) = stream else { continue };
                     connections.fetch_add(1, Ordering::SeqCst);
-                    let _ = stream.set_read_timeout(Some(GUARD));
+                    let mut stream = bounded_within(stream, GUARD);
                     let mut head = Vec::new();
                     let mut byte = [0_u8; 1];
                     while head.len() < 65_536 && !head.ends_with(b"\r\n\r\n") {
@@ -664,8 +665,7 @@ fn playwright() -> PathBuf {
 
 /// One request; the response as text.
 fn exchange(at: SocketAddr, request: &str) -> String {
-    let mut stream = TcpStream::connect(at).expect("connect");
-    stream.set_read_timeout(Some(GUARD)).expect("timeout");
+    let mut stream = bounded_within(TcpStream::connect(at).expect("connect"), GUARD);
     stream.write_all(request.as_bytes()).expect("write");
     let mut got = Vec::new();
     stream.read_to_end(&mut got).expect("read");

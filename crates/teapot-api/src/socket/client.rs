@@ -1439,7 +1439,7 @@ mod relay_tests {
         let after = br#"{"type":"error","id":null,"exit":2,"bo"#.to_vec();
         let sent = [welcome.clone(), after.clone()].concat();
         let server = std::thread::spawn(move || {
-            let (mut peer, _) = listener.accept().expect("accept");
+            let mut peer = teapot_test_support::sock::bounded(listener.accept().expect("accept").0);
             let mut got = Vec::new();
             let mut byte = [0u8; 1];
             while !got.ends_with(b"\n") {

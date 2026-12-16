@@ -21,6 +21,7 @@ use teapot_core::dirs::Env;
 use teapot_engine::commands::{Offline, offline_registry};
 use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
 use teapot_store::project::ProjectDir;
+use teapot_test_support::sock::bounded;
 use teapot_testbed::server::Testbed;
 
 // No wait in this file has a deadline of its own (bn-26q2): each waits for the
@@ -90,7 +91,7 @@ impl Running {
 
     /// One GET through the proxy; the reply's status.
     fn get(&self, origin: SocketAddr, path: &str) -> String {
-        let mut stream = TcpStream::connect(self.started.listener).expect("connect");
+        let mut stream = bounded(TcpStream::connect(self.started.listener).expect("connect"));
         write!(
             stream,
             "GET http://{origin}{path} HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"

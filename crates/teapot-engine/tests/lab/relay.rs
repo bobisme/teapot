@@ -41,6 +41,7 @@ use teapot_store::config::budget::BudgetConfig;
 use teapot_store::open::open_read;
 use teapot_store::project::{Acquired, ProjectDir};
 use teapot_store::writer::WriterConfig;
+use teapot_test_support::sock::bounded_within;
 use time::OffsetDateTime;
 
 const PROXY: &str = "127.0.0.1:8080";
@@ -1109,10 +1110,10 @@ fn a_get_through_the_real_engine_reaches_the_testbed_and_is_stored() {
         .recv_timeout(Duration::from_secs(30))
         .expect("the engine started");
 
-    let mut stream = std::net::TcpStream::connect(started.listener).expect("connect");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .expect("hang guard");
+    let mut stream = bounded_within(
+        std::net::TcpStream::connect(started.listener).expect("connect"),
+        Duration::from_secs(30),
+    );
     write!(
         stream,
         "GET http://{origin}/hello HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"
@@ -1238,9 +1239,10 @@ fn a_get_inside_a_real_connect_reaches_the_testbed_and_is_stored() {
     let proxy = addr_rx
         .recv_timeout(Duration::from_secs(30))
         .expect("proxy address");
-    let mut tcp = std::net::TcpStream::connect(proxy).expect("connect");
-    tcp.set_read_timeout(Some(Duration::from_secs(30)))
-        .expect("hang guard");
+    let mut tcp = bounded_within(
+        std::net::TcpStream::connect(proxy).expect("connect"),
+        Duration::from_secs(30),
+    );
     write!(tcp, "CONNECT {origin} HTTP/1.1\r\nhost: {origin}\r\n\r\n").expect("write connect");
     let mut established = Vec::new();
     let mut byte = [0_u8; 1];

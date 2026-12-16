@@ -20,6 +20,7 @@ use asupersync::net::tcp::{VirtualTcpListener, VirtualTcpStream};
 use asupersync::tls::{Certificate, TlsConnector};
 use teapot_lab::driver::{Lab, name_task};
 use teapot_lab::seed_loop::SeedLoop;
+use teapot_test_support::sock::{Bounded, bounded_within};
 use teapot_testbed::endpoints::{chunked, malformed, orders, plain, slow, websocket};
 use teapot_testbed::routes::ROUTES;
 use teapot_testbed::server::{self, ConnRecord, Options, Recorder, StartError, Testbed};
@@ -596,28 +597,32 @@ fn the_catalogue_covers_every_route() {
 /// Hang guard for waits and reads; never a performance bound.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long the client reads the answer of `case`: the quiet window of a
+/// [`ReadMode::Quiet`] case, else the hang guard.
+const fn read_limit(case: &Case) -> Duration {
+    match case.read {
+        ReadMode::Quiet(d) => d,
+        _ => TIMEOUT,
+    }
+}
+
 /// Send `case` over a blocking socket (or anything `Read + Write`) and read the
-/// answer as the case says.
-fn run_blocking<S: Read + Write>(
-    io: &mut S,
-    case: &Case,
-    set_timeout: &dyn Fn(&mut S, Duration),
-) -> Vec<u8> {
+/// answer as the case says. The socket under `io` is bounded by
+/// [`read_limit`]; `restart` starts that bound again once the request is sent
+/// (a TLS handshake happens inside the send), so it counts the read only.
+fn run_blocking<S: Read + Write>(io: &mut S, case: &Case, restart: &dyn Fn(&S)) -> Vec<u8> {
     io.write_all(&case.request).expect("send request");
     io.flush().expect("flush");
+    restart(io);
     let mut got = Vec::new();
     let mut buf = vec![0u8; 64 * 1024];
     let started = Instant::now();
-    let limit = match case.read {
-        ReadMode::Quiet(d) => d,
-        _ => TIMEOUT,
-    };
+    let limit = read_limit(case);
     loop {
         let left = limit.saturating_sub(started.elapsed());
         if left.is_zero() {
             break;
         }
-        set_timeout(io, left);
         match io.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => got.extend_from_slice(&buf[..n]),
@@ -648,14 +653,10 @@ fn run_blocking<S: Read + Write>(
     got
 }
 
-fn tcp_timeout(s: &mut TcpStream, d: Duration) {
-    s.set_read_timeout(Some(d)).expect("timeout");
-}
-
 fn send_plain(addr: SocketAddr, case: &Case) -> Vec<u8> {
-    let mut s = TcpStream::connect(addr).expect("connect");
+    let mut s = bounded_within(TcpStream::connect(addr).expect("connect"), read_limit(case));
     s.set_nodelay(true).expect("nodelay");
-    run_blocking(&mut s, case, &tcp_timeout)
+    run_blocking(&mut s, case, &Bounded::restart)
 }
 
 fn rustls_client(ca: &rustls_pki_types::CertificateDer<'static>) -> Arc<rustls::ClientConfig> {
@@ -678,17 +679,14 @@ fn send_tls(
     name: &str,
     case: &Case,
 ) -> Vec<u8> {
-    let sock = TcpStream::connect(addr).expect("connect");
+    let sock = bounded_within(TcpStream::connect(addr).expect("connect"), read_limit(case));
     let name = rustls_pki_types::ServerName::try_from(name.to_owned()).expect("name");
     let conn = rustls::ClientConnection::new(Arc::clone(config), name).expect("client");
     let mut tls = rustls::StreamOwned::new(conn, sock);
-    run_blocking(&mut tls, case, &|s: &mut rustls::StreamOwned<
+    run_blocking(&mut tls, case, &|s: &rustls::StreamOwned<
         rustls::ClientConnection,
-        TcpStream,
-    >,
-                                   d| {
-        s.sock.set_read_timeout(Some(d)).expect("timeout");
-    })
+        Bounded<TcpStream>,
+    >| s.sock.restart())
 }
 
 /// Wait until `f` holds for the recorder, or fail after [`TIMEOUT`].
@@ -895,8 +893,8 @@ fn shutdown_leaves_no_listener_and_no_thread() {
         "a connection task outlived shutdown"
     );
     // The open connections were closed by the server.
-    for mut s in open {
-        s.set_read_timeout(Some(TIMEOUT)).expect("timeout");
+    for s in open {
+        let mut s = bounded_within(s, TIMEOUT);
         let mut sink = vec![0u8; 1 << 20];
         let ended = loop {
             match s.read(&mut sink) {

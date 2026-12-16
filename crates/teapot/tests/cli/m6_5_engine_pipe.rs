@@ -24,6 +24,7 @@ use teapot_store::project::ProjectDir;
 use teapot_test_support::pipe::{DRAIN_BOUND, Line, LineReader, first_line, read_all};
 
 use crate::exit_codes::{code, stderr, stdout};
+use teapot_test_support::sock::{bounded, bounded_within};
 
 /// Hang guard for one wait.
 const GUARD: Duration = Duration::from_secs(45);
@@ -332,7 +333,8 @@ fn origin() -> SocketAddr {
     let addr = listener.local_addr().expect("addr");
     std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let Ok(mut s) = stream else { return };
+            let Ok(s) = stream else { return };
+            let mut s = bounded(s);
             let mut buf = [0u8; 4096];
             let mut seen = Vec::new();
             while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -349,8 +351,7 @@ fn origin() -> SocketAddr {
 }
 
 fn get_via(proxy: &str, origin: SocketAddr) -> String {
-    let mut s = TcpStream::connect(proxy).expect("proxy");
-    s.set_read_timeout(Some(GUARD)).expect("timeout");
+    let mut s = bounded_within(TcpStream::connect(proxy).expect("proxy"), GUARD);
     write!(
         s,
         "GET http://{origin}/pipe HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\r\n"

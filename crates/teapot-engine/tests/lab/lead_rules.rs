@@ -47,6 +47,7 @@ use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
 use teapot_store::leads::{self as sleads, LeadQuery, LeadRow};
 use teapot_store::open::open_read;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::sock::bounded_within;
 use teapot_testbed::catalogue;
 use teapot_testbed::server::Testbed;
 
@@ -169,8 +170,7 @@ fn send(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> u16 {
-    let mut stream = TcpStream::connect(listener).expect("connect");
-    stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+    let mut stream = bounded_within(TcpStream::connect(listener).expect("connect"), GUARD);
     let mut extra = String::new();
     for (n, v) in headers {
         let _ = write!(extra, "{n}: {v}\r\n");

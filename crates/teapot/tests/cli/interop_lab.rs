@@ -80,6 +80,7 @@ use teapot_testbed::server::{Options, Testbed};
 
 use crate::exit_codes::{code, stderr, stdout};
 use crate::interop::{GUARD, World, json_lines, pid_listens_on, wait_for};
+use teapot_test_support::sock::bounded;
 
 /// Set to `interop-lab` in the role process.
 const ROLE_ENV: &str = "TEAPOT_INTEROP_ROLE";
@@ -1369,8 +1370,9 @@ const LAB_STUN: &str = "10.99.1.2:3478";
 const LAB_OFF_PASS: &str = "10.99.1.3:8080";
 
 /// Answers one request with an interop page, `/hello`, or `404`.
-fn answer(mut conn: TcpStream) {
+fn answer(conn: TcpStream) {
     use std::io::{Read as _, Write as _};
+    let mut conn = bounded(conn);
     let mut head = Vec::new();
     let mut buf = [0_u8; 2048];
     while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 16 * 1024 {

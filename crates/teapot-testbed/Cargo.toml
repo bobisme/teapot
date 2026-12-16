@@ -28,3 +28,5 @@ time.workspace = true
 [dev-dependencies]
 teapot-core.workspace = true
 teapot-lab.workspace = true
+# bn-2x8ek: a test's socket reads end at one deadline (sock::bounded).
+teapot-test-support.workspace = true

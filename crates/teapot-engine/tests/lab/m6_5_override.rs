@@ -44,6 +44,7 @@ use teapot_lab::vnet::VirtualNet;
 use teapot_store::config::challenge::ChallengeConfig;
 
 use super::m6_impersonate::{HOST, on_runtime, retry_jobs, tcp_replay_client, unbound};
+use teapot_test_support::sock::bounded_within;
 
 const CLEAR: &str = "teapot upstream override clear profile.example.test";
 const FIREFOX_UA: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:151.0) Gecko/20100101 Firefox/151.0";
@@ -87,11 +88,9 @@ fn answer(listener: &TcpListener, answers: Vec<&'static [u8]>) -> thread::JoinHa
     thread::spawn(move || {
         let mut seen = Vec::new();
         for answer in answers {
-            let (mut stream, peer) = listener.accept().expect("planned connection");
+            let (stream, peer) = listener.accept().expect("planned connection");
             assert!(peer.ip().is_loopback());
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .expect("peer timeout");
+            let mut stream = bounded_within(stream, Duration::from_secs(5));
             let mut request = Vec::new();
             let mut piece = [0_u8; 4096];
             loop {

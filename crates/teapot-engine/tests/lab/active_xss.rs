@@ -40,6 +40,7 @@ use teapot_engine::lua::ops::flows;
 use teapot_lua::ops::OpValue;
 use teapot_store::open::open_read;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::sock::bounded_within;
 use teapot_testbed::server::Testbed;
 
 /// A hang guard for every wait in this file, not a performance bound.
@@ -127,8 +128,10 @@ impl Lab {
     /// once it can be read.
     fn base(&self, path: &str) -> FlowId {
         let origin = self.testbed.http_addr();
-        let mut stream = TcpStream::connect(self.started.listener).expect("connect");
-        stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+        let mut stream = bounded_within(
+            TcpStream::connect(self.started.listener).expect("connect"),
+            GUARD,
+        );
         write!(
             stream,
             "GET http://{origin}{path} HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"
@@ -162,8 +165,8 @@ impl Lab {
     /// proxy, and not counted by the caller).
     fn fix(&self, issue: &str) {
         let origin = self.testbed.http_addr();
-        let mut stream = TcpStream::connect(origin).expect("connect testbed");
-        stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+        let mut stream =
+            bounded_within(TcpStream::connect(origin).expect("connect testbed"), GUARD);
         write!(
             stream,
             "POST /app/_fix/{issue} HTTP/1.1\r\nhost: {origin}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"

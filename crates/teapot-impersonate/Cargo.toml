@@ -30,6 +30,8 @@ wreq = { workspace = true, optional = true }
 wreq-util = { workspace = true, optional = true }
 
 [dev-dependencies]
+# bn-2x8ek: a test's socket reads end at one deadline (sock::bounded).
+teapot-test-support.workspace = true
 flate2.workspace = true
 rcgen.workspace = true
 rustls.workspace = true

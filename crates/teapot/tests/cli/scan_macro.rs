@@ -19,6 +19,7 @@ use serde_json::Value;
 use teapot_testbed::endpoints::app::state;
 
 use crate::macros_run::{ACT_DROP_GET, CHECKOUT, GUARD, World, find};
+use teapot_test_support::sock::bounded_within;
 
 /// The lab checks: `lab.zero` sends `0` at `qty` (the token origin answers
 /// it `400`), `lab.nine` sends `9` and reports a finding with a condition,
@@ -260,8 +261,8 @@ fn token_origin_with(listener: &TcpListener, config: Origin) -> Arc<Mutex<Origin
     let listener = listener.try_clone().expect("clone");
     let shared = Arc::clone(&origin);
     std::thread::spawn(move || {
-        while let Ok((mut stream, _)) = listener.accept() {
-            stream.set_read_timeout(Some(GUARD)).expect("timeout");
+        while let Ok((stream, _)) = listener.accept() {
+            let mut stream = bounded_within(stream, GUARD);
             let mut got = Vec::new();
             let mut buf = [0_u8; 4096];
             while !String::from_utf8_lossy(&got).contains("\r\n\r\n") {

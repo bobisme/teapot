@@ -33,6 +33,7 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::exit_codes::{code, stderr, stdout};
 use crate::json_schema::check;
+use teapot_test_support::sock::bounded_within;
 
 /// Hang guard for one read of an origin listener, and for the audit writer.
 pub const GUARD: Duration = Duration::from_secs(30);
@@ -593,8 +594,8 @@ pub fn serve(listener: &TcpListener, answers: Vec<String>) -> JoinHandle<Vec<Str
     std::thread::spawn(move || {
         let mut seen = Vec::new();
         for answer in answers {
-            let (mut stream, _) = listener.accept().expect("accept");
-            stream.set_read_timeout(Some(GUARD)).expect("timeout");
+            let (stream, _) = listener.accept().expect("accept");
+            let mut stream = bounded_within(stream, GUARD);
             let mut got = Vec::new();
             let mut buf = [0_u8; 4096];
             loop {
@@ -631,11 +632,9 @@ pub fn serve(listener: &TcpListener, answers: Vec<String>) -> JoinHandle<Vec<Str
 pub fn nothing_connected(listener: &TcpListener) -> bool {
     listener.set_nonblocking(true).expect("nonblocking");
     let mut none = true;
-    while let Ok((mut stream, _)) = listener.accept() {
+    while let Ok((stream, _)) = listener.accept() {
         stream.set_nonblocking(false).expect("blocking");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .expect("timeout");
+        let mut stream = bounded_within(stream, Duration::from_secs(2));
         let mut buf = [0_u8; 64];
         if matches!(stream.read(&mut buf), Ok(n) if n > 0) {
             none = false;

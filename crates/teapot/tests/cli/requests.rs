@@ -21,6 +21,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::exit_codes::{code, stderr, stdout};
+use teapot_test_support::sock::bounded_within;
 
 /// Hang guard for one read of the origin server.
 const GUARD: Duration = Duration::from_secs(30);
@@ -164,8 +165,8 @@ impl World {
     fn serve(&self, want: usize) -> JoinHandle<Vec<u8>> {
         let listener = self.origin.try_clone().expect("clone");
         std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
-            stream.set_read_timeout(Some(GUARD)).expect("timeout");
+            let (stream, _) = listener.accept().expect("accept");
+            let mut stream = bounded_within(stream, GUARD);
             let mut got = Vec::new();
             let mut buf = [0_u8; 4096];
             while got.len() < want {
@@ -191,12 +192,10 @@ impl World {
         let mut none = true;
         loop {
             match self.origin.accept() {
-                Ok((mut stream, _)) => {
+                Ok((stream, _)) => {
                     stream.set_nonblocking(false).expect("blocking");
                     // A real send writes its request as soon as it connects.
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(2)))
-                        .expect("timeout");
+                    let mut stream = bounded_within(stream, Duration::from_secs(2));
                     let mut buf = [0_u8; 4096];
                     if let Ok(n) = stream.read(&mut buf) {
                         let head = &buf[..n];

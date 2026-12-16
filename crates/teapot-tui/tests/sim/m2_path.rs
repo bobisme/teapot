@@ -56,6 +56,7 @@ use teapot_tui::overlays::{command_line, intercept, request_editor};
 use teapot_tui::render_backend::{Event, Key, KeyCode, LogBuffer, Simulator};
 
 use super::support::LARGE;
+use teapot_test_support::sock::bounded_within;
 
 /// Hang guard for every wait: never a performance bound.
 const HANG: Duration = Duration::from_secs(60);
@@ -162,8 +163,7 @@ impl Running {
         let listener = self.started.listener;
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
-            let mut stream = TcpStream::connect(listener).expect("connect");
-            stream.set_read_timeout(Some(HANG)).expect("hang guard");
+            let mut stream = bounded_within(TcpStream::connect(listener).expect("connect"), HANG);
             stream.write_all(request.as_bytes()).expect("write");
             let mut reply = Vec::new();
             let _ = stream.read_to_end(&mut reply);
@@ -679,8 +679,10 @@ fn after_a_replay_the_pass_line_shows_one_unit_fewer_within_one_poll() {
     write_pass(&pass, origin.port(), 50);
     let engine = super::stall::Engine::with_pass(tmp.path(), &pass);
     // Capture one request through the child's proxy.
-    let mut stream = TcpStream::connect(engine.listener()).expect("connect");
-    stream.set_read_timeout(Some(HANG)).expect("hang guard");
+    let mut stream = bounded_within(
+        TcpStream::connect(engine.listener()).expect("connect"),
+        HANG,
+    );
     write!(
         stream,
         "GET http://{origin}/hello HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"

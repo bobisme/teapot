@@ -61,6 +61,7 @@ use teapot_engine::ca::authority::CERT_MODE;
 
 use crate::exit_codes::{code, stderr, stdout};
 use crate::macros_run::{GUARD, SECRET_MARK, World, find};
+use teapot_test_support::sock::bounded_within;
 
 /// The password: the characters `&` and `/` are percent-encoded in a form.
 const PASS: &str = "LKm4pw&7f3a/9c2e1b5d";
@@ -381,9 +382,9 @@ fn reply(status: &str, extra: &[String], kind: &str, body: &str) -> String {
     )
 }
 
-fn serve_one(mut stream: TcpStream, seen: &Seen, logged_out: &AtomicBool, app: bool, other: &str) {
+fn serve_one(stream: TcpStream, seen: &Seen, logged_out: &AtomicBool, app: bool, other: &str) {
     stream.set_nonblocking(false).expect("blocking");
-    stream.set_read_timeout(Some(GUARD)).expect("timeout");
+    let mut stream = bounded_within(stream, GUARD);
     let mut got = Vec::new();
     let mut buf = [0_u8; 4096];
     loop {
@@ -679,8 +680,8 @@ impl Lab {
     ) -> String {
         let authority = target.trim_start_matches("http://");
         let authority = authority.split('/').next().unwrap_or_default();
-        let mut stream = TcpStream::connect(self.listener()).expect("connect");
-        stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+        let mut stream =
+            bounded_within(TcpStream::connect(self.listener()).expect("connect"), GUARD);
         let mut head = format!("{method} {target} HTTP/1.1\r\nhost: {authority}\r\n");
         for (n, v) in headers {
             let _ = write!(head, "{n}: {v}\r\n");

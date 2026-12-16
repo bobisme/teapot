@@ -33,6 +33,7 @@ use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
 use teapot_store::audit::{self, Event};
 use teapot_store::open::open_read;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::sock::bounded_within;
 use teapot_testbed::server::Testbed;
 
 /// A hang guard for every wait in this file, not a performance bound.
@@ -137,8 +138,7 @@ impl Running {
 
     /// One GET through the proxy; the status code.
     fn get(listener: SocketAddr, origin: SocketAddr, path: &str) -> u16 {
-        let mut stream = TcpStream::connect(listener).expect("connect");
-        stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+        let mut stream = bounded_within(TcpStream::connect(listener).expect("connect"), GUARD);
         write!(
             stream,
             "GET http://{origin}{path} HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"

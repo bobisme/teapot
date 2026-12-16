@@ -633,6 +633,7 @@ mod cross_rules {
     };
     use teapot_store::blob::BodyEnd;
     use teapot_store::open::open_read;
+    use teapot_test_support::sock::bounded_within;
     use teapot_testbed::endpoints::app::{spa, state};
     use teapot_testbed::server::Testbed;
 
@@ -1415,8 +1416,10 @@ end)
 
         /// A GET through the proxy; the status.
         fn get(&self, origin: SocketAddr, path: &str) -> u16 {
-            let mut stream = TcpStream::connect(self.started.listener).expect("connect");
-            stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+            let mut stream = bounded_within(
+                TcpStream::connect(self.started.listener).expect("connect"),
+                GUARD,
+            );
             write!(
                 stream,
                 "GET http://{origin}{path} HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"
@@ -1535,8 +1538,7 @@ end)
     }
 
     fn exchange(at: SocketAddr, request: &str) -> String {
-        let mut stream = TcpStream::connect(at).expect("connect");
-        stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+        let mut stream = bounded_within(TcpStream::connect(at).expect("connect"), GUARD);
         stream.write_all(request.as_bytes()).expect("write");
         let mut got = Vec::new();
         stream.read_to_end(&mut got).expect("read");
@@ -1592,14 +1594,12 @@ end)
             let (log, flag) = (Arc::clone(&seen), Arc::clone(&stop));
             let thread = std::thread::spawn(move || {
                 while !flag.load(Ordering::Acquire) {
-                    let Ok((mut stream, _)) = listener.accept() else {
+                    let Ok((stream, _)) = listener.accept() else {
                         std::thread::sleep(Duration::from_millis(5));
                         continue;
                     };
                     stream.set_nonblocking(false).expect("blocking");
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(10)))
-                        .expect("timeout");
+                    let mut stream = bounded_within(stream, Duration::from_secs(10));
                     let mut head = Vec::new();
                     let mut byte = [0_u8; 1];
                     while head.len() < 16 * 1024 && !head.ends_with(b"\r\n\r\n") {

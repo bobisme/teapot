@@ -11,6 +11,7 @@ use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde_json::Value;
+use teapot_test_support::sock::bounded_within;
 use teapot_testbed::endpoints::app::router::groups;
 use teapot_testbed::endpoints::app::spa::{self, CATALOGUE, Kind};
 use teapot_testbed::endpoints::app::state;
@@ -49,8 +50,7 @@ impl Reply {
 }
 
 fn call(addr: SocketAddr, method: &str, target: &str, extra: &str, body: &str) -> Reply {
-    let mut s = TcpStream::connect(addr).expect("connect");
-    s.set_read_timeout(Some(TIMEOUT)).expect("timeout");
+    let mut s = bounded_within(TcpStream::connect(addr).expect("connect"), TIMEOUT);
     let req = format!(
         "{method} {target} HTTP/1.1\r\nHost: testbed\r\nConnection: close\r\n{extra}Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()

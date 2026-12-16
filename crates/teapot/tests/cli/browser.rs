@@ -23,6 +23,7 @@ use teapot_store::project::ProjectDir;
 
 use crate::exit_codes::{code, stderr, stdout};
 use crate::interop::pid_listens_on;
+use teapot_test_support::sock::bounded_within;
 
 /// Hang guard for one wait.
 const GUARD: Duration = Duration::from_secs(45);
@@ -1086,8 +1087,10 @@ fn the_browser_listener_refuses_its_own_calls_and_only_there() {
 
     // Once the client has its refusal, a flows list on the running engine
     // must see that very CONNECT, without waiting or polling for capture.
-    let mut socket = std::net::TcpStream::connect(session).expect("connect to browser listener");
-    socket.set_read_timeout(Some(GUARD)).expect("read timeout");
+    let mut socket = bounded_within(
+        std::net::TcpStream::connect(session).expect("connect to browser listener"),
+        GUARD,
+    );
     socket
         .write_all(
             b"CONNECT clients2.google.com:444 HTTP/1.1\r\nHost: clients2.google.com:444\r\n\r\n",

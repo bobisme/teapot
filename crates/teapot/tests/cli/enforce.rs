@@ -71,6 +71,7 @@ use teapot_store::lock::EngineLock;
 use teapot_store::project::ProjectDir;
 use teapot_store::verify::{VerifyOptions, verify};
 use teapot_test_support::procs;
+use teapot_test_support::sock::{bounded, bounded_within};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -123,7 +124,8 @@ fn role_origin() {
     let listener = TcpListener::bind(ORIGIN).expect("bind the origin");
     publish(&dir, "origin.ready", "");
     for conn in listener.incoming() {
-        let Ok(mut conn) = conn else { continue };
+        let Ok(conn) = conn else { continue };
+        let mut conn = bounded(conn);
         let mut head = Vec::new();
         let mut buf = [0_u8; 1024];
         while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 16 * 1024 {
@@ -261,8 +263,7 @@ fn probe(dir: &Path, scenario: &str, listener: SocketAddr) {
         // A request through teapot's own listener to the listed origin.
         "clean" => {
             let answer = (|| -> std::io::Result<String> {
-                let mut conn = TcpStream::connect(listener)?;
-                conn.set_read_timeout(Some(STEP_GUARD))?;
+                let mut conn = bounded_within(TcpStream::connect(listener)?, STEP_GUARD);
                 write!(
                     conn,
                     "GET http://{ORIGIN}/ HTTP/1.1\r\nHost: {ORIGIN}\r\nConnection: close\r\n\r\n"

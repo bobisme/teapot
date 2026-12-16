@@ -50,6 +50,7 @@ use teapot_engine::runtime::{self, RuntimeSettings};
 use teapot_engine::setup_listener::{OpenRequest, SetupEnv, SetupListener};
 use teapot_store::project::ProjectDir;
 use teapot_test_support::refused::RefusedPort;
+use teapot_test_support::sock::bounded_within;
 use time::OffsetDateTime;
 
 /// A hang guard for every wait here, not a performance bound.
@@ -162,8 +163,8 @@ impl Running {
 /// client half-closes after its request, so a server that waits for more
 /// sees the end at once.
 fn exchange(addr: SocketAddr, request: &[u8]) -> Vec<u8> {
-    let mut stream = TcpStream::connect_timeout(&addr, GUARD).expect("connect");
-    stream.set_read_timeout(Some(GUARD)).expect("timeout");
+    let stream = TcpStream::connect_timeout(&addr, GUARD).expect("connect");
+    let mut stream = bounded_within(stream, GUARD);
     stream.write_all(request).expect("write");
     let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reply = Vec::new();

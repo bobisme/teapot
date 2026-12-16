@@ -23,6 +23,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::exit_codes::{code, stderr, stdout};
+use teapot_test_support::sock::bounded_within;
 
 /// Hang guard for one wait.
 const GUARD: Duration = Duration::from_secs(45);
@@ -187,12 +188,10 @@ impl World {
         let mut none = true;
         loop {
             match self.origin.accept() {
-                Ok((mut stream, _)) => {
+                Ok((stream, _)) => {
                     stream.set_nonblocking(false).expect("blocking");
                     // A real send writes its request as soon as it connects.
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(2)))
-                        .expect("timeout");
+                    let mut stream = bounded_within(stream, Duration::from_secs(2));
                     let mut buf = [0_u8; 4096];
                     if let Ok(n) = stream.read(&mut buf) {
                         let head = &buf[..n];
@@ -215,8 +214,8 @@ impl World {
     fn answer_next(&self) -> JoinHandle<()> {
         let listener = self.origin.try_clone().expect("clone");
         std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
-            stream.set_read_timeout(Some(GUARD)).expect("timeout");
+            let (stream, _) = listener.accept().expect("accept");
+            let mut stream = bounded_within(stream, GUARD);
             let mut head = Vec::new();
             let mut buf = [0_u8; 4096];
             while !head.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -240,7 +239,7 @@ impl World {
         std::thread::spawn(move || {
             listener.set_nonblocking(true).expect("nonblocking");
             let began = Instant::now();
-            let mut stream: TcpStream = loop {
+            let stream: TcpStream = loop {
                 match listener.accept() {
                     Ok((s, _)) => break s,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -251,7 +250,7 @@ impl World {
                 }
             };
             stream.set_nonblocking(false).expect("blocking");
-            stream.set_read_timeout(Some(GUARD)).expect("timeout");
+            let mut stream = bounded_within(stream, GUARD);
             let mut request_head = Vec::new();
             let mut buf = [0_u8; 4096];
             while !request_head.windows(4).any(|w| w == b"\r\n\r\n") {

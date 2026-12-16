@@ -9,6 +9,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
+use teapot_test_support::sock::bounded_within;
 use teapot_testbed::endpoints::app::passive;
 use teapot_testbed::server::Testbed;
 
@@ -22,8 +23,7 @@ struct Reply {
 }
 
 fn call(addr: SocketAddr, method: &str, target: &str, headers: &[(&str, &str)]) -> Reply {
-    let mut s = TcpStream::connect(addr).expect("connect");
-    s.set_read_timeout(Some(TIMEOUT)).expect("timeout");
+    let mut s = bounded_within(TcpStream::connect(addr).expect("connect"), TIMEOUT);
     let mut req = format!(
         "{method} {target} HTTP/1.1\r\nHost: testbed\r\nConnection: close\r\nContent-Length: 0\r\n"
     );

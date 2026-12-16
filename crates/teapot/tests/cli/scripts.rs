@@ -14,6 +14,7 @@ use serde_json::Value;
 use teapot_store::project::ProjectDir;
 
 use crate::exit_codes::{code, stderr, stdout};
+use teapot_test_support::sock::bounded_within;
 
 struct World {
     tmp: tempfile::TempDir,
@@ -480,11 +481,11 @@ fn text_and_json_of_scripts_list_and_reload() {
 /// One GET through the engine's listener to `origin`: the status line.
 fn relayed_get(listener: &str, origin: std::net::SocketAddr, path: &str) -> String {
     use std::io::{Read as _, Write as _};
-    let mut stream = std::net::TcpStream::connect(listener).expect("connect");
+    let mut stream = bounded_within(
+        std::net::TcpStream::connect(listener).expect("connect"),
+        std::time::Duration::from_secs(30),
+    );
     // Only a hang guard.
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
-        .expect("hang guard");
     write!(
         stream,
         "GET http://{origin}{path} HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"

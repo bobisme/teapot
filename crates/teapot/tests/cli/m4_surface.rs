@@ -32,6 +32,7 @@ use teapot_api::commands::guide::{command_of, split_command_line, topic};
 
 use crate::exit_codes::{code, stderr, stdout};
 use crate::macros_run::{GUARD, ORDERS, World};
+use teapot_test_support::sock::bounded_within;
 
 // ---- the world -----------------------------------------------------------------------
 
@@ -88,8 +89,7 @@ fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
 fn send(w: &World, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> Answer {
     let origin = w.tb_origin();
     let authority = origin.trim_start_matches("http://");
-    let mut stream = TcpStream::connect(proxy(w)).expect("connect");
-    stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+    let mut stream = bounded_within(TcpStream::connect(proxy(w)).expect("connect"), GUARD);
     let mut head =
         format!("{method} {origin}{path} HTTP/1.1\r\nhost: {authority}\r\nconnection: close\r\n");
     for (n, v) in headers {

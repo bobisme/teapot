@@ -79,6 +79,8 @@ use time::OffsetDateTime;
 use crate::exit_codes::{code, stderr, stdout};
 use crate::leakage_m4::{forms, squash};
 use crate::macros_run::World;
+#[cfg(feature = "impersonate")]
+use teapot_test_support::sock::bounded_within;
 
 const HOST: &str = "clearance-leak.example.test";
 const COOKIE: &str = "LK6-clearance-cookie-7e4a1f9c2b8d6035";
@@ -1368,10 +1370,8 @@ fn proxy_path_case(lab: &CommandContainment) {
         .expect("proxy listener address");
     let before = lab.world.testbed().recorder().request_count();
     let flows_before = lab.flow_ids();
-    let mut stream = TcpStream::connect(listener).expect("proxy connection");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("proxy read timeout");
+    let stream = TcpStream::connect(listener).expect("proxy connection");
+    let mut stream = bounded_within(stream, Duration::from_secs(10));
     let authority = lab
         .url
         .strip_prefix("http://")

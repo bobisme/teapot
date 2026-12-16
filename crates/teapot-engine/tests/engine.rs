@@ -19,6 +19,7 @@ use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
 use teapot_store::lock::EngineLock;
 use teapot_store::project::ProjectDir;
 use teapot_test_support::pipe::{DRAIN_BOUND, Line, LineReader};
+use teapot_test_support::sock::{Bounded, bounded};
 
 const CHILD_VAR: &str = "TEAPOT_ENGINE_TEST_CHILD";
 const LINGER_VAR: &str = "TEAPOT_ENGINE_TEST_LINGER";
@@ -129,7 +130,7 @@ impl Running {
 
 /// Asks the proxy for itself: answered locally (`403 loop-detected`), with no
 /// lookup and no dial, so no test reaches the network.
-fn exchange(stream: &mut TcpStream) -> Vec<u8> {
+fn exchange(stream: &mut Bounded<TcpStream>) -> Vec<u8> {
     let proxy = stream.peer_addr().expect("peer");
     let request = format!("GET http://{proxy}/ HTTP/1.1\r\nhost: {proxy}\r\n\r\n");
     stream.write_all(request.as_bytes()).expect("write");
@@ -157,7 +158,7 @@ fn a_running_engine_serves_reports_workers_and_cleans_up() {
     assert!(started.control_socket.exists());
     assert!(!scratch.lock_is_free());
 
-    let mut client = TcpStream::connect(started.listener).expect("connect");
+    let mut client = bounded(TcpStream::connect(started.listener).expect("connect"));
     let reply = exchange(&mut client);
     assert!(reply.starts_with(b"HTTP/1.1 403"));
     drop(client);
@@ -211,7 +212,7 @@ fn a_second_engine_for_the_project_is_refused_by_the_lock() {
     assert!(matches!(err, EngineError::Project(_)), "{err}");
     // The first engine is untouched by the attempt.
     assert!(socket.exists());
-    let mut client = TcpStream::connect(running.started.listener).expect("connect");
+    let mut client = bounded(TcpStream::connect(running.started.listener).expect("connect"));
     assert!(exchange(&mut client).starts_with(b"HTTP/1.1 403"));
     drop(client);
     running.stop();
@@ -267,15 +268,15 @@ fn five_hundred_new_connections_cause_no_listen_overflow() {
             })
         })
         .collect();
-    let mut streams: Vec<TcpStream> = threads
+    let mut streams: Vec<_> = threads
         .into_iter()
         .flat_map(|t| t.join().expect("connect thread"))
+        .map(bounded)
         .collect();
     assert_eq!(streams.len(), 500);
     for stream in &mut streams {
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .expect("timeout");
+        // The streams waited in the backlog; each exchange has the whole bound.
+        stream.restart();
         assert!(exchange(stream).starts_with(b"HTTP/1.1 403"));
     }
     let after = listen_overflows().expect("TcpExtListenOverflows");
@@ -404,7 +405,7 @@ impl Drop for ChildEngine {
 fn sigterm_shuts_the_engine_down_gracefully() {
     let scratch = Scratch::new("[proxy]\nport = 0\n");
     let mut child = ChildEngine::start(&scratch, None);
-    let mut client = TcpStream::connect(child.listener).expect("connect");
+    let mut client = bounded(TcpStream::connect(child.listener).expect("connect"));
     assert!(exchange(&mut client).starts_with(b"HTTP/1.1 403"));
     assert!(child.socket.exists());
     child.signal(rustix::process::Signal::TERM);

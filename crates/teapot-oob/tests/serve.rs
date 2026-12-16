@@ -21,6 +21,7 @@ use teapot_oob::limits::{Bound, Scope};
 use teapot_oob::server::{self, Config, Limits, Server, StartError};
 use teapot_oob::store::{Store, StoreError};
 use teapot_oob::wire;
+use teapot_test_support::sock::{Bounded, bounded_within};
 
 const OK_KEEP: &[u8] =
     b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok";
@@ -193,7 +194,7 @@ fn api_from(
             socket.into()
         }
     };
-    sock.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let sock = bounded_within(sock, Duration::from_secs(10));
     let mut tls = rustls::StreamOwned::new(conn, sock);
     tls.write_all(request)?;
     tls.flush()?;
@@ -226,7 +227,7 @@ fn api_from(
 }
 
 /// A socket to the interaction listener from [`TARGET`].
-fn target_socket(http: SocketAddr) -> TcpStream {
+fn target_socket(http: SocketAddr) -> Bounded<TcpStream> {
     let socket =
         socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).expect("socket");
     socket
@@ -234,10 +235,7 @@ fn target_socket(http: SocketAddr) -> TcpStream {
         .expect("bind 127.0.0.2");
     socket.connect(&http.into()).expect("connect");
     let stream: TcpStream = socket.into();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("timeout");
-    stream
+    bounded_within(stream, Duration::from_secs(10))
 }
 
 /// Sends `bytes` from [`TARGET`] and reads until the server closes or
@@ -248,7 +246,7 @@ fn interact(http: SocketAddr, bytes: &[u8], want: usize) -> Vec<u8> {
     read_reply(&mut stream, want)
 }
 
-fn read_reply(stream: &mut TcpStream, want: usize) -> Vec<u8> {
+fn read_reply(stream: &mut Bounded<TcpStream>, want: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let mut buf = [0_u8; 4096];
     while out.len() < want {
@@ -841,7 +839,7 @@ fn connections_past_the_cap_are_closed_unread() {
     };
     let f = fixture(limits);
     let http = f.server().http();
-    let held: Vec<TcpStream> = (0..2).map(|_| target_socket(http)).collect();
+    let held: Vec<Bounded<TcpStream>> = (0..2).map(|_| target_socket(http)).collect();
     // Let the server take both before the third arrives.
     std::thread::sleep(Duration::from_millis(200));
     let mut third = target_socket(http);
@@ -1149,10 +1147,8 @@ fn an_api_handshake_past_its_time_is_counted() {
         ..Limits::default()
     };
     let f = fixture(limits);
-    let mut stream = TcpStream::connect(f.server().api()).expect("connect");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("timeout");
+    let stream = TcpStream::connect(f.server().api()).expect("connect");
+    let mut stream = bounded_within(stream, Duration::from_secs(10));
     let started = Instant::now();
     let mut buf = [0_u8; 16];
     assert!(matches!(stream.read(&mut buf), Ok(0) | Err(_)));

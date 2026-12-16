@@ -64,6 +64,7 @@ use teapot_engine::lua::ops::flows;
 use teapot_lua::ops::OpValue;
 use teapot_store::open::open_read;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::sock::bounded_within;
 use teapot_testbed::endpoints::app::stored::{Seen, arrivals, board_posts, override_board, seen};
 use teapot_testbed::server::Testbed;
 
@@ -155,8 +156,10 @@ impl Lab {
     fn through_with(&self, method: &str, path: &str, form: &str, extra: &str) -> FlowId {
         let origin = self.testbed.http_addr();
         let before = self.query("SELECT count(*) FROM flows");
-        let mut stream = TcpStream::connect(self.started.listener).expect("connect");
-        stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+        let mut stream = bounded_within(
+            TcpStream::connect(self.started.listener).expect("connect"),
+            GUARD,
+        );
         let body = if method == "POST" {
             format!(
                 "content-type: application/x-www-form-urlencoded\r\ncontent-length: {}\r\n",

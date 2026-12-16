@@ -32,6 +32,7 @@ use teapot_tui::render_backend::{Attrs, Event, Key, KeyCode, LogBuffer, Simulato
 use teapot_tui::views::flows::message::{Form, Tab};
 
 use super::support::{FakeClient, LARGE, SMALL, assert_snapshot, done};
+use teapot_test_support::sock::bounded_within;
 
 /// Hang guard for every wait: never a performance bound.
 const HANG: Duration = Duration::from_secs(60);
@@ -382,8 +383,8 @@ fn origin(count: usize) -> (SocketAddr, JoinHandle<()>) {
     let addr = listener.local_addr().expect("addr");
     let thread = thread::spawn(move || {
         for stream in listener.incoming().take(count) {
-            let Ok(mut stream) = stream else { continue };
-            let _ = stream.set_read_timeout(Some(HANG));
+            let Ok(stream) = stream else { continue };
+            let mut stream = bounded_within(stream, HANG);
             let mut head = Vec::new();
             let mut byte = [0_u8; 1];
             while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
@@ -447,8 +448,10 @@ impl Running {
     }
 
     fn get(&self, origin: SocketAddr, path: &str) {
-        let mut stream = TcpStream::connect(self.started.listener).expect("connect");
-        stream.set_read_timeout(Some(HANG)).expect("hang guard");
+        let mut stream = bounded_within(
+            TcpStream::connect(self.started.listener).expect("connect"),
+            HANG,
+        );
         write!(
             stream,
             "GET http://{origin}{path} HTTP/1.1\r\nhost: {origin}\r\naccept-encoding: gzip\r\nconnection: close\r\n\r\n"

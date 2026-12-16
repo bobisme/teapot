@@ -34,6 +34,7 @@ use teapot_store::writer::{Writer, WriterConfig};
 use time::OffsetDateTime;
 
 use crate::exit_codes::{code, stderr, stdout};
+use teapot_test_support::sock::{Bounded, bounded_within};
 
 const T0: OffsetDateTime = time::macros::datetime!(2026-11-19 10:00:00 UTC);
 
@@ -77,8 +78,8 @@ impl Server {
                     if stop.load(Ordering::SeqCst) {
                         return;
                     }
-                    let Ok(mut conn) = conn else { continue };
-                    let _ = conn.set_read_timeout(Some(GUARD));
+                    let Ok(conn) = conn else { continue };
+                    let mut conn = bounded_within(conn, GUARD);
                     let request = read_request(&mut conn);
                     let body = request
                         .windows(4)
@@ -129,7 +130,7 @@ impl Drop for Server {
 }
 
 /// One request: the head, then as many body bytes as `Content-Length` says.
-fn read_request(conn: &mut TcpStream) -> Vec<u8> {
+fn read_request(conn: &mut Bounded<TcpStream>) -> Vec<u8> {
     let mut got = Vec::new();
     let mut buf = [0_u8; 4096];
     loop {

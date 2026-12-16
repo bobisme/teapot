@@ -1937,16 +1937,19 @@ mod tests {
         ClientFrame, FrameDecoder, MAX_CLIENT_FRAME, MAX_SERVER_FRAME, PROTOCOL_VERSION,
         RequestFrame, ServerFrame, Welcome, decode, encode,
     };
+    use teapot_test_support::sock::bounded;
 
     const TEST_PROJECT: &str = "0123456789abcdef0123456789abcdef";
 
-    fn read_client_frame(stream: &mut UnixStream, decoder: &mut FrameDecoder) -> ClientFrame {
+    fn read_client_frame(stream: &UnixStream, decoder: &mut FrameDecoder) -> ClientFrame {
+        // One frame, one bound; writes through `stream` are not bounded.
+        let mut reader = bounded(stream.try_clone().expect("clone"));
         loop {
             if let Some(bytes) = decoder.next_frame().expect("frame") {
                 break decode::<ClientFrame>(&bytes, MAX_CLIENT_FRAME).expect("decode");
             }
             let mut bytes = [0; 4096];
-            let n = stream.read(&mut bytes).expect("read");
+            let n = reader.read(&mut bytes).expect("read");
             assert!(n > 0, "client disconnected");
             decoder.push(&bytes[..n]).expect("buffer");
         }
@@ -1956,7 +1959,7 @@ mod tests {
         let (mut stream, _) = listener.accept().expect("accept");
         let mut decoder = FrameDecoder::new(MAX_CLIENT_FRAME);
         assert!(matches!(
-            read_client_frame(&mut stream, &mut decoder),
+            read_client_frame(&stream, &mut decoder),
             ClientFrame::Hello(_)
         ));
         let welcome = ServerFrame::Welcome(Welcome {
@@ -1973,8 +1976,8 @@ mod tests {
     }
 
     fn fake_request(listener: &UnixListener) -> (UnixStream, RequestFrame) {
-        let (mut stream, mut decoder) = fake_welcome(listener, PROTOCOL_VERSION);
-        let ClientFrame::Request(request) = read_client_frame(&mut stream, &mut decoder) else {
+        let (stream, mut decoder) = fake_welcome(listener, PROTOCOL_VERSION);
+        let ClientFrame::Request(request) = read_client_frame(&stream, &mut decoder) else {
             panic!("request")
         };
         (stream, request)

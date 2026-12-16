@@ -43,6 +43,7 @@ use teapot_store::open::open_read;
 use teapot_store::project::{Acquired, ProjectDir};
 use teapot_store::query::FlowReader;
 use teapot_store::writer::WriterConfig;
+use teapot_test_support::sock::bounded_within;
 use teapot_testbed::endpoints::websocket::{encode_frame, parse_frame};
 use time::OffsetDateTime;
 
@@ -1031,8 +1032,10 @@ fn an_echo_through_the_real_engine_to_the_testbed_is_stored() {
     });
     // Hang guards only (30 s), never performance bounds.
     let started = rx.recv_timeout(TIMEOUT).expect("the engine started");
-    let mut stream = std::net::TcpStream::connect(started.listener).expect("connect");
-    stream.set_read_timeout(Some(TIMEOUT)).expect("hang guard");
+    let mut stream = bounded_within(
+        std::net::TcpStream::connect(started.listener).expect("connect"),
+        TIMEOUT,
+    );
     write!(
         stream,
         "GET http://{origin}/ws HTTP/1.1\r\nhost: {origin}\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: {KEY}\r\nsec-websocket-version: 13\r\n\r\n"

@@ -19,6 +19,7 @@ use teapot_lua::api::check_ctx::TIMING_PROBES;
 use teapot_lua::ops::OpValue;
 use teapot_store::open::open_read;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::sock::{bounded, bounded_within};
 use teapot_testbed::server::Testbed;
 
 const GUARD: Duration = Duration::from_secs(120);
@@ -116,8 +117,10 @@ impl Lab {
     fn base(&self, path: &str) -> FlowId {
         let origin = self.testbed.http_addr();
         let before = self.query("SELECT count(*) FROM flows");
-        let mut stream = TcpStream::connect(self.started.listener).expect("connect");
-        stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+        let mut stream = bounded_within(
+            TcpStream::connect(self.started.listener).expect("connect"),
+            GUARD,
+        );
         write!(
             stream,
             "GET http://{origin}{path} HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"
@@ -273,7 +276,8 @@ fn driver_only_origin() -> String {
     let addr = listener.local_addr().expect("addr").to_string();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
+            let Ok(stream) = stream else { continue };
+            let mut stream = bounded(stream);
             let mut head = Vec::new();
             let mut byte = [0u8; 1];
             while !head.ends_with(b"\r\n\r\n") {
@@ -315,8 +319,10 @@ fn a_driver_only_error_page_is_stored_as_its_own_tentative_lead() {
     let origin = driver_only_origin();
     // The capture the scan plans from: a proxied request to the origin.
     let flow = {
-        let mut stream = TcpStream::connect(lab.started.listener).expect("connect");
-        stream.set_read_timeout(Some(GUARD)).expect("guard");
+        let mut stream = bounded_within(
+            TcpStream::connect(lab.started.listener).expect("connect"),
+            GUARD,
+        );
         write!(
             stream,
             "GET http://{origin}/find?q=1 HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"
@@ -433,7 +439,8 @@ fn url_valued_origin(seen: mpsc::Sender<String>) -> String {
     let addr = listener.local_addr().expect("addr").to_string();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
+            let Ok(stream) = stream else { continue };
+            let mut stream = bounded(stream);
             let mut head = Vec::new();
             let mut byte = [0u8; 1];
             while !head.ends_with(b"\r\n\r\n") {
@@ -491,8 +498,10 @@ fn url_valued_path_and_query_bases_are_probed_on_the_captured_route() {
     let origin = url_valued_origin(tx);
     let path = "/items/https%3A%2F%2Fh%2Fp%2Bq%25r/find?q=https%3A%2F%2Fh%2Fa%2Bb%25c";
     let flow = {
-        let mut stream = TcpStream::connect(lab.started.listener).expect("connect");
-        stream.set_read_timeout(Some(GUARD)).expect("guard");
+        let mut stream = bounded_within(
+            TcpStream::connect(lab.started.listener).expect("connect"),
+            GUARD,
+        );
         write!(
             stream,
             "GET http://{origin}{path} HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"

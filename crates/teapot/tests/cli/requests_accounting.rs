@@ -29,6 +29,7 @@ use teapot_engine::allocator::spender::{Charge, SpendRequest, StateDir};
 use teapot_engine::allocator::{Spender as _, StateDirSpender};
 
 use crate::requests_ref::{GUARD, World, wait_for};
+use teapot_test_support::sock::bounded_within;
 
 /// The pass id of `requests_ref`'s world.
 const PASS_ID: &str = "teapot-requests-ref-cli";
@@ -527,8 +528,10 @@ fn a_debit_whose_charge_cannot_be_recorded_never_reaches_the_origin() {
 
     // Fence the listener's accept queue. The first connection it accepts
     // must be this one, even if an early dial sent no HTTP bytes.
-    let mut fence = TcpStream::connect(("127.0.0.1", w.origin.port)).expect("dial fence");
-    fence.set_read_timeout(Some(GUARD)).expect("read guard");
+    let mut fence = bounded_within(
+        TcpStream::connect(("127.0.0.1", w.origin.port)).expect("dial fence"),
+        GUARD,
+    );
     fence
         .write_all(b"GET /accounting-fence HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
         .expect("send fence");

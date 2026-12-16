@@ -40,6 +40,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use teapot_test_support::pipe::{LINE_WAIT, Line, LineReader, read_all};
+use teapot_test_support::sock::{Bounded, bounded_within};
 
 use serde_json::Value;
 use teapot_core::dirs::Env;
@@ -242,7 +243,7 @@ pub fn upstream() -> SocketAddr {
     addr
 }
 
-fn read_head(stream: &mut TcpStream) -> Option<String> {
+fn read_head(stream: &mut Bounded<TcpStream>) -> Option<String> {
     let mut head = Vec::new();
     let mut byte = [0_u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
@@ -257,8 +258,8 @@ fn read_head(stream: &mut TcpStream) -> Option<String> {
     Some(String::from_utf8_lossy(&head).into_owned())
 }
 
-fn serve(mut stream: TcpStream) {
-    let _ = stream.set_read_timeout(Some(GUARD));
+fn serve(stream: TcpStream) {
+    let mut stream = bounded_within(stream, GUARD);
     let Some(head) = read_head(&mut stream) else {
         return;
     };
@@ -287,19 +288,18 @@ fn serve(mut stream: TcpStream) {
 }
 
 /// Sends `request` on a new connection to the proxy and reads until it
-/// closes (or 10 s of silence).
+/// closes (or 10 s).
 pub fn exchange(proxy: SocketAddr, request: &[u8]) -> Vec<u8> {
     try_exchange(proxy, request).unwrap_or_default()
 }
 
 /// [`exchange`], or `None` when nothing listens on the proxy's port.
 pub fn try_exchange(proxy: SocketAddr, request: &[u8]) -> Option<Vec<u8>> {
-    let mut stream = TcpStream::connect(proxy).ok()?;
+    let mut stream = bounded_within(TcpStream::connect(proxy).ok()?, Duration::from_secs(10));
     Some(exchange_on(&mut stream, request))
 }
 
-fn exchange_on(stream: &mut TcpStream, request: &[u8]) -> Vec<u8> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+fn exchange_on(stream: &mut Bounded<TcpStream>, request: &[u8]) -> Vec<u8> {
     if stream.write_all(request).is_err() {
         return Vec::new();
     }

@@ -1952,6 +1952,7 @@ mod tests {
         net::{TcpListener, TcpStream},
         sync::mpsc,
     };
+    use teapot_test_support::sock::{bounded, bounded_within};
 
     use flate2::{Compression, write::GzEncoder};
 
@@ -2043,11 +2044,14 @@ mod tests {
         }
     }
 
+    /// How long a stand-in server waits for a request head (a hang guard).
+    const HEAD_BOUND: Duration = Duration::from_secs(30);
+
     fn serve_one_response(wire_response: Vec<u8>) -> (SocketAddr, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let address = listener.local_addr().expect("listener address");
         let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept client");
+            let mut stream = bounded(listener.accept().expect("accept client").0);
             let mut request = Vec::new();
             let mut chunk = [0_u8; 1024];
             while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -2062,7 +2066,9 @@ mod tests {
         (address, server)
     }
 
-    fn read_request_head(stream: &mut TcpStream) -> io::Result<()> {
+    /// Reads one request head from `stream`, for at most `bound` in all.
+    fn read_request_head(stream: &TcpStream, bound: Duration) -> io::Result<()> {
+        let mut stream = bounded_within(stream.try_clone()?, bound);
         let mut request = Vec::new();
         let mut chunk = [0_u8; 1024];
         while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -2083,15 +2089,13 @@ mod tests {
         let address = listener.local_addr().expect("keep-alive server address");
         let server = thread::spawn(move || {
             let (mut first, _) = listener.accept().expect("accept first connection");
-            read_request_head(&mut first).expect("read first request");
+            read_request_head(&first, HEAD_BOUND).expect("read first request");
             first
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
                 .expect("write first response");
-            first
-                .set_read_timeout(Some(Duration::from_millis(500)))
-                .expect("bound keep-alive wait");
 
-            match read_request_head(&mut first) {
+            // The wait for a second request on this connection is 500 ms.
+            match read_request_head(&first, Duration::from_millis(500)) {
                 Ok(()) => {
                     first
                         .write_all(
@@ -2109,7 +2113,7 @@ mod tests {
                     ) =>
                 {
                     let (mut second, _) = listener.accept().expect("accept changed transport");
-                    read_request_head(&mut second).expect("read second request");
+                    read_request_head(&second, HEAD_BOUND).expect("read second request");
                     second
                         .write_all(
                             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
@@ -2154,22 +2158,22 @@ mod tests {
         let address = listener.local_addr().expect("invalidation server address");
         let server = thread::spawn(move || {
             let (mut first, _) = listener.accept().expect("accept cached connection");
-            read_request_head(&mut first).expect("read cache-populating request");
+            read_request_head(&first, HEAD_BOUND).expect("read cache-populating request");
             first
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
                 .expect("write cache-populating response");
-            read_request_head(&mut first).expect("read invalidating request");
+            read_request_head(&first, HEAD_BOUND).expect("read invalidating request");
 
             match second {
                 InvalidationResponse::Stall => {
                     first
                         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n")
                         .expect("write stalled response head");
-                    first
-                        .set_read_timeout(Some(Duration::from_secs(2)))
-                        .expect("bound stalled connection wait");
+                    // Holds the connection for up to 2 s while the client waits.
+                    let mut held =
+                        bounded_within(first.try_clone().expect("clone"), Duration::from_secs(2));
                     let mut byte = [0_u8; 1];
-                    let _ = first.read(&mut byte);
+                    let _ = held.read(&mut byte);
                 }
                 InvalidationResponse::Truncate => {
                     first
@@ -2191,7 +2195,7 @@ mod tests {
             drop(first);
 
             let mut fresh = accept_within(&listener, Duration::from_secs(2));
-            read_request_head(&mut fresh).expect("read request after invalidation");
+            read_request_head(&fresh, HEAD_BOUND).expect("read request after invalidation");
             fresh
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                 .expect("write response after invalidation");
@@ -2413,7 +2417,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let server_stop = stop.clone();
         let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept oversized response");
+            let mut stream = bounded(listener.accept().expect("accept oversized response").0);
             stream
                 .set_write_timeout(Some(Duration::from_millis(500)))
                 .expect("set oversized response write timeout");
@@ -2660,7 +2664,8 @@ mod tests {
         let address = listener.local_addr().expect("listener address");
         let (capture_tx, capture_rx) = mpsc::sync_channel(1);
         let server = thread::spawn(move || {
-            let (mut stream, peer) = listener.accept().expect("accept client");
+            let (stream, peer) = listener.accept().expect("accept client");
+            let mut stream = bounded(stream);
             assert!(peer.ip().is_loopback());
             let mut bytes = Vec::new();
             let mut chunk = [0_u8; 1024];
@@ -2736,7 +2741,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
             let address = listener.local_addr().expect("listener address");
             let server = thread::spawn(move || {
-                let (mut stream, _) = listener.accept().expect("accept request");
+                let mut stream = bounded(listener.accept().expect("accept request").0);
                 let mut bytes = Vec::new();
                 let mut chunk = [0_u8; 1024];
                 while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -3178,7 +3183,7 @@ mod tests {
         let (started_tx, started_rx) = mpsc::sync_channel(1);
         let (release_tx, release_rx) = mpsc::sync_channel(1);
         let server = thread::spawn(move || {
-            let (mut stream, _) = first_listener.accept().expect("accept first request");
+            let mut stream = bounded(first_listener.accept().expect("accept first request").0);
             let mut bytes = Vec::new();
             let mut chunk = [0_u8; 1024];
             while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -3370,7 +3375,7 @@ mod tests {
         let (started_tx, started_rx) = mpsc::sync_channel(1);
         let (release_tx, release_rx) = mpsc::sync_channel(1);
         let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept request");
+            let mut stream = bounded(listener.accept().expect("accept request").0);
             let mut bytes = Vec::new();
             let mut chunk = [0_u8; 1024];
             while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -3579,7 +3584,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
         let address = listener.local_addr().expect("listener address");
         let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept request");
+            let mut stream = bounded(listener.accept().expect("accept request").0);
             let mut bytes = Vec::new();
             let mut chunk = [0_u8; 1024];
             while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {

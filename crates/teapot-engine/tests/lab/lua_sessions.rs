@@ -34,6 +34,7 @@ use teapot_engine::obs::log::LogOptions;
 use teapot_store::audit::{self, Event};
 use teapot_store::open::open_read;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::sock::bounded_within;
 use teapot_testbed::server::Testbed;
 
 /// A hang guard for every wait in this file, not a performance bound.
@@ -186,8 +187,10 @@ impl Running {
 
     /// One GET through the proxy; the status code.
     fn get(&self, origin: SocketAddr, path: &str) -> u16 {
-        let mut stream = TcpStream::connect(self.started.listener).expect("connect");
-        stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+        let mut stream = bounded_within(
+            TcpStream::connect(self.started.listener).expect("connect"),
+            GUARD,
+        );
         write!(
             stream,
             "GET http://{origin}{path} HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"
@@ -530,8 +533,7 @@ fn a_values_read_gives_the_values_counts_and_audits_names_only() {
 
 /// One request straight to the testbed; the response as text.
 fn exchange(at: SocketAddr, request: &str) -> String {
-    let mut stream = TcpStream::connect(at).expect("connect");
-    stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+    let mut stream = bounded_within(TcpStream::connect(at).expect("connect"), GUARD);
     stream.write_all(request.as_bytes()).expect("write");
     let mut got = Vec::new();
     stream.read_to_end(&mut got).expect("read");

@@ -20,6 +20,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::exit_codes::{code, stderr, stdout};
+use teapot_test_support::sock::bounded_within;
 
 /// Hang guard for one wait.
 const GUARD: Duration = Duration::from_secs(45);
@@ -168,8 +169,7 @@ impl Drop for World {
 
 /// Sends `request` to `listener` and reads the whole reply.
 fn send(listener: &str, request: &str) -> String {
-    let mut stream = TcpStream::connect(listener).expect("connect");
-    stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+    let mut stream = bounded_within(TcpStream::connect(listener).expect("connect"), GUARD);
     stream.write_all(request.as_bytes()).expect("write");
     let mut reply = Vec::new();
     let _ = stream.read_to_end(&mut reply);

@@ -77,6 +77,7 @@ use teapot_store::open::open_read;
 use teapot_store::project::{Acquired, ProjectDir};
 use teapot_store::record::MessageKind;
 use teapot_store::writer::WriterConfig;
+use teapot_test_support::sock::bounded_within;
 use time::OffsetDateTime;
 
 /// The switch is off by default (bn-2s4b); these tests exercise it enabled.
@@ -178,11 +179,9 @@ fn backend_choice() -> Arc<BackendChoice> {
 fn serve_peer(listener: TcpListener) -> (mpsc::Receiver<Vec<u8>>, thread::JoinHandle<()>) {
     let (tx, rx) = mpsc::sync_channel(1);
     let peer = thread::spawn(move || {
-        let (mut stream, address) = listener.accept().expect("one checked connection");
+        let (stream, address) = listener.accept().expect("one checked connection");
         assert!(address.ip().is_loopback());
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .expect("peer read timeout");
+        let mut stream = bounded_within(stream, Duration::from_secs(3));
         let mut request = Vec::new();
         let mut piece = [0_u8; 1024];
         while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -208,11 +207,9 @@ fn serve_challenge_then_ok(
             b"HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice(),
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".as_slice(),
         ] {
-            let (mut stream, peer_address) = listener.accept().expect("checked connection");
+            let (stream, peer_address) = listener.accept().expect("checked connection");
             assert!(peer_address.ip().is_loopback());
-            stream
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .expect("peer timeout");
+            let mut stream = bounded_within(stream, Duration::from_secs(3));
             let mut request = Vec::new();
             let mut piece = [0_u8; 1024];
             while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -239,11 +236,9 @@ pub(super) fn serve_responses_and_count(
     let peer = thread::spawn(move || {
         let mut requests = Vec::new();
         for response in responses {
-            let (mut stream, peer_address) = listener.accept().expect("planned connection");
+            let (stream, peer_address) = listener.accept().expect("planned connection");
             assert!(peer_address.ip().is_loopback());
-            stream
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .expect("peer timeout");
+            let mut stream = bounded_within(stream, Duration::from_secs(3));
             let mut request = Vec::new();
             let mut piece = [0_u8; 1024];
             while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -1033,11 +1028,9 @@ fn a_non_job_origin_challenge_neither_audits_nor_switches() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
     let address = listener.local_addr().expect("peer address");
     let peer = thread::spawn(move || {
-        let (mut stream, peer_address) = listener.accept().expect("one checked connection");
+        let (stream, peer_address) = listener.accept().expect("one checked connection");
         assert!(peer_address.ip().is_loopback());
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .expect("peer timeout");
+        let mut stream = bounded_within(stream, Duration::from_secs(3));
         let mut request = Vec::new();
         let mut piece = [0_u8; 1024];
         while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -1750,9 +1743,7 @@ fn response_head_releases_clearance_and_backend_mutation_lease_before_slow_body(
     let peer = thread::spawn(move || {
         let (stream, remote) = origin.accept().expect("one checked connection");
         assert!(remote.ip().is_loopback());
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .expect("peer read timeout");
+        let stream = bounded_within(stream, Duration::from_secs(3));
         let connection = ServerConnection::new(server).expect("server connection");
         let mut tls = StreamOwned::new(connection, stream);
         let mut request = Vec::new();
@@ -2214,10 +2205,8 @@ fn session_job_logged_out_head_at_response_barrier_is_never_retried() {
     let address = listener.local_addr().expect("peer address");
     let (request_tx, request_rx) = mpsc::sync_channel(1);
     let peer = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("one checked connection");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .expect("peer read timeout");
+        let (stream, _) = listener.accept().expect("one checked connection");
+        let mut stream = bounded_within(stream, Duration::from_secs(2));
         let mut request = Vec::new();
         let mut piece = [0_u8; 1024];
         while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -2313,10 +2302,8 @@ fn response_head_evidence_survives_a_pass_revoke_before_engine_read() {
     let address = listener.local_addr().expect("peer address");
     let (request_tx, request_rx) = mpsc::sync_channel(1);
     let peer = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("one checked connection");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .expect("peer read timeout");
+        let (stream, _) = listener.accept().expect("one checked connection");
+        let mut stream = bounded_within(stream, Duration::from_secs(2));
         let mut request = Vec::new();
         let mut piece = [0_u8; 1024];
         while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -2619,10 +2606,8 @@ fn response_head_flush_proves_action_without_claiming_synthetic_wire_bytes() {
     let (request_tx, request_rx) = mpsc::sync_channel(1);
     let (release_tx, release_rx) = mpsc::sync_channel(0);
     let peer = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("one checked connection");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .expect("peer read timeout");
+        let (stream, _) = listener.accept().expect("one checked connection");
+        let mut stream = bounded_within(stream, Duration::from_secs(3));
         let mut request = Vec::new();
         let mut piece = [0_u8; 1024];
         while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -2801,10 +2786,8 @@ fn delayed_response_head_is_unknown_without_invented_sent_bytes() {
     let (request_tx, request_rx) = mpsc::sync_channel(1);
     let (release_tx, release_rx) = mpsc::sync_channel(0);
     let peer = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("one dispatched connection");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .expect("peer read timeout");
+        let (stream, _) = listener.accept().expect("one dispatched connection");
+        let mut stream = bounded_within(stream, Duration::from_secs(2));
         let mut request = Vec::new();
         let mut piece = [0_u8; 1024];
         while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -2855,10 +2838,8 @@ fn session_job_does_not_retry_started_wire_unknown_evidence() {
     let address = listener.local_addr().expect("peer address");
     let (peer_count_tx, peer_count_rx) = mpsc::sync_channel(1);
     let peer = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("one dispatched connection");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .expect("peer read timeout");
+        let (stream, _) = listener.accept().expect("one dispatched connection");
+        let mut stream = bounded_within(stream, Duration::from_secs(2));
         let mut request = Vec::new();
         let mut piece = [0_u8; 1024];
         while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -2930,10 +2911,8 @@ fn logged_out_response_head_with_unknown_body_is_not_retried() {
     let address = listener.local_addr().expect("peer address");
     let (peer_count_tx, peer_count_rx) = mpsc::sync_channel(1);
     let peer = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("one dispatched connection");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .expect("peer read timeout");
+        let (stream, _) = listener.accept().expect("one dispatched connection");
+        let mut stream = bounded_within(stream, Duration::from_secs(2));
         let mut request = Vec::new();
         let mut piece = [0_u8; 1024];
         while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -3022,10 +3001,8 @@ fn complete_logged_out_impersonate_response_still_enters_relogin_policy() {
     let address = listener.local_addr().expect("peer address");
     let (peer_count_tx, peer_count_rx) = mpsc::sync_channel(1);
     let peer = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("one dispatched connection");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .expect("peer read timeout");
+        let (stream, _) = listener.accept().expect("one dispatched connection");
+        let mut stream = bounded_within(stream, Duration::from_secs(2));
         let mut request = Vec::new();
         let mut piece = [0_u8; 1024];
         while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -3093,10 +3070,8 @@ fn backend_capacity_refuses_a_second_replay_before_peer_or_send_accounting() {
     let (release_tx, release_rx) = mpsc::sync_channel(0);
     let (second_peer_tx, second_peer_rx) = mpsc::sync_channel(1);
     let peer = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("first checked connection");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .expect("peer read timeout");
+        let (stream, _) = listener.accept().expect("first checked connection");
+        let mut stream = bounded_within(stream, Duration::from_secs(2));
         let mut request = Vec::new();
         let mut piece = [0_u8; 1024];
         while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -3183,10 +3158,8 @@ fn backend_capacity_refuses_a_second_job_request_without_spending_its_budget() {
     let (release_tx, release_rx) = mpsc::sync_channel(1);
     let (no_second_peer_tx, no_second_peer_rx) = mpsc::sync_channel(1);
     let peer = thread::spawn(move || {
-        let (mut stream, _) = peer_listener.accept().expect("first checked connection");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .expect("peer read timeout");
+        let (stream, _) = peer_listener.accept().expect("first checked connection");
+        let mut stream = bounded_within(stream, Duration::from_secs(2));
         let mut request = Vec::new();
         let mut piece = [0_u8; 1024];
         while !request.windows(4).any(|window| window == b"\r\n\r\n") {

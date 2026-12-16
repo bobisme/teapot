@@ -58,6 +58,7 @@ use teapot_lab::seed_loop::SeedLoop;
 use teapot_lab::vnet::{NetListener, VirtualNet};
 use teapot_store::config::ignore::IgnoreHosts;
 use teapot_store::record::{AnnotationChange, FlowStart, Record};
+use teapot_test_support::sock::{bounded, bounded_within};
 use time::OffsetDateTime;
 
 /// On a destination that lists names (`APP` only), port 443.
@@ -1896,7 +1897,7 @@ fn an_ignore_hosts_entry_in_config_toml_takes_effect_in_the_engine() {
     let echo = TcpListener::bind("127.0.0.1:0").expect("echo");
     let echo_addr = echo.local_addr().expect("addr");
     let echo_thread = std::thread::spawn(move || {
-        let (mut s, _) = echo.accept().expect("accept");
+        let mut s = bounded(echo.accept().expect("accept").0);
         let mut buf = [0_u8; 1024];
         while let Ok(n) = s.read(&mut buf) {
             if n == 0 || s.write_all(&buf[..n]).is_err() {
@@ -1934,10 +1935,10 @@ fn an_ignore_hosts_entry_in_config_toml_takes_effect_in_the_engine() {
         .recv_timeout(Duration::from_secs(30))
         .expect("the engine started");
 
-    let mut stream = TcpStream::connect(started.listener).expect("connect");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .expect("hang guard");
+    let mut stream = bounded_within(
+        TcpStream::connect(started.listener).expect("connect"),
+        Duration::from_secs(30),
+    );
     let hello: &[u8] = b"\x16\x03\x01\x00\x05hello";
     write!(
         stream,

@@ -62,6 +62,7 @@ use teapot_store::open::open_read;
 use teapot_store::project::ProjectDir;
 use teapot_test_support::refused::{RefusedPort, refusable_listener};
 use teapot_test_support::shadow::tcp_v4_shadowed;
+use teapot_test_support::sock::bounded_within;
 use teapot_testbed::endpoints::app::race::{injected_sleep, jitter_ms, seed_for};
 use teapot_testbed::server::Testbed;
 
@@ -491,7 +492,7 @@ impl Drop for Finished<'_> {
 }
 
 fn serve(
-    mut stream: TcpStream,
+    stream: TcpStream,
     log: &Mutex<Log>,
     (conn, during): (usize, Vec<usize>),
     delay: Duration,
@@ -500,7 +501,7 @@ fn serve(
     jitter: Option<Jitter>,
 ) {
     let _finished = Finished(log, conn);
-    let _ = stream.set_read_timeout(Some(GUARD));
+    let mut stream = bounded_within(stream, GUARD);
     let mut head = Vec::new();
     let mut buf = [0_u8; 4096];
     while !head.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -779,8 +780,10 @@ impl Lab {
     /// (`connect-failed`, a `screen-refused` screen).
     fn base(&self, origin: SocketAddr, path: &str) -> FlowId {
         let after = self.query("SELECT coalesce(max(id), 0) FROM flows WHERE origin = 'proxy'");
-        let mut stream = TcpStream::connect(self.started.listener).expect("connect");
-        stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+        let mut stream = bounded_within(
+            TcpStream::connect(self.started.listener).expect("connect"),
+            GUARD,
+        );
         write!(
             stream,
             "GET http://{origin}{path} HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"

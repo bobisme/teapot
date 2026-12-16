@@ -29,6 +29,7 @@ use teapot_api::socket::protocol::{
     ClientFrame, FrameDecoder, Hello, MAX_CLIENT_FRAME, MAX_SERVER_FRAME, PROTOCOL_VERSION,
     ServerFrame, Welcome, decode, encode,
 };
+use teapot_test_support::sock::bounded;
 use teapot_tui::app::{App, Msg};
 use teapot_tui::bridge::store::high_water;
 use teapot_tui::bridge::{Bridge, Feed, Snapshot};
@@ -276,11 +277,13 @@ fn fake_engine(mut stream: UnixStream, count: u64, rate: u64, stop: &AtomicBool)
     let mut decoder = FrameDecoder::new(MAX_CLIENT_FRAME);
     let mut buf = [0_u8; 4096];
     let mut next = |stream: &mut UnixStream| -> ClientFrame {
+        // One frame, one bound; writes through `stream` are not bounded.
+        let mut reader = bounded(stream.try_clone().expect("clone"));
         loop {
             if let Some(frame) = decoder.next_frame().expect("a frame") {
                 return decode(&frame, MAX_CLIENT_FRAME).expect("a client frame");
             }
-            let n = stream.read(&mut buf).expect("read");
+            let n = reader.read(&mut buf).expect("read");
             assert!(n > 0, "client closed early");
             decoder.push(&buf[..n]).expect("push");
         }

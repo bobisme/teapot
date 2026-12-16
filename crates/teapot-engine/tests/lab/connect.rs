@@ -73,6 +73,7 @@ use teapot_lab::resolver::{ScriptedResolver, Step};
 use teapot_lab::seed_loop::SeedLoop;
 use teapot_lab::vnet::{ConnSel, End, NetListener, VirtualNet};
 use teapot_store::record::{FlowStart, Record};
+use teapot_test_support::sock::bounded_within;
 
 const APP: &str = "app.example.test";
 const APP_IP: &str = "192.0.2.10";
@@ -1695,10 +1696,11 @@ fn loopback_https_through_connect_to_the_testbed() {
     let proxy = addr_rx
         .recv_timeout(Duration::from_secs(30))
         .expect("proxy address");
-    let mut tcp = std::net::TcpStream::connect(proxy).expect("connect");
+    let mut tcp = bounded_within(
+        std::net::TcpStream::connect(proxy).expect("connect"),
+        Duration::from_secs(30),
+    );
     // Hang guard only (30 s), never a performance bound.
-    tcp.set_read_timeout(Some(Duration::from_secs(30)))
-        .expect("timeout");
     let authority = format!("localhost:{}", origin.port());
     // The CONNECT head and, at once, the ClientHello (no wait for the 200).
     let mut config = (*client_config(Some(&root), &clock)).clone();

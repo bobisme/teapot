@@ -48,6 +48,7 @@ use crate::exit_codes::{code, stderr, stdout};
 use crate::flows::{project, spec};
 use crate::json_schema::check;
 use crate::m5_surface::{Case, Surface};
+use teapot_test_support::sock::bounded_within;
 
 /// The surface of `findings repro` (`m5_surface.rs`).
 pub const SURFACE: Surface = Surface {
@@ -597,8 +598,7 @@ fn verify_with_no_engine_says_so_and_names_the_command_that_starts_one() {
 // ---- Bed: the engine and the testbed --------------------------------------------
 
 fn exchange(at: SocketAddr, request: &str) -> String {
-    let mut stream = TcpStream::connect(at).expect("connect");
-    stream.set_read_timeout(Some(GUARD)).expect("timeout");
+    let mut stream = bounded_within(TcpStream::connect(at).expect("connect"), GUARD);
     stream.write_all(request.as_bytes()).expect("write");
     let mut got = Vec::new();
     stream.read_to_end(&mut got).expect("read");

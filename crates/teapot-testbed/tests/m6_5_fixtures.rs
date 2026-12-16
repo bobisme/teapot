@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use teapot_core::api_doc::{self, Format, Options, parse_server};
 use teapot_lab::clock::{DEFAULT_BASE, LabClock};
 use teapot_lab::driver::{Lab, name_task};
+use teapot_test_support::sock::bounded_within;
 use teapot_testbed::endpoints::app::api_docs::{
     self, DOCUMENTED_ONLY, GQL_DOCUMENTED_ONLY, GQL_MATCHED, GQL_OBSERVED_ONLY, GRAPHQL_PATH,
     MATCHED, OBSERVED_ONLY,
@@ -78,8 +79,7 @@ impl Reply {
 
 /// One request over a fresh connection. `extra` is whole header lines.
 fn send(addr: SocketAddr, method: &str, target: &str, extra: &str, body: &str) -> Reply {
-    let mut s = TcpStream::connect(addr).expect("connect");
-    s.set_read_timeout(Some(TIMEOUT)).expect("timeout");
+    let mut s = bounded_within(TcpStream::connect(addr).expect("connect"), TIMEOUT);
     let req = format!(
         "{method} {target} HTTP/1.1\r\nHost: testbed\r\nConnection: close\r\n{extra}Content-Length: {}\r\n\r\n{body}",
         body.len()

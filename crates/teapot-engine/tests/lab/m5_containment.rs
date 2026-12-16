@@ -50,6 +50,7 @@ use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
 use teapot_store::open::open_read;
 use teapot_store::project::ProjectDir;
 use teapot_test_support::pair;
+use teapot_test_support::sock::bounded_within;
 use teapot_testbed::server::{StartError, Testbed};
 
 /// A hang guard for every wait in this file, not a performance bound.
@@ -1570,8 +1571,10 @@ impl Lab {
     fn through_the_proxy(&self, path: &str) {
         use std::io::Read as _;
         let origin = self.testbed.http_addr();
-        let mut stream = std::net::TcpStream::connect(self.started.listener).expect("connect");
-        stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+        let mut stream = bounded_within(
+            std::net::TcpStream::connect(self.started.listener).expect("connect"),
+            GUARD,
+        );
         write!(
             stream,
             "GET http://{origin}{path} HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"

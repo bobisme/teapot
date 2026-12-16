@@ -30,6 +30,7 @@ use crate::authz_compare::teapot_command;
 use crate::exit_codes::{code, stderr, stdout};
 use crate::json_schema::check;
 use crate::m5_surface::Surface;
+use teapot_test_support::sock::bounded_within;
 
 /// What the shared CLI checks need from `scan start|status|stop`.
 pub const SURFACE: Surface = Surface {
@@ -1066,10 +1067,10 @@ t.check.active{
 /// the whole answer.
 fn through_proxy(listener: &str, port: u16, request: &str) -> String {
     use std::io::{Read as _, Write as _};
-    let mut stream = std::net::TcpStream::connect(listener).expect("connect");
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(60)))
-        .expect("hang guard");
+    let mut stream = bounded_within(
+        std::net::TcpStream::connect(listener).expect("connect"),
+        std::time::Duration::from_secs(60),
+    );
     let request = request.replace("ORIGIN", &format!("127.0.0.1:{port}"));
     stream.write_all(request.as_bytes()).expect("write");
     let mut reply = Vec::new();

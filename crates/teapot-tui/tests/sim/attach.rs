@@ -31,6 +31,7 @@ use teapot_api::socket::protocol::{
 use teapot_core::dirs::Env;
 use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
 use teapot_store::project::ProjectDir;
+use teapot_test_support::sock::{bounded, bounded_within};
 use teapot_tui::app::App;
 use teapot_tui::app::attach::{Attachment, CertifiedSource, Endpoint};
 use teapot_tui::app::client::{Call, CommandClient as _, SharedClient};
@@ -47,8 +48,8 @@ fn origin(count: usize) -> (SocketAddr, JoinHandle<()>) {
     let addr = listener.local_addr().expect("addr");
     let thread = thread::spawn(move || {
         for stream in listener.incoming().take(count) {
-            let Ok(mut stream) = stream else { continue };
-            let _ = stream.set_read_timeout(Some(HANG));
+            let Ok(stream) = stream else { continue };
+            let mut stream = bounded_within(stream, HANG);
             let mut head = Vec::new();
             let mut byte = [0_u8; 1];
             while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
@@ -142,8 +143,10 @@ impl Running {
 
     /// A GET to `origin` whose Host header says `host`.
     fn get_as(&self, origin: SocketAddr, path: &str, host: &str) {
-        let mut stream = TcpStream::connect(self.started.listener).expect("connect");
-        stream.set_read_timeout(Some(HANG)).expect("hang guard");
+        let mut stream = bounded_within(
+            TcpStream::connect(self.started.listener).expect("connect"),
+            HANG,
+        );
         write!(
             stream,
             "GET http://{origin}{path} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n\r\n"
@@ -518,8 +521,7 @@ fn a_refused_connect_reaches_an_already_attached_view() {
         bridge.stats().snapshot_pages > 0 && bridge.loading().is_none()
     });
     let target = engine.started.listener;
-    let mut stream = TcpStream::connect(target).expect("proxy");
-    stream.set_read_timeout(Some(HANG)).expect("hang guard");
+    let mut stream = bounded_within(TcpStream::connect(target).expect("proxy"), HANG);
     write!(
         stream,
         "CONNECT {target} HTTP/1.1\r\nhost: {target}\r\nconnection: close\r\n\r\n"
@@ -1133,11 +1135,13 @@ fn fake_engine(mut stream: UnixStream, release: &mpsc::Receiver<()>) {
     let mut decoder = FrameDecoder::new(MAX_CLIENT_FRAME);
     let mut buf = [0_u8; 4096];
     let mut next = |stream: &mut UnixStream| -> ClientFrame {
+        // One frame, one bound; writes through `stream` are not bounded.
+        let mut reader = bounded(stream.try_clone().expect("clone"));
         loop {
             if let Some(frame) = decoder.next_frame().expect("a frame") {
                 return decode(&frame, MAX_CLIENT_FRAME).expect("a client frame");
             }
-            let n = stream.read(&mut buf).expect("read");
+            let n = reader.read(&mut buf).expect("read");
             assert!(n > 0, "client closed early");
             decoder.push(&buf[..n]).expect("push");
         }

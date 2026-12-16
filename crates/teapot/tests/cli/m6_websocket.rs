@@ -1,6 +1,7 @@
 //! bn-2je8: Rules, queue and WebSocket commands against the loopback testbed.
 
 use crate::m5_surface::{Case, Surface};
+use teapot_test_support::sock::{Bounded, bounded, bounded_within};
 
 const COMMANDS: &[&str] = &[
     "flows.ws.list",
@@ -304,7 +305,7 @@ impl Drop for World {
     }
 }
 
-fn read_head(stream: &mut TcpStream) -> Vec<u8> {
+fn read_head(stream: &mut Bounded<TcpStream>) -> Vec<u8> {
     let mut out = Vec::new();
     let mut byte = [0_u8; 1];
     while !out.ends_with(b"\r\n\r\n") && out.len() < 64 * 1024 {
@@ -329,7 +330,7 @@ fn frame(opcode: u8, payload: &[u8], mask: Option<[u8; 4]>) -> Vec<u8> {
     }
     out
 }
-fn read_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+fn read_frame(stream: &mut Bounded<TcpStream>) -> (u8, Vec<u8>) {
     let mut head = [0_u8; 2];
     stream.read_exact(&mut head).expect("frame head");
     let masked = head[1] & 0x80 != 0;
@@ -354,8 +355,7 @@ fn echo_origin() -> (SocketAddr, mpsc::Receiver<Vec<u8>>) {
     let addr = listener.local_addr().expect("addr");
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept");
-        stream.set_read_timeout(Some(GUARD)).expect("timeout");
+        let mut stream = bounded_within(listener.accept().expect("accept").0, GUARD);
         let head = read_head(&mut stream);
         assert!(
             head.starts_with(b"GET /ws "),
@@ -364,6 +364,7 @@ fn echo_origin() -> (SocketAddr, mpsc::Receiver<Vec<u8>>) {
         );
         write!(stream, "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {ACCEPT}\r\n\r\n").expect("handshake");
         loop {
+            stream.restart();
             let (opcode, payload) = read_frame(&mut stream);
             if opcode == 8 {
                 let _ = stream.write_all(&frame(8, &[], None));
@@ -377,9 +378,8 @@ fn echo_origin() -> (SocketAddr, mpsc::Receiver<Vec<u8>>) {
     });
     (addr, rx)
 }
-fn connect(proxy: &str, origin: SocketAddr) -> TcpStream {
-    let mut stream = TcpStream::connect(proxy).expect("proxy");
-    stream.set_read_timeout(Some(GUARD)).expect("timeout");
+fn connect(proxy: &str, origin: SocketAddr) -> Bounded<TcpStream> {
+    let mut stream = bounded_within(TcpStream::connect(proxy).expect("proxy"), GUARD);
     write!(stream, "GET http://{origin}/ws HTTP/1.1\r\nhost: {origin}\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: {KEY}\r\nsec-websocket-version: 13\r\n\r\n").expect("upgrade");
     let head = read_head(&mut stream);
     if !head.starts_with(b"HTTP/1.1 101") {
@@ -389,7 +389,7 @@ fn connect(proxy: &str, origin: SocketAddr) -> TcpStream {
     }
     stream
 }
-fn send_text(stream: &mut TcpStream, text: &str) {
+fn send_text(stream: &mut Bounded<TcpStream>, text: &str) {
     stream
         .write_all(&frame(1, text.as_bytes(), Some([1, 2, 3, 4])))
         .expect("send");
@@ -718,10 +718,11 @@ fn killed_after_wire_write_retains_intent_when_capture_cannot_commit() {
     let origin = listener.local_addr().expect("origin address");
     let (tx, rx) = mpsc::channel();
     let peer = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept");
+        let mut stream = bounded(listener.accept().expect("accept").0);
         let _ = read_head(&mut stream);
         write!(stream, "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {ACCEPT}\r\n\r\n").expect("handshake");
         loop {
+            stream.restart();
             let (opcode, payload) = read_frame(&mut stream);
             if tx.send((opcode, payload)).is_err() {
                 break;
@@ -855,8 +856,7 @@ fn an_off_pass_websocket_peer_receives_only_the_original_on_proxy_stop() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("origin");
     let origin = listener.local_addr().expect("origin address");
     let peer = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept");
-        stream.set_read_timeout(Some(GUARD)).expect("peer timeout");
+        let mut stream = bounded_within(listener.accept().expect("accept").0, GUARD);
         assert!(read_head(&mut stream).starts_with(b"GET /ws "));
         write!(stream, "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {ACCEPT}\r\n\r\n").expect("handshake");
         let mut received = Vec::new();

@@ -19,6 +19,7 @@ use teapot_store::project::ProjectDir;
 
 use crate::exit_codes::{code, stderr, stdout};
 use crate::flows::{Spec, project, spec};
+use teapot_test_support::sock::bounded_within;
 
 /// A hang guard, far above what any wait takes.
 const GUARD: Duration = Duration::from_secs(45);
@@ -305,8 +306,7 @@ impl World {
     /// One request through the proxy; the status line and body of the answer.
     fn get(engine: &Value, origin: std::net::SocketAddr, path: &str) -> String {
         let listener = engine["listener"].as_str().expect("listener");
-        let mut stream = TcpStream::connect(listener).expect("connect");
-        stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+        let mut stream = bounded_within(TcpStream::connect(listener).expect("connect"), GUARD);
         write!(
             stream,
             "GET http://{origin}{path} HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"

@@ -1037,6 +1037,7 @@ pub mod real {
     use teapot_engine::crawl::browser::driver::{
         CookieParam, Driver, DriverConfig, ElementKind, Pace, PageDriver as _, RouteChangeKind,
     };
+    use teapot_test_support::sock::bounded_within;
 
     const SPA: &str = r##"<!doctype html><html><head><title>SPA</title></head><body>
 <nav><a id="home" href="/">Home</a> <a href="#/about">About</a> <a href="http://elsewhere.test/x">Off</a></nav>
@@ -1074,8 +1075,8 @@ window.addEventListener('popstate', () => { view.textContent = 'back at ' + loca
         thread: Option<std::thread::JoinHandle<()>>,
     }
 
-    fn serve(mut stream: TcpStream, log: &Mutex<Vec<String>>) {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    fn serve(stream: TcpStream, log: &Mutex<Vec<String>>) {
+        let mut stream = bounded_within(stream, Duration::from_secs(10));
         let mut head = Vec::new();
         let mut byte = [0_u8; 1];
         while head.len() < 64 * 1024 && !head.ends_with(b"\r\n\r\n") {

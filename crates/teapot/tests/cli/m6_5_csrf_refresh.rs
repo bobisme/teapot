@@ -19,6 +19,7 @@ use teapot_store::record::MessageKind;
 use teapot_testbed::endpoints::app::csrf_refresh::{FORM_BUILD, STEADY_TOKEN};
 
 use crate::replay_csrf::{FORM, World, exchange, value_of};
+use teapot_test_support::sock::bounded_within;
 
 const PAGE: &str = "GET /app/csrf/form";
 const POST: &str = "POST /app/csrf/submit";
@@ -333,8 +334,8 @@ impl CapPeer {
         std::thread::spawn(move || {
             let mut issued = 0_u64;
             for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { break };
-                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+                let Ok(stream) = stream else { break };
+                let mut stream = bounded_within(stream, std::time::Duration::from_secs(30));
                 let mut buf = Vec::new();
                 let mut chunk = vec![0_u8; 65536];
                 let end = loop {

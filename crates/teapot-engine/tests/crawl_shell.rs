@@ -14,6 +14,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 use teapot_core::crawl::shell::{self, ReasonCode};
+use teapot_test_support::sock::bounded_within;
 use teapot_testbed::server::Testbed;
 
 /// A hang guard only (WORKER rule 11); nothing asserts a duration.
@@ -21,8 +22,7 @@ const GUARD: Duration = Duration::from_secs(30);
 
 /// One request, `Connection: close`: the whole response as bytes.
 fn exchange(at: SocketAddr, request: &str) -> Vec<u8> {
-    let mut stream = TcpStream::connect(at).expect("connect");
-    stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+    let mut stream = bounded_within(TcpStream::connect(at).expect("connect"), GUARD);
     stream.write_all(request.as_bytes()).expect("write");
     let mut got = Vec::new();
     stream.read_to_end(&mut got).expect("read");

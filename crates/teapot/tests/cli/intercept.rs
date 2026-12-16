@@ -27,6 +27,7 @@ use serde_json::Value;
 use teapot_api::commands::intercept::QueueResumeReceipt;
 
 use crate::exit_codes::{code, stderr, stdout};
+use teapot_test_support::sock::bounded_within;
 
 /// Hang guard for one wait.
 const GUARD: Duration = Duration::from_secs(45);
@@ -198,8 +199,8 @@ fn serve_origin(listener: TcpListener, response: Vec<u8>) -> mpsc::Receiver<Vec<
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let Ok(mut s) = stream else { continue };
-            let _ = s.set_read_timeout(Some(GUARD));
+            let Ok(s) = stream else { continue };
+            let mut s = bounded_within(s, GUARD);
             let mut seen = Vec::new();
             let mut buf = [0_u8; 4096];
             loop {
@@ -234,8 +235,7 @@ fn send_via(proxy: &str, request: Vec<u8>) -> mpsc::Receiver<String> {
     let proxy = proxy.to_owned();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut s = TcpStream::connect(&proxy).expect("proxy");
-        s.set_read_timeout(Some(GUARD)).expect("timeout");
+        let mut s = bounded_within(TcpStream::connect(&proxy).expect("proxy"), GUARD);
         s.write_all(&request).expect("write");
         let mut out = Vec::new();
         let _ = s.read_to_end(&mut out);

@@ -32,6 +32,7 @@ use teapot_testbed::server::Testbed;
 
 use crate::authz_compare::teapot_command;
 use crate::exit_codes::{code, stderr, stdout};
+use teapot_test_support::sock::bounded_within;
 
 /// A hang guard, never a performance bound.
 const GUARD: Duration = Duration::from_secs(120);
@@ -153,8 +154,7 @@ impl World {
     /// `c`'s request through the proxy to `origin`; true when an answer
     /// came back.
     fn fetch(&self, origin: SocketAddr, c: &catalogue::Clean) -> bool {
-        let mut stream = TcpStream::connect(self.listener).expect("connect");
-        stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+        let mut stream = bounded_within(TcpStream::connect(self.listener).expect("connect"), GUARD);
         let mut head = format!(
             "{} http://{origin}{} HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n",
             c.method, c.path
@@ -425,8 +425,7 @@ fn a_trusted_project_check_with_a_bundled_id_replaces_it_end_to_end() {
     let testbed = Testbed::start().expect("testbed");
     w.json(&["scope", "add", "127.0.0.1"], 0);
     let origin = testbed.http_addr();
-    let mut stream = TcpStream::connect(listener).expect("connect");
-    stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+    let mut stream = bounded_within(TcpStream::connect(listener).expect("connect"), GUARD);
     write!(
         stream,
         "GET http://{origin}/app/passive/headers/bare HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"

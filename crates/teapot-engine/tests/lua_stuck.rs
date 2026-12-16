@@ -36,6 +36,7 @@ use teapot_engine::lua::watchdog::{CHECK_BOUND, hook_bound};
 use teapot_lab::clock::{DEFAULT_BASE, ManualClock};
 use teapot_lua::watchdog::TICK;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::sock::{bounded, bounded_within};
 
 const CHILD_VAR: &str = "TEAPOT_LUA_STUCK_CHILD";
 
@@ -132,7 +133,8 @@ fn upstream() -> SocketAddr {
     let addr = listener.local_addr().expect("addr");
     std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { return };
+            let Ok(stream) = stream else { return };
+            let mut stream = bounded(stream);
             let mut head = Vec::new();
             let mut buf = [0_u8; 1024];
             while !head.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -153,8 +155,7 @@ fn upstream() -> SocketAddr {
 
 /// `GET <path>` through the proxy; the whole reply as text.
 fn get(proxy: SocketAddr, up: SocketAddr, path: &str) -> String {
-    let mut stream = TcpStream::connect(proxy).expect("connect");
-    stream.set_read_timeout(Some(HANG_GUARD)).expect("timeout");
+    let mut stream = bounded_within(TcpStream::connect(proxy).expect("connect"), HANG_GUARD);
     write!(
         stream,
         "GET http://{up}{path} HTTP/1.1\r\nhost: {up}\r\nconnection: close\r\n\r\n"

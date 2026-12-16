@@ -29,6 +29,7 @@ use teapot_test_support::refused::RefusedPort;
 use crate::authz_compare::teapot_command;
 use crate::exit_codes::{code, stderr, stdout};
 use crate::m5_surface::Surface;
+use teapot_test_support::sock::bounded_within;
 
 /// The surface of `proxy setup` (`m6_surface.rs`).
 pub const SURFACE: Surface = Surface {
@@ -186,8 +187,8 @@ impl World {
 
 /// `GET path` on a fresh connection: status and body.
 pub fn get(addr: SocketAddr, path: &str) -> (u16, Vec<u8>) {
-    let mut stream = TcpStream::connect_timeout(&addr, GUARD).expect("connect");
-    stream.set_read_timeout(Some(GUARD)).expect("timeout");
+    let stream = TcpStream::connect_timeout(&addr, GUARD).expect("connect");
+    let mut stream = bounded_within(stream, GUARD);
     stream
         .write_all(format!("GET {path} HTTP/1.1\r\nHost: phone\r\n\r\n").as_bytes())
         .expect("write");
@@ -338,8 +339,8 @@ pub fn files_holding(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
 
 /// One request on a fresh connection; the raw reply.
 fn exchange(addr: SocketAddr, request: &str) -> String {
-    let mut stream = TcpStream::connect_timeout(&addr, GUARD).expect("connect");
-    stream.set_read_timeout(Some(GUARD)).expect("timeout");
+    let stream = TcpStream::connect_timeout(&addr, GUARD).expect("connect");
+    let mut stream = bounded_within(stream, GUARD);
     stream.write_all(request.as_bytes()).expect("write");
     let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reply = Vec::new();

@@ -18,6 +18,7 @@ use teapot_store::project::ProjectDir;
 
 use crate::exit_codes::{code, stderr, stdout};
 use crate::flows::{Spec, project, spec};
+use teapot_test_support::sock::bounded_within;
 
 fn host_spec(host: &'static str, path: &str) -> Spec {
     Spec {
@@ -479,11 +480,11 @@ fn each_change_is_in_the_audit_log() {
 
 /// A plain-HTTP request through the proxy at `proxy`, to `host`.
 fn through(proxy: std::net::SocketAddr, host: &str) -> String {
-    let mut stream = TcpStream::connect(proxy).expect("connect");
+    let mut stream = bounded_within(
+        TcpStream::connect(proxy).expect("connect"),
+        Duration::from_secs(30),
+    );
     // A hang guard, not a performance bound.
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .expect("timeout");
     write!(
         stream,
         "GET http://{host}/x HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"

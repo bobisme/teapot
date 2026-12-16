@@ -834,6 +834,7 @@ mod tests {
 
     use serde_json::json;
     use teapot_api::registry::CollectItems;
+    use teapot_test_support::sock::bounded_within;
     use teapot_testbed::server::Testbed;
     use teapot_tui::bridge::Bridge;
 
@@ -939,8 +940,7 @@ mod tests {
     };
 
     fn get(proxy: SocketAddr, origin: SocketAddr, path: &str) {
-        let mut stream = TcpStream::connect(proxy).expect("connect");
-        stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+        let mut stream = bounded_within(TcpStream::connect(proxy).expect("connect"), GUARD);
         write!(
             stream,
             "GET http://{origin}{path} HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"
@@ -1109,8 +1109,7 @@ mod tests {
         );
         call(&here.endpoint, "intercept.on", &json!({}));
         let sender = std::thread::spawn(move || {
-            let mut stream = TcpStream::connect(proxy).expect("connect");
-            stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+            let mut stream = bounded_within(TcpStream::connect(proxy).expect("connect"), GUARD);
             write!(
                 stream,
                 "GET http://{origin}/held HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"

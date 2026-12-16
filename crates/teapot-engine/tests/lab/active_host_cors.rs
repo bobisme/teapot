@@ -51,6 +51,7 @@ use teapot_store::findings::{self, FindingQuery};
 use teapot_store::open::open_read;
 use teapot_store::project::ProjectDir;
 use teapot_test_support::pair;
+use teapot_test_support::sock::bounded_within;
 use teapot_testbed::catalogue;
 use teapot_testbed::server::{StartError, Testbed};
 
@@ -213,8 +214,10 @@ ports = [{port}]
         let port = self.testbed.http_addr().port();
         let authority = format!("{host}:{port}");
         let before = self.query("SELECT count(*) FROM flows");
-        let mut stream = TcpStream::connect(self.started.listener).expect("connect");
-        stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+        let mut stream = bounded_within(
+            TcpStream::connect(self.started.listener).expect("connect"),
+            GUARD,
+        );
         write!(
             stream,
             "GET http://{authority}{path} HTTP/1.1\r\nhost: {authority}\r\nconnection: close\r\n\r\n"

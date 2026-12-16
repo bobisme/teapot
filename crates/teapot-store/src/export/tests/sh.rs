@@ -289,10 +289,10 @@ fn curl_available() -> bool {
 /// returns the bytes read. The 30 s read timeout is a hang guard only.
 fn serve_once(listener: TcpListener) -> std::thread::JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept");
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(30)))
-            .expect("timeout");
+        let mut stream = teapot_test_support::sock::bounded_within(
+            listener.accept().expect("accept").0,
+            std::time::Duration::from_secs(30),
+        );
         let mut seen = Vec::new();
         let mut chunk = [0u8; 4096];
         loop {

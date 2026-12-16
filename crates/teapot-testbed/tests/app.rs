@@ -11,6 +11,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use teapot_test_support::sock::bounded_within;
 use teapot_testbed::endpoints::app::router::{CONTROL_PREFIX, groups};
 use teapot_testbed::endpoints::app::state;
 use teapot_testbed::routes::ROUTES;
@@ -31,8 +32,7 @@ fn app_turn() -> MutexGuard<'static, ()> {
 /// One request over a fresh connection: status, head and body (every answer of
 /// this group carries `Content-Length`, and the connection is closed after it).
 fn call(addr: SocketAddr, method: &str, target: &str, extra: &str) -> (u16, String, String) {
-    let mut s = TcpStream::connect(addr).expect("connect");
-    s.set_read_timeout(Some(TIMEOUT)).expect("timeout");
+    let mut s = bounded_within(TcpStream::connect(addr).expect("connect"), TIMEOUT);
     let body = if method == "POST" { "x=1" } else { "" };
     let req = format!(
         "{method} {target} HTTP/1.1\r\nHost: testbed\r\nConnection: close\r\n{extra}Content-Length: {}\r\n\r\n{body}",

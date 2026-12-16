@@ -26,6 +26,7 @@ use teapot_store::project::ProjectDir;
 use teapot_test_support::pipe::read_all;
 
 use crate::exit_codes::{code, stderr, stdout};
+use teapot_test_support::sock::bounded_within;
 
 /// A hang guard, not a performance bound.
 const GUARD: Duration = Duration::from_secs(45);
@@ -207,8 +208,7 @@ pub fn send(
         || (to.to_string(), path.to_owned()),
         |listener| (listener.to_owned(), format!("http://{to}{path}")),
     );
-    let mut stream = TcpStream::connect(connect).expect("connect");
-    stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+    let mut stream = bounded_within(TcpStream::connect(connect).expect("connect"), GUARD);
     let mut head = format!("{method} {target} HTTP/1.1\r\nhost: {to}\r\nconnection: close\r\n");
     for (n, v) in headers {
         let _ = write!(head, "{n}: {v}\r\n");

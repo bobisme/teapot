@@ -30,13 +30,13 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::authz_compare::teapot_command;
 use crate::exit_codes::{code, stderr, stdout};
+use teapot_test_support::sock::bounded_within;
 
 const GUARD: Duration = Duration::from_secs(30);
 pub const FORM: &str = "Content-Type: application/x-www-form-urlencoded";
 
 pub fn exchange(at: SocketAddr, request: &str) -> String {
-    let mut stream = TcpStream::connect(at).expect("connect");
-    stream.set_read_timeout(Some(GUARD)).expect("timeout");
+    let mut stream = bounded_within(TcpStream::connect(at).expect("connect"), GUARD);
     stream.write_all(request.as_bytes()).expect("write");
     let mut got = Vec::new();
     stream.read_to_end(&mut got).expect("read");

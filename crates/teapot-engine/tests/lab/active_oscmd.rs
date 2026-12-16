@@ -19,6 +19,7 @@ use teapot_lua::api::check_ctx::TIMING_PROBES;
 use teapot_lua::ops::OpValue;
 use teapot_store::open::open_read;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::sock::bounded_within;
 use teapot_testbed::server::Testbed;
 
 const GUARD: Duration = Duration::from_secs(120);
@@ -117,8 +118,10 @@ impl Lab {
     fn base(&self, path: &str) -> FlowId {
         let origin = self.testbed.http_addr();
         let before = self.query("SELECT count(*) FROM flows");
-        let mut stream = TcpStream::connect(self.started.listener).expect("connect");
-        stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+        let mut stream = bounded_within(
+            TcpStream::connect(self.started.listener).expect("connect"),
+            GUARD,
+        );
         write!(
             stream,
             "GET http://{origin}{path} HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"

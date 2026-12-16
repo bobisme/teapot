@@ -59,6 +59,7 @@ use teapot_test_support::refused::RefusedPort;
 
 use crate::exit_codes::{stderr, stdout};
 use crate::kill::{GUARD, Scratch, exchange, recover, start_engine, wait_exit, walk};
+use teapot_test_support::sock::{Bounded, bounded_within};
 
 const QUERY: &str = "LEAK-QUERY-1a2b";
 const AUTHZ: &str = "LEAK-AUTHZ-3c4d";
@@ -106,7 +107,7 @@ fn contains(haystack: &[u8], needle: &str) -> bool {
 
 // ---------------------------------------------------------------- upstream
 
-fn read_head(stream: &mut TcpStream) -> Vec<u8> {
+fn read_head(stream: &mut Bounded<TcpStream>) -> Vec<u8> {
     let mut head = Vec::new();
     let mut byte = [0_u8; 1];
     while !head.ends_with(b"\r\n\r\n") && head.len() < 64 * 1024 {
@@ -157,9 +158,9 @@ fn upstream() -> SocketAddr {
     let addr = listener.local_addr().expect("addr");
     std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { return };
+            let Ok(stream) = stream else { return };
             std::thread::spawn(move || {
-                let _ = stream.set_read_timeout(Some(GUARD));
+                let mut stream = bounded_within(stream, GUARD);
                 let head = read_head(&mut stream);
                 let mut body = vec![0_u8; content_length(&head)];
                 let _ = stream.read_exact(&mut body);
@@ -232,8 +233,7 @@ fn client_hello(name: &str) -> Vec<u8> {
 /// The WebSocket exchange through the proxy: handshake, one message each
 /// way, close.
 fn websocket(proxy: SocketAddr, port: u16) -> Vec<u8> {
-    let mut stream = TcpStream::connect(proxy).expect("connect");
-    stream.set_read_timeout(Some(GUARD)).expect("timeout");
+    let mut stream = bounded_within(TcpStream::connect(proxy).expect("connect"), GUARD);
     write!(
         stream,
         "GET http://{HOST}:{port}/ws HTTP/1.1\r\nhost: {HOST}:{port}\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: {WS_KEY}\r\nsec-websocket-version: 13\r\n\r\n"
@@ -269,10 +269,10 @@ fn tls_name(proxy: SocketAddr) -> Vec<u8> {
             drop(stream);
         }
     });
-    let mut stream = TcpStream::connect(proxy).expect("connect");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("timeout");
+    let mut stream = bounded_within(
+        TcpStream::connect(proxy).expect("connect"),
+        Duration::from_secs(10),
+    );
     write!(
         stream,
         "CONNECT 127.0.0.1:{port} HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\n\r\n"
@@ -304,8 +304,8 @@ fn take_the_port_if_free(port: u16) -> bool {
     };
     std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { return };
-            let _ = stream.set_read_timeout(Some(GUARD));
+            let Ok(stream) = stream else { return };
+            let mut stream = bounded_within(stream, GUARD);
             let _ = read_head(&mut stream);
             let _ = stream.write_all(
                 b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",

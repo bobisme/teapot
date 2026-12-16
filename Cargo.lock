@@ -3657,6 +3657,7 @@ dependencies = [
  "futures-util",
  "rcgen",
  "rustls",
+ "teapot-test-support",
  "tokio",
  "url",
  "wreq",
@@ -3771,6 +3772,7 @@ dependencies = [
  "socket2",
  "teapot-core",
  "teapot-lab",
+ "teapot-test-support",
  "thiserror",
  "time",
 ]

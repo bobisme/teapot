@@ -29,6 +29,7 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::exit_codes::{code, stderr, stdout};
 use crate::m6_surface::Surface;
+use teapot_test_support::sock::bounded_within;
 
 pub const SURFACE: Surface = Surface {
     bone: "bn-a4rr",
@@ -245,8 +246,8 @@ impl Server {
             .bind(&"127.0.0.2:0".parse::<SocketAddr>().expect("addr").into())
             .expect("bind");
         socket.connect(&self.http.into()).expect("connect");
-        let mut target: TcpStream = socket.into();
-        target.set_read_timeout(Some(GUARD)).expect("timeout");
+        let target: TcpStream = socket.into();
+        let mut target = bounded_within(target, GUARD);
         target.write_all(&sent).expect("send");
         // The fixed answer, read whole; the connection stays open for more
         // requests, so this does not wait for it to close.
@@ -1039,7 +1040,7 @@ impl FakeApi {
         seen: &Mutex<Vec<Seen>>,
         handler: &Mutex<Handler>,
     ) -> std::io::Result<()> {
-        tcp.set_read_timeout(Some(GUARD))?;
+        let tcp = bounded_within(tcp, GUARD);
         let conn = rustls::ServerConnection::new(config).map_err(std::io::Error::other)?;
         let mut tls = rustls::StreamOwned::new(conn, tcp);
         let mut buf = Vec::new();
@@ -1648,8 +1649,8 @@ fn a_callback_past_the_capture_limits_is_polled_whole() {
             .bind(&"127.0.0.2:0".parse::<SocketAddr>().expect("addr").into())
             .expect("bind");
         socket.connect(&server.http.into()).expect("connect");
-        let mut target: TcpStream = socket.into();
-        target.set_read_timeout(Some(GUARD)).expect("timeout");
+        let target: TcpStream = socket.into();
+        let mut target = bounded_within(target, GUARD);
         // The server may stop reading at its limit and close.
         let _ = target.write_all(sent);
         let _ = target.shutdown(std::net::Shutdown::Write);

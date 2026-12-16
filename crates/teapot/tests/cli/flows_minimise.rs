@@ -31,6 +31,7 @@ use crate::authz_compare::teapot_command;
 use crate::exit_codes::{code, stderr, stdout};
 use crate::json_schema::check;
 use crate::m5_surface::{Case, Surface};
+use teapot_test_support::sock::bounded_within;
 
 /// What the shared CLI checks need from `flows minimise`.
 pub const SURFACE: Surface = Surface {
@@ -100,8 +101,7 @@ const NOISE: &[&str] = &[
 const TENANT: &str = "/app/_tenant?page=2&debug=1&sort=name";
 
 fn exchange(at: SocketAddr, request: &str) -> String {
-    let mut stream = TcpStream::connect(at).expect("connect");
-    stream.set_read_timeout(Some(GUARD)).expect("timeout");
+    let mut stream = bounded_within(TcpStream::connect(at).expect("connect"), GUARD);
     stream.write_all(request.as_bytes()).expect("write");
     let mut got = Vec::new();
     stream.read_to_end(&mut got).expect("read");

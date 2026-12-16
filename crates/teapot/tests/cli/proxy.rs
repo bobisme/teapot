@@ -35,6 +35,7 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::exit_codes::{code, stderr, stdout};
 use crate::test_support::LockedWrongEngine;
+use teapot_test_support::sock::bounded_within;
 
 /// Hang guard for one wait (an engine up, a line, a process gone): far
 /// above what it takes, so a slow machine never trips it.
@@ -635,8 +636,7 @@ fn a_request_through_the_engine_raises_the_flow_count() {
     assert_eq!(world.health()["counters"]["flows"]["completed"], 0);
 
     let listener = engine["listener"].as_str().expect("listener");
-    let mut stream = TcpStream::connect(listener).expect("connect");
-    stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+    let mut stream = bounded_within(TcpStream::connect(listener).expect("connect"), GUARD);
     write!(
         stream,
         "GET http://{origin}/hello HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\nproxy-connection: keep-alive\r\n\r\n"

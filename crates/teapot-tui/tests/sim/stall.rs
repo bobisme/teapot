@@ -65,6 +65,7 @@ use teapot_tui::bridge::Bridge;
 use teapot_tui::render_backend::{Event, Key, LogBuffer, Simulator};
 
 use super::support::LARGE;
+use teapot_test_support::sock::{Bounded, bounded_within};
 
 /// Hang guard for every wait: never a performance bound.
 const HANG: Duration = Duration::from_secs(60);
@@ -108,11 +109,14 @@ fn fast_origin() -> SocketAddr {
             let Ok(stream) = stream else { continue };
             let _ = stream.set_nodelay(true);
             thread::spawn(move || {
+                let stream = bounded_within(stream, HANG);
                 let mut reader = BufReader::new(stream.try_clone().expect("clone"));
                 let mut writer = stream;
                 let mut line = String::new();
                 loop {
-                    // A request head (the load sends no body).
+                    // A request head (the load sends no body); each request has
+                    // the whole bound.
+                    writer.restart();
                     let mut blank = false;
                     while !blank {
                         line.clear();
@@ -146,7 +150,7 @@ fn load(
     let (stop, paused) = (&flags[0], &flags[1]);
     let lanes = LOAD_CONNECTIONS as u64;
     let per_lane = RATE / lanes;
-    let mut stream: Option<(BufReader<TcpStream>, TcpStream)> = None;
+    let mut stream: Option<(BufReader<Bounded<TcpStream>>, Bounded<TcpStream>)> = None;
     let mut began = Instant::now();
     let mut sent = 0_u64;
     let mut scheduled = 0_u64;
@@ -168,7 +172,7 @@ fn load(
                 thread::sleep(Duration::from_millis(10));
                 continue;
             };
-            let _ = s.set_read_timeout(Some(HANG));
+            let s = bounded_within(s, HANG);
             let _ = s.set_nodelay(true);
             stream = Some((BufReader::new(s.try_clone().expect("clone")), s));
         }
@@ -177,6 +181,8 @@ fn load(
         };
         sent += 1;
         scheduled += 1;
+        // One request, one bound: the connection lives for the whole load.
+        writer.restart();
         let request =
             format!("GET http://{origin}/load/{lane}/{sent} HTTP/1.1\r\nhost: {origin}\r\n\r\n");
         let mut ok = writer.write_all(request.as_bytes()).is_ok();
@@ -441,6 +447,7 @@ pub fn holding_origin(heard: mpsc::Sender<()>) -> SocketAddr {
             let Ok(stream) = stream else { continue };
             let heard = heard.clone();
             thread::spawn(move || {
+                let stream = bounded_within(stream, HANG);
                 let mut reader = BufReader::new(stream.try_clone().expect("clone"));
                 let mut writer = stream;
                 let mut line = String::new();
@@ -460,7 +467,9 @@ pub fn holding_origin(heard: mpsc::Sender<()>) -> SocketAddr {
                     return;
                 }
                 let _ = heard.send(());
-                // Held: read until the peer gives up.
+                // Held: read until the peer gives up (or the bound, which is
+                // longer than any test here).
+                writer.restart();
                 let mut sink = [0_u8; 256];
                 while reader.read(&mut sink).is_ok_and(|n| n > 0) {}
             });
@@ -555,8 +564,10 @@ pub fn run_ui(sim: &mut Simulator<App>, period: Duration) {
 
 /// Captures one request to `origin` and returns its flow ID.
 fn capture(engine: &Engine, origin: SocketAddr) -> u64 {
-    let mut stream = TcpStream::connect(engine.listener()).expect("connect");
-    stream.set_read_timeout(Some(HANG)).expect("hang guard");
+    let mut stream = bounded_within(
+        TcpStream::connect(engine.listener()).expect("connect"),
+        HANG,
+    );
     write!(
         stream,
         "GET http://{origin}/capture HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"

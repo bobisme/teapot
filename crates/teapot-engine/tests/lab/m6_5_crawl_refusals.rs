@@ -52,6 +52,7 @@ use teapot_lab::clock::LabClock;
 use teapot_store::config::challenge::ChallengeConfig;
 
 use super::m6_impersonate::{HOST, on_runtime, retry_jobs, tcp_replay_client, unbound};
+use teapot_test_support::sock::bounded_within;
 
 const CLEAR: &str = "teapot upstream override clear profile.example.test";
 const CHALLENGE: &[u8] = b"HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -97,14 +98,12 @@ impl Site {
         let (log, flag) = (Arc::clone(&seen), Arc::clone(&stop));
         let thread = thread::spawn(move || {
             while !flag.load(Ordering::SeqCst) {
-                let Ok((mut stream, _)) = listener.accept() else {
+                let Ok((stream, _)) = listener.accept() else {
                     thread::sleep(Duration::from_millis(5));
                     continue;
                 };
                 stream.set_nonblocking(false).expect("blocking stream");
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .expect("peer timeout");
+                let mut stream = bounded_within(stream, Duration::from_secs(5));
                 let mut request = Vec::new();
                 let mut piece = [0_u8; 4096];
                 while !request.windows(4).any(|w| w == b"\r\n\r\n") {

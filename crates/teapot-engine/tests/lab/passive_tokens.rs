@@ -40,6 +40,7 @@ use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
 use teapot_store::findings::{self, FindingQuery, FindingRow};
 use teapot_store::open::open_read;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::sock::bounded_within;
 use teapot_testbed::catalogue::Scheme;
 use teapot_testbed::endpoints::app::passive;
 use teapot_testbed::server::Testbed;
@@ -144,8 +145,7 @@ fn get(listener: SocketAddr, host: &str, path: &str) -> (u16, String) {
 
 /// [`get`] with `extra` request header lines (each ending `\r\n`).
 fn get_with(listener: SocketAddr, host: &str, path: &str, extra: &str) -> (u16, String) {
-    let mut stream = TcpStream::connect(listener).expect("connect");
-    stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+    let mut stream = bounded_within(TcpStream::connect(listener).expect("connect"), GUARD);
     write!(
         stream,
         "GET http://{host}{path} HTTP/1.1\r\nhost: {host}\r\n{extra}connection: close\r\n\r\n"

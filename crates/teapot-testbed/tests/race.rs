@@ -22,6 +22,7 @@ use serde_json::Value;
 use teapot_core::baseline::{Baseline, RECOMMENDED_SAMPLES, Sample};
 use teapot_core::flow::Headers;
 use teapot_lab::driver::{Lab, name_task};
+use teapot_test_support::sock::bounded_within;
 use teapot_testbed::catalogue;
 use teapot_testbed::endpoints::app::race::{self, Verdict};
 use teapot_testbed::endpoints::app::state;
@@ -60,8 +61,7 @@ impl Reply {
 }
 
 fn call(addr: SocketAddr, method: &str, target: &str) -> Reply {
-    let mut s = TcpStream::connect(addr).expect("connect");
-    s.set_read_timeout(Some(TIMEOUT)).expect("timeout");
+    let mut s = bounded_within(TcpStream::connect(addr).expect("connect"), TIMEOUT);
     let req = format!(
         "{method} {target} HTTP/1.1\r\nHost: testbed\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
     );

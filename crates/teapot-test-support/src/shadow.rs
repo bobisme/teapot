@@ -201,10 +201,8 @@ mod tests {
         })
     }
 
-    fn heard(mut stream: TcpStream) -> String {
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("read timeout");
+    fn heard(stream: TcpStream) -> String {
+        let mut stream = crate::sock::bounded_within(stream, Duration::from_secs(5));
         let mut text = String::new();
         let _ = stream.read_to_string(&mut text);
         text

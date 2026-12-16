@@ -38,6 +38,7 @@ use teapot_store::writer::{Writer, WriterConfig};
 use time::OffsetDateTime;
 
 use crate::exit_codes::{code, stderr, stdout};
+use teapot_test_support::sock::bounded_within;
 
 /// A hang guard, far above what any wait takes.
 const GUARD: Duration = Duration::from_secs(45);
@@ -98,9 +99,9 @@ impl Drop for Shop {
     }
 }
 
-fn serve(mut stream: TcpStream) {
+fn serve(stream: TcpStream) {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut stream = bounded_within(stream, Duration::from_secs(10));
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let head_end = loop {
@@ -323,8 +324,7 @@ fn send(
     body: &str,
 ) -> String {
     let listener = engine["listener"].as_str().expect("listener");
-    let mut stream = TcpStream::connect(listener).expect("connect");
-    stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+    let mut stream = bounded_within(TcpStream::connect(listener).expect("connect"), GUARD);
     let mut head = format!("{method} http://{origin}{target} HTTP/1.1\r\nhost: {origin}\r\n");
     for (n, v) in headers {
         let _ = write!(head, "{n}: {v}\r\n");
@@ -986,8 +986,7 @@ fn exchange(
     body: &str,
 ) -> Answer {
     let listener = engine["listener"].as_str().expect("listener");
-    let mut stream = TcpStream::connect(listener).expect("connect");
-    stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+    let mut stream = bounded_within(TcpStream::connect(listener).expect("connect"), GUARD);
     let mut head = format!("{method} http://{origin}{target} HTTP/1.1\r\nhost: {origin}\r\n");
     for (n, v) in headers {
         let _ = write!(head, "{n}: {v}\r\n");

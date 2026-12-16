@@ -34,6 +34,7 @@ use teapot_engine::obs::log::LogOptions;
 use teapot_engine::obs::status::HealthSnapshot;
 use teapot_store::lock::EngineLock;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::sock::{bounded, bounded_within};
 
 const CHILD_VAR: &str = "TEAPOT_OBS_TEST_CHILD";
 
@@ -155,7 +156,8 @@ fn upstream() -> SocketAddr {
     let addr = listener.local_addr().expect("addr");
     std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { return };
+            let Ok(stream) = stream else { return };
+            let mut stream = bounded(stream);
             let mut head = Vec::new();
             let mut buf = [0_u8; 1024];
             while !head.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -179,10 +181,8 @@ fn upstream() -> SocketAddr {
 /// Sends `request` on a new connection and reads until the engine closes
 /// (or ten seconds of silence).
 fn exchange(proxy: SocketAddr, request: &[u8]) -> Vec<u8> {
-    let mut stream = TcpStream::connect(proxy).expect("connect");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("timeout");
+    let stream = TcpStream::connect(proxy).expect("connect");
+    let mut stream = bounded_within(stream, Duration::from_secs(10));
     stream.write_all(request).expect("write");
     let mut got = Vec::new();
     let mut buf = [0_u8; 4096];

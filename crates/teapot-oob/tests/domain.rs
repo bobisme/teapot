@@ -25,6 +25,7 @@ use teapot_oob::server::{self, Config, DomainConfig, HttpsConfig, Limits, Server
 use teapot_oob::store::Store;
 use teapot_oob::wire;
 use teapot_test_support::pair::udp_tcp_pair;
+use teapot_test_support::sock::{Bounded, bounded_within};
 
 const OK_KEEP: &[u8] =
     b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok";
@@ -238,7 +239,7 @@ fn split_reply(reply: &[u8]) -> (String, Vec<u8>) {
 }
 
 /// A TCP socket from [`TARGET`].
-fn target_tcp(to: SocketAddr) -> TcpStream {
+fn target_tcp(to: SocketAddr) -> Bounded<TcpStream> {
     let socket =
         socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).expect("socket");
     socket
@@ -246,10 +247,7 @@ fn target_tcp(to: SocketAddr) -> TcpStream {
         .expect("bind 127.0.0.2");
     socket.connect(&to.into()).expect("connect");
     let stream: TcpStream = socket.into();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("timeout");
-    stream
+    bounded_within(stream, Duration::from_secs(10))
 }
 
 fn interact(http: SocketAddr, bytes: &[u8]) -> Vec<u8> {
@@ -311,7 +309,9 @@ fn tcp(to: SocketAddr, msg: &[u8]) -> Option<Vec<u8>> {
     tcp_on(&mut stream, msg)
 }
 
-fn tcp_on(stream: &mut TcpStream, msg: &[u8]) -> Option<Vec<u8>> {
+fn tcp_on(stream: &mut Bounded<TcpStream>, msg: &[u8]) -> Option<Vec<u8>> {
+    // One query, one bound: a connection may carry many.
+    stream.restart();
     let mut framed = u16::try_from(msg.len())
         .expect("len")
         .to_be_bytes()
@@ -1036,9 +1036,10 @@ fn refused_handshake(https: SocketAddr, sni: &str) {
 }
 
 /// Reads `sock` until the server closes it; panics past `within`.
-fn closed_within(sock: &mut TcpStream, within: Duration) -> Duration {
+fn closed_within(sock: &Bounded<TcpStream>, within: Duration) -> Duration {
     let started = Instant::now();
-    sock.set_read_timeout(Some(within)).expect("timeout");
+    // The bound of this wait, on a second handle of the same socket.
+    let mut sock = bounded_within(TcpStream::try_clone(sock).expect("clone"), within);
     let mut buf = [0_u8; 4096];
     loop {
         match sock.read(&mut buf) {
@@ -1061,7 +1062,7 @@ fn closed_after_handshake(https: SocketAddr, pin: Pin, sni: &str) {
         conn.complete_io(&mut sock).expect("handshake");
     }
     sock.shutdown(std::net::Shutdown::Write).expect("shutdown");
-    closed_within(&mut sock, Duration::from_secs(10));
+    closed_within(&sock, Duration::from_secs(10));
 }
 
 /// bn-qmt1: a target that opens `https://<label>.<domain>/` and refuses the
@@ -1377,7 +1378,7 @@ fn hello_then_close(https: SocketAddr, bytes: &[u8]) {
         Err(e) if peer_closed(&e) => return,
         Err(e) => panic!("shutdown: {e}"),
     }
-    closed_within(&mut sock, Duration::from_secs(10));
+    closed_within(&sock, Duration::from_secs(10));
 }
 
 /// bn-qmt1 review th-3izu3c: the SNI is read from the raw `ClientHello`,
@@ -1505,8 +1506,8 @@ fn a_stalled_handshake_is_cut_at_the_timeout() {
     let (f, _, https) = https_fixture(limits);
     let label = f.mint().label;
     // Nothing at all.
-    let mut sock = target_tcp(https);
-    let took = closed_within(&mut sock, timeout + Duration::from_secs(5));
+    let sock = target_tcp(https);
+    let took = closed_within(&sock, timeout + Duration::from_secs(5));
     assert!(took >= Duration::from_millis(900), "{took:?}");
     // A ClientHello with the label, then nothing.
     let sni = format!("{label}.oob.test");
@@ -1516,7 +1517,7 @@ fn a_stalled_handshake_is_cut_at_the_timeout() {
     conn.write_tls(&mut hello).expect("hello");
     let mut sock = target_tcp(https);
     sock.write_all(&hello).expect("send");
-    let took = closed_within(&mut sock, timeout + Duration::from_secs(5));
+    let took = closed_within(&sock, timeout + Duration::from_secs(5));
     assert!(took >= Duration::from_millis(900), "{took:?}");
     let got = f.wait_for(1);
     assert_eq!(got.len(), 1, "{got:?}");
@@ -1990,14 +1991,12 @@ impl Scripted {
         let tcp_stop = Arc::clone(&stop);
         let tcp_thread = std::thread::spawn(move || {
             while !tcp_stop.load(Ordering::Relaxed) {
-                let Ok((mut stream, _)) = listener.accept() else {
+                let Ok((stream, _)) = listener.accept() else {
                     std::thread::sleep(tick);
                     continue;
                 };
                 stream.set_nonblocking(false).expect("blocking");
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .expect("timeout");
+                let mut stream = bounded_within(stream, Duration::from_secs(2));
                 let mut len = [0_u8; 2];
                 if stream.read_exact(&mut len).is_err() {
                     continue;
@@ -2204,8 +2203,8 @@ fn dns_tcp_idle_and_read_timeouts_are_counted_apart() {
         ..domain_config()
     };
     let f = fixture_with(Limits::default(), &domain, Arc::new(NoSuch::default()));
-    let mut idle = target_tcp(f.dns());
-    closed_within(&mut idle, Duration::from_secs(5));
+    let idle = target_tcp(f.dns());
+    closed_within(&idle, Duration::from_secs(5));
     assert_eq!(
         (f.reached("dns-tcp-idle-ms"), f.reached("dns-tcp-read-ms")),
         (1, 0)
@@ -2213,7 +2212,7 @@ fn dns_tcp_idle_and_read_timeouts_are_counted_apart() {
     // A length of 30, then 3 of its bytes.
     let mut part = target_tcp(f.dns());
     part.write_all(&[0, 30, 1, 2, 3]).expect("send");
-    closed_within(&mut part, Duration::from_secs(5));
+    closed_within(&part, Duration::from_secs(5));
     assert_eq!(
         (f.reached("dns-tcp-idle-ms"), f.reached("dns-tcp-read-ms")),
         (1, 1)

@@ -23,6 +23,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::exit_codes::{code, stderr, stdout};
+use teapot_test_support::sock::{Bounded, bounded_within};
 
 /// Hang guard for one read.
 const GUARD: Duration = Duration::from_secs(30);
@@ -215,8 +216,8 @@ impl World {
     fn serve(&self) -> JoinHandle<(String, String)> {
         let listener = self.proxy.try_clone().expect("clone");
         std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
-            stream.set_read_timeout(Some(GUARD)).expect("timeout");
+            let (stream, _) = listener.accept().expect("accept");
+            let mut stream = bounded_within(stream, GUARD);
             let connect = read_head(&mut stream);
             stream
                 .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
@@ -236,7 +237,7 @@ impl Drop for World {
     }
 }
 
-fn read_head(stream: &mut std::net::TcpStream) -> String {
+fn read_head(stream: &mut Bounded<std::net::TcpStream>) -> String {
     let mut head = Vec::new();
     let mut byte = [0_u8; 1];
     while !head.ends_with(b"\r\n\r\n") && head.len() < 64 * 1024 {

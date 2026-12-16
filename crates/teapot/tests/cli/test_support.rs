@@ -13,6 +13,7 @@ use teapot_api::socket::protocol::{
     encode,
 };
 use teapot_store::project::{Acquired, ProjectDir};
+use teapot_test_support::sock::bounded;
 
 /// A temp directory under a short, stable parent, independent of the caller's
 /// `TMPDIR`. Canonicalizing the path avoids logical-versus-physical path
@@ -90,7 +91,9 @@ impl LockedWrongEngine {
                     }
                     let mut decoder = FrameDecoder::new(MAX_CLIENT_FRAME);
                     let mut buf = [0_u8; 4096];
-                    let n = stream.read(&mut buf).expect("read client hello");
+                    let n = bounded(stream.try_clone().expect("clone"))
+                        .read(&mut buf)
+                        .expect("read client hello");
                     decoder.push(&buf[..n]).expect("decode client bytes");
                     let frame = decoder
                         .next_frame()

@@ -39,6 +39,7 @@ use super::m6_impersonate::{
     retry_jobs_with_host_limit, retry_jobs_with_time, retry_jobs_with_time_and_host_limit,
     serve_responses_and_count, tcp_replay_client, tcp_replay_client_with_time, unbound,
 };
+use teapot_test_support::sock::{Bounded, bounded_within};
 
 #[derive(Debug)]
 struct FakeBrowser {
@@ -191,24 +192,23 @@ fn serve_two_concurrent_challenges(
         let accept = |listener: &TcpListener| {
             let (stream, address) = listener.accept().expect("planned TLS connection");
             assert!(address.ip().is_loopback());
-            stream
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .expect("peer read timeout");
+            let stream = bounded_within(stream, Duration::from_secs(3));
             StreamOwned::new(
                 ServerConnection::new(Arc::clone(&config)).expect("TLS connection"),
                 stream,
             )
         };
-        let read_head = |stream: &mut StreamOwned<ServerConnection, std::net::TcpStream>| {
-            let mut request = Vec::new();
-            let mut piece = [0_u8; 1024];
-            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                let read = stream.read(&mut piece).expect("read TLS request");
-                assert_ne!(read, 0, "request head ended early");
-                request.extend_from_slice(&piece[..read]);
-            }
-            request
-        };
+        let read_head =
+            |stream: &mut StreamOwned<ServerConnection, Bounded<std::net::TcpStream>>| {
+                let mut request = Vec::new();
+                let mut piece = [0_u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = stream.read(&mut piece).expect("read TLS request");
+                    assert_ne!(read, 0, "request head ended early");
+                    request.extend_from_slice(&piece[..read]);
+                }
+                request
+            };
         let mut originals = Vec::new();
         let mut original_streams = Vec::new();
         for _ in 0..2 {
@@ -289,9 +289,7 @@ fn serve_tls_responses_and_count(
         let mut requests = Vec::new();
         for response in responses {
             let (stream, _) = listener.accept().expect("planned TLS connection");
-            stream
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .expect("TLS peer timeout");
+            let stream = bounded_within(stream, Duration::from_secs(3));
             let connection = ServerConnection::new(Arc::clone(&config)).expect("TLS connection");
             let mut stream = StreamOwned::new(connection, stream);
             let mut request = Vec::new();
@@ -1665,24 +1663,23 @@ fn serve_challenges_during_a_solve(
         let accept = |listener: &TcpListener| {
             let (stream, address) = listener.accept().expect("planned TLS connection");
             assert!(address.ip().is_loopback());
-            stream
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .expect("peer read timeout");
+            let stream = bounded_within(stream, Duration::from_secs(3));
             StreamOwned::new(
                 ServerConnection::new(Arc::clone(&config)).expect("TLS connection"),
                 stream,
             )
         };
-        let read_head = |stream: &mut StreamOwned<ServerConnection, std::net::TcpStream>| {
-            let mut request = Vec::new();
-            let mut piece = [0_u8; 1024];
-            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                let read = stream.read(&mut piece).expect("read TLS request");
-                assert_ne!(read, 0, "request head ended early");
-                request.extend_from_slice(&piece[..read]);
-            }
-            request
-        };
+        let read_head =
+            |stream: &mut StreamOwned<ServerConnection, Bounded<std::net::TcpStream>>| {
+                let mut request = Vec::new();
+                let mut piece = [0_u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = stream.read(&mut piece).expect("read TLS request");
+                    assert_ne!(read, 0, "request head ended early");
+                    request.extend_from_slice(&piece[..read]);
+                }
+                request
+            };
         let challenge = b"HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         let mut requests = Vec::new();
         let mut streams = Vec::new();

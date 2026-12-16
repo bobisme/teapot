@@ -14,6 +14,7 @@ use teapot_testbed::server::Testbed;
 use crate::exit_codes::{code, stderr, stdout};
 use crate::interop::{World, json_lines};
 use crate::m6_surface::{Surface, guide_commands, run_line};
+use teapot_test_support::sock::bounded_within;
 
 pub const SURFACE: Surface = Surface {
     bone: "bn-lc16",
@@ -158,11 +159,9 @@ fn config_disables_regular_detection_and_explicit_socks_mode_uses_only_socks() {
         !env.lines()
             .any(|line| line.to_ascii_lowercase().starts_with("all_proxy="))
     );
-    let mut client =
+    let client =
         TcpStream::connect(engine["listener"].as_str().expect("listener")).expect("connect");
-    client
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("timeout");
+    let mut client = bounded_within(client, Duration::from_secs(5));
     client.write_all(&[5, 1, 0]).expect("greeting");
     client.shutdown(Shutdown::Write).expect("close greeting");
     let mut reply = Vec::new();

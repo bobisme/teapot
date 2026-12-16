@@ -12,6 +12,7 @@ use teapot_test_support::pipe::{LineReader, read_all};
 
 use crate::exit_codes::{code, stderr, stdout};
 use crate::m6_surface::{Surface, command_args, guide_commands, run_line};
+use teapot_test_support::sock::bounded_within;
 
 pub const SURFACE: Surface = Surface {
     bone: "bn-3pxi",
@@ -68,10 +69,8 @@ fn run(home: &std::path::Path, args: &[&str]) -> Output {
 }
 
 fn request(addr: &str, target: &str, host: &str) -> String {
-    let mut stream = TcpStream::connect(addr).expect("connect");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("timeout");
+    let stream = TcpStream::connect(addr).expect("connect");
+    let mut stream = bounded_within(stream, Duration::from_secs(5));
     write!(
         stream,
         "GET {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"

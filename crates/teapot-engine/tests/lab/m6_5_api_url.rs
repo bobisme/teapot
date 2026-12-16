@@ -32,6 +32,7 @@ use teapot_engine::clock::SystemClock;
 use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
 use teapot_lab::pki::{LabPki, Variant};
 use teapot_store::project::ProjectDir;
+use teapot_test_support::sock::bounded_within;
 
 /// A hang guard for every wait here, not a performance bound.
 const GUARD: Duration = Duration::from_secs(60);
@@ -160,8 +161,7 @@ impl Drop for Fixture {
 }
 
 fn serve(stream: TcpStream, tls: Option<Arc<ServerConfig>>, route: &Route, seen: &Counters) {
-    stream.set_read_timeout(Some(GUARD)).expect("read guard");
-    stream.set_write_timeout(Some(GUARD)).expect("write guard");
+    let stream = bounded_within(stream, GUARD);
     if let Some(config) = tls {
         let conn = ServerConnection::new(config).expect("server connection");
         exchange(&mut StreamOwned::new(conn, stream), route, seen);

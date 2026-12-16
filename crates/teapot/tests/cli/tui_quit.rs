@@ -23,6 +23,7 @@ use teapot_test_support::pipe::PipeReader;
 use teapot_testbed::server::Testbed;
 
 use crate::exit_codes::{code, stderr, stdout};
+use teapot_test_support::sock::{Bounded, bounded_within};
 
 /// Hang guard for one wait.
 const GUARD: Duration = Duration::from_secs(45);
@@ -656,7 +657,7 @@ fn no_leftovers(world: &World) {
         .expect("no process of the test is left");
 }
 
-fn read_head(stream: &mut TcpStream) -> Vec<u8> {
+fn read_head(stream: &mut Bounded<TcpStream>) -> Vec<u8> {
     let mut head = Vec::new();
     while !head.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
         let mut chunk = [0_u8; 1024];
@@ -667,7 +668,7 @@ fn read_head(stream: &mut TcpStream) -> Vec<u8> {
     head
 }
 
-fn read_small_websocket_payload(stream: &mut TcpStream) -> Vec<u8> {
+fn read_small_websocket_payload(stream: &mut Bounded<TcpStream>) -> Vec<u8> {
     let mut head = [0_u8; 2];
     stream.read_exact(&mut head).expect("WebSocket frame head");
     let masked = head[1] & 0x80 != 0;
@@ -819,8 +820,7 @@ fn termination_signals_abort_a_paused_request() {
         );
         assert_eq!(world.json(&["intercept", "on"]).0, 0);
         let sender = std::thread::spawn(move || {
-            let mut stream = TcpStream::connect(listener).expect("connect");
-            stream.set_read_timeout(Some(GUARD)).expect("timeout");
+            let mut stream = bounded_within(TcpStream::connect(listener).expect("connect"), GUARD);
             write!(
                 stream,
                 "POST http://{address}/held HTTP/1.1\r\nhost: {address}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
@@ -1037,8 +1037,7 @@ fn leave_running_keeps_the_paused_flow_and_the_engine() {
         assert_eq!(world.json(args).0, 0, "{args:?}");
     }
     let sender = std::thread::spawn(move || {
-        let mut stream = TcpStream::connect(&listener).expect("connect");
-        stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+        let mut stream = bounded_within(TcpStream::connect(&listener).expect("connect"), GUARD);
         write!(
             stream,
             "GET http://{origin}/held HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"
@@ -1139,8 +1138,7 @@ fn stop_everything_forwards_the_paused_request_and_exits() {
         assert_eq!(world.json(args).0, 0, "{args:?}");
     }
     let sender = std::thread::spawn(move || {
-        let mut stream = TcpStream::connect(listener).expect("connect");
-        stream.set_read_timeout(Some(GUARD)).expect("timeout");
+        let mut stream = bounded_within(TcpStream::connect(listener).expect("connect"), GUARD);
         write!(
             stream,
             "GET http://{origin}/held HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"
@@ -1185,8 +1183,7 @@ fn stop_forwards_a_paused_websocket_message_without_waiting_for_the_open_upgrade
     let (delivered_tx, delivered_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let server = std::thread::spawn(move || {
-        let (mut stream, _) = origin.accept().expect("upgrade at origin");
-        stream.set_read_timeout(Some(GUARD)).expect("origin guard");
+        let mut stream = bounded_within(origin.accept().expect("upgrade at origin").0, GUARD);
         let head = read_head(&mut stream);
         assert!(String::from_utf8_lossy(&head).contains("/socket"));
         stream
@@ -1207,10 +1204,10 @@ fn stop_forwards_a_paused_websocket_message_without_waiting_for_the_open_upgrade
         .as_str()
         .expect("engine log")
         .to_owned();
-    let mut websocket = TcpStream::connect(listener).expect("connect to proxy");
-    websocket
-        .set_read_timeout(Some(GUARD))
-        .expect("client guard");
+    let mut websocket = bounded_within(
+        TcpStream::connect(listener).expect("connect to proxy"),
+        GUARD,
+    );
     write!(
         websocket,
         "GET http://{address}/socket HTTP/1.1\r\nhost: {address}\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\nsec-websocket-version: 13\r\n\r\n"
@@ -1269,8 +1266,8 @@ fn shutdown_waits_for_the_released_flow_after_an_unrelated_flow_finishes() {
     let (tx, rx) = std::sync::mpsc::channel();
     let server = std::thread::spawn(move || {
         for _ in 0..3 {
-            let (mut stream, _) = origin.accept().expect("accept");
-            stream.set_read_timeout(Some(GUARD)).expect("timeout");
+            let (stream, _) = origin.accept().expect("accept");
+            let mut stream = bounded_within(stream, GUARD);
             let mut request = Vec::new();
             while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
                 let mut chunk = [0; 4096];
@@ -1297,8 +1294,7 @@ fn shutdown_waits_for_the_released_flow_after_an_unrelated_flow_finishes() {
     let request = |method: &'static str, path: &'static str| {
         let listener = listener.clone();
         std::thread::spawn(move || {
-            let mut stream = TcpStream::connect(listener).expect("connect");
-            stream.set_read_timeout(Some(GUARD)).expect("timeout");
+            let mut stream = bounded_within(TcpStream::connect(listener).expect("connect"), GUARD);
             write!(stream, "{method} http://{address}{path} HTTP/1.1\r\nhost: {address}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").expect("request");
             let mut response = String::new();
             stream.read_to_string(&mut response).expect("response");
@@ -1314,8 +1310,7 @@ fn shutdown_waits_for_the_released_flow_after_an_unrelated_flow_finishes() {
         assert!(began.elapsed() < GUARD, "nothing paused");
         std::thread::sleep(Duration::from_millis(25));
     }
-    let mut late = TcpStream::connect(&listener).expect("late connect");
-    late.set_read_timeout(Some(GUARD)).expect("timeout");
+    let mut late = bounded_within(TcpStream::connect(&listener).expect("late connect"), GUARD);
     write!(late, "POST http://{address}/late HTTP/1.1\r\nhost: {address}\r\ncontent-length: 2\r\nconnection: close\r\n\r\na").expect("partial request");
     let began = Instant::now();
     while !world
@@ -1329,10 +1324,10 @@ fn shutdown_waits_for_the_released_flow_after_an_unrelated_flow_finishes() {
     }
     // This connection is accepted and completes protocol negotiation before
     // shutdown, but has not yet asked to admit a target.
-    let mut late_socks = TcpStream::connect(&listener).expect("late SOCKS connect");
-    late_socks
-        .set_read_timeout(Some(GUARD))
-        .expect("SOCKS timeout");
+    let mut late_socks = bounded_within(
+        TcpStream::connect(&listener).expect("late SOCKS connect"),
+        GUARD,
+    );
     late_socks.write_all(&[5, 1, 0]).expect("SOCKS greeting");
     let mut greeting = [0_u8; 2];
     late_socks
@@ -1349,6 +1344,8 @@ fn shutdown_waits_for_the_released_flow_after_an_unrelated_flow_finishes() {
         "the listener is closed before draining admitted work"
     );
     let port = address.port().to_be_bytes();
+    // The drain began since: each step below has the whole bound again.
+    late_socks.restart();
     late_socks
         .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, port[0], port[1]])
         .expect("late SOCKS target");
@@ -1358,9 +1355,11 @@ fn shutdown_waits_for_the_released_flow_after_an_unrelated_flow_finishes() {
         0,
         "an accepted SOCKS connection cannot admit a target during drain"
     );
+    late.restart();
     late.write_all(b"b").expect("complete late request");
     let (seen, mut late_origin) = rx.recv_timeout(GUARD).expect("late hold forwarded");
     assert!(seen.contains("/late"));
+    unrelated_origin.restart();
     unrelated_origin
         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         .expect("unrelated response");
@@ -1371,6 +1370,7 @@ fn shutdown_waits_for_the_released_flow_after_an_unrelated_flow_finishes() {
             .expect("unrelated")
             .starts_with("HTTP/1.1 200")
     );
+    held_origin.restart();
     held_origin
         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         .expect("held response");
@@ -1395,11 +1395,13 @@ fn shutdown_waits_for_the_released_flow_after_an_unrelated_flow_finishes() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+    late_origin.restart();
     late_origin
         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         .expect("late response");
     drop(late_origin);
     let mut late_response = String::new();
+    late.restart();
     late.read_to_string(&mut late_response)
         .expect("late response");
     assert!(late_response.starts_with("HTTP/1.1 200"));
@@ -1428,8 +1430,7 @@ fn forwarding_shutdown_reports_a_drain_timeout() {
     );
     assert_eq!(world.json(&["intercept", "on"]).0, 0);
     let client = std::thread::spawn(move || {
-        let mut stream = TcpStream::connect(listener).expect("connect");
-        stream.set_read_timeout(Some(GUARD)).expect("timeout");
+        let mut stream = bounded_within(TcpStream::connect(listener).expect("connect"), GUARD);
         write!(
             stream,
             "GET http://{address}/held HTTP/1.1\r\nhost: {address}\r\nconnection: close\r\n\r\n"
@@ -1508,10 +1509,7 @@ fn enforced_tui_role() {
     let listener = TcpListener::bind("10.99.1.1:8080").expect("private origin");
     let origin = std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let mut stream = stream;
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .expect("read timeout");
+            let mut stream = bounded_within(stream, Duration::from_secs(2));
             read_head(&mut stream);
             let _ = stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");

@@ -160,8 +160,7 @@ fn ok(started: &Started, command: &str, args: &Value) -> Value {
 /// One GET through the proxy to `host` (an authority naming `origin`'s
 /// port); the status code.
 fn get(listener: SocketAddr, host: &str, path: &str) -> u16 {
-    let mut stream = TcpStream::connect(listener).expect("connect");
-    stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+    let mut stream = bounded_within(TcpStream::connect(listener).expect("connect"), GUARD);
     write!(
         stream,
         "GET http://{host}{path} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n\r\n"
