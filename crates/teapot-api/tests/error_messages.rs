@@ -866,11 +866,15 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
         "record_words",
         RECORDED,
     ),
+    ("teapot-core/src/redact/message.rs", "record_word", RECORDED),
     (
         "teapot-core/src/redact/message.rs",
         "shield_secret_refs",
         RECORDED,
     ),
+    // bn-1mmnk: writes each selector back at the mark it found, with the
+    // secret formats read in it.
+    ("teapot-core/src/redact/message.rs", "unmark", SLICE),
     (
         "teapot-api/src/registry/redaction.rs",
         "clipped_for_record",

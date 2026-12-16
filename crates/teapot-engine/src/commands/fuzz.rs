@@ -1245,8 +1245,8 @@ fn jwt_refused_note(refusal: JwtRefusal) -> String {
 fn at_error(error: &SelectError, set: &PointSet) -> String {
     match set.jwt_refused {
         Some(refusal) if matches!(error, SelectError::NoMatch { .. }) => {
-            // The note first: the redactor masks every `;` part after a
-            // `cookie:` in the error's spec as a cookie list.
+            // The note first, then the error with its quoted spec (a
+            // selector the recorder keeps as written, bn-1mmnk).
             format!("--at: {}; {error}", jwt_refused_note(refusal))
         }
         _ => format!("--at: {error}"),

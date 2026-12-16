@@ -958,6 +958,46 @@ mod tests {
         );
     }
 
+    /// bn-1mmnk: a selector the user typed (a point spec after `--at`, a
+    /// point id) is a name, so an error and its advice keep it as written;
+    /// a value (the same names given one, a value written where a selector
+    /// goes, prose the text cannot tell from a value) is withheld. Both
+    /// sides, one table ([`SELECTOR_CASES`]), every way a message is made.
+    #[test]
+    fn a_selector_reads_as_written_and_a_value_is_withheld() {
+        use crate::registry::{Advice, AdviceLevel, CommandError};
+        use teapot_core::redact::message::SELECTOR_CASES;
+        type Record<'a> = &'a dyn Fn(&str) -> String;
+        let surfaces: [(&str, Record<'_>); 3] = [
+            ("message", &message_for_record),
+            ("error", &|t| {
+                CommandError::usage("bad-at", t).message().to_owned()
+            }),
+            ("advice", &|t| {
+                CommandError::usage("bad-at", "x")
+                    .with_advice(Advice::new(AdviceLevel::Warn, "bad-at", t))
+                    .advice()[0]
+                    .message
+                    .clone()
+            }),
+        ];
+        let mut failed = Vec::new();
+        for case in SELECTOR_CASES {
+            for (surface, record) in &surfaces {
+                let got = record(case.text);
+                let wrong = if case.values.is_empty() {
+                    got != case.text
+                } else {
+                    case.values.iter().any(|v| got.contains(v))
+                } || record(&got) != got;
+                if wrong {
+                    failed.push(format!("{surface}: {:?}\n  -> {got:?}", case.text));
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
     /// bn-13yf: a credential header is found at the first colon of a word,
     /// with no white space after it, in any case, quoted as JSON or not;
     /// a cookie keeps its name and a `Set-Cookie` its attributes

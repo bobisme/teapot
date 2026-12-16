@@ -329,6 +329,21 @@ mod tests {
         assert_eq!(mask("token=a done"), "token=[redacted] done");
     }
 
+    /// bn-1mmnk: an error reaches the log recorded (`message_for_record`),
+    /// and the log view masks it again: every value of the selector table
+    /// stays withheld there too.
+    #[test]
+    fn the_values_of_the_selector_table_are_masked_in_the_log() {
+        use teapot_core::redact::message::SELECTOR_CASES;
+        for case in SELECTOR_CASES {
+            let recorded = teapot_core::redact::message_for_record(case.text);
+            let shown = mask(&recorded);
+            for value in case.values {
+                assert!(!shown.contains(value), "{:?} -> {shown:?}", case.text);
+            }
+        }
+    }
+
     /// bn-13yf round 12: every name of the one list, bare and in quotes,
     /// with `=` and `:` and any spacing, has its value hidden
     /// (TESTMARKER-13yf-log-view-matrix).
