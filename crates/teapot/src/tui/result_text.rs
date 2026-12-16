@@ -181,6 +181,15 @@ mod tests {
         assert_eq!(sim.model().overlays().top(), Some("command"));
     }
 
+    /// bn-2c6hk: the `:` line shows a status summary in 80 columns, whatever
+    /// a fact holds, as the CLI does (one renderer, one width rule).
+    #[test]
+    fn a_status_summary_fits_80_columns_in_the_tui() {
+        let found =
+            crate::format::width_tests::problems("tui ", |command, env| render(command, &Ok(env)));
+        assert!(found.is_empty(), "{}", found.join("\n"));
+    }
+
     #[test]
     fn an_error_shows_the_cli_error_and_fix() {
         let error = CommandError::usage("window-closed", "example.test is outside the window")

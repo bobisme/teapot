@@ -39,6 +39,7 @@ use std::fmt::Write as _;
 
 use serde_json::{Map, Value};
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Envelope};
+use teapot_tui::render_backend::{Span, text_area::graphemes};
 
 use super::escape::{Mode, escape_str};
 use super::{Format, Style};
@@ -472,38 +473,79 @@ fn blocks(
     }
 }
 
-/// Breaks `text` at spaces into lines of at most `width` characters; a word
-/// longer than that is cut.
+/// The columns `s` takes on a terminal (a wide character counts two, a
+/// combining mark none): the width the TUI draws with, so a line the CLI
+/// folds to 80 columns is 80 columns in the TUI too (bn-2c6hk).
+#[must_use]
+pub fn display_cols(s: &str) -> usize {
+    Span::raw(s).width()
+}
+
+/// The byte length of the longest prefix of `word` that takes at most `width`
+/// columns, cut between grapheme clusters; one cluster at least, so a caller
+/// that cuts always moves on.
+fn fit(word: &str, width: usize) -> usize {
+    let mut end = 0;
+    for g in graphemes(word) {
+        let next = end + g.len();
+        if end > 0 && display_cols(&word[..next]) > width {
+            break;
+        }
+        end = next;
+    }
+    end
+}
+
+/// Breaks `text` at spaces into lines of at most `width` columns
+/// ([`display_cols`]); a word wider than that is cut between grapheme
+/// clusters, never inside one.
 pub fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
     let mut lines: Vec<String> = Vec::new();
     let mut line = String::new();
+    let mut used = 0;
     for mut word in text.split(' ') {
         loop {
-            let used = line.chars().count();
-            let len = word.chars().count();
+            let len = display_cols(word);
             if used == 0 && len <= width {
                 line.push_str(word);
+                used = len;
                 break;
             }
             if used > 0 && used + 1 + len <= width {
                 line.push(' ');
                 line.push_str(word);
+                used += 1 + len;
                 break;
             }
             if used > 0 {
                 lines.push(std::mem::take(&mut line));
+                used = 0;
                 continue;
             }
-            let cut = word
-                .char_indices()
-                .nth(width)
-                .map_or(word.len(), |(i, _)| i);
+            let cut = fit(word, width);
             lines.push(word[..cut].to_owned());
             word = &word[cut..];
         }
     }
     lines.push(line);
     lines
+}
+
+/// One line of a block as lines of at most `width` columns: a line that fits
+/// is kept as it is, a longer one breaks at spaces (or between grapheme
+/// clusters) and keeps its own leading spaces on every piece.
+fn fold_line(line: &str, width: usize) -> Vec<String> {
+    if display_cols(line) <= width {
+        return vec![line.to_owned()];
+    }
+    let lead = line.len() - line.trim_start_matches(' ').len();
+    let indent = lead.min(width / 2);
+    let pad = " ".repeat(indent);
+    wrap(&line[lead..], width - indent)
+        .into_iter()
+        .map(|piece| format!("{pad}{piece}"))
+        .collect()
 }
 
 fn push_row(out: &mut String, row: &[Cow<'_, str>], widths: &[usize]) {
@@ -545,6 +587,30 @@ fn flatten<'a>(
     }
 }
 
+/// A string with line breaks as a block: the key on its own line, then each
+/// line of the value indented by two spaces and escaped in block mode. A
+/// summary (`fold_long`) keeps to the line: a long block line folds under the
+/// key like a long value (bn-2c6hk).
+fn block(out: &mut String, key: &str, s: &str, style: &Style) {
+    let _ = writeln!(out, "{key}");
+    let body = if style.raw {
+        Cow::Borrowed(s)
+    } else if key == "request_head" || key == "response_head" {
+        Cow::Owned(escape_str(&s.replace("\r\n", "\n"), Mode::Block).into_owned())
+    } else {
+        escape_str(s, Mode::Block)
+    };
+    for line in body.split('\n') {
+        if style.fold_long {
+            for piece in fold_line(line, LINE_WIDTH - 2) {
+                let _ = writeln!(out, "  {piece}");
+            }
+        } else {
+            let _ = writeln!(out, "  {line}");
+        }
+    }
+}
+
 /// One object: `key  value` lines. With `--fields` (or default columns) the
 /// keys the object has, in that order. A string with line breaks (a body, a
 /// head) is a block: the key on its own line, then each line of the value
@@ -567,6 +633,14 @@ fn record(out: &mut String, map: &Map<String, Value>, style: &Style) {
         } else {
             escape_str(s, Mode::Block)
         };
+        if style.fold_long {
+            for line in body.trim_end_matches('\n').split('\n') {
+                for piece in fold_line(line, LINE_WIDTH) {
+                    let _ = writeln!(out, "{piece}");
+                }
+            }
+            return;
+        }
         out.push_str(&body);
         if !body.ends_with('\n') {
             out.push('\n');
@@ -597,32 +671,22 @@ fn record(out: &mut String, map: &Map<String, Value>, style: &Style) {
     }
     let width = facts
         .iter()
-        .map(|(k, _)| k.chars().count())
+        .map(|(k, _)| display_cols(k))
         .max()
         .unwrap_or(0);
     for (key, raw) in facts {
         if let Value::String(s) = raw
             && s.contains('\n')
         {
-            let _ = writeln!(out, "{key}");
-            let body = if style.raw {
-                Cow::Borrowed(s.as_str())
-            } else if key == "request_head" || key == "response_head" {
-                Cow::Owned(escape_str(&s.replace("\r\n", "\n"), Mode::Block).into_owned())
-            } else {
-                escape_str(s, Mode::Block)
-            };
-            for line in body.split('\n') {
-                let _ = writeln!(out, "  {line}");
-            }
+            block(out, &key, s, style);
             continue;
         }
-        let pad = width - key.chars().count() + 2;
+        let pad = width - display_cols(&key) + 2;
         // bn-jq0v: a list that would run past the line is one item a line,
         // under the first, each wrapped to the line.
         if let Value::Array(items) = raw
             && items.len() > 1
-            && width + 2 + cell(raw, style).chars().count() > LINE_WIDTH
+            && width + 2 + display_cols(&cell(raw, style)) > LINE_WIDTH
         {
             let indent = width + 2;
             let room = LINE_WIDTH.saturating_sub(indent).max(20);
@@ -645,7 +709,7 @@ fn record(out: &mut String, map: &Map<String, Value>, style: &Style) {
         // stays whole on its own line when it fits).
         if style.fold_long
             && matches!(raw, Value::String(_))
-            && width + 2 + value.chars().count() > LINE_WIDTH
+            && width + 2 + display_cols(&value) > LINE_WIDTH
         {
             let _ = writeln!(out, "{key}");
             for line in wrap(&value, LINE_WIDTH - 2) {
@@ -944,6 +1008,46 @@ mod tests {
         assert!(out.lines().all(|l| l.chars().count() <= 80), "{out}");
         let plain = envelope(&e, &style(Format::Text));
         assert_eq!(plain.lines().count(), 1, "{plain}");
+    }
+
+    /// bn-2c6hk: `wrap` counts columns and cuts between grapheme clusters.
+    #[test]
+    fn wrap_counts_columns_and_keeps_a_cluster_whole() {
+        // Wide characters take two columns each: 7 fit in 14, 8 do not.
+        let wide = "界".repeat(20);
+        let lines = wrap(&wide, 15);
+        assert!(lines.iter().all(|l| display_cols(l) <= 15), "{lines:?}");
+        assert_eq!(lines.concat(), wide);
+        assert_eq!(lines[0].chars().count(), 7, "{lines:?}");
+        // A mark stays with its base, a flag (two characters) stays whole.
+        for unit in ["e\u{301}", "\u{1f1ef}\u{1f1f5}", "a\u{301}\u{323}"] {
+            let word = unit.repeat(30);
+            for width in [2, 3, 5, 8] {
+                let lines = wrap(&word, width);
+                assert_eq!(lines.concat(), word, "{unit:?} at {width}");
+                for line in &lines {
+                    assert!(
+                        display_cols(line) <= width.max(display_cols(unit)),
+                        "{line:?}"
+                    );
+                    assert_eq!(
+                        line.matches(unit).count() * unit.len(),
+                        line.len(),
+                        "{line:?}"
+                    );
+                }
+            }
+        }
+        // A line that fits is kept (its spaces too); a longer one keeps its indent.
+        assert_eq!(fold_line("  a  b", 10), ["  a  b"]);
+        let long = format!("    {}", "word ".repeat(30));
+        let lines = fold_line(&long, 40);
+        assert!(
+            lines
+                .iter()
+                .all(|l| display_cols(l) <= 40 && l.starts_with("    ")),
+            "{lines:?}"
+        );
     }
 
     #[test]

@@ -1362,6 +1362,11 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
         "wrap",
         "wraps output that was recorded where it was made",
     ),
+    (
+        "teapot/src/format/text.rs",
+        "fit",
+        "the width cut `wrap` makes, between grapheme clusters, of output that was recorded where it was made",
+    ),
     ("teapot/src/main.rs", "script_commands", RECORDED),
     ("teapot/src/cli.rs", "compact_globals", SLICE),
     ("teapot/src/cli.rs", "fit_columns", SLICE),

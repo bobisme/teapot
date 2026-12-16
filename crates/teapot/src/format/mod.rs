@@ -480,6 +480,9 @@ impl ItemSink for PrintItems<'_> {
 }
 
 #[cfg(test)]
+pub mod width_tests;
+
+#[cfg(test)]
 mod tests {
     use std::borrow::Cow;
 
