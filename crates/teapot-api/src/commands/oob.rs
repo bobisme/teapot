@@ -197,6 +197,7 @@ impl Command for OobMint {
         "Mint an out-of-band label and its callback URL",
         "label",
     )
+    .needs_engine("reaches the out-of-band server, which only a running engine does")
     .about(
         "Asks the project's interaction server for a new label (128 random bits, never \
          reused) and records it in the project with what it is for: --purpose, and the \
@@ -508,6 +509,7 @@ impl Command for OobPoll {
         "Copy this project's out-of-band interactions into the project",
         "polled",
     )
+    .needs_engine("reaches the out-of-band server, which only a running engine does")
     .null_words(&[("source_verified", "unknown")])
     .about(
         "Asks the interaction server for the interactions of this project's labels (one with \

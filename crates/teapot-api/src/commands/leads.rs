@@ -598,6 +598,7 @@ impl Command for LeadsPromote {
         "Promote a lead to a finding, with your note",
         "lead",
     )
+    .needs_engine("records the finding in a running engine, which holds the findings recorder")
     .about(
         "Turns the lead into one finding: its check id is the lead's rule, its confidence \
          `tentative`, its severity `info` (a person grades it later), its source `lead`, the \

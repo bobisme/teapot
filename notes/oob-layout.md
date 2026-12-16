@@ -1024,6 +1024,21 @@ replies are typed, and engine-only commands say so in their help.
   offline registry against `select` for every command, so a handler the
   front end never reaches (or a command registered to be refused that it
   runs) fails it.
+- **Every engine-only command is marked (bn-18t3t).** 28 more commands
+  (`flows replay`, `requests send`, `scripts reload|run`, `lua eval`,
+  `sessions check`, `authz compare`, `macros record|stop|run|verify`,
+  `crawl start|stop`, `leads promote`, `scan start|stop`, `fuzz start|stop`,
+  `flows race`, `flows minimise`, `params discover`, `token attack`,
+  `proxy setup|qr|capture resume`, `upstream override clear`, `oob mint|poll`)
+  carry `needs_engine` and are registered engine-only offline. The same
+  test now fails on any command that does not run offline, is not marked,
+  and is not one of the three that start an engine (`proxy start`,
+  `browser`, `run`). `engine_refusal()` is `None` for an unmarked command,
+  so there is no default refusal text; `select` refuses one it cannot run
+  with an `internal` error. A command that refuses only some arguments
+  (`intercept queue list --wait`, `sessions capture --wait`,
+  `token edit --apply`, `api import <URL>`, `doctor --target`) runs offline
+  and is not marked.
 
 ### Round 2 (review cr-1vg7pc)
 

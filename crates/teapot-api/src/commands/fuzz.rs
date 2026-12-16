@@ -528,6 +528,7 @@ impl Command for FuzzStart {
         "Send variations of one recorded request and tabulate the answers",
         "fuzz",
     )
+    .needs_engine("runs as a job in a running engine, which sends the requests")
     .about(
         "Starts a job (`jobs list`; kind `fuzz`) that sends the request of a captured flow again and again with a payload \
          written at each position you choose. An ordinary run starts in the engine and returns its job id at once. \
@@ -821,6 +822,7 @@ impl Command for FuzzStop {
         "Stop a running fuzz run and show how it ended",
         "fuzz",
     )
+    .needs_engine("stops a fuzz run that is a job in a running engine")
     .about(
         "Stops a running fuzz run (the latest one when no job id is given): its request in flight is cut, nothing more is \
          sent, and the job ends `stopped`. Waits up to 10 seconds for the end, then prints the run as `fuzz status` does. \

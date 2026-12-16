@@ -133,6 +133,7 @@ impl Command for SessionsCheck {
         "Check whether a session is still logged in, and propose its logged-out rule",
         "check",
     )
+    .needs_engine("sends its probes through a running engine")
     .about(
         "Sends one GET of the probe URL as the session and one as anon (2 units; both are \
          admitted before either is written, so a refusal spends nothing) and reports \

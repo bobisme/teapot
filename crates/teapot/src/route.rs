@@ -498,13 +498,32 @@ pub fn select(
     if let Some(engine) = engines.connect(project)? {
         return Ok(engine);
     }
-    if info.spec().runs_offline() || info.name() == proxy_api::START || starts_engine(info.name()) {
+    // bn-gg3q: the spec's own refusal, which an offline registry gives too
+    // (`Registry::register_engine_only`). bn-18t3t: the one mark that says a
+    // command needs an engine.
+    if let Some(refusal) = info.spec().engine_refusal() {
+        return Err(refusal);
+    }
+    if info.spec().runs_offline() || starts_an_engine(info.name()) {
         offline()
     } else {
-        // bn-gg3q: the spec's own refusal, which an offline registry gives
-        // too (`Registry::register_engine_only`).
-        Err(info.spec().engine_refusal())
+        // No mark and no way to run: a command the registry test would have
+        // failed on. Refused, not run into "unknown command".
+        Err(CommandError::system(
+            reason::INTERNAL,
+            format!(
+                "teapot {} neither runs offline nor declares needs_engine",
+                info.spec().words()
+            ),
+        ))
     }
+}
+
+/// The three commands that start an engine themselves (`proxy start`,
+/// `browser`, `run`): they run in this process with none running, and are
+/// not `needs_engine`.
+fn starts_an_engine(command: &str) -> bool {
+    command == proxy_api::START || starts_engine(command)
 }
 
 /// A registry run in this process with context `C`.
@@ -883,6 +902,7 @@ mod tests {
             type Output = ();
             const SPEC: CommandSpec = CommandSpec::new("x.y", "X", "x")
                 .mutating()
+                .needs_engine("changes what a running engine holds")
                 .examples(&[Example::new("x", "teapot x y")])
                 .workflow(&[Example::new("x", "teapot x y")]);
         }
@@ -890,7 +910,11 @@ mod tests {
         impl Command for Offline {
             type Args = A;
             type Output = ();
-            const SPEC: CommandSpec = K::SPEC.offline();
+            const SPEC: CommandSpec = CommandSpec::new("x.z", "X", "x")
+                .mutating()
+                .offline()
+                .examples(&[Example::new("x", "teapot x z")])
+                .workflow(&[Example::new("x", "teapot x z")]);
         }
         let info = CommandInfo::of::<K>().expect("valid");
         let err = select(&info, None, &NoEngine, || panic!("not offline"))
@@ -898,8 +922,12 @@ mod tests {
             .expect("refused");
         assert_eq!(err.class(), ErrorClass::System);
         assert_eq!(err.fix(), Some("teapot proxy start"));
+        assert_eq!(
+            err.message(),
+            info.spec().engine_refusal().expect("marked").message()
+        );
 
-        // The same command declared offline runs in this process.
+        // A command declared offline runs in this process.
         let info = CommandInfo::of::<Offline>().expect("valid");
         assert!(info.spec().runs_offline());
         assert!(select(&info, None, &NoEngine, || Ok(in_process())).is_ok());
@@ -957,6 +985,43 @@ mod tests {
         assert!(
             unhandled.is_empty(),
             "the front end runs these offline, but the offline registry has no handler: {unhandled:?}"
+        );
+        // bn-18t3t: every command that does not run offline is `needs_engine`,
+        // or one of the three that start an engine. A new engine-only
+        // command with no mark is one the front end would refuse with
+        // text of no spec's, and the offline registry would answer "unknown
+        // command" for.
+        let unmarked: Vec<&str> = teapot_api::commands::all()
+            .expect("valid")
+            .iter()
+            .filter(|info| {
+                !info.spec().runs_offline()
+                    && info.spec().engine_only.is_none()
+                    && !starts_an_engine(info.name())
+            })
+            .map(teapot_api::registry::CommandInfo::name)
+            .collect();
+        assert!(
+            unmarked.is_empty(),
+            "commands that need an engine without `.needs_engine(why)`: {unmarked:?}; mark each and register it \
+             with `register_engine_only`, or make it `.offline()`"
+        );
+        // And each marked command has its refusal in the offline registry.
+        let refused_names: std::collections::BTreeSet<&str> = refused
+            .iter()
+            .copied()
+            .map(teapot_api::registry::CommandInfo::name)
+            .collect();
+        let unregistered: Vec<&str> = teapot_api::commands::all()
+            .expect("valid")
+            .iter()
+            .filter(|info| info.spec().engine_only.is_some())
+            .map(teapot_api::registry::CommandInfo::name)
+            .filter(|name| !refused_names.contains(name))
+            .collect();
+        assert!(
+            unregistered.is_empty(),
+            "marked `needs_engine` but not registered with `register_engine_only`: {unregistered:?}"
         );
         for info in refused {
             let err = select(info, None, &NoEngine, || Ok(in_process()))

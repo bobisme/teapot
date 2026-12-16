@@ -2,5 +2,5 @@
 source: crates/teapot/tests/cli/m3_surface.rs
 expression: lab.steady(&shown)
 ---
-Error: teapot lua eval changes state and needs a running engine; none runs for this project (engine-not-running)
+Error: teapot lua eval runs the chunk in the Lua state of a running engine; no engine runs for this project (engine-not-running)
 Fix: teapot proxy start --project <root>/p

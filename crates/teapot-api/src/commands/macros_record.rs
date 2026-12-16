@@ -103,6 +103,7 @@ impl Command for MacrosRecord {
         "Start recording a macro from the browser's requests",
         "recording",
     )
+    .needs_engine("marks a running engine as recording, and the recording lives only there")
     .about(
         "Marks the running engine as recording the macro NAME: do the steps of \
          the action in the browser, then run `teapot macros stop`, which turns \
@@ -298,6 +299,7 @@ impl Command for MacrosStop {
         "Stop recording and write the macro",
         "recorded",
     )
+    .needs_engine("ends the recording a running engine holds")
     .about(
         "Ends the recording `macros record` started and writes the macro file. \
          The steps are the browser's document and API requests since the mark, \

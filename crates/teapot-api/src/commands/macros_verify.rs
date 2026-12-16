@@ -230,6 +230,7 @@ impl Command for MacrosVerify {
         "Run a macro twice and confirm it still works the second time",
         "verification",
     )
+    .needs_engine("runs as a job in a running engine, which sends the steps")
     .about(
         "Runs the macro TWICE, one run after the other, in one job (`jobs list`; kind `macro-verify`), as the session, \
          through the same runner as `macros run`, and compares the runs step by step: \

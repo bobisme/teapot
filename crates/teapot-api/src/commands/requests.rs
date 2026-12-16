@@ -322,6 +322,7 @@ impl Command for RequestsSend {
     type Args = RequestsSendArgs;
     type Output = RequestSent;
     const SPEC: CommandSpec = CommandSpec::new("requests.send", "Send a new request", "sent")
+    .needs_engine("sends through a running engine, which applies the scope, the pass and the request ceiling")
         .about(
             "Sends a request that was never captured: `requests send POST \
              https://app.example.test/api/items --body '{\"qty\":1}'`. It is \

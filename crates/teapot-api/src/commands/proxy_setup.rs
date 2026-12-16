@@ -118,6 +118,7 @@ impl Command for ProxySetupCommand {
         "Serve the setup page and the CA certificate on an address you choose, for a phone",
         "setup",
     )
+    .needs_engine("opens the setup listener in a running engine")
     .about(
         "Opens the setup listener on exactly --address: one address of this machine, such \
          as its LAN address, never 0.0.0.0 or ::. It serves the setup page and teapot's \

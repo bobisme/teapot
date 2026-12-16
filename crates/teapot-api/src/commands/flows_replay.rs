@@ -386,6 +386,7 @@ impl Command for FlowsReplay {
     type Args = FlowsReplayArgs;
     type Output = FlowReplayed;
     const SPEC: CommandSpec = CommandSpec::new(NAME, "Send a captured request again", "flow")
+    .needs_engine("sends through a running engine, which applies the scope, the pass and the request ceiling")
         .about(
             "Sends a flow's request again, as it was or edited, and records the \
              answer as a new flow whose parent is the original; the result ends \

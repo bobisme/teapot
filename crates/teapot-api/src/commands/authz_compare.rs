@@ -461,6 +461,7 @@ impl Command for AuthzCompare {
         "Replay captured requests as other sessions and classify each answer",
         "comparison",
     )
+    .needs_engine("runs as a job in a running engine, which sends the requests")
     .about(
         "Selects the flows FILTER matches (one per endpoint shape, the newest, unless --all) and runs a job (`jobs list`; kind `authz-compare`). \
          teapot's own active flows (origin scan, fuzz, race, minimise: payloads, not the application's requests) are left out unless --all-origins. \

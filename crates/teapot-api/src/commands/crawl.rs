@@ -1018,6 +1018,7 @@ impl Command for CrawlStart {
         "Crawl a site in scope as a session, within a budget",
         "crawl",
     )
+    .needs_engine("runs as a job in a running engine, which sends the requests")
     .about(
         "Starts a crawl job from a URL (or from the URLs of the captured flows a filter \
          matches, --from) and returns its job id at once; the crawl runs in the engine. \
@@ -1284,6 +1285,7 @@ impl Command for CrawlStop {
         "Stop a running crawl and show how it ended",
         "crawl",
     )
+    .needs_engine("stops a crawl that runs as a job in a running engine")
     .about(
         "Stops a running crawl (the latest one when no job id is given): its request in \
          flight is cut, nothing more is sent, a browser crawl's browser is ended and its \

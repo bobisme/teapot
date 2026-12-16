@@ -177,6 +177,7 @@ impl Command for MacrosRun {
         "Run a macro's steps in order as a session",
         "run",
     )
+    .needs_engine("runs as a job in a running engine, which sends the steps")
     .about(
         "Runs a macro as a job: each step in order goes through the session \
          sender (its cookies by cookie rules, its headers and secrets only to \

@@ -1154,6 +1154,7 @@ impl Command for ScanStart {
         "Scan the endpoints of history with the active checks, within a budget",
         "scan",
     )
+    .needs_engine("runs as a job in a running engine, which sends the requests")
     .about(
         "A scan tests only endpoints already in history. Browse through the proxy or use `teapot \
          crawl start` to record pages. To record a POST form, submit it through the proxy, send the \
@@ -1466,6 +1467,7 @@ impl Command for ScanStop {
         "Stop a running scan and show what ran and what did not",
         "scan",
     )
+    .needs_engine("stops a scan that runs as a job in a running engine")
     .about(
         "Stops a running scan (the latest one when no job id is given): its requests in flight are \
          cut, every check run in progress is dropped, nothing more is sent, and the job ends \

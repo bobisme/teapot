@@ -127,6 +127,7 @@ impl Command for UpstreamOverrideClear {
         "Return one host from its runtime override to native",
         "override",
     )
+    .needs_engine("clears an override that only a running engine holds")
     .about(
         "Clears the runtime impersonate override of exactly HOST in the running engine, on \
          every port, so its requests use the native backend again at once, with no restart. \

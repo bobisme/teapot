@@ -278,6 +278,7 @@ impl Command for FlowsRace {
         "Send copies of a request at the same moment and group the answers",
         "raced",
     )
+    .needs_engine("runs as a job in a running engine, which sends the requests")
     .omit_empty()
     .about(
         "Runs a job (`jobs list`; kind `race`) that tests whether the application handles concurrent identical requests safely. \

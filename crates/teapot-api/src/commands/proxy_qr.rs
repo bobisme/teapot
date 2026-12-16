@@ -98,6 +98,7 @@ impl Command for ProxyQrCommand {
         "Show the setup URL of `proxy setup` as a QR code for a phone",
         "qr",
     )
+    .needs_engine("reads the setup listener of a running engine")
     .about(
         "Prints the URL of the running setup listener as a QR code. Scan it with the phone's \
          camera to open the setup page. The page has the CA certificate, its SHA-256 \

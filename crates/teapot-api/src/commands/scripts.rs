@@ -276,6 +276,7 @@ impl Command for ScriptsReload {
         "Find the scripts again and load the new revisions",
         "reload",
     )
+    .needs_engine("loads scripts into the Lua states of a running engine")
     .about(
         "Reads the script directories again and loads what changed into \
          both Lua states at once: a flow meets the old set or the new one, \
@@ -340,6 +341,7 @@ impl Command for ScriptsRun {
         "Run a Lua file once in the running engine and print what it returns",
         "run",
     )
+    .needs_engine("runs the file in the Lua state of a running engine")
     .about(
         "Runs the file once, as a job in the engine's check state (the one \
          script commands and `lua eval` run in), with `t` available through \

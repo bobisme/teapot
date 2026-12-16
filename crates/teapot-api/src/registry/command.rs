@@ -947,21 +947,21 @@ impl CommandSpec {
         self.engine_only.is_none() && (matches!(self.effect, Effect::ReadOnly) || self.offline)
     }
 
-    /// bn-gg3q: the refusal of a command that does not run offline, when no
-    /// engine runs (`engine-not-running`, exit 2): the CLI's and an offline
-    /// registry's, from the one declaration ([`CommandSpec::engine_only`]).
+    /// bn-gg3q: the refusal of a command that declares
+    /// [`CommandSpec::needs_engine`], when no engine runs
+    /// (`engine-not-running`, exit 2): the CLI's and an offline registry's,
+    /// from the one declaration ([`CommandSpec::engine_only`]). `None` for
+    /// a command that does not declare it: bn-18t3t, no text of its own.
     #[must_use]
-    pub fn engine_refusal(&self) -> CommandError {
+    pub fn engine_refusal(&self) -> Option<CommandError> {
         let words = self.words();
-        let message = self.engine_only.map_or_else(
-            || {
-                format!(
-                    "teapot {words} changes state and needs a running engine; none runs for this project"
-                )
-            },
-            |why| format!("teapot {words} {why}; no engine runs for this project"),
-        );
-        CommandError::system("engine-not-running", message).with_fix("teapot proxy start")
+        self.engine_only.map(|why| {
+            CommandError::system(
+                "engine-not-running",
+                format!("teapot {words} {why}; no engine runs for this project"),
+            )
+            .with_fix("teapot proxy start")
+        })
     }
 
     /// Sets the highest destructive level.

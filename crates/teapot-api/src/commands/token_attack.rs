@@ -363,6 +363,7 @@ impl Command for TokenAttack {
         "Send the known JWT forgeries to one flow's endpoint and see which it accepts",
         "attacked",
     )
+    .needs_engine("runs as a job in a running engine, which sends the requests")
     .about(
         "Runs a job (`jobs list`; kind token-attack) that sends the request of FLOW again with \
          its token replaced by each known forgery: alg none in four spellings, the signature \

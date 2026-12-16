@@ -457,6 +457,7 @@ impl Command for ProxyCaptureResume {
         "Capture to the store again after capture failed",
         "capture",
     )
+    .needs_engine("starts the running engine's capture writer again")
     .about(
         "Once capture has failed (the disk budget was reached, the disk filled, the store \
          writer failed) the engine keeps relaying without capture until this command. It \

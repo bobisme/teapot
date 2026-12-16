@@ -58,6 +58,7 @@ impl Command for LuaEval {
         "Run a Lua chunk once in the running engine and print what it returns",
         "eval",
     )
+    .needs_engine("runs the chunk in the Lua state of a running engine")
     .about(
         "Runs the chunk as a job in the engine's check state (the one script \
          commands and `scripts run` use), with `t` available in the chunk as a local \

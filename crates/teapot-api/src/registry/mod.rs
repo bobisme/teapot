@@ -1098,7 +1098,18 @@ fn refuse<'a, C: Sync + 'static, K: Command>(
     _request: &'a Request,
     _items: &'a mut (dyn ItemSink + Send),
 ) -> RunFuture<'a> {
-    Box::pin(std::future::ready(Err(K::SPEC.engine_refusal())))
+    Box::pin(std::future::ready(Err(K::SPEC
+        .engine_refusal()
+        .unwrap_or_else(|| {
+            // Registration checks the mark; a spec without it never gets here.
+            CommandError::system(
+                reason::INTERNAL,
+                format!(
+                    "teapot {} is registered engine-only without the mark",
+                    K::SPEC.words()
+                ),
+            )
+        }))))
 }
 
 fn run_streaming<'a, C: Sync + 'static, K: StreamHandler<C>>(

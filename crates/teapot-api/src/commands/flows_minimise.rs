@@ -214,6 +214,7 @@ impl Command for FlowsMinimise {
         "Find the smallest request that still gets the same answer",
         "minimised",
     )
+    .needs_engine("runs as a job in a running engine, which sends the requests")
     .about(
         "Runs a job (`jobs list`; kind `minimise`) that sends the flow's request again 3 times, so what varies on its own \
          (a timestamp, a request id) is known, then removes headers, cookies, query and form parameters and JSON members \

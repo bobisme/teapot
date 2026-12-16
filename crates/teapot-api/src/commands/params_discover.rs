@@ -474,6 +474,7 @@ impl Command for ParamsDiscover {
         "Find hidden query parameters, body fields, headers and cookies of one flow",
         "discovered",
     )
+    .needs_engine("runs as a job in a running engine, which sends the requests")
     .about(
         "Runs a job (`jobs list`; kind `params-discover`) that adds many candidate names at once to a copy of the flow's \
          request, each with the run's harmless marker as its value, and halves only the batches whose answer changed until \
