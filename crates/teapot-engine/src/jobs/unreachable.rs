@@ -5,19 +5,39 @@
 //! scan sends all of them, lists each as a refusal and ends `completed`. A
 //! job counts connect failures in a row per host; at `[jobs]
 //! max-connect-failures` it stops work on the host ([`HostDown`]) and the
-//! command says so in its result. Any connect that works starts the host's
-//! count again. Other hosts are not touched.
+//! command says so in its result. Other hosts are not touched.
+//!
+//! "In a row" is in the order the connects were made, not the order their
+//! results come back (bn-3rvui). A request that connected settles when its
+//! answer is read, which can be long after failures of connects made later:
+//! an answer from a server that died meanwhile proves nothing about the
+//! connects after it. So each request carries the [`Mark`] of the failures
+//! counted when it was admitted, and its connect starts the target's count
+//! again only when no failure at that target was counted since. A stop
+//! holds for the rest of the job: no request to a stopped target is
+//! admitted, so every answer that comes after the stop is on a connect
+//! made before the failure that stopped it. The count a stop shows is the
+//! one that reached the limit.
+//!
+//! The tracker is bounded and fails closed ([`super::streaks`]): it holds
+//! at most [`MAX_TRACKED_HOSTS`] counts and stops together and never drops
+//! one. A count goes only when its target answers; a stop never goes. When
+//! the tracker is full, admission skips a target it does not hold
+//! ([`HostDowns::untrackable`], [`TRACKER_FULL`]), so the scan ends
+//! incomplete and the result says why.
 //!
 //! The same shape as `challenge::HostBlocks`, which counts blocked
 //! responses: pure, no I/O.
 
-use std::collections::HashMap;
-
 use super::lanes;
+use super::streaks::Streaks;
 
-/// Most hosts one [`HostDowns`] tracks; a job that meets more counts the
-/// rest as one untracked failure each.
-pub const MAX_TRACKED_HOSTS: usize = 1_024;
+/// Most targets one [`HostDowns`] holds, counts and stops together.
+pub const MAX_TRACKED_HOSTS: usize = 16_384;
+
+/// Why a target is skipped when the tracker cannot record it: it cannot be
+/// counted, so it is not sent to (bn-3rvui).
+pub const TRACKER_FULL: &str = "not sent: the job's count of connect failures is full (or the target's name is longer than a host name), so this target could not be tracked";
 
 /// The reason of a request skipped because its job found the host down.
 pub const HOST_UNREACHABLE: &str = "host-unreachable";
@@ -69,30 +89,38 @@ pub enum DownVerdict {
     Down(HostDown),
     /// The host was already down.
     AlreadyDown,
+    /// Not counted: the tracker cannot record the target. Admission skips
+    /// it from now on ([`HostDowns::untrackable`]).
+    Untracked,
+}
+
+/// The failures a job had counted when a request was admitted
+/// ([`HostDowns::mark`]): what its connect is newer than.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Mark(u64);
+
+/// One target's failures in a row, under the limit.
+#[derive(Debug, Clone)]
+struct Run {
+    consecutive: u32,
+    last_error: String,
+    /// The [`Mark`] just after its latest failure was counted.
+    latest: Mark,
 }
 
 /// One job's connect failures in a row per host.
 #[derive(Debug, Clone)]
 pub struct HostDowns {
     limit: u32,
-    /// Failures in a row and the last one, per target not yet down.
-    runs: HashMap<String, (u32, String)>,
-    down: Vec<HostDown>,
-    /// Every target that ever reached the limit, one entry each (the latest
-    /// stop and how often an answer lifted it), at most
-    /// [`MAX_TRACKED_HOSTS`]. Sticky: a lifted stop does not remove it, so
-    /// the scan stays incomplete (bn-3m6r).
-    ever: std::collections::BTreeMap<String, Ever>,
-    /// A target reached the limit when `ever` was full: the set is not
-    /// complete, and a report must treat every target as possibly lost.
+    /// Failures counted, every target: the order an answer is weighed in.
+    counted: Mark,
+    /// Failures in a row per target not yet down, and the targets stopped
+    /// in the order they were. A stop holds for the rest of the job (module
+    /// docs).
+    table: Streaks<Run, HostDown>,
+    /// A target could not be tracked: it was skipped, so a report must
+    /// treat every target as possibly lost.
     overflow: bool,
-}
-
-/// One target that reached the limit, as the job remembers it.
-#[derive(Debug, Clone)]
-struct Ever {
-    down: HostDown,
-    lifts: u32,
 }
 
 /// `host` and `port` of a [`target_key`].
@@ -111,117 +139,135 @@ impl HostDowns {
     /// row.
     #[must_use]
     pub fn new(limit: u32) -> Self {
+        Self::with_cap(limit, MAX_TRACKED_HOSTS)
+    }
+
+    /// As [`Self::new`], holding at most `cap` targets: tests reach the cap
+    /// with a small one.
+    #[must_use]
+    pub(crate) fn with_cap(limit: u32, cap: usize) -> Self {
         Self {
             limit: limit.max(1),
-            runs: HashMap::new(),
-            down: Vec::new(),
-            ever: std::collections::BTreeMap::new(),
+            counted: Mark::default(),
+            table: Streaks::new(cap),
             overflow: false,
         }
+    }
+
+    /// The failures counted so far: a request admitted now carries it, and
+    /// its connect starts a target's count again only when no failure at
+    /// that target came after it ([`Self::answered`]).
+    #[must_use]
+    pub const fn mark(&self) -> Mark {
+        self.counted
     }
 
     /// The hosts stopped, in the order they were.
     #[must_use]
     pub fn down(&self) -> &[HostDown] {
-        &self.down
+        self.table.stops()
     }
 
-    /// Every target that ever reached the limit, by key, and whether the
-    /// set overflowed.
+    /// Every target that reached the limit (a stop holds for the job), and
+    /// whether the tracker overflowed, so the set may be partial.
     #[must_use]
     pub fn ever(&self) -> (Vec<HostDown>, bool) {
-        (
-            self.ever.values().map(|e| e.down.clone()).collect(),
-            self.overflow,
-        )
+        (self.table.stops().to_vec(), self.overflow)
     }
 
-    /// Whether `key` ever reached the limit.
-    #[must_use]
-    pub fn ever_has(&self, key: &str) -> bool {
-        self.ever.contains_key(key)
-    }
-
-    /// Targets the job holds state for (runs, stops, history): bounded.
+    /// Targets the job holds state for (runs and stops): at most
+    /// [`MAX_TRACKED_HOSTS`].
     #[must_use]
     pub fn tracked(&self) -> usize {
-        self.runs.len() + self.down.len() + self.ever.len()
+        self.table.len()
+    }
+
+    /// Whether admission must skip `key`: the tracker holds no count or
+    /// stop for it and cannot record one ([`Streaks::untrackable`]).
+    #[must_use]
+    pub fn untrackable(&self, key: &str) -> bool {
+        self.table.untrackable(key)
+    }
+
+    /// Whether a target was skipped, or not counted, because the tracker
+    /// could not record it.
+    #[must_use]
+    pub const fn overflowed(&self) -> bool {
+        self.overflow
+    }
+
+    /// A target was skipped because the tracker cannot record it
+    /// ([`Self::untrackable`]): the record says the set of lost targets
+    /// may be partial.
+    pub const fn note_untracked(&mut self) {
+        self.overflow = true;
     }
 
     /// The stop of `host`, when it is down.
     #[must_use]
     pub fn get(&self, key: &str) -> Option<&HostDown> {
-        self.down.iter().find(|d| d.host == key)
+        self.table.stop(key)
     }
 
-    /// The failures in a row at `key` and the last one: the stop, or the
-    /// count still under the limit.
+    /// The failures in a row at `key` and the last one: the count that
+    /// stopped it, or the count still under the limit.
     #[must_use]
     pub fn state(&self, key: &str) -> Option<(u32, String)> {
         self.get(key)
             .map(|d| (d.consecutive, d.last_error.clone()))
-            .or_else(|| self.runs.get(key).cloned())
             .or_else(|| {
-                self.ever
-                    .get(key)
-                    .map(|e| (e.down.consecutive, e.down.last_error.clone()))
+                self.table
+                    .run(key)
+                    .map(|r| (r.consecutive, r.last_error.clone()))
             })
     }
 
     /// A connect to `key` ([`target_key`]) failed (`error`: in words).
     pub fn failed(&mut self, key: &str, error: &str) -> DownVerdict {
-        let key = key.to_owned();
-        if self.down.iter().any(|d| d.host == key) {
+        if self.table.stop(key).is_some() {
             return DownVerdict::AlreadyDown;
         }
-        if !self.runs.contains_key(&key) && self.runs.len() + self.down.len() >= MAX_TRACKED_HOSTS {
-            // Not tracked, so not counted: it may be down. Fail closed: the
-            // record says it lost track of targets.
+        let counted = Mark(self.counted.0.saturating_add(1));
+        let Some(run) = self.table.touch(key, || Run {
+            consecutive: 0,
+            last_error: String::new(),
+            latest: Mark::default(),
+        }) else {
+            // The tracker cannot record it: not counted. Fail closed:
+            // admission skips the target from now on, and the record says
+            // so.
             self.overflow = true;
-            return DownVerdict::Failing { consecutive: 1 };
-        }
+            return DownVerdict::Untracked;
+        };
+        self.counted = counted;
         // bn-13yf round 11: an error may quote a URL; whole, or withheld
         // when a cut could hide a value.
         let last_error = teapot_core::redact::cut_for_message(error, 200);
-        let run = self.runs.entry(key.clone()).or_insert((0, String::new()));
-        run.0 = run.0.saturating_add(1);
-        run.1.clone_from(&last_error);
-        let consecutive = run.0;
+        run.consecutive = run.consecutive.saturating_add(1);
+        run.last_error.clone_from(&last_error);
+        run.latest = self.counted;
+        let consecutive = run.consecutive;
         if consecutive < self.limit {
             return DownVerdict::Failing { consecutive };
         }
-        self.runs.remove(&key);
         let down = HostDown {
-            host: key,
+            host: key.to_owned(),
             consecutive,
             last_error,
         };
-        self.down.push(down.clone());
-        if let Some(e) = self.ever.get_mut(&down.host) {
-            e.down = down.clone();
-        } else if self.ever.len() < MAX_TRACKED_HOSTS {
-            self.ever.insert(
-                down.host.clone(),
-                Ever {
-                    down: down.clone(),
-                    lifts: 0,
-                },
-            );
-        } else {
-            self.overflow = true;
-        }
+        // The stop takes its run's place, so it always fits.
+        let stopped = self.table.add_stop(key, down.clone());
+        debug_assert!(stopped, "a run becomes its stop");
         DownVerdict::Down(down)
     }
 
-    /// A connect to `key` worked: its count starts again, and a stop in
-    /// force is lifted (the answer shows the target is up).
-    pub fn connected(&mut self, key: &str) {
-        self.runs.remove(key);
-        if let Some(at) = self.down.iter().position(|d| d.host == key) {
-            let lifted = self.down.remove(at);
-            if let Some(e) = self.ever.get_mut(&lifted.host) {
-                e.lifts = e.lifts.saturating_add(1);
-            }
+    /// A request to `key` admitted at `since` connected: the target's count
+    /// starts again, unless a failure there was counted after `since` (the
+    /// connect is older than that failure and says nothing of it), or the
+    /// target is stopped (module docs).
+    pub fn answered(&mut self, key: &str, since: Mark) {
+        if self.table.run(key).is_some_and(|run| run.latest <= since) {
+            self.table.end_run(key);
         }
     }
 }
@@ -231,43 +277,171 @@ mod tests {
     use super::*;
 
     #[test]
-    fn repeated_stops_and_lifts_keep_one_entry_per_target_and_stay_bounded() {
+    fn a_stop_and_its_count_hold_and_the_tracker_stays_bounded() {
         let mut d = HostDowns::new(1);
         for _ in 0..10_000 {
-            assert!(matches!(d.failed("a.test:80", "x"), DownVerdict::Down(_)));
-            d.connected("a.test:80");
+            let since = d.mark();
+            let _ = d.failed("a.test:80", "x");
+            d.answered("a.test:80", since);
+            d.answered("a.test:80", d.mark());
         }
         assert_eq!(d.tracked(), 1);
         assert_eq!(d.ever().0.len(), 1);
+        assert_eq!(d.state("a.test:80"), Some((1, "x".to_owned())));
         // Many targets: capped, and the overflow says the set is partial.
         for n in 0..(MAX_TRACKED_HOSTS + 50) {
             let key = format!("h{n}.test:80");
             let _ = d.failed(&key, "x");
-            d.connected(&key);
+            d.answered(&key, d.mark());
         }
-        assert!(d.tracked() <= 2 * MAX_TRACKED_HOSTS + 1, "{}", d.tracked());
+        assert!(d.tracked() <= MAX_TRACKED_HOSTS, "{}", d.tracked());
         assert!(d.ever().0.len() <= MAX_TRACKED_HOSTS);
         assert!(d.ever().1, "the overflow is recorded");
     }
 
+    /// bn-3rvui: the answer to a request admitted before the failures comes
+    /// after the stop (a server that died with the request in hand still
+    /// sends its answer). It neither lifts the stop nor changes the count
+    /// the stop shows; the failures that come after it are not counted.
     #[test]
-    fn an_answer_lifts_a_stop_and_the_history_keeps_it() {
+    fn an_answer_on_a_connect_older_than_the_stop_does_not_lift_it() {
         let mut d = HostDowns::new(2);
+        let before = d.mark();
         assert_eq!(
             d.failed("a.test:80", "x"),
             DownVerdict::Failing { consecutive: 1 }
         );
+        let between = d.mark();
         assert!(matches!(
             d.failed("a.test:80", "refused"),
             DownVerdict::Down(_)
         ));
-        d.connected("a.test:80");
-        assert!(d.get("a.test:80").is_none());
+        d.answered("a.test:80", before);
+        d.answered("a.test:80", between);
+        assert!(d.get("a.test:80").is_some(), "the stop holds");
+        assert_eq!(d.failed("a.test:80", "x"), DownVerdict::AlreadyDown);
         assert_eq!(d.state("a.test:80"), Some((2, "refused".to_owned())));
+        assert_eq!(d.ever().0.len(), 1);
+    }
+
+    /// bn-3rvui: under the limit, an answer resets the count only when its
+    /// request was admitted after the target's latest failure. A failure at
+    /// another target does not make it stale.
+    #[test]
+    fn an_answer_resets_the_count_only_when_its_connect_is_newer_than_the_failures() {
+        let mut d = HostDowns::new(3);
+        let old = d.mark();
         assert_eq!(
             d.failed("a.test:80", "x"),
             DownVerdict::Failing { consecutive: 1 }
         );
+        assert_eq!(
+            d.failed("a.test:80", "x"),
+            DownVerdict::Failing { consecutive: 2 }
+        );
+        // Admitted before both failures: stale, the run goes on.
+        d.answered("a.test:80", old);
+        assert_eq!(d.state("a.test:80"), Some((2, "x".to_owned())));
+        // Admitted after them, with another target failing meanwhile: the
+        // run starts again.
+        let new = d.mark();
+        assert_eq!(
+            d.failed("b.test:80", "x"),
+            DownVerdict::Failing { consecutive: 1 }
+        );
+        d.answered("a.test:80", new);
+        assert_eq!(d.state("a.test:80"), None);
+        assert_eq!(d.state("b.test:80"), Some((1, "x".to_owned())));
+    }
+
+    /// bn-3rvui (review cr-1m8c0f): the reviewer's sweep. One failure at
+    /// `extra`, then a cap's worth of other targets, three times over. No
+    /// count is evicted, so the sweeps cannot erase extra's: its third
+    /// failure stops it, or, once the tracker is full, it is the other
+    /// targets that are not recorded and admission skips them.
+    #[test]
+    fn a_sweep_of_other_targets_never_erases_a_count() {
+        const CAP: usize = 64;
+        let mut d = HostDowns::with_cap(3, CAP);
+        let mut verdicts = Vec::new();
+        for round in 0..3 {
+            verdicts.push(d.failed("extra.test:80", "connect-failed"));
+            for i in 0..CAP {
+                let _ = d.failed(&format!("h{round}-{i}.test:80"), "connect-failed");
+            }
+        }
+        assert_eq!(
+            &verdicts[..2],
+            &[
+                DownVerdict::Failing { consecutive: 1 },
+                DownVerdict::Failing { consecutive: 2 }
+            ]
+        );
+        assert!(
+            matches!(&verdicts[2], DownVerdict::Down(h) if h.consecutive == 3),
+            "{verdicts:?}"
+        );
+        assert!(d.get("extra.test:80").is_some(), "a fourth is skipped");
+        assert_eq!(d.tracked(), CAP, "nothing grows past the cap");
+        assert!(
+            d.untrackable("h2-0.test:80"),
+            "a target not held is skipped"
+        );
+        assert!(d.overflowed(), "the result says the tracker was full");
+    }
+
+    /// bn-3rvui: a tracker full of counts, with no stop, records no new
+    /// target: admission skips it, and no count is dropped. An answer frees
+    /// its count's room.
+    #[test]
+    fn a_tracker_full_of_counts_fails_closed_and_drops_none() {
+        let mut d = HostDowns::with_cap(3, 4);
+        for n in 0..4 {
+            let _ = d.failed(&format!("h{n}.test:80"), "connect-failed");
+        }
+        assert_eq!(
+            d.failed("extra.test:80", "connect-failed"),
+            DownVerdict::Untracked
+        );
+        assert!(d.untrackable("extra.test:80"));
+        assert!(!d.untrackable("h0.test:80"), "a target held still counts");
+        assert_eq!(
+            d.failed("h0.test:80", "connect-failed"),
+            DownVerdict::Failing { consecutive: 2 }
+        );
+        assert_eq!(d.tracked(), 4);
+        assert!(d.overflowed());
+        d.answered("h1.test:80", d.mark());
+        assert!(!d.untrackable("extra.test:80"), "the answer made room");
+        assert_eq!(
+            d.failed("extra.test:80", "connect-failed"),
+            DownVerdict::Failing { consecutive: 1 }
+        );
+    }
+
+    /// bn-3rvui: full of stops, the same: nothing new is recorded and no
+    /// stop is dropped. At the real cap.
+    #[test]
+    fn a_tracker_full_of_stops_fails_closed_at_the_cap() {
+        let mut full = HostDowns::new(1);
+        for n in 0..MAX_TRACKED_HOSTS {
+            assert!(matches!(
+                full.failed(&format!("h{n}.test:80"), "connect-failed"),
+                DownVerdict::Down(_)
+            ));
+        }
+        assert_eq!(
+            full.failed("extra.test:80", "connect-failed"),
+            DownVerdict::Untracked
+        );
+        assert!(full.untrackable("extra.test:80"), "admission skips it");
+        assert!(
+            !full.untrackable("h0.test:80"),
+            "a stop is skipped as a stop"
+        );
+        assert!(full.get("h0.test:80").is_some(), "no stop is dropped");
+        assert_eq!(full.tracked(), MAX_TRACKED_HOSTS);
+        assert!(full.overflowed());
     }
 
     #[test]
@@ -283,7 +457,7 @@ mod tests {
             d.failed("a.test:80", "x"),
             DownVerdict::Failing { consecutive: 1 }
         );
-        d.connected("a.test:80");
+        d.answered("a.test:80", d.mark());
         assert_eq!(
             d.failed("a.test:80", "x"),
             DownVerdict::Failing { consecutive: 1 }

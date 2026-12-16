@@ -1668,12 +1668,20 @@ where
                 ConnectErrorKind::TimedOut { .. } => {
                     ctx.counters.dial_started();
                     ctx.counters.dial_failed();
+                    // bn-3rvui: a failed dial counts toward the target's
+                    // stop in the job.
+                    if let Some(send) = fl.job.as_mut() {
+                        send.dial_failed();
+                    }
                     fl.cause = Cause::TimedOut(TimeoutKind::Upstream);
                     Got::Input(abort(&e.to_string(), 504, "Gateway Timeout"))
                 }
                 _ => {
                     ctx.counters.dial_started();
                     ctx.counters.dial_failed();
+                    if let Some(send) = fl.job.as_mut() {
+                        send.dial_failed();
+                    }
                     let text = e.to_string();
                     fl.cause = Cause::Upstream(text.clone());
                     Got::Input(Input::ConnectFailed(ConnectFailure::Failed(text)))

@@ -1067,14 +1067,18 @@ fn item_of(
                     _ => {}
                 }
             }
+            // bn-3rvui: no answer came, so the target's count of connect
+            // failures never starts again here, and a connect that failed
+            // counts toward its stop.
+            let reason = CommandError::from(&error).reason().to_owned();
             if owner_may_have_released {
                 item.state = ItemState::OutcomeUnknown;
                 item.release_ambiguous = owner_release_ambiguous;
                 job.error();
-                admission.sent();
+                admission.sent_unanswered(&reason);
                 return item;
             }
-            drop(admission);
+            admission.failed(&reason);
         }
     }
     item

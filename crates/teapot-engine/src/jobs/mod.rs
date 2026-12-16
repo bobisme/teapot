@@ -164,6 +164,7 @@ pub mod lanes;
 pub mod listener;
 pub mod record;
 pub mod region;
+pub mod streaks;
 pub mod unreachable;
 
 use std::collections::BTreeMap;
@@ -1545,6 +1546,11 @@ impl Jobs {
         if untracked > 0 {
             result.insert("blocked_untracked".to_owned(), json!(untracked));
         }
+        // bn-3rvui: the count of connect failures was full, so a target was
+        // skipped untracked: the list of unreachable targets is partial.
+        if locked(&shared.downs).overflowed() && !result.contains_key("connect_untracked") {
+            result.insert("connect_untracked".to_owned(), json!(true));
+        }
         let skipped = shared.skipped.load(Ordering::Relaxed);
         if skipped > 0 && !result.contains_key("skipped_host_blocked") {
             result.insert("skipped_host_blocked".to_owned(), json!(skipped));
@@ -2341,6 +2347,7 @@ impl JobRef {
         };
         let mut admission = self.admit_now(label).map_err(AdmitError::from)?;
         admission.target = Some(unreachable::target_key(&target.host, target.port));
+        admission.since = locked(&self.shared.downs).mark();
         admission.scope = scope;
         // bn-k64x: inside a held admission to this host, no second turn.
         if self.nested_host.as_ref() == Some(&key) {
@@ -2369,6 +2376,9 @@ impl JobRef {
         match admission.ticket.cut(cx, turn).await {
             Ok(lanes::Turn::Slot(slot)) => {
                 admission.slot = Some(slot);
+                // bn-3rvui: the connect comes after the wait, so it is
+                // newer than every failure counted during it.
+                admission.since = locked(&self.shared.downs).mark();
                 // bn-cke4: the host may have stopped while this request
                 // waited for its turn. It is skipped then, as if it had
                 // asked after the stop, so a stop ends the host's traffic
@@ -2453,9 +2463,55 @@ impl JobRef {
             }
             .into());
         }
-        let down = locked(&self.shared.downs)
-            .get(&unreachable::target_key(&key.host, key.port))
-            .cloned();
+        // bn-3rvui: a host the blocked-host count cannot record (it is
+        // full) is not sent to: it could never be stopped.
+        let blocks_full = {
+            let mut blocks = locked(&self.shared.blocks);
+            let full = blocks.untrackable(&key.host);
+            if full {
+                blocks.note_untracked();
+            }
+            full
+        };
+        if blocks_full {
+            self.shared.skipped.fetch_add(1, Ordering::Relaxed);
+            return Err(Skipped {
+                message: format!(
+                    "job {} skipped a request to {}: {}",
+                    self.shared.id.0,
+                    key.host,
+                    crate::challenge::BLOCKS_FULL
+                ),
+                host: key.host.clone(),
+                reason: HOST_BLOCKED,
+            }
+            .into());
+        }
+        let target = unreachable::target_key(&key.host, key.port);
+        let (down, downs_full) = {
+            let mut downs = locked(&self.shared.downs);
+            let down = downs.get(&target).cloned();
+            // bn-3rvui: the same for the count of connect failures.
+            let full = down.is_none() && downs.untrackable(&target);
+            if full {
+                downs.note_untracked();
+            }
+            drop(downs);
+            (down, full)
+        };
+        if downs_full {
+            self.shared.skipped.fetch_add(1, Ordering::Relaxed);
+            return Err(Skipped {
+                message: format!(
+                    "job {} skipped a request to {target}: {}",
+                    self.shared.id.0,
+                    unreachable::TRACKER_FULL
+                ),
+                host: key.host.clone(),
+                reason: unreachable::HOST_UNREACHABLE,
+            }
+            .into());
+        }
         if let Some(down) = down {
             self.shared.skipped.fetch_add(1, Ordering::Relaxed);
             return Err(Skipped {
@@ -2486,15 +2542,14 @@ impl JobRef {
         locked(&self.shared.downs).state(target)
     }
 
-    /// Whether the job ever found `host:port` down (sticky).
+    /// Whether the job found `host:port` down (a stop holds for the job).
     #[must_use]
     pub fn ever_unreachable_target(&self, host: &str, port: u16) -> bool {
-        locked(&self.shared.downs).ever_has(&unreachable::target_key(host, port))
+        self.unreachable_target(host, port).is_some()
     }
 
-    /// Every target the job found down at some time (sticky: an answer
-    /// that lifted a stop does not remove it), and whether the set is
-    /// partial because it overflowed.
+    /// Every target the job found down (a stop holds for the job), and
+    /// whether the set is partial because the tracker overflowed.
     #[must_use]
     pub fn unreachable_ever(&self) -> (Vec<unreachable::HostDown>, bool) {
         locked(&self.shared.downs).ever()
@@ -2594,6 +2649,7 @@ impl JobRef {
                 counted: false,
                 scope: None,
                 target: None,
+                since: unreachable::Mark::default(),
             }),
             Err(refused) => {
                 self.shared.account().released();
@@ -2729,6 +2785,10 @@ pub struct Admission {
     /// bn-3m6r: the target (`host:port`) the request goes to, for the
     /// job's count of connect failures: every job-owned send settles here.
     target: Option<String>,
+    /// bn-3rvui: the job's failures counted when the request was let go to
+    /// its target: its connect is newer than those and no other
+    /// (`unreachable` module docs).
+    since: unreachable::Mark,
 }
 
 impl Admission {
@@ -2750,11 +2810,29 @@ impl Admission {
         self.count_sent();
     }
 
-    /// bn-3m6r: a connect to the target worked: the count starts again and
-    /// a stop in force is lifted.
+    /// bn-3m6r: a connect to the target worked: the count starts again,
+    /// unless a failure there was counted after this request was let go
+    /// (bn-3rvui: its connect is older than that failure). A stop holds.
     fn reached(&self) {
         if let Some(target) = &self.target {
-            locked(&self.shared.downs).connected(target);
+            locked(&self.shared.downs).answered(target, self.since);
+        }
+    }
+
+    /// bn-3m6r: the send to the target did not connect when `reason` is
+    /// [`CONNECT_FAILED`]: one more failure in a row there. The one place a
+    /// connect failure is counted, whatever else the caller does with the
+    /// admission ([`Self::refused`], [`Self::failed`],
+    /// [`Self::sent_unanswered`]).
+    fn count_connect_failure(&self, reason: &str) {
+        if reason != CONNECT_FAILED {
+            return;
+        }
+        if let Some(target) = &self.target {
+            let verdict = locked(&self.shared.downs).failed(target, reason);
+            if let unreachable::DownVerdict::Down(down) = &verdict {
+                tracing::info!(job = self.shared.id.0, host = %down.host, "{}", down.describe());
+            }
         }
     }
 
@@ -2799,18 +2877,55 @@ impl Admission {
     /// ends the job (`refused-limit`): the next `admit()` says so.
     pub fn refused(mut self, reason: &str, what: &str) {
         self.settled = true;
-        if reason == CONNECT_FAILED
-            && let Some(target) = &self.target
-        {
-            let verdict = locked(&self.shared.downs).failed(target, reason);
-            if let unreachable::DownVerdict::Down(down) = &verdict {
-                tracing::info!(job = self.shared.id.0, host = %down.host, "{}", down.describe());
-            }
-        }
+        self.count_connect_failure(reason);
         // Not sent: the host's turn is given back.
         drop(self.slot.take());
         self.shared.account().released();
         refusal_counted(&self.jobs, &self.shared, reason, what);
+    }
+
+    /// bn-3rvui: the send failed with no answer and the caller does not
+    /// list it as a refusal (`reason`: its code). Settled as a drop is (the
+    /// slot frees; nothing more is counted sent), and a [`CONNECT_FAILED`]
+    /// counts toward the target's stop as a refusal with that reason does.
+    /// The caller counts the job's error.
+    pub fn failed(mut self, reason: &str) {
+        self.count_connect_failure(reason);
+        self.settled = true;
+        self.unsettled_drop();
+    }
+
+    /// bn-3rvui: the caller counts the send as sent, like
+    /// [`sent`](Self::sent), but no answer came (`reason`: why), so it
+    /// never starts the target's count again; a [`CONNECT_FAILED`] counts
+    /// toward the target's stop.
+    pub fn sent_unanswered(mut self, reason: &str) {
+        self.settled = true;
+        self.count_connect_failure(reason);
+        if let Some(slot) = self.slot.take() {
+            slot.sent();
+        }
+        if !self.counted {
+            if let Some(scope) = &mut self.scope {
+                scope.sent();
+            }
+            self.count_sent();
+        }
+    }
+
+    /// What dropping an unsettled admission does: a request counted sent
+    /// ([`connected`](Self::connected)) used its turn; any other gives it
+    /// back.
+    fn unsettled_drop(&mut self) {
+        if self.counted {
+            // Sent (`connected`) and cut before it settled: its turn was
+            // used; the host's slot frees.
+            if let Some(slot) = self.slot.take() {
+                slot.sent();
+            }
+        } else {
+            self.shared.account().released();
+        }
     }
 }
 
@@ -2842,15 +2957,7 @@ impl Drop for Admission {
         if self.settled {
             return;
         }
-        if self.counted {
-            // Sent (`connected`) and cut before it settled: its turn was
-            // used; the host's slot frees.
-            if let Some(slot) = self.slot.take() {
-                slot.sent();
-            }
-        } else {
-            self.shared.account().released();
-        }
+        self.unsettled_drop();
     }
 }
 

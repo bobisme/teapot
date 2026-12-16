@@ -89,6 +89,16 @@ const APP_IP: &str = "192.0.2.10";
 /// The hostile origin: in scope, on the pass.
 const HOSTILE: &str = "hostile.example.test";
 const HOSTILE_IP: &str = "192.0.2.30";
+/// bn-3rvui: a target in scope and on the pass where nothing listens: every
+/// connect to it is refused.
+const DEAD: &str = "dead.example.test";
+const DEAD_IP: &str = "192.0.2.40";
+/// The links on the hostile origin's `/dead-links` page, one each to
+/// [`DEAD`]: distinct root children, so the frontier keeps every one.
+const DEAD_LINKS: [&str; 14] = [
+    "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliett",
+    "kilo", "lima", "mike", "november",
+];
 const UNTIL: &str = "2030-01-01T01:00:00Z";
 const CEILING: u64 = 5_000;
 const MAX_STEPS: u64 = 50_000_000;
@@ -110,7 +120,7 @@ fn sock(ip: &str, port: u16) -> SocketAddr {
 
 fn scope() -> Scope {
     let mut s = Scope::default();
-    for text in [APP, HOSTILE] {
+    for text in [APP, HOSTILE, DEAD] {
         assert_eq!(s.add(ScopeEntry::parse(text).expect("entry")), Ok(true));
     }
     s
@@ -121,6 +131,7 @@ fn resolver() -> ScriptedResolver {
     ScriptedResolver::new()
         .script(APP, [Step::answer(ip(APP_IP))])
         .script(HOSTILE, [Step::answer(ip(HOSTILE_IP))])
+        .script(DEAD, [Step::answer(ip(DEAD_IP))])
 }
 
 fn pass_text() -> String {
@@ -138,7 +149,7 @@ valid_until = "{UNTIL}"
 revoked = false
 "#
     );
-    for (i, ip) in [APP_IP, HOSTILE_IP].iter().enumerate() {
+    for (i, ip) in [APP_IP, HOSTILE_IP, DEAD_IP].iter().enumerate() {
         let _ = write!(
             text,
             "\n[[destination]]\nlabel = \"d{i}\"\naddress = \"{ip}\"\nprotocol = \"tcp\"\nports = 80\n"
@@ -378,6 +389,14 @@ fn hostile(target: &str) -> Vec<u8> {
             "<sitemapindex><sitemap><loc>{base}/sitemap.xml</loc></sitemap>\
              <sitemap><loc>{base}/sitemap-1.xml</loc></sitemap></sitemapindex>"
         )),
+        "/dead-links" => {
+            let mut page = String::from("<html><body>");
+            for name in DEAD_LINKS {
+                let _ = write!(page, "<a href=\"http://{DEAD}/{name}\">{name}</a>");
+            }
+            page.push_str("</body></html>");
+            html(&page)
+        }
         "/loop/a" => redirect("/loop/b"),
         "/loop/b" => redirect("/loop/a"),
         _ => {
@@ -1453,6 +1472,30 @@ fn a_login_that_does_not_log_in_ends_the_crawl_paused_after_the_page_the_login_a
     assert_eq!(crawled.outcome.counters.units, 1 + 2 + 1);
     assert_eq!(ran.units, 4);
     assert_eq!(ran.peer, 4);
+}
+
+/// bn-3rvui: a crawl counts a connect that failed toward the target's stop
+/// (`[jobs] max-connect-failures`, 10 by default) and sends nothing more
+/// there after it. It used to settle the failure as a sent request, which
+/// started the target's count again, so a crawl never stopped on a dead
+/// target and tried every link.
+#[test]
+fn a_crawl_stops_on_a_target_whose_connects_fail_after_the_limit() {
+    let ran = run(6, |cx, ctl| async move {
+        crawl(
+            &cx,
+            &ctl,
+            &format!("http://{HOSTILE}/dead-links"),
+            None,
+            100,
+        )
+        .await
+    });
+    let crawled = &ran.out;
+    let limit = teapot_store::config::jobs::DEFAULT_MAX_CONNECT_FAILURES;
+    assert!(DEAD_LINKS.len() as u64 > limit);
+    // One try per link up to the limit; the links after it are skipped.
+    assert_eq!(crawled.report.failed, limit, "{:#?}", crawled.report);
 }
 
 #[test]

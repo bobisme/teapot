@@ -421,9 +421,11 @@ impl Progress {
         let (ever, overflow) = job.unreachable_ever();
         let mut rows: BTreeMap<String, ScanUnreachable> = BTreeMap::new();
         for (key, n) in &self.unreachable {
+            // bn-3rvui: a target with no count was skipped because the
+            // job's tracker was full.
             let (failures, last_error) = job
                 .connect_state(key)
-                .unwrap_or_else(|| (0, "connect-failed".to_owned()));
+                .unwrap_or_else(|| (0, crate::jobs::unreachable::TRACKER_FULL.to_owned()));
             rows.insert(
                 key.clone(),
                 ScanUnreachable {
@@ -501,8 +503,8 @@ const fn is_unreachable(why: &probe::Interrupted) -> bool {
 /// What the probe stage itself saw of a lost target (bn-3m6r): a baseline
 /// that never connected, or a send the job skipped because it had found
 /// the target down. It is read from the refusal, never from the job's
-/// current state: an answer in flight can lift the stop before the
-/// endpoint is classified, and the endpoint stays untested.
+/// current state: what the endpoint's own sends met is what left it
+/// untested.
 pub(crate) fn target_lost(probes: &EndpointProbes) -> bool {
     let never_connected = probes.base.is_none()
         && matches!(
@@ -1953,12 +1955,11 @@ mod tests {
     };
 
     /// bn-3m6r: an endpoint whose baseline the job refused while the target
-    /// was down is lost for good: it is read from the refusal, so a stop
-    /// that an in-flight answer lifted before the endpoint was classified
-    /// changes nothing (`conclude` then ends the scan `target-unreachable`,
+    /// was down is lost for good: it is read from the refusal, not from the
+    /// job's state (`conclude` then ends the scan `target-unreachable`,
     /// which the lab scan test checks end to end).
     #[test]
-    fn an_endpoint_refused_while_the_target_was_down_stays_untested_after_the_stop_is_lifted() {
+    fn an_endpoint_refused_while_the_target_was_down_stays_untested() {
         let refused = EndpointProbes {
             flow: 1,
             baseline: None,

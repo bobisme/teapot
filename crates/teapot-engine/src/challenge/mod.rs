@@ -82,7 +82,7 @@
 pub mod signatures;
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -104,6 +104,7 @@ use teapot_store::config::challenge::{BadChallengeConfig, ChallengeConfig};
 
 use crate::clock::SharedClock;
 use crate::gate::scope::ScopeSnapshot;
+use crate::jobs::streaks::Streaks;
 use crate::pipeline::stage::{PrefixWant, ResponseEdit, Stage, StageOutcome};
 use crate::upstream::backend::{BackendChoice, Install};
 use crate::upstream::egress::EGRESS_BLOCKED;
@@ -113,9 +114,15 @@ use crate::upstream::egress::EGRESS_BLOCKED;
 /// 16 KiB of a compressed body decode from what is held.
 pub const CODED_SLACK: usize = 1024;
 
-/// Most hosts one [`HostBlocks`] tracks at a time; a job that meets more
-/// blocked hosts than this stops counting new ones (its result says so).
-pub const MAX_TRACKED_HOSTS: usize = 4096;
+/// Most hosts one [`HostBlocks`] holds, counts and stops together.
+///
+/// None is ever dropped: when the table is full a host it does not hold is
+/// skipped (`crate::jobs::streaks`, bn-3rvui).
+pub const MAX_TRACKED_HOSTS: usize = 16_384;
+
+/// Why a host is skipped when the blocked-host count cannot record it: it
+/// cannot be counted, so it is not sent to (bn-3rvui).
+pub const BLOCKS_FULL: &str = "not sent: the job's count of blocked responses is full (or the host's name is longer than a host name), so this host could not be tracked";
 
 /// Most hosts the first-challenge advice remembers.
 const MAX_ADVISED_HOSTS: usize = 4096;
@@ -839,6 +846,9 @@ pub enum HostVerdict {
     Stopped(HostStop),
     /// The host was already stopped: the request should not have been sent.
     AlreadyStopped,
+    /// Not counted: the table cannot record the host. Admission skips it
+    /// from now on ([`HostBlocks::untrackable`]).
+    Untracked,
 }
 
 /// A host a job stopped work on, for its result.
@@ -882,13 +892,13 @@ impl HostStop {
 /// After `[challenge] host-limit` blocked responses in a row from one host the job
 /// stops work on that host and keeps the others. A response that is not
 /// blocked starts the count again. Only hosts with a count or a stop are
-/// kept, at most [`MAX_TRACKED_HOSTS`].
+/// kept, at most [`MAX_TRACKED_HOSTS`], keyed by the host in lower case.
 #[derive(Debug, Clone)]
 pub struct HostBlocks {
     limit: u32,
-    counts: HashMap<String, u32>,
-    stopped: Vec<HostStop>,
-    /// Blocked hosts not counted because the table was full.
+    table: Streaks<u32, HostStop>,
+    /// Blocked responses, and admissions skipped, for hosts the table could
+    /// not record.
     untracked: u64,
 }
 
@@ -897,12 +907,37 @@ impl HostBlocks {
     /// in a row.
     #[must_use]
     pub fn new(limit: u32) -> Self {
+        Self::with_cap(limit, MAX_TRACKED_HOSTS)
+    }
+
+    /// As [`Self::new`], holding at most `cap` hosts: tests reach the cap
+    /// with a small one.
+    #[must_use]
+    pub(crate) fn with_cap(limit: u32, cap: usize) -> Self {
         Self {
             limit: limit.max(1),
-            counts: HashMap::new(),
-            stopped: Vec::new(),
+            table: Streaks::new(cap),
             untracked: 0,
         }
+    }
+
+    /// Whether admission must skip `host`: the table holds no count or stop
+    /// for it and cannot record one (bn-3rvui).
+    #[must_use]
+    pub fn untrackable(&self, host: &str) -> bool {
+        self.table.untrackable(&host.to_ascii_lowercase())
+    }
+
+    /// A host was skipped because the table cannot record it
+    /// ([`Self::untrackable`]).
+    pub const fn note_untracked(&mut self) {
+        self.untracked = self.untracked.saturating_add(1);
+    }
+
+    /// Hosts held, counts and stops: at most [`MAX_TRACKED_HOSTS`].
+    #[must_use]
+    pub fn tracked(&self) -> usize {
+        self.table.len()
     }
 
     /// True when the job stopped work on `host`: send it nothing more.
@@ -914,42 +949,40 @@ impl HostBlocks {
     /// The stop of `host`, when the job stopped work on it.
     #[must_use]
     pub fn stop_of(&self, host: &str) -> Option<&HostStop> {
-        self.stopped
-            .iter()
-            .find(|s| s.host.eq_ignore_ascii_case(host))
+        self.table.stop(&host.to_ascii_lowercase())
     }
 
     /// Records one response (or connect) to `host`: `blocked` is its
     /// verdict, `None` for an answer.
     pub fn record(&mut self, host: &str, blocked: Option<&Blocked>) -> HostVerdict {
-        if self.is_stopped(host) {
+        let key = host.to_ascii_lowercase();
+        if self.table.stop(&key).is_some() {
             return HostVerdict::AlreadyStopped;
         }
-        let key = host.to_ascii_lowercase();
         let Some(blocked) = blocked else {
-            self.counts.remove(&key);
+            self.table.end_run(&key);
             return HostVerdict::Answered;
         };
-        if !self.counts.contains_key(&key)
-            && self.counts.len() + self.stopped.len() >= MAX_TRACKED_HOSTS
-        {
+        let Some(count) = self.table.touch(&key, || 0) else {
+            // The table cannot record it: not counted. Fail closed:
+            // admission skips the host from now on, and the result says so.
             self.untracked = self.untracked.saturating_add(1);
-            return HostVerdict::Blocked { consecutive: 1 };
-        }
-        let count = self.counts.entry(key.clone()).or_insert(0);
+            return HostVerdict::Untracked;
+        };
         *count = count.saturating_add(1);
         let consecutive = *count;
         if consecutive < self.limit {
             return HostVerdict::Blocked { consecutive };
         }
-        self.counts.remove(&key);
         let stop = HostStop {
-            host: key,
+            host: key.clone(),
             consecutive,
             blocked: blocked.clone(),
             by_count: true,
         };
-        self.stopped.push(stop.clone());
+        // The stop takes its count's place, so it always fits.
+        let stopped = self.table.add_stop(&key, stop.clone());
+        debug_assert!(stopped, "a count becomes its stop");
         HostVerdict::Stopped(stop)
     }
 
@@ -959,33 +992,35 @@ impl HostBlocks {
     /// the count already stopped keeps its stop, now terminal (bn-cke4): no
     /// cleared retry passes it afterwards.
     pub fn stop_after_clearance_retry(&mut self, host: &str, blocked: &Blocked) -> HostVerdict {
-        if let Some(stop) = self
-            .stopped
-            .iter_mut()
-            .find(|s| s.host.eq_ignore_ascii_case(host))
-        {
+        let key = host.to_ascii_lowercase();
+        if let Some(stop) = self.table.stop_mut(&key) {
             stop.by_count = false;
             return HostVerdict::AlreadyStopped;
         }
-        let key = host.to_ascii_lowercase();
-        let consecutive = self.counts.remove(&key).unwrap_or(0).saturating_add(1);
         let stop = HostStop {
-            host: key,
-            consecutive,
+            host: key.clone(),
+            consecutive: self.table.run(&key).map_or(0, |n| *n).saturating_add(1),
             blocked: blocked.clone(),
             by_count: false,
         };
-        self.stopped.push(stop.clone());
+        // bn-3rvui: the same rule as a count. A host with a count stops in
+        // its place; a host the full table does not hold is not recorded,
+        // and admission skips it from now on.
+        if !self.table.add_stop(&key, stop.clone()) {
+            self.untracked = self.untracked.saturating_add(1);
+            return HostVerdict::Untracked;
+        }
         HostVerdict::Stopped(stop)
     }
 
     /// The hosts stopped so far, in order.
     #[must_use]
     pub fn stopped(&self) -> &[HostStop] {
-        &self.stopped
+        self.table.stops()
     }
 
-    /// Blocked responses from hosts not counted because the table was full.
+    /// Blocked responses, and admissions skipped, for hosts the table could
+    /// not record.
     #[must_use]
     pub const fn untracked(&self) -> u64 {
         self.untracked

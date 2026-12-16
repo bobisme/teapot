@@ -129,6 +129,12 @@
 //!   answered (they would reset the count) or challenged too (they would
 //!   burn the limit in one page load).
 //!
+//! A failed dial (refused, unreachable, timed out; the first connection or
+//! the fresh one a retry opens) counts toward `[jobs]
+//! max-connect-failures` as every job send does ([`JobSend::dial_failed`],
+//! bn-3rvui): after the limit `admit()` skips the target's requests as
+//! `host-unreachable`.
+//!
 //! After the limit the job stops work on the host: `admit()` skips its
 //! later requests (`host-blocked`, the code the HTTP crawl reports), before
 //! any unit is reserved; they are counted in the result as the crawl's are
@@ -479,6 +485,9 @@ pub struct JobSend {
     /// caller request, so only the original and bounded retry own that
     /// accounting.
     count_blocks: bool,
+    /// bn-3rvui: a dial for the request failed ([`JobSend::dial_failed`]):
+    /// the first connection, or the fresh one a retry opened.
+    dial_failed: bool,
     /// Per-solve destination serialization; released with this exchange.
     _solve_flight: Option<crate::clearance::jobs::SolveFlight>,
 }
@@ -570,21 +579,44 @@ impl JobSend {
         self.admission.refused(code, &self.what);
     }
 
+    /// bn-3rvui: a dial for the request failed (refused, unreachable,
+    /// timed out: no connection was made; not a refusal of the gate's,
+    /// which is [`JobSend::refused`]). [`JobSend::settle`] counts it toward
+    /// the target's stop, as every job send does.
+    pub const fn dial_failed(&mut self) {
+        self.dial_failed = true;
+    }
+
     /// The exchange is over: `sent` when it had an upstream connection (it
     /// counts against the request budget, with its unit); otherwise its
     /// slot is freed, and `failed` (the upstream could not be reached)
-    /// counts an error.
+    /// counts an error. A failed dial counts toward the target's stop
+    /// (`connect-failed`), also after a first connection whose fresh retry
+    /// connect failed; only a request with no failed dial says the target
+    /// answered (bn-3rvui). Never a silent drop.
     pub fn settle(self, sent: bool, failed: bool) {
-        if sent {
-            self.admission.sent();
+        let reason = if self.dial_failed {
+            super::CONNECT_FAILED
         } else {
-            drop(self.admission);
-            if failed {
-                self.job.error();
+            NOT_CONNECTED
+        };
+        match (sent, self.dial_failed) {
+            (true, false) => self.admission.sent(),
+            (true, true) => self.admission.sent_unanswered(reason),
+            (false, _) => {
+                self.admission.failed(reason);
+                if failed {
+                    self.job.error();
+                }
             }
         }
     }
 }
+
+/// bn-3rvui: the settle reason of a listener request that ended with no
+/// connection and no failed dial (a stop, the client gone, a cut before
+/// the dial): nothing toward the target's stop.
+const NOT_CONNECTED: &str = "not-connected";
 
 /// Why a `CONNECT` was not admitted.
 enum ConnectDenied {
@@ -949,6 +981,7 @@ impl JobTraffic {
                 what,
                 host: target.host,
                 count_blocks: self.solve.is_none(),
+                dial_failed: false,
                 _solve_flight: solve_flight,
             },
         })

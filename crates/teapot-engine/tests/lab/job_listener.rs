@@ -87,6 +87,9 @@ const ANDROID: &str = "android.clients.google.com";
 /// Chromium's autofill server (bn-1cnz).
 const AUTOFILL: &str = "content-autofill.googleapis.com";
 const APP_IP: &str = "192.0.2.10";
+/// bn-3rvui: a port of the app's address on the pass where nothing listens:
+/// every connect to it is refused.
+const DEAD_PORT: u16 = 8081;
 const REDIR_IP: &str = "192.0.2.30";
 const OFFPASS_IP: &str = "203.0.113.7";
 const THIRD_IP: &str = "198.51.100.9";
@@ -193,7 +196,7 @@ revoked = false
 label = "app"
 address = "{APP_IP}"
 protocol = "tcp"
-ports = [80, 443]
+ports = [80, 443, {DEAD_PORT}]
 names = ["{APP}"]
 
 [[destination]]
@@ -1090,6 +1093,45 @@ fn clearance_solve_off_scope_connects_are_linked_and_spend_the_64_request_budget
         "{:?}",
         solve_flows[64]
     );
+}
+
+/// bn-3rvui (review cr-1m8c0f): a failed dial on a job's listener counts
+/// toward the target's stop like every job send. With
+/// `max-connect-failures = 3`, a browser's four requests to an allowed
+/// target where nothing listens ([`DEAD_PORT`]) dial three times; the fourth is skipped
+/// with `host-unreachable` and never dialled. The listener used to drop the
+/// admission of a failed dial uncounted, so all four were dialled.
+#[test]
+fn failed_dials_on_a_job_listener_stop_the_target_after_the_limit() {
+    let limits = JobLimits {
+        max_connect_failures: 3,
+        ..JobLimits::default()
+    };
+    let ran = run(7, default_scope(), limits, |cx, ctl| async move {
+        let (job, listener) = ctl.start(&cx, 50, None).await;
+        let mut replies = Vec::new();
+        for n in 1..=4 {
+            let url = format!("http://{APP}:{DEAD_PORT}/{n}");
+            replies.push(exchange_or_closed(ctl.job_client(), get(&url)).await);
+        }
+        let down = job.job_ref().unreachable_target(APP, DEAD_PORT);
+        let outcome = job.finish(json!({}));
+        listener.closed(&cx).await;
+        (replies, down, outcome)
+    });
+    let (replies, down, _outcome) = &ran.out;
+    for reply in &replies[..3] {
+        assert!(!reply.starts_with("HTTP/1.1 200"), "{reply}");
+        assert!(!reply.contains(REFUSED_HEADER), "a failed dial: {reply}");
+    }
+    assert_eq!(
+        refused_code(&replies[3]).as_deref(),
+        Some("host-unreachable"),
+        "{}",
+        replies[3]
+    );
+    assert_eq!(down.as_ref().map(|d| d.consecutive), Some(3), "{down:?}");
+    assert_eq!(ran.net.handle(sock(APP_IP, DEAD_PORT)).attempts(), 3);
 }
 
 #[test]

@@ -1133,7 +1133,9 @@ async fn retry_in_job<R: Resolve + 'static, D: Dial>(
             if command.class() == ErrorClass::Refused {
                 admission.refused(command.reason(), &what);
             } else {
-                drop(admission);
+                // bn-3rvui: a connect that failed counts toward the
+                // target's stop.
+                admission.failed(command.reason());
                 job.error();
             }
             if let Some(blocked) = error.blocked() {

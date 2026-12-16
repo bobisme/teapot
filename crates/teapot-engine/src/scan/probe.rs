@@ -210,8 +210,7 @@ pub enum Interrupted {
     /// The job stopped work on the host after challenges in a row.
     HostBlocked,
     /// bn-3m6r: the job found the target down (connect failures in a row)
-    /// and the send was skipped. Kept as seen at the refusal: an answer
-    /// that lifts the stop later does not make this endpoint tested.
+    /// and the send was skipped: this endpoint is untested.
     TargetUnreachable {
         /// The canonical host.
         host: String,

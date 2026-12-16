@@ -1295,14 +1295,100 @@ fn three_blocked_in_a_row_stop_a_host_and_an_answer_resets_the_count() {
     assert_eq!(blocks.stopped().len(), 1);
 }
 
+/// bn-3rvui (review cr-1m8c0f): the reviewer's sweep. One blocked response
+/// from `extra`, then a cap's worth of other challenged hosts, three times
+/// over. No count is evicted, so extra's third blocked response stops it;
+/// once the table is full, the other hosts are the ones not recorded, and
+/// admission skips them.
 #[test]
-fn host_blocks_are_bounded() {
-    let mut blocks = HostBlocks::new(5);
+fn a_sweep_of_other_hosts_never_erases_a_count() {
+    const CAP: usize = 64;
     let c = challenge();
-    for i in 0..MAX_TRACKED_HOSTS + 10 {
+    let mut blocks = HostBlocks::with_cap(3, CAP);
+    let mut verdicts = Vec::new();
+    for round in 0..3 {
+        verdicts.push(blocks.record("extra.example", Some(&c)));
+        for i in 0..CAP {
+            blocks.record(&format!("h{round}-{i}.example"), Some(&c));
+        }
+    }
+    assert_eq!(
+        &verdicts[..2],
+        &[
+            HostVerdict::Blocked { consecutive: 1 },
+            HostVerdict::Blocked { consecutive: 2 }
+        ]
+    );
+    assert!(
+        matches!(&verdicts[2], HostVerdict::Stopped(s) if s.consecutive == 3),
+        "{verdicts:?}"
+    );
+    assert!(blocks.is_stopped("EXTRA.example"), "a fourth is skipped");
+    assert_eq!(blocks.tracked(), CAP, "nothing grows past the cap");
+    assert!(
+        blocks.untrackable("h2-0.example"),
+        "a host not held is skipped"
+    );
+    assert!(blocks.untracked() > 0, "the result says the table was full");
+}
+
+/// bn-3rvui: bounded and fail closed. A table full of counts records no new
+/// host and drops none; an answer frees its count's room. Full of stops
+/// (at the real cap) the same, the clearance stop included, and no stop is
+/// dropped.
+#[test]
+fn host_blocks_are_bounded_and_fail_closed() {
+    let c = challenge();
+    let mut blocks = HostBlocks::with_cap(3, 4);
+    for i in 0..4 {
         blocks.record(&format!("h{i}.example"), Some(&c));
     }
-    assert_eq!(blocks.untracked(), 10);
+    assert_eq!(
+        blocks.record("extra.example", Some(&c)),
+        HostVerdict::Untracked
+    );
+    assert_eq!(
+        blocks.stop_after_clearance_retry("extra.example", &c),
+        HostVerdict::Untracked
+    );
+    assert!(blocks.untrackable("extra.example"));
+    assert!(
+        !blocks.untrackable("h0.example"),
+        "a host held still counts"
+    );
+    assert!(matches!(
+        blocks.stop_after_clearance_retry("h0.example", &c),
+        HostVerdict::Stopped(s) if s.consecutive == 2
+    ));
+    assert_eq!(blocks.tracked(), 4);
+    assert_eq!(blocks.untracked(), 2);
+    assert_eq!(blocks.record("h1.example", None), HostVerdict::Answered);
+    assert!(!blocks.untrackable("extra.example"), "the answer made room");
+
+    let mut full = HostBlocks::new(1);
+    for i in 0..MAX_TRACKED_HOSTS {
+        assert!(matches!(
+            full.record(&format!("h{i}.example"), Some(&c)),
+            HostVerdict::Stopped(_)
+        ));
+    }
+    assert_eq!(
+        full.record("extra.example", Some(&c)),
+        HostVerdict::Untracked
+    );
+    assert_eq!(
+        full.stop_after_clearance_retry("other.example", &c),
+        HostVerdict::Untracked
+    );
+    assert!(full.untrackable("extra.example"), "admission skips it");
+    assert!(
+        !full.untrackable("h0.example"),
+        "a stop is skipped as a stop"
+    );
+    assert!(full.is_stopped("h0.example"), "no stop is dropped");
+    assert_eq!(full.stopped().len(), MAX_TRACKED_HOSTS);
+    assert_eq!(full.tracked(), MAX_TRACKED_HOSTS);
+    assert_eq!(full.untracked(), 2);
     let mut one = HostBlocks::new(0);
     assert!(matches!(one.record("x", Some(&c)), HostVerdict::Stopped(_)));
 }

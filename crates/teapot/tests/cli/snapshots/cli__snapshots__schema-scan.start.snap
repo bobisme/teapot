@@ -1615,7 +1615,7 @@ expression: pretty(schema)
             "type": "boolean"
           },
           "unreachable_targets": {
-            "description": "Every target that reached `[jobs] max-connect-failures` at some\ntime, even one whose stop an answer lifted later, rows or not; the\nexport's host filter searches it (bn-3m6r). Omitted when none.",
+            "description": "Every target that reached `[jobs] max-connect-failures` (a stop\nholds for the job), rows or not; the export's host filter searches\nit (bn-3m6r). Omitted when none.",
             "items": {
               "$ref": "#/$defs/ScanTarget"
             },

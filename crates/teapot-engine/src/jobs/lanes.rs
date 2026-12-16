@@ -2015,6 +2015,9 @@ impl TimingLane {
                 left,
             });
         }
+        // bn-3rvui: every member counts toward the target's stop like any
+        // job send.
+        let target = super::unreachable::target_key(&key.host, key.port);
         let mut admissions = Vec::with_capacity(n as usize);
         for i in 1..=n {
             let admission = self
@@ -2041,7 +2044,21 @@ impl TimingLane {
             None => Ok(turn.await),
         };
         match turn {
-            Ok(Turn::Slot(slot)) => Ok((admissions, slot)),
+            Ok(Turn::Slot(slot)) => {
+                // The connects come after the wait: newer than every
+                // failure counted so far.
+                let since = job
+                    .shared
+                    .downs
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .mark();
+                for admission in &mut admissions {
+                    admission.target = Some(target.clone());
+                    admission.since = since;
+                }
+                Ok((admissions, slot))
+            }
             Ok(Turn::Lapsed(lapsed)) => {
                 drop(admissions);
                 Err(ProbeError::from(lapsed).into())

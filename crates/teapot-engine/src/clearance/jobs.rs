@@ -165,7 +165,7 @@ pub struct NotClearedHost {
 
 impl NotCleared {
     /// Hosts kept; past this many, hosts are counted only.
-    pub const MAX_HOSTS: usize = crate::challenge::MAX_TRACKED_HOSTS;
+    pub const MAX_HOSTS: usize = 4096;
 
     /// A solve ran for `host` and failed. Later solves for it are skipped.
     pub fn failed_solve(&self, host: &str, reason: &str) {

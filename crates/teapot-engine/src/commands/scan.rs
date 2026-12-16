@@ -2094,6 +2094,10 @@ fn gated(
             lost.push_str("; ");
             lost.push_str(&u.describe());
         }
+        if report.unreachable_overflow {
+            // bn-3rvui: the job could not track every target it met.
+            lost.push_str("; the list of unreachable targets may be partial");
+        }
         reply = reply.fail_gate(
             reasons::INCOMPLETE,
             format!(
@@ -2820,11 +2824,13 @@ mod tests {
 
     /// bn-3m6r, the race: the failure threshold is reached, a baseline
     /// admission is refused (the target is down), then an answer already in
-    /// flight lifts the stop, and only then is the endpoint classified and
-    /// the scan concluded. The refusal is what counts: the scan is
+    /// flight comes, and only then is the endpoint classified and the scan
+    /// concluded. The refusal is what counts: the scan is
     /// `target-unreachable`, not complete, and the saved result shows it.
+    /// bn-3rvui: the answer's connect is older than the failures, so the
+    /// stop holds and the result shows the count that reached the limit.
     #[test]
-    fn an_answer_that_lifts_the_stop_before_the_scan_concludes_does_not_make_it_complete() {
+    fn an_answer_in_flight_at_the_stop_does_not_make_the_scan_complete() {
         use crate::jobs::unreachable::{DownVerdict, HostDowns, target_key};
         use crate::scan::probe::{EndpointProbes, Interrupted};
         use serde_json::Value;
@@ -2832,6 +2838,7 @@ mod tests {
 
         let key = target_key("app.test", 3000);
         let mut downs = HostDowns::new(2);
+        let in_flight = downs.mark();
         assert!(matches!(
             downs.failed(&key, "connect-failed"),
             DownVerdict::Failing { .. }
@@ -2852,12 +2859,13 @@ mod tests {
             }),
             base: None,
         };
-        // An admitted request answers and lifts the stop.
-        downs.connected(&key);
-        assert!(downs.get(&key).is_none(), "the stop is lifted");
-        // Classification reads the refusal, not the lifted stop.
+        // A request admitted before the failures answers: the stop holds.
+        downs.answered(&key, in_flight);
+        assert!(downs.get(&key).is_some(), "the stop holds");
+        // Classification reads the refusal, not the job's state.
         assert!(crate::scan::run::target_lost(&probes));
-        let (failures, last_error) = downs.state(&key).expect("the history keeps it");
+        let (failures, last_error) = downs.state(&key).expect("the stop");
+        assert_eq!(failures, 2, "the count that reached the limit");
         let row = JobRow {
             id: 1,
             kind: "scan".to_owned(),

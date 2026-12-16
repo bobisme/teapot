@@ -1041,7 +1041,9 @@ async fn fetch<R: Resolve + 'static, D: Dial>(
                 if command.exit() == Exit::Refused {
                     admission.refused(command.reason(), source.as_str());
                 } else {
-                    drop(admission);
+                    // bn-3rvui: a connect that failed counts toward the
+                    // target's stop.
+                    admission.failed(command.reason());
                     if let Some(job) = &original.options.job {
                         job.0.error();
                     }

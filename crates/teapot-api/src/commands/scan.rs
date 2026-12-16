@@ -851,6 +851,16 @@ impl ScanUnreachable {
     /// One line: the target and what was left untested.
     #[must_use]
     pub fn describe(&self) -> String {
+        if self.failures == 0 {
+            // bn-3rvui: skipped with no count (the job's tracker was full).
+            return format!(
+                "{} was not tested ({}); {} endpoint(s) and {} check(s) not tested",
+                self.target(),
+                self.last_error,
+                self.untested_endpoints,
+                self.untested_checks
+            );
+        }
         format!(
             "{} stopped answering connects after {} failures in a row ({}); {} endpoint(s) and {} check(s) not tested",
             self.target(),
@@ -1068,9 +1078,9 @@ pub struct ScanReport {
     /// Unreachable targets beyond the first [`LISTED`] rows of `unreachable`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unreachable_omitted: u64,
-    /// Every target that reached `[jobs] max-connect-failures` at some
-    /// time, even one whose stop an answer lifted later, rows or not; the
-    /// export's host filter searches it (bn-3m6r). Omitted when none.
+    /// Every target that reached `[jobs] max-connect-failures` (a stop
+    /// holds for the job), rows or not; the export's host filter searches
+    /// it (bn-3m6r). Omitted when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unreachable_targets: Vec<ScanTarget>,
     /// More targets reached the limit than the job could track: the list

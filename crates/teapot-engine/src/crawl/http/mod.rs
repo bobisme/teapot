@@ -916,8 +916,10 @@ async fn step<R: Resolve + 'static, D: Dial, S: teapot_core::crawl::InScope>(
                 }
                 SessionSendError::Send(_) => {
                     // No connection: a sent request that failed
-                    // (`JobRef::error`), a failed page.
-                    admission.sent();
+                    // (`JobRef::error`), a failed page. It never says the
+                    // target answered, and a connect that failed counts
+                    // toward its stop (bn-3rvui).
+                    admission.sent_unanswered(e.reason());
                     job.error();
                     tally.failed += 1;
                     Step::Next
@@ -1157,7 +1159,7 @@ fn stopped_for_report(
         // intentionally AlreadyStopped; recover the exact original evidence
         // rather than accounting it twice or omitting the report.
         HostVerdict::AlreadyStopped => stored(),
-        HostVerdict::Answered | HostVerdict::Blocked { .. } => None,
+        HostVerdict::Answered | HostVerdict::Blocked { .. } | HostVerdict::Untracked => None,
     }
 }
 

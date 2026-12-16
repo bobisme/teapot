@@ -554,8 +554,11 @@ fn refusals_cost_no_unit_and_no_budget_and_max_refused_ends_the_job() {
 
 // ---- A target that stops answering connects (bn-3m6r) ---------------------------------
 
+/// bn-3rvui: an answer starts the count again only when its request was
+/// let go after the failures; one in flight at the stop is older than the
+/// failure that stopped the target, and the stop holds.
 #[test]
-fn connect_failures_in_a_row_stop_a_target_and_any_answer_re_opens_it() {
+fn connect_failures_in_a_row_stop_a_target_and_an_older_answer_does_not_re_open_it() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().to_owned();
     let run = Lab::new("jobs connect failures").run(3, move |cx| async move {
@@ -591,18 +594,159 @@ fn connect_failures_in_a_row_stop_a_target_and_any_answer_re_opens_it() {
         // An answer in flight while the third failure lands.
         let in_flight = job.admit(&cx, "slow", &t).await.expect("admit");
         let third = fail(&job, &cx).await;
-        let down = job.unreachable_target(&t.host, t.port).is_some();
+        let down = job.unreachable_target(&t.host, t.port);
+        let skipped = |job: &teapot_engine::jobs::JobRef, cx: &Cx| {
+            let job = job.clone();
+            let cx = cx.clone();
+            let t = t.clone();
+            async move {
+                matches!(
+                    job.admit(&cx, "x", &t).await,
+                    Err(teapot_engine::jobs::AdmitError::Skipped(s)) if s.reason == "host-unreachable"
+                )
+            }
+        };
+        let skipped_before = skipped(&job, &cx).await;
+        // The answer is on a connect older than the stop: it holds, with
+        // the count that reached the limit.
+        in_flight.sent();
+        let skipped_after = skipped(&job, &cx).await;
+        let state = job.connect_state(&teapot_engine::jobs::unreachable::target_key(
+            &t.host, t.port,
+        ));
+        let _ = job.finish(json!({}));
+        (
+            up_after_reset,
+            third,
+            down.map(|d| d.consecutive),
+            skipped_before,
+            skipped_after,
+            state.map(|s| s.0),
+        )
+    });
+    assert_eq!(
+        run.output,
+        (true, true, Some(3), true, true, Some(3)),
+        "(up after a newer answer, the third failure counted, the stop's count, \
+         skipped at the stop, skipped after the older answer, the count shown)"
+    );
+}
+
+/// bn-3rvui: every way a caller settles a send that got no answer counts a
+/// failed connect toward the target's stop (`failed`: the session sender's
+/// retry, the CSRF fetch, a race member; `sent_unanswered`: the crawl's
+/// failed page, a race member that may have gone out), and none of them
+/// starts the count again, whatever its reason.
+#[test]
+fn a_send_settled_with_no_answer_never_restarts_the_count_and_a_failed_connect_counts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().to_owned();
+    let run = Lab::new("jobs unanswered sends").run(3, move |cx| async move {
+        let limits = JobLimits {
+            max_connect_failures: 3,
+            rate: 1000,
+            ..JobLimits::default()
+        };
+        let w = world(&path, &pass_text(OPEN, None), limits, true);
+        let job = w
+            .jobs
+            .start(&cx, JobSpec::new("crawl", json!({})))
+            .await
+            .expect("start");
+        let t = target();
+        let key = teapot_engine::jobs::unreachable::target_key(&t.host, t.port);
+        let admit = || job.admit(&cx, "x", &t);
+        admit().await.expect("admit").failed("connect-failed");
+        // Neither a timeout settled as sent nor one dropped restarts it.
+        admit()
+            .await
+            .expect("admit")
+            .sent_unanswered("upstream-timeout");
+        admit().await.expect("admit").failed("upstream-timeout");
+        admit()
+            .await
+            .expect("admit")
+            .sent_unanswered("connect-failed");
+        let two = job.connect_state(&key).map(|s| s.0);
+        admit().await.expect("admit").failed("connect-failed");
+        let down = job
+            .unreachable_target(&t.host, t.port)
+            .map(|d| d.consecutive);
         let skipped = matches!(
-            job.admit(&cx, "x", &t).await,
+            admit().await,
             Err(teapot_engine::jobs::AdmitError::Skipped(s)) if s.reason == "host-unreachable"
         );
-        // The answer re-opens the target.
-        in_flight.sent();
-        let reopened = job.admit(&cx, "again", &t).await.is_ok();
         let _ = job.finish(json!({}));
-        (up_after_reset, third, down, skipped, reopened)
+        (two, down, skipped)
     });
-    assert_eq!(run.output, (true, true, true, true, true));
+    assert_eq!(run.output, (Some(2), Some(3), true));
+}
+
+/// bn-3rvui (review cr-1m8c0f): the count of connect failures fails closed
+/// when it is full, of counts as much as of stops: a target it does not
+/// hold is skipped as `host-unreachable`, saying the tracker is full, and
+/// the job's result says so. A stopped target is skipped as a stop, and a
+/// target with a count is still admitted. At the real cap, through real
+/// admissions.
+#[test]
+fn a_target_the_full_tracker_cannot_record_is_skipped_and_the_result_says_so() {
+    use teapot_engine::jobs::unreachable::{MAX_TRACKED_HOSTS, TRACKER_FULL, target_key};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().to_owned();
+    // Two trace events per admission, and the cap's worth of them.
+    let trace = MAX_TRACKED_HOSTS * 4;
+    let run = Lab::new("jobs full tracker")
+        .trace_capacity(trace)
+        .run(3, move |cx| async move {
+            let limits = JobLimits {
+                max_connect_failures: 2,
+                rate: 1_000_000,
+                ..JobLimits::default()
+            };
+            let w = world(&path, &pass_text(OPEN, None), limits, true);
+            let job = w
+                .jobs
+                .start(&cx, JobSpec::new("crawl", json!({})))
+                .await
+                .expect("start");
+            let on = |port: u16| RequestTarget::new("http", "app.example", port);
+            // Port 1 stops; every other port up to the cap has a count of 1.
+            job.admit(&cx, "x", &on(1))
+                .await
+                .expect("admit")
+                .failed("connect-failed");
+            for port in 1..=u16::try_from(MAX_TRACKED_HOSTS).expect("cap") {
+                job.admit(&cx, "x", &on(port))
+                    .await
+                    .expect("admit")
+                    .failed("connect-failed");
+            }
+            let counted = job.admit(&cx, "x", &on(2)).await.is_ok();
+            let skip = |e: Result<
+                teapot_engine::jobs::Admission,
+                teapot_engine::jobs::AdmitError,
+            >| match e {
+                Err(teapot_engine::jobs::AdmitError::Skipped(s)) => {
+                    Some((s.reason.to_owned(), s.message))
+                }
+                _ => None,
+            };
+            let new = skip(job.admit(&cx, "x", &on(u16::MAX)).await);
+            let stopped = skip(job.admit(&cx, "x", &on(1)).await);
+            let state = job.connect_state(&target_key("app.example", 2));
+            let outcome = job.finish(json!({}));
+            (new, stopped, counted, state, outcome.result)
+        });
+    let (new, stopped, counted, state, result) = run.output;
+    let (reason, message) = new.expect("the new target is skipped");
+    assert_eq!(reason, "host-unreachable");
+    assert!(message.contains(TRACKER_FULL), "{message}");
+    let (reason, message) = stopped.expect("the stopped target is skipped");
+    assert_eq!(reason, "host-unreachable");
+    assert!(message.contains("connect failures in a row"), "{message}");
+    assert!(counted, "a target the tracker holds is still admitted");
+    assert_eq!(state.map(|(n, _)| n), Some(1), "no count was dropped");
+    assert_eq!(result["connect_untracked"], true, "{result}");
 }
 
 // ---- Two jobs share the allocator without stranding units -----------------------------
