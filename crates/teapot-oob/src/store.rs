@@ -1305,6 +1305,9 @@ impl Store {
             // client accepts (review th-3hyrce). The DNS name is already
             // escaped (`dns::Name::presentation`) and within its bound by
             // construction (`wire::MAX_DNS_NAME_TEXT`).
+            // bn-2rpqp: an optional text the client checks as non-empty
+            // (`sni`, `note`) is listed as absent when it is empty, so a
+            // row an older server wrote with "" is still pollable.
             let mut cut = Vec::new();
             let mut text = |name: &str, bytes: &[u8], most: usize| {
                 let (text, was_cut) = wire::escaped(bytes, most);
@@ -1320,9 +1323,11 @@ impl Store {
                 .map(|h| text("host", &h, wire::MAX_HOST_TEXT));
             let sni = r
                 .get::<_, Option<String>>(15)?
+                .filter(|s| !s.is_empty())
                 .map(|s| text("sni", s.as_bytes(), wire::MAX_SNI_TEXT));
             let note = r
                 .get::<_, Option<String>>(20)?
+                .filter(|n| !n.is_empty())
                 .map(|n| text("note", n.as_bytes(), wire::MAX_NOTE_TEXT));
             let digest: Vec<u8> = r.get(14)?;
             let dns = match r.get::<_, Option<String>>(16)? {

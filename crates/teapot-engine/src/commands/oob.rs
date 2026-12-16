@@ -1059,7 +1059,10 @@ fn check_listed(listed: &wire::Interaction, id: &str) -> Result<(), CommandError
         .as_ref()
         .is_some_and(|n| n.is_empty() || n.len() > wire::MAX_NOTE_TEXT)
     {
-        return Err(too_large(id, "its note is longer than the server writes"));
+        return Err(too_large(
+            id,
+            "its note is empty or longer than the server writes",
+        ));
     }
     let mut seen = HashSet::new();
     if listed
@@ -1736,6 +1739,18 @@ mod tests {
         note: Option<String>,
         unmatched: bool,
     ) -> wire::Interaction {
+        served_row_sni(method, target, host, note, unmatched, None)
+    }
+
+    /// `served_row` with the SNI to keep (`None`: a name under the label).
+    fn served_row_sni(
+        method: &[u8],
+        target: &[u8],
+        host: Option<&[u8]>,
+        note: Option<String>,
+        unmatched: bool,
+        sni: Option<String>,
+    ) -> wire::Interaction {
         use teapot_oob::store::{Bounds, Minted, Protocol, Query, Record, Store};
         let dir = tempfile::tempdir().expect("tempdir");
         let now = time::OffsetDateTime::from_unix_timestamp(1_765_800_000).expect("an instant");
@@ -1760,7 +1775,7 @@ mod tests {
             body,
             body_truncated: true,
             protocol: Protocol::Https,
-            sni: Some(format!("{label}.oob.test")),
+            sni: Some(sni.unwrap_or_else(|| format!("{label}.oob.test"))),
             dns: None,
             note,
             request_unmatched: unmatched,
@@ -1789,6 +1804,27 @@ mod tests {
         check_listed(listed, &listed.id).expect("the client takes what the server wrote");
         let json = serde_json::to_vec(listed).expect("json");
         assert!(json.len() <= wire::MAX_INTERACTION_JSON, "{}", json.len());
+    }
+
+    /// bn-2rpqp: an empty note is kept by the server as no note, so the
+    /// row passes the client's check (it refuses an empty one).
+    #[test]
+    fn an_empty_note_is_listed_as_no_note() {
+        let listed = served_row(b"GET", b"/", None, Some(String::new()), false);
+        assert_eq!(listed.note, None);
+        within_the_client_bounds(&listed);
+        let mut bad = listed;
+        bad.note = Some(String::new());
+        let err = check_listed(&bad, &bad.id).expect_err("an empty note is refused");
+        assert!(format!("{err:?}").contains("empty"), "{err:?}");
+    }
+
+    /// bn-2rpqp: the same for an empty SNI.
+    #[test]
+    fn an_empty_sni_is_listed_as_no_sni() {
+        let listed = served_row_sni(b"GET", b"/", None, None, false, Some(String::new()));
+        assert_eq!(listed.sni, None);
+        within_the_client_bounds(&listed);
     }
 
     /// The reviewer's case: 11,000 bytes of 0xFF in the `Host` of an
