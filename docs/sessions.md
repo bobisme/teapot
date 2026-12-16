@@ -123,6 +123,20 @@ a salted SHA-256 digest, never shown. `principal` needs `probe` (`sessions captu
 proposes one). `config set` refuses every key of a session, so write
 `principal` in `config.toml` and restart the engine.
 
+`sessions create NAME` over a name that already has a `[sessions.NAME]`
+table (written by hand, with no stored session yet) sets only the keys you
+gave it: `login`, `logged-out` and `headers`. Every other key (`probe`,
+`principal`, `identity`, a rule you did not pass), the comments and the order
+stay, and so do the other tables. A key you did give replaces the old value.
+The exception is `headers`: the table's list names the headers `anon`
+strips, so a create whose `--header` names lack a name the table lists is
+refused, naming `headers` and the missing names. Name them too, or take them
+out of `config.toml` first. `sessions check --save` writes its one key the
+same way. `sessions capture` of a name with a table and no stored session
+starts from that table (a probe or rule you set stays) and is refused for the
+same dropped header names. `sessions set`, `use` and `remove` read the
+whole section and write it back, so they keep every key but not the comments.
+
 ## Credentials in a macro URL
 
 A macro file that holds a literal credential is refused when it is loaded

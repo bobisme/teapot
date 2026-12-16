@@ -1512,3 +1512,82 @@ fn a_replace_keeping_a_removed_redirect_value_refuses_and_changes_nothing() {
     assert_eq!(exit, 0, "{out}{err}");
     assert!(root.join(".teapot/macros/login-kept.toml").exists());
 }
+
+/// bn-34z43: a capture of a name that has a hand-written `[sessions.<name>]`
+/// table and no row starts from that table: its probe, principal rule,
+/// identity and logged-out rule stay (the capture does not replace a probe
+/// or rule the person set), and its comments stay for the keys it does not
+/// change. Header names the table lists, which the new session would not
+/// hold, refuse the capture.
+#[test]
+fn a_capture_over_a_hand_written_table_keeps_its_probe_principal_and_rule() {
+    let (_tmp, root) = crate::flows::store_flows(&[plain_login()]);
+    let config = root.join(".teapot/config.toml");
+    let table = "[sessions.kept]\nprobe = \"http://app.example.test/mine\" # mine\nprincipal = { from = \"json_pointer\", expr = \"/user\" }\nidentity = [\"alice\"]\nlogged-out = \"status:403\"\n";
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_teapot"))
+            .args(args)
+            .args(["--project"])
+            .arg(&root)
+            .args(["--format", "json"])
+            .env("HOME", &root)
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("TEAPOT_FORMAT")
+            .env("NO_COLOR", "1")
+            .current_dir(&root)
+            .stdin(Stdio::null())
+            .output()
+            .expect("teapot runs");
+        (code(&out), stdout(&out), stderr(&out))
+    };
+    fs::write(&config, table).expect("config");
+    let (exit, out, err) = run(&["sessions", "capture", "kept", "--from", "1"]);
+    assert_eq!(exit, 0, "{out}{err}");
+    // The keys, not the layout: a capture writes the section from what it
+    // read, with the table it started from.
+    let loaded = teapot_store::config::Config::load(&config).expect("load");
+    let sessions: teapot_store::config::sessions::Sessions = loaded.section().expect("sessions");
+    let kept = &sessions.named["kept"];
+    assert_eq!(kept.probe.as_deref(), Some("http://app.example.test/mine"));
+    assert_eq!(kept.logged_out.as_deref(), Some("status:403"));
+    assert_eq!(kept.identity, ["alice"]);
+    let principal = kept.principal.as_ref().expect("the principal rule");
+    assert_eq!(
+        format!("{principal:?}").matches("/user").count(),
+        1,
+        "{principal:?}"
+    );
+    assert_eq!(kept.login.as_deref(), Some("login-kept"));
+}
+
+/// bn-34z43: header names a hand-written table lists, which a capture of a
+/// session with no row would not hold, refuse the capture: nothing is
+/// written and no macro is made.
+#[test]
+fn a_capture_that_would_drop_listed_header_names_is_refused() {
+    let (_tmp, root) = crate::flows::store_flows(&[plain_login()]);
+    let config = root.join(".teapot/config.toml");
+    let listed =
+        "[sessions.kept]\nprobe = \"http://app.example.test/mine\"\nheaders = [\"X-Api-Key\"]\n";
+    fs::write(&config, listed).expect("config");
+    let out = Command::new(env!("CARGO_BIN_EXE_teapot"))
+        .args(["sessions", "capture", "kept", "--from", "1", "--project"])
+        .arg(&root)
+        .args(["--format", "json"])
+        .env("HOME", &root)
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("TEAPOT_FORMAT")
+        .env("NO_COLOR", "1")
+        .current_dir(&root)
+        .stdin(Stdio::null())
+        .output()
+        .expect("teapot runs");
+    let (exit, said) = (code(&out), format!("{}{}", stdout(&out), stderr(&out)));
+    assert_eq!(exit, 1, "{said}");
+    assert!(
+        said.contains("headers") && said.contains("X-Api-Key"),
+        "{said}"
+    );
+    assert_eq!(fs::read_to_string(&config).expect("config"), listed);
+    assert!(!root.join(".teapot/macros/login-kept.toml").exists());
+}

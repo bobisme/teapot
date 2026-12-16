@@ -69,7 +69,7 @@ use teapot_core::session::{
 };
 use teapot_store::annotate::Connection;
 use teapot_store::budget::GcError;
-use teapot_store::config::sessions::{Declared, Sessions};
+use teapot_store::config::sessions::{DeclareError, DeclareKeys, Declared, Sessions, declare_keys};
 use teapot_store::config::{Config, ConfigError, ConfigLock, SECTIONS};
 use teapot_store::lock::{EngineLock, LockError};
 use teapot_store::open::{self, OpenError};
@@ -412,6 +412,56 @@ fn save_config(config: &mut Config, sessions: &Sessions) -> Result<(), CommandEr
     config.save().map_err(|e| config_error(&e))
 }
 
+/// A refusal of [`declare_keys`] as the command's answer.
+pub(super) fn declare_refusal(error: &DeclareError) -> CommandError {
+    match error {
+        DeclareError::NotATable { .. } => {
+            CommandError::usage("config-invalid", error.to_string()).with_fix("teapot config path")
+        }
+        DeclareError::HeadersWouldBeLost { .. } => {
+            CommandError::usage("session-declaration-conflict", error.to_string())
+                .with_fix("teapot sessions create --help")
+        }
+    }
+}
+
+/// Sets `keys` of `[sessions.<name>]` in place (bn-34z43,
+/// [`declare_keys`]), under the project's [`ConfigLock`] from the read to
+/// the write.
+pub(super) fn declare_session_keys(
+    ctx: &impl ProjectCtx,
+    name: &SessionName,
+    keys: &DeclareKeys,
+) -> Result<(), CommandError> {
+    let _held = config_lock(ctx)?;
+    let mut config = load_config(ctx)?;
+    declare_keys(&mut config, name, keys).map_err(|e| declare_refusal(&e))?;
+    config.validate().map_err(|e| config_error(&e))?;
+    config.save().map_err(|e| config_error(&e))
+}
+
+/// What a capture of a session with no row yet may not do (bn-34z43): drop
+/// header names an existing `[sessions.<name>]` table lists. The capture
+/// writes the session's own header list, so those names would vanish and
+/// `anon` would stop stripping them. A session with a row keeps the table
+/// and the row in step, and is not asked.
+pub(super) fn refuse_dropping_declared_headers(
+    config: &Config,
+    session: &Session,
+) -> Result<(), CommandError> {
+    let keys = DeclareKeys {
+        headers: Some(
+            session
+                .headers()
+                .iter()
+                .map(|h| h.name().to_owned())
+                .collect(),
+        ),
+        ..DeclareKeys::default()
+    };
+    declare_keys(&mut config.clone(), &session.name, &keys).map_err(|e| declare_refusal(&e))
+}
+
 /// The project's [`ConfigLock`], waited for (bn-1yqm review th-30yu3f):
 /// every path that changes `config.toml` holds it from its read to its
 /// write, offline and in the engine alike.
@@ -520,7 +570,10 @@ pub(crate) fn using_macro(
 }
 
 /// A session with its declared fields filled in from `config.toml`.
-fn with_declared(mut session: Session, sessions: &Sessions) -> Result<Session, CommandError> {
+pub(super) fn with_declared(
+    mut session: Session,
+    sessions: &Sessions,
+) -> Result<Session, CommandError> {
     sessions
         .apply_to(&mut session)
         .map_err(|e| session_error(&e))?;
@@ -710,20 +763,36 @@ async fn create(
         ));
     }
 
-    let config = load_config(ctx)?;
-    let mut sessions = declared(&config)?;
-    let has_declaration =
-        session.login.is_some() || session.logged_out.is_some() || !session.headers().is_empty();
+    // bn-34z43: create sets only the keys it was given; every other key of
+    // an existing `[sessions.<name>]` table (probe, principal, identity, a
+    // key a newer teapot wrote) and its comments stay.
+    let keys = DeclareKeys {
+        login: session.login.as_ref().map(|m| m.as_str().to_owned()),
+        logged_out: session.logged_out.as_ref().map(|r| r.as_str().to_owned()),
+        headers: (!session.headers().is_empty()).then(|| {
+            session
+                .headers()
+                .iter()
+                .map(|h| h.name().to_owned())
+                .collect()
+        }),
+    };
+    let has_declaration = keys != DeclareKeys::default();
     if has_declaration {
-        sessions.declare(&session);
-        sessions.resolve().map_err(|e| session_error(&e))?;
+        // The same edit the write makes, on a copy: a refusal or a bad
+        // declaration is the answer of a dry run too.
+        let mut planned = load_config(ctx)?;
+        declare_keys(&mut planned, &name, &keys).map_err(|e| declare_refusal(&e))?;
+        declared(&planned)?
+            .resolve()
+            .map_err(|e| session_error(&e))?;
     }
     let secret_names: Vec<SecretName> = secrets.keys().cloned().collect();
 
     if !args.dry_run {
         let stored = session.clone();
         let changed = name.clone();
-        let declaration = has_declaration.then(|| session.clone());
+        let declaration = has_declaration.then_some(keys);
         ctx.mutate(move |ctx| {
             ctx.write(move |conn| {
                 store::create(conn, &stored)?;
@@ -737,12 +806,8 @@ async fn create(
                 Ok(())
             })?
             .map_err(|e| store_error(&e))?;
-            let saved = declaration.map_or(Ok(()), |declaration| {
-                edit_declarations(ctx, |sessions| {
-                    sessions.declare(&declaration);
-                    ((), true)
-                })
-            });
+            let saved =
+                declaration.map_or(Ok(()), |keys| declare_session_keys(ctx, &changed, &keys));
             if saved.is_err() {
                 // The row is rolled back so a retry starts clean.
                 let gone = changed.clone();

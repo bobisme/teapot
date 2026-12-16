@@ -1098,3 +1098,246 @@ fn a_running_engine_runs_the_same_commands_and_audits_them_without_values() {
         }
     }
 }
+
+// ---------------------------------------------- create keeps what it does not set
+
+/// The hand-written table every create test starts from: a probe, a
+/// principal rule, an identity and a rule, each with a comment, and a comment
+/// above the table and above the next one.
+const HAND_TABLE: &str = "# who is who in this engagement\n\
+[sessions.alice]\n\
+# the page I trust for alice\n\
+probe = \"https://app.example.test/account\" # not /me: it is cached\n\
+principal = { from = \"json_pointer\", expr = \"/user\" } # the user name\n\
+identity = [\"alice\", \"alice@example.test\"]\n\
+logged-out = \"status:401\" # the old rule\n\
+\n\
+# bob has only a login\n\
+[sessions.bob]\n\
+login = \"login-bob\"\n";
+
+/// bn-34z43: `sessions create` over a name that has a `[sessions.<name>]`
+/// table and no row sets only the keys it was given. `probe`, `principal`,
+/// `identity` and the rule it was not given stay, and so do every comment,
+/// the order and the other table. Without `--login` the login stays absent;
+/// with it, `login` is added to the table in place.
+#[test]
+fn create_over_a_table_keeps_the_probe_the_principal_and_the_comments() {
+    let (_tmp, root) = lab();
+    write(&root, ".teapot/config.toml", HAND_TABLE);
+    let created = json(
+        &root,
+        &[
+            "sessions",
+            "create",
+            "alice",
+            "--login",
+            "login-alice",
+            "--domain",
+            "app.example.test",
+            "--cookie",
+            "theme=dark",
+        ],
+        0,
+    );
+    assert_eq!(created["session"]["name"], "alice", "{created}");
+    // The same text, and one added line at the end of alice's table.
+    let want = HAND_TABLE.replacen("\n\n# bob has", "\nlogin = \"login-alice\"\n\n# bob has", 1);
+    assert_eq!(config(&root), want);
+    // A rule the command was given replaces the old one, keeping its comment.
+    json(&root, &["sessions", "remove", "alice", "--yes"], 0);
+    write(&root, ".teapot/config.toml", HAND_TABLE);
+    json(
+        &root,
+        &["sessions", "create", "alice", "--logged-out", "status:403"],
+        0,
+    );
+    assert_eq!(
+        config(&root),
+        HAND_TABLE.replacen(
+            "\"status:401\" # the old rule",
+            "\"status:403\" # the old rule",
+            1
+        )
+    );
+}
+
+/// The `[sessions]` section of the project's `config.toml`, as the loader
+/// reads it.
+fn declared_sessions(root: &Path) -> teapot_store::config::sessions::Sessions {
+    teapot_store::config::Config::load(&root.join(".teapot/config.toml"))
+        .expect("config loads")
+        .section()
+        .expect("sessions")
+}
+
+/// bn-34z43: a fresh name gets the table it always got: the same keys and
+/// values, with the rest of the file (comments, other sections) as it was.
+/// (The key order inside a new table was alphabetical and is now the order
+/// of the key list; the text is not pinned.)
+#[test]
+fn create_on_a_fresh_name_writes_the_same_table_as_before() {
+    let (_tmp, root) = lab();
+    write(
+        &root,
+        ".teapot/config.toml",
+        "# mine\n[pass]\nrequired = false\n",
+    );
+    json(
+        &root,
+        &[
+            "sessions",
+            "create",
+            "alice",
+            "--origin",
+            "https://app.example.test",
+            "--header",
+            "Authorization: Bearer x",
+            "--login",
+            "login-alice",
+            "--logged-out",
+            "status:401",
+        ],
+        0,
+    );
+    let text = config(&root);
+    assert!(
+        text.starts_with("# mine\n[pass]\nrequired = false\n"),
+        "{text}"
+    );
+    let sessions = declared_sessions(&root);
+    assert_eq!(sessions.named.len(), 1, "{text}");
+    let want = teapot_store::config::sessions::Declared {
+        login: Some("login-alice".to_owned()),
+        logged_out: Some("status:401".to_owned()),
+        headers: vec!["Authorization".to_owned()],
+        ..Default::default()
+    };
+    assert_eq!(sessions.named["alice"], want, "{text}");
+    // On an empty config too, and with a cookie-only session no table at all.
+    write(&root, ".teapot/config.toml", "");
+    json(
+        &root,
+        &["sessions", "create", "bob", "--login", "login-bob"],
+        0,
+    );
+    json(
+        &root,
+        &[
+            "sessions",
+            "create",
+            "carol",
+            "--domain",
+            "app.example.test",
+            "--cookie",
+            "theme=dark",
+        ],
+        0,
+    );
+    let sessions = declared_sessions(&root);
+    assert_eq!(
+        sessions
+            .named
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["bob"],
+        "{}",
+        config(&root)
+    );
+    assert_eq!(sessions.named["bob"].login.as_deref(), Some("login-bob"));
+}
+
+/// bn-34z43: header names the table lists are not dropped by a create that
+/// names others: it is refused, naming `headers` and the names, and nothing
+/// is written (a dry run says the same). Naming them all is accepted.
+#[test]
+fn create_refuses_to_drop_header_names_the_table_lists() {
+    let (_tmp, root) = lab();
+    let table = "[sessions.alice]\n# names anon strips\nheaders = [\"X-Api-Key\", \"Authorization\"] # two\nprobe = \"https://app.example.test/account\"\n";
+    write(&root, ".teapot/config.toml", table);
+    let args = [
+        "sessions",
+        "create",
+        "alice",
+        "--origin",
+        "https://app.example.test",
+        "--header",
+        "Authorization: Bearer x",
+    ];
+    for dry in [true, false] {
+        let mut args = args.to_vec();
+        if dry {
+            args.push("--dry-run");
+        }
+        let out = run(&root, &args);
+        assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+        let said = stderr(&out);
+        assert!(
+            said.contains("headers") && said.contains("X-Api-Key"),
+            "{said}"
+        );
+        assert!(!said.contains("Authorization,"), "{said}");
+        assert_eq!(config(&root), table);
+        json(&root, &["sessions", "show", "alice"], 1);
+    }
+    // Naming both keeps the table as it is.
+    let mut both = args.to_vec();
+    both.extend(["--header", "X-Api-Key: k"]);
+    json(&root, &both, 0);
+    assert_eq!(
+        config(&root),
+        table.replacen(
+            "[\"X-Api-Key\", \"Authorization\"]",
+            "[\"Authorization\", \"X-Api-Key\"]",
+            1
+        )
+    );
+}
+
+/// bn-34z43: `sessions set` keeps every key it does not change, probe and
+/// principal included (it writes the table from the declared fields it
+/// read, which hold every key).
+#[test]
+fn set_keeps_the_probe_and_the_principal_of_the_table() {
+    let (_tmp, root) = lab();
+    write(&root, ".teapot/config.toml", HAND_TABLE);
+    json(
+        &root,
+        &[
+            "sessions",
+            "create",
+            "alice",
+            "--domain",
+            "app.example.test",
+            "--cookie",
+            "theme=dark",
+        ],
+        0,
+    );
+    // No declaration was asked for: the table is as it was.
+    assert_eq!(config(&root), HAND_TABLE);
+    json(
+        &root,
+        &["sessions", "set", "alice", "--login", "login-alice"],
+        0,
+    );
+    // The keys, not the layout: `set` writes the section from what it read.
+    let loaded =
+        teapot_store::config::Config::load(&root.join(".teapot/config.toml")).expect("load");
+    let sessions: teapot_store::config::sessions::Sessions = loaded.section().expect("sessions");
+    let alice = &sessions.named["alice"];
+    assert_eq!(alice.login.as_deref(), Some("login-alice"));
+    assert_eq!(
+        alice.probe.as_deref(),
+        Some("https://app.example.test/account")
+    );
+    assert_eq!(alice.logged_out.as_deref(), Some("status:401"));
+    assert_eq!(alice.identity, ["alice", "alice@example.test"]);
+    let principal = alice.principal.as_ref().expect("the principal rule");
+    assert_eq!(
+        format!("{principal:?}").matches("/user").count(),
+        1,
+        "{principal:?}"
+    );
+}

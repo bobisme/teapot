@@ -56,7 +56,8 @@ use super::projects::existing;
 use super::sessions::{
     SessionHost, config_lock, config_text_with, declared, edit_declarations,
     edit_declarations_checked, load_config, load_session, origin_texts, origins_changed, reader,
-    sends, session_error, session_name, store_error,
+    refuse_dropping_declared_headers, sends, session_error, session_name, store_error,
+    with_declared,
 };
 use crate::engine::EngineCtx;
 use crate::sessions::capture::{
@@ -882,10 +883,13 @@ async fn capture_header(
         .with_fix(replace_fix(name, flow)));
     }
     let now = ctx.clock().now_utc();
+    // bn-34z43: a table with no row yet (written by hand) keeps its login,
+    // rule, probe and principal: the new session starts from them, so the
+    // capture keeps a hand-set probe and rule and writes them back.
     let mut session = if found {
         load_session(&conn, name, &sessions)?
     } else {
-        Session::new(name.clone(), now)
+        with_declared(Session::new(name.clone(), now), &sessions)?
     };
     drop(conn);
     let previous_origins = session.origins().to_vec();
@@ -900,6 +904,9 @@ async fn capture_header(
         .map_err(|e| session_error(&e))?;
     session.set_header(header).map_err(|e| session_error(&e))?;
     session.state = teapot_core::session::SessionState::Active;
+    if !found {
+        refuse_dropping_declared_headers(&config, &session)?;
+    }
     let expiry_set = propose_expiry(&mut session, &proposal, values);
     sessions.declare(&session);
     sessions.resolve().map_err(|e| session_error(&e))?;
@@ -1097,10 +1104,13 @@ async fn capture_flow(
         .with_fix(replace_fix(name, flow)));
     }
     let now = ctx.clock().now_utc();
+    // bn-34z43: a table with no row yet (written by hand) keeps its login,
+    // rule, probe and principal: the new session starts from them, so the
+    // capture keeps a hand-set probe and rule and writes them back.
     let mut session = if found {
         load_session(&conn, name, &sessions)?
     } else {
-        Session::new(name.clone(), now)
+        with_declared(Session::new(name.clone(), now), &sessions)?
     };
     let old_secrets = if found {
         store::secret_names(&conn, name).map_err(|e| store_error(&e))?
@@ -1153,6 +1163,9 @@ async fn capture_flow(
         },
         |f| response_body(&flows, f),
     );
+    if !found {
+        refuse_dropping_declared_headers(&config, &session)?;
+    }
     let expiry_set = propose_expiry(&mut session, &proposal, &values);
     sessions.declare(&session);
     sessions.resolve().map_err(|e| session_error(&e))?;

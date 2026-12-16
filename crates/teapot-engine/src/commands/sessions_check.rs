@@ -15,10 +15,11 @@ use teapot_api::commands::sessions_check::{SessionCheck, SessionsCheck, Sessions
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply, reason};
 use teapot_api::registry::{ArgClass, CommandLine};
 use teapot_core::session::SessionName;
-use teapot_store::config::sessions::Sessions;
+use teapot_store::config::sessions::{DeclareKeys, declare_keys};
 use teapot_store::config::{Config, ConfigError, ConfigLock, SECTIONS};
 
 use super::projects::existing;
+use super::sessions::declare_refusal;
 use crate::engine::EngineCtx;
 use crate::sessions::logged_out::{self, Probe};
 
@@ -42,13 +43,17 @@ async fn save(ctx: &EngineCtx, name: &str, rule: String) -> Result<(), CommandEr
         // bn-1yqm (review th-30yu3f): held from the read to the write.
         let _held = ConfigLock::acquire(&path).map_err(|e| config_error(&e))?;
         let mut config = Config::load_with(&path, SECTIONS).map_err(|e| config_error(&e))?;
-        let mut sessions: Sessions = config.section().map_err(|e| config_error(&e))?;
-        let mut table = sessions.get(&name).cloned().unwrap_or_default();
-        table.logged_out = Some(rule);
-        sessions.named.insert(name.to_string(), table);
-        config
-            .set_section(&sessions)
-            .map_err(|e| config_error(&e))?;
+        // bn-34z43: the one key, set in place; the rest of the table, its
+        // comments and the other sessions stay as they are.
+        declare_keys(
+            &mut config,
+            &name,
+            &DeclareKeys {
+                logged_out: Some(rule),
+                ..DeclareKeys::default()
+            },
+        )
+        .map_err(|e| declare_refusal(&e))?;
         config.validate().map_err(|e| config_error(&e))?;
         config.save().map_err(|e| config_error(&e))?;
         ctx.sessions.sessions().invalidate(Some(&name));

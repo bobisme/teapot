@@ -50,6 +50,10 @@
 //! `default` is a reserved session name (`teapot_core::session::SessionName`)
 //! so it cannot also be a table.
 //!
+//! `sessions create` over a table that is already there (bn-34z43) sets
+//! only the keys it was given, in place ([`declare_keys`]): the rest of the
+//! table, its comments and its order stay.
+//!
 //! Owner: bn-39r3; bn-4rt6 adds `default`. Registered in
 //! `super::SECTIONS` under its slot. M4, notes/m4-layout.md.
 
@@ -60,9 +64,10 @@ use teapot_core::session::{
     LoggedOutRule, MAX_EXTRA_HEADERS, MAX_SESSIONS, MacroName, PrincipalRule, Session,
     SessionError, SessionName, check_header_name, check_probe,
 };
+use toml_edit::{Array, Item, Table, TableLike, Value};
 
 use super::Applies::AtStart;
-use super::{KeyInfo, Section};
+use super::{Config, KeyInfo, Section};
 
 /// What is declared about one session (`[sessions.<name>]`). No values.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -324,7 +329,11 @@ impl Sessions {
 
     /// The declaration of `session`: its login macro, rule and extra
     /// header names (no values), for writing back with
-    /// `Config::set_section`.
+    /// `Config::set_section`. The session is taken as the whole truth for
+    /// login, rule, probe, principal and headers, so it must have been
+    /// filled from the table first ([`Sessions::apply_to`]); the identity
+    /// is kept from the table. A command that makes a session from scratch
+    /// uses [`declare_keys`] instead (bn-34z43).
     pub fn declare(&mut self, session: &Session) {
         // The identity is declared only here, never held by the session:
         // keep it.
@@ -351,6 +360,135 @@ impl Sessions {
     /// Removes the declaration of `name`; true when there was one.
     pub fn remove(&mut self, name: &SessionName) -> bool {
         self.named.remove(name.as_str()).is_some()
+    }
+}
+
+/// The keys a command sets in `[sessions.<name>]`, for [`declare_keys`].
+///
+/// A `None` key is not set: it stays in the table as it is, whatever it
+/// holds. Only these three keys are ever set by a command that makes a session;
+/// `probe`, `principal`, `identity` and any key this teapot does not know
+/// are the person's (bn-34z43).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DeclareKeys {
+    /// The login macro (`login`).
+    pub login: Option<String>,
+    /// The logged-out rule (`logged-out`).
+    pub logged_out: Option<String>,
+    /// The extra header names (`headers`), as the new session holds them.
+    pub headers: Option<Vec<String>>,
+}
+
+/// Why [`declare_keys`] wrote nothing.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DeclareError {
+    /// `sessions` or `sessions.<name>` is not a table.
+    #[error("`{what}` in config.toml is not a table")]
+    NotATable {
+        /// The key.
+        what: String,
+    },
+    /// The table lists header names the new session would not hold: setting
+    /// `headers` would drop them, and `anon` would stop stripping them.
+    #[error(
+        "[sessions.{name}] already lists the header names {lost}; setting `headers` would drop them. Name them with --header too, or remove them from config.toml first"
+    )]
+    HeadersWouldBeLost {
+        /// The session.
+        name: String,
+        /// The names the table has and the new list lacks, comma separated.
+        lost: String,
+    },
+}
+
+/// Sets `keys` in `[sessions.<name>]` of `config`, in place.
+///
+/// Every other key of the table, its comments and its order stay, and so
+/// does every other table. The table, and `[sessions]`, are made when absent. A value that is
+/// already there is not touched, and a changed one keeps its comment.
+///
+/// `login` and `logged-out` replace what the table holds: the command was
+/// given them. `headers` is the exception: it is the session's whole list of
+/// names, so names the table holds that the new list lacks are refused, not
+/// dropped (a header name here is what `anon` strips).
+///
+/// # Errors
+///
+/// [`DeclareError`]; nothing is changed then.
+pub fn declare_keys(
+    config: &mut Config,
+    name: &SessionName,
+    keys: &DeclareKeys,
+) -> Result<(), DeclareError> {
+    let not_a_table = |what: String| DeclareError::NotATable { what };
+    let doc = config.document_mut();
+    // Checked first, so an error leaves the document as it was.
+    if let Some(headers) = &keys.headers
+        && let Some(table) = doc
+            .get("sessions")
+            .and_then(Item::as_table_like)
+            .and_then(|s| s.get(name.as_str()))
+            .and_then(Item::as_table_like)
+        && let Some(held) = table.get("headers").and_then(Item::as_array)
+    {
+        let lost: Vec<&str> = held
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|h| !headers.iter().any(|n| n.eq_ignore_ascii_case(h)))
+            .collect();
+        if !lost.is_empty() {
+            return Err(DeclareError::HeadersWouldBeLost {
+                name: name.to_string(),
+                lost: lost.join(", "),
+            });
+        }
+    }
+    let sessions = doc.entry("sessions").or_insert_with(|| {
+        let mut table = Table::new();
+        // Written as `[sessions.<name>]` alone, as a whole-section write did.
+        table.set_implicit(true);
+        Item::Table(table)
+    });
+    let sessions = sessions
+        .as_table_like_mut()
+        .ok_or_else(|| not_a_table("sessions".to_owned()))?;
+    if sessions.get(name.as_str()).is_none() {
+        sessions.insert(name.as_str(), Item::Table(Table::new()));
+    }
+    let table = sessions
+        .get_mut(name.as_str())
+        .and_then(Item::as_table_like_mut)
+        .ok_or_else(|| not_a_table(format!("sessions.{name}")))?;
+    if let Some(login) = &keys.login {
+        set_value(table, "login", Value::from(login.as_str()));
+    }
+    if let Some(rule) = &keys.logged_out {
+        set_value(table, "logged-out", Value::from(rule.as_str()));
+    }
+    if let Some(headers) = keys.headers.as_ref().filter(|h| !h.is_empty()) {
+        let list: Array = headers.iter().map(String::as_str).collect();
+        set_value(table, "headers", Value::Array(list));
+    }
+    Ok(())
+}
+
+/// Sets `key` to `new`: nothing when the table holds that value already, the
+/// old value's comment kept when it holds another.
+fn set_value(table: &mut dyn TableLike, key: &str, mut new: Value) {
+    match table.get_mut(key) {
+        Some(Item::Value(old)) => {
+            let mut held = old.clone();
+            held.decor_mut().clear();
+            if held.to_string() == new.to_string() {
+                return;
+            }
+            *new.decor_mut() = old.decor().clone();
+            *old = new;
+        }
+        Some(other) => *other = Item::Value(new),
+        None => {
+            table.insert(key, Item::Value(new));
+        }
     }
 }
 
@@ -422,5 +560,121 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+    const HAND: &str = "# top\n[sessions]\ndefault = \"alice\" # the one\n\n# alice\n[sessions.alice]\nprobe = \"https://app.example.test/account\" # trusted\nprincipal = { from = \"json_pointer\", expr = \"/user\" }\nidentity = [\"alice\"]\nlogin = \"old\" # macro\n\n[sessions.bob]\nlogin = \"login-bob\"\n";
+
+    fn name(text: &str) -> SessionName {
+        SessionName::new(text).expect("name")
+    }
+
+    /// bn-34z43: only the keys named are set; the others, the comments, the
+    /// order, the other tables and a key this teapot does not know stay.
+    #[test]
+    fn declare_keys_sets_only_its_keys_and_keeps_the_rest_in_place() {
+        let mut config = Config::parse_with(Path::new("c.toml"), HAND, SECTIONS).expect("valid");
+        // A key a newer teapot wrote: the loader would refuse it, the editor
+        // must not touch it.
+        config.document_mut()["sessions"]["alice"]["future-key"] = toml_edit::value("keep me");
+        declare_keys(
+            &mut config,
+            &name("alice"),
+            &DeclareKeys {
+                logged_out: Some("status:401".to_owned()),
+                login: Some("old".to_owned()),
+                headers: None,
+            },
+        )
+        .expect("declared");
+        let want = HAND.replace(
+            "login = \"old\" # macro\n",
+            "login = \"old\" # macro\nfuture-key = \"keep me\"\nlogged-out = \"status:401\"\n",
+        );
+        assert_eq!(config.to_text(), want);
+
+        // A changed value keeps its comment; an equal one is not rewritten.
+        declare_keys(
+            &mut config,
+            &name("alice"),
+            &DeclareKeys {
+                login: Some("new".to_owned()),
+                logged_out: Some("status:401".to_owned()),
+                headers: Some(vec!["X-A".to_owned(), "X-B".to_owned()]),
+            },
+        )
+        .expect("declared");
+        let text = config.to_text();
+        assert!(text.contains("login = \"new\" # macro\n"), "{text}");
+        assert!(text.contains("headers = [\"X-A\", \"X-B\"]\n"), "{text}");
+        assert!(text.contains("future-key = \"keep me\""), "{text}");
+        assert!(text.contains("# trusted"), "{text}");
+        assert!(text.contains("# alice\n[sessions.alice]"), "{text}");
+        assert!(
+            text.contains("[sessions.bob]\nlogin = \"login-bob\"\n"),
+            "{text}"
+        );
+    }
+
+    /// bn-34z43: header names the table lists are not dropped; the document
+    /// is not changed by a refusal.
+    #[test]
+    fn declare_keys_refuses_to_drop_listed_header_names() {
+        let text = "[sessions.alice]\nheaders = [\"X-Api-Key\", \"Authorization\"]\n";
+        let mut config = Config::parse_with(Path::new("c.toml"), text, SECTIONS).expect("valid");
+        let keys = DeclareKeys {
+            login: Some("login-alice".to_owned()),
+            headers: Some(vec!["authorization".to_owned()]),
+            ..DeclareKeys::default()
+        };
+        assert_eq!(
+            declare_keys(&mut config, &name("alice"), &keys),
+            Err(DeclareError::HeadersWouldBeLost {
+                name: "alice".to_owned(),
+                lost: "X-Api-Key".to_owned()
+            })
+        );
+        assert_eq!(config.to_text(), text);
+        // Case differs only: nothing is lost.
+        let keys = DeclareKeys {
+            headers: Some(vec!["x-api-key".to_owned(), "AUTHORIZATION".to_owned()]),
+            ..DeclareKeys::default()
+        };
+        declare_keys(&mut config, &name("alice"), &keys).expect("kept");
+    }
+
+    /// A table written inline, or `sessions` made by a dotted key, is edited
+    /// in place too; a non-table is refused.
+    #[test]
+    fn declare_keys_edits_inline_tables_and_refuses_a_non_table() {
+        let text = "[sessions]\nalice = { probe = \"https://app.example.test/a\" }\n";
+        let mut config = Config::parse_with(Path::new("c.toml"), text, SECTIONS).expect("valid");
+        declare_keys(
+            &mut config,
+            &name("alice"),
+            &DeclareKeys {
+                login: Some("login-alice".to_owned()),
+                ..DeclareKeys::default()
+            },
+        )
+        .expect("declared");
+        let after: Sessions = config.section().expect("section");
+        let alice = &after.named["alice"];
+        assert_eq!(alice.login.as_deref(), Some("login-alice"));
+        assert_eq!(alice.probe.as_deref(), Some("https://app.example.test/a"));
+
+        let mut config = Config::parse_with(Path::new("c.toml"), "", SECTIONS).expect("valid");
+        config.document_mut()["sessions"] = toml_edit::value("x");
+        assert_eq!(
+            declare_keys(
+                &mut config,
+                &name("alice"),
+                &DeclareKeys {
+                    login: Some("m".to_owned()),
+                    ..DeclareKeys::default()
+                }
+            ),
+            Err(DeclareError::NotATable {
+                what: "sessions".to_owned()
+            })
+        );
     }
 }
