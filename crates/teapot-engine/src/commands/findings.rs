@@ -62,6 +62,7 @@ use time::format_description::well_known::Rfc3339;
 
 use super::Offline;
 use super::projects::{ProjectCtx, existing};
+use super::snapshot;
 use crate::clock::{SharedClock, SystemClock};
 use crate::engine::EngineCtx;
 
@@ -612,9 +613,20 @@ pub fn list_reply(
     conn: &Connection,
     args: &FindingsListArgs,
 ) -> Result<Reply<FindingsListed>, CommandError> {
+    // bn-2ydc8: the total, the counts, the rows and the activity are one
+    // moment of the store, whatever a scan or a check records meanwhile.
+    snapshot::read(conn, |conn| list_in(conn, args))
+}
+
+/// [`list_reply`], every read of it on `conn`'s one snapshot.
+fn list_in(
+    conn: &Connection,
+    args: &FindingsListArgs,
+) -> Result<Reply<FindingsListed>, CommandError> {
     let f = filters(args)?;
     let base = query(&f, args);
     let total = store::count(conn, &base).map_err(|e| sql_error(&e))?;
+    snapshot::between_reads();
     let counts = counts(conn, &base)?;
     let limit = args.limit as usize;
     let after = args
@@ -1513,5 +1525,101 @@ impl Handler<EngineCtx> for FindingsDismiss {
         args: FindingsDismissArgs,
     ) -> Result<Reply<FindingDismissed>, CommandError> {
         dismiss_reply(ctx, &args).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use serde_json::json;
+    use teapot_core::findings::{Confidence, Endpoint, Finding, FindingSource, Severity};
+    use teapot_store::findings::{Report, record};
+    use teapot_store::open::{open_read, open_write};
+    use teapot_store::project::ProjectDir;
+    use time::macros::datetime;
+
+    use super::*;
+    use crate::commands::snapshot::hook;
+
+    fn finding(check: &str, shape: &str) -> Finding {
+        Finding {
+            check_id: check.to_owned(),
+            severity: Severity::High,
+            confidence: Confidence::Firm,
+            source: FindingSource::Active,
+            endpoint: Endpoint {
+                shape_key: format!("s1-{shape:0>32}"),
+                scheme: "https".to_owned(),
+                host: "shop.example".to_owned(),
+                port: 443,
+                method: "GET".to_owned(),
+                template: format!("/{shape}"),
+            },
+            point: None,
+            title: format!("{check} on /{shape}"),
+            description: "d".to_owned(),
+            remediation: "r".to_owned(),
+            detail: json!({}),
+            group_key: None,
+            session: None,
+            evidence: Vec::new(),
+        }
+    }
+
+    /// bn-2ydc8: `findings list` counts the findings, then lists them. A
+    /// scan that records one between the two must not make the total, the
+    /// severity counts and the rows disagree: all are of one snapshot.
+    #[test]
+    fn a_finding_recorded_while_the_page_is_read_is_not_half_on_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ProjectDir::new(tmp.path());
+        let acquired = dir.acquire("test").expect("acquire");
+        let mut conn = open_write(&dir, &acquired.lock).expect("writer");
+        let at = datetime!(2026-12-15 10:00:00 UTC);
+        let first = finding("xss.reflected", "a");
+        record(
+            &mut conn,
+            &Report {
+                finding: &first,
+                job: None,
+                at,
+            },
+            &[],
+        )
+        .expect("first");
+        let recording = RefCell::new(Some(conn));
+        let _hook = hook::set(move || {
+            // A scan's second finding, committed while the page is read.
+            let Some(mut conn) = recording.borrow_mut().take() else {
+                return;
+            };
+            let second = finding("sqli.error", "b");
+            record(
+                &mut conn,
+                &Report {
+                    finding: &second,
+                    job: None,
+                    at,
+                },
+                &[],
+            )
+            .expect("second");
+        });
+        let reader = open_read(&dir).expect("reader");
+        let args = FindingsListArgs::default();
+
+        // The page began before the commit: one finding in every figure.
+        let before = list_reply(&reader, &args).expect("list").value;
+        hook::clear();
+        assert_eq!(before.total, 1, "{before:#?}");
+        assert_eq!(before.counts.high, 1, "{before:#?}");
+        assert_eq!(before.rows.len(), 1, "{before:#?}");
+
+        // The next page began after it: two in every figure.
+        let after = list_reply(&reader, &args).expect("list").value;
+        assert_eq!(after.total, 2, "{after:#?}");
+        assert_eq!(after.counts.high, 2, "{after:#?}");
+        assert_eq!(after.rows.len(), 2, "{after:#?}");
     }
 }

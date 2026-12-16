@@ -1271,7 +1271,7 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ("teapot-engine/src/job_send.rs", "decoded", COMPARE),
     ("teapot-engine/src/commands/leads.rs", "list_reply", LIST),
     ("teapot-engine/src/commands/findings.rs", "wrap", SLICE),
-    ("teapot-engine/src/commands/findings.rs", "list_reply", LIST),
+    ("teapot-engine/src/commands/findings.rs", "list_in", LIST),
     ("teapot-engine/src/commands/findings.rs", "grouped", LIST),
     ("teapot-engine/src/commands/macros.rs", "esc", RECORDED),
     (

@@ -78,6 +78,8 @@ pub mod sessions;
 pub mod sessions_capture;
 pub mod sessions_check;
 pub mod sitemap;
+// bn-2ydc8: one read snapshot for the store reads of a page.
+pub(crate) mod snapshot;
 pub mod stop;
 // bn-1645: token decode (later token bones add their own files).
 pub mod token;

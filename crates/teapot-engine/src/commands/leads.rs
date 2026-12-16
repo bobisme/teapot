@@ -72,6 +72,7 @@ use super::findings::{
     FindingsHost, Mask, WIDTH, compact, fact, plain, reader, section, sql_error, time_text, wrap,
 };
 use super::flows::Settle as _;
+use super::snapshot;
 use crate::engine::EngineCtx;
 use crate::leads::LeadsError;
 use crate::leads::progress::{self, Caught};
@@ -366,6 +367,10 @@ fn page(
             })
         }
     };
+    // The cursor is a rank the next read compares with: both are of the one
+    // snapshot (bn-2ydc8), or a lead re-ranked between them is shown twice or
+    // not at all.
+    snapshot::between_reads();
     let filtering = args.tested || args.untested;
     let mut tested = Tested::new(conn);
     let mut out: Vec<(LeadRow, bool)> = Vec::new();
@@ -441,7 +446,7 @@ pub fn list_reply(
     }
     let states = states(&args.state)?;
     let limit = args.limit as usize;
-    let mut rows = page(conn, args, &states, limit)?;
+    let mut rows = snapshot::read(conn, |conn| page(conn, args, &states, limit))?;
     let more = rows.len() > limit;
     rows.truncate(limit);
     let mask = Mask::new(true);
@@ -589,27 +594,38 @@ pub fn show_reply(
     args: &LeadsShowArgs,
 ) -> Result<Reply<LeadDetail>, CommandError> {
     let id = target(&args.target)?;
-    let lead = store::get(conn, id)
-        .map_err(|e| sql_error(&e))?
-        .ok_or_else(|| no_such_lead(&plain(args.target.trim())))?;
+    // The lead, its flows, the dismissals that cover it and whether its
+    // endpoint was tested are one moment of the store (bn-2ydc8): a dismissal
+    // between the lead's read and the dismissals' must not show a lead that
+    // is open with a dismissal.
+    let (lead, flows, covering, tested) = snapshot::read(conn, |conn| {
+        let lead = store::get(conn, id)
+            .map_err(|e| sql_error(&e))?
+            .ok_or_else(|| no_such_lead(&plain(args.target.trim())))?;
+        snapshot::between_reads();
+        let flows: Vec<u64> = store::flows_of(conn, id)
+            .map_err(|e| sql_error(&e))?
+            .iter()
+            .take(MAX_FLOWS)
+            .map(|f| f.0)
+            .collect();
+        let covering: Vec<store::DismissalRow> = store::dismissals(conn, sfindings::MAX_PAGE)
+            .map_err(|e| sql_error(&e))?
+            .into_iter()
+            .filter(|d| covers(d, &lead))
+            .collect();
+        let tested = Tested::new(conn).of(&lead.shape_key)?;
+        Ok((lead, flows, covering, tested))
+    })?;
     let mask = Mask::new(!args.values);
-    let flows: Vec<u64> = store::flows_of(conn, id)
-        .map_err(|e| sql_error(&e))?
+    let dismissals = covering
         .iter()
-        .take(MAX_FLOWS)
-        .map(|f| f.0)
-        .collect();
-    let dismissals = store::dismissals(conn, sfindings::MAX_PAGE)
-        .map_err(|e| sql_error(&e))?
-        .iter()
-        .filter(|d| covers(d, &lead))
         .map(|d| LeadDismissal {
             scope: d.dismissal.target.scope().as_str().to_owned(),
             reason: mask.text(&d.dismissal.reason),
             at: time_text(d.dismissal.at),
         })
         .collect();
-    let tested = Tested::new(conn).of(&lead.shape_key)?;
     let mut detail = LeadDetail {
         id: lead.id,
         rule: lead.rule.clone(),
@@ -943,5 +959,128 @@ impl Handler<EngineCtx> for LeadsPromote {
         args: LeadsPromoteArgs,
     ) -> Result<Reply<LeadPromoted>, CommandError> {
         promote_reply(ctx, &args).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use serde_json::json;
+    use teapot_core::findings::{LeadSource, PointRef};
+    use teapot_store::leads::{Dismissal, NewLead, Target};
+    use teapot_store::open::{open_read, open_write};
+    use teapot_store::project::{Acquired, ProjectDir};
+    use time::macros::datetime;
+
+    use super::*;
+    use crate::commands::snapshot::hook;
+
+    fn new_lead(shape: &str, template: &str) -> NewLead {
+        NewLead {
+            rule: teapot_core::leads::params::DISCOVERED.to_owned(),
+            shape_key: format!("s1-{shape:0>32}"),
+            host: "shop.example".to_owned(),
+            port: 443,
+            method: "GET".to_owned(),
+            template: template.to_owned(),
+            point: Some(PointRef {
+                id: format!("p1:query:{shape}"),
+                point: json!({"location": "query", "name": shape, "inventory_name": shape}),
+            }),
+            title: format!("Discovered query parameter {shape}"),
+            detail: json!({"job": 1, "outcome": "found"}),
+            weight: 6,
+            follow_up: None,
+            source: LeadSource::Cross,
+            flows: Vec::new(),
+            at: datetime!(2026-12-15 10:00:00 UTC),
+        }
+    }
+
+    fn project() -> (tempfile::TempDir, ProjectDir, Acquired) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ProjectDir::new(tmp.path());
+        let acquired = dir.acquire("test").expect("acquire");
+        (tmp, dir, acquired)
+    }
+
+    /// bn-2ydc8: `leads list --after A` reads A's rank, then the leads
+    /// ranked below it. A re-rank that lands between the two reads must not
+    /// show A on the page after A: both reads are of one snapshot.
+    #[test]
+    fn a_lead_re_ranked_while_the_page_is_read_is_not_shown_after_itself() {
+        let (_tmp, dir, acquired) = project();
+        let mut conn = open_write(&dir, &acquired.lock).expect("writer");
+        let ids: Vec<i64> = [("a", "/a"), ("b", "/b"), ("c", "/c")]
+            .iter()
+            .map(|(shape, template)| {
+                teapot_store::leads::raise(&mut conn, &new_lead(shape, template))
+                    .expect("lead")
+                    .id
+            })
+            .collect();
+        teapot_store::leads::set_ranks(&mut conn, &[(ids[0], 3.0), (ids[1], 2.0), (ids[2], 1.0)])
+            .expect("ranks");
+        let ranked = RefCell::new(Some((conn, ids[0])));
+        let _hook = hook::set(move || {
+            // The ranking pass: lead A drops below every other lead.
+            let Some((mut conn, a)) = ranked.borrow_mut().take() else {
+                return;
+            };
+            teapot_store::leads::set_ranks(&mut conn, &[(a, 0.5)]).expect("re-rank");
+        });
+        let reader = open_read(&dir).expect("reader");
+        let args = LeadsListArgs {
+            after: Some(u64::try_from(ids[0]).expect("id")),
+            ..LeadsListArgs::default()
+        };
+        let page = list_reply(&reader, &args, Caught::Current)
+            .expect("list")
+            .value;
+        let shown: Vec<i64> = page.rows.iter().map(|r| r.id).collect();
+        let expect = ids[1..].to_vec();
+        assert_eq!(shown, expect, "{page:#?}");
+    }
+
+    /// bn-2ydc8: `leads show` reads the lead, then the dismissals that cover
+    /// it. A dismissal that lands between them must not make the page show
+    /// an open lead with a dismissal.
+    #[test]
+    fn a_dismissal_made_while_the_lead_is_read_is_not_half_on_the_page() {
+        let (_tmp, dir, acquired) = project();
+        let mut conn = open_write(&dir, &acquired.lock).expect("writer");
+        let raised = teapot_store::leads::raise(&mut conn, &new_lead("a", "/a")).expect("lead");
+        let (id, key) = (raised.id, raised.key);
+        let dismissing = RefCell::new(Some(conn));
+        let _hook = hook::set(move || {
+            let Some(mut conn) = dismissing.borrow_mut().take() else {
+                return;
+            };
+            teapot_store::leads::dismiss(
+                &mut conn,
+                &Dismissal {
+                    rule: teapot_core::leads::params::DISCOVERED.to_owned(),
+                    target: Target::Lead(key.clone()),
+                    reason: "not interesting".to_owned(),
+                    at: datetime!(2026-12-15 11:00:00 UTC),
+                },
+            )
+            .expect("dismiss");
+        });
+        let reader = open_read(&dir).expect("reader");
+        let args = LeadsShowArgs {
+            target: id.to_string(),
+            values: false,
+        };
+        // The page began before the dismissal: the lead as it was.
+        let first = show_reply(&reader, &args).expect("show").value;
+        hook::clear();
+        assert_eq!(first.state, "open", "{first:#?}");
+        assert!(first.dismissals.is_empty(), "{first:#?}");
+        // The next page began after it.
+        let second = show_reply(&reader, &args).expect("show").value;
+        assert_eq!(second.state, "dismissed", "{second:#?}");
+        assert_eq!(second.dismissals.len(), 1, "{second:#?}");
     }
 }

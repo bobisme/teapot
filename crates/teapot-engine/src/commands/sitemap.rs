@@ -36,6 +36,17 @@
 //! matches become `unseen` rows after the host's tree; hosts that only a
 //! description names come after the map's hosts.
 //!
+//! # One snapshot (bn-2ydc8)
+//!
+//! The follower commits while a command runs. The counts, the hosts, each
+//! host's nodes and the imported operations are read one after the other,
+//! and each read on its own would see the map at its own time: a host listed
+//! with no nodes, nodes that the counts and the freshness line do not
+//! count. So every store read of the view runs in one read transaction
+//! ([`super::snapshot`]), and the reply is built from what it found. The
+//! `--filter` lookups open flow transactions of their own, which cannot nest
+//! in it: they go through a second reader, opened only for a filter.
+//!
 //! `--filter` asks, for each node the walk reaches, whether a flow matches
 //! `<filter> shape:<key>` (a one-row query, [`FILTER_CHECKS`] of them at
 //! most, for [`FILTER_TIME`] at most): the node is in the view when one
@@ -64,6 +75,7 @@ use time::format_description::well_known::Rfc3339;
 use super::Offline;
 use super::flows::{filter_error, open_reader, query_error};
 use super::projects::ProjectCtx;
+use super::snapshot;
 use crate::clock::{Clock as _, SharedClock, SystemClock};
 use crate::engine::EngineCtx;
 
@@ -754,85 +766,16 @@ fn show(
     }
 
     let reader = open_reader(ctx)?;
-    let conn = reader.connection();
-    let counts = sitemap::counts(conn).map_err(|e| store_error(&e))?;
-    let limit = args.limit as usize;
-    let fold = if args.all { u32::MAX } else { args.fold };
     let filtering = !source.trim().is_empty();
-
-    let mut totals = Totals {
-        bound: FilterBound::new(ctx.clock()),
-        ..Totals::default()
-    };
-    // bn-3hnr: no flow matches an operation nobody has seen, so a filtered
-    // view has no unseen rows.
-    let unseen = !filtering && api_docs::any(conn).map_err(|e| store_error(&e))?;
-    let mut visited: HashSet<(String, String, u16)> = HashSet::new();
-    let hosts_result = sitemap::visit_hosts(conn, args.host.as_deref(), &mut |row| {
-        if unseen {
-            visited.insert((row.scheme.clone(), row.host.to_ascii_lowercase(), row.port));
-        }
-        if !source.trim().is_empty() && totals.rows.len() >= limit {
-            // Hosts past the limit are not searched: their nodes are not counted.
-            totals.filter_cut = true;
-            return false;
-        }
-        let hidden = scoped
-            && if args.in_scope {
-                row.in_scope == 0
-            } else {
-                !args.include_out_of_scope && row.in_scope == 0 && row.out_of_scope > 0
-            };
-        if hidden {
-            totals.hidden_hosts += 1;
-            totals.hidden_nodes += row.nodes;
-            return true;
-        }
-        let before = totals.rows.len();
-        let mut result = one_host(&reader, &row, args, &source, fold, limit, &mut totals);
-        if unseen && result.is_ok() {
-            let origin = ApiHost {
-                scheme: row.scheme.clone(),
-                host: row.host.clone(),
-                port: row.port,
-            };
-            let shown = totals.rows.len() > before;
-            let scope = (!shown).then(|| host_scope(&row));
-            result = unseen_rows(conn, &origin, args, limit, scope, &mut totals);
-        }
-        if let Err(e) = result {
-            totals.error = Some(e);
-            return false;
-        }
-        true
-    });
-    hosts_result.map_err(|e| store_error(&e))?;
-    if let Some(error) = totals.error.take() {
-        return Err(error);
-    }
-    if unseen && !(args.in_scope && scoped) {
-        // Hosts that only a description names: never judged, so `unknown`.
-        let api_hosts = api_docs::visit_hosts(conn, args.host.as_deref(), &mut |origin| {
-            if visited.contains(&(
-                origin.scheme.clone(),
-                origin.host.to_ascii_lowercase(),
-                origin.port,
-            )) {
-                return true;
-            }
-            match unseen_rows(conn, &origin, args, limit, Some("unknown"), &mut totals) {
-                Ok(()) => !totals.unseen_cut,
-                Err(e) => {
-                    totals.error = Some(e);
-                    false
-                }
-            }
-        });
-        api_hosts.map_err(|e| store_error(&e))?;
-        if let Some(error) = totals.error.take() {
-            return Err(error);
-        }
-    }
+    // `--filter` asks the flow store about each node while the walk reads the
+    // map, and a flow read opens a transaction of its own, which cannot nest
+    // in the walk's snapshot (module docs, "One snapshot"): it has a reader
+    // of its own.
+    let flows = filtering.then(|| open_reader(ctx)).transpose()?;
+    let (counts, totals) = snapshot::read(reader.connection(), |conn| {
+        collect(ctx, args, conn, flows.as_ref(), &source, scoped)
+    })?;
+    // The reads of the store are over: the rest says what they found.
 
     let mut view = if args.in_scope {
         "only the hosts judged in scope".to_owned()
@@ -892,13 +835,111 @@ fn show(
     ))
 }
 
+/// Every store read of `sitemap show`, in the one snapshot `conn` is (module
+/// docs, "One snapshot"): the counts, the hosts, each host's nodes, the
+/// operations of imported descriptions. Nothing in the reply comes from the
+/// store after it, so the counts, the hosts and the rows are of one moment,
+/// whatever the follower commits meanwhile. `flows` is the reader the
+/// `--filter` lookups go through (none without a filter).
+fn collect(
+    ctx: &impl SitemapCtx,
+    args: &SitemapShowArgs,
+    conn: &teapot_store::annotate::Connection,
+    flows: Option<&FlowReader>,
+    source: &str,
+    scoped: bool,
+) -> Result<(sitemap::Counts, Totals), CommandError> {
+    let counts = sitemap::counts(conn).map_err(|e| store_error(&e))?;
+    snapshot::between_reads();
+    let limit = args.limit as usize;
+    let fold = if args.all { u32::MAX } else { args.fold };
+    let filtering = flows.is_some();
+
+    let mut totals = Totals {
+        bound: FilterBound::new(ctx.clock()),
+        ..Totals::default()
+    };
+    // bn-3hnr: no flow matches an operation nobody has seen, so a filtered
+    // view has no unseen rows.
+    let unseen = !filtering && api_docs::any(conn).map_err(|e| store_error(&e))?;
+    let mut visited: HashSet<(String, String, u16)> = HashSet::new();
+    let hosts_result = sitemap::visit_hosts(conn, args.host.as_deref(), &mut |row| {
+        if unseen {
+            visited.insert((row.scheme.clone(), row.host.to_ascii_lowercase(), row.port));
+        }
+        if filtering && totals.rows.len() >= limit {
+            // Hosts past the limit are not searched: their nodes are not counted.
+            totals.filter_cut = true;
+            return false;
+        }
+        let hidden = scoped
+            && if args.in_scope {
+                row.in_scope == 0
+            } else {
+                !args.include_out_of_scope && row.in_scope == 0 && row.out_of_scope > 0
+            };
+        if hidden {
+            totals.hidden_hosts += 1;
+            totals.hidden_nodes += row.nodes;
+            return true;
+        }
+        let before = totals.rows.len();
+        let mut result = one_host(conn, flows, &row, args, source, fold, limit, &mut totals);
+        if unseen && result.is_ok() {
+            let origin = ApiHost {
+                scheme: row.scheme.clone(),
+                host: row.host.clone(),
+                port: row.port,
+            };
+            let shown = totals.rows.len() > before;
+            let scope = (!shown).then(|| host_scope(&row));
+            result = unseen_rows(conn, &origin, args, limit, scope, &mut totals);
+        }
+        if let Err(e) = result {
+            totals.error = Some(e);
+            return false;
+        }
+        true
+    });
+    hosts_result.map_err(|e| store_error(&e))?;
+    if let Some(error) = totals.error.take() {
+        return Err(error);
+    }
+    if unseen && !(args.in_scope && scoped) {
+        // Hosts that only a description names: never judged, so `unknown`.
+        let api_hosts = api_docs::visit_hosts(conn, args.host.as_deref(), &mut |origin| {
+            if visited.contains(&(
+                origin.scheme.clone(),
+                origin.host.to_ascii_lowercase(),
+                origin.port,
+            )) {
+                return true;
+            }
+            match unseen_rows(conn, &origin, args, limit, Some("unknown"), &mut totals) {
+                Ok(()) => !totals.unseen_cut,
+                Err(e) => {
+                    totals.error = Some(e);
+                    false
+                }
+            }
+        });
+        api_hosts.map_err(|e| store_error(&e))?;
+        if let Some(error) = totals.error.take() {
+            return Err(error);
+        }
+    }
+
+    Ok((counts, totals))
+}
+
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "the walk's inputs: the reader, the host, the arguments and the running totals; one host from walk to rows"
+    reason = "the walk's inputs: the snapshot, the flow reader, the host, the arguments and the running totals; one host from walk to rows"
 )]
 fn one_host(
-    reader: &FlowReader,
+    conn: &teapot_store::annotate::Connection,
+    flows: Option<&FlowReader>,
     row: &HostRow,
     args: &SitemapShowArgs,
     source: &str,
@@ -906,14 +947,12 @@ fn one_host(
     limit: usize,
     totals: &mut Totals,
 ) -> Result<(), CommandError> {
-    let conn = reader.connection();
     let under = Under {
         scheme: &row.scheme,
         host: &row.host,
         port: row.port,
         path: args.path.as_deref(),
     };
-    let filtering = !source.trim().is_empty();
     // bn-slr6: `--limit` bounds the rows of the reply, every kind. The
     // host's own row takes one; the walk keeps one per node shown and per
     // directory that holds only nodes below `--depth`; what the layout adds
@@ -930,12 +969,12 @@ fn one_host(
             totals.hidden_probes += 1;
             return true;
         }
-        if filtering {
+        if let Some(flows) = flows {
             if budget == 0 || !totals.bound.next() {
                 totals.filter_cut = true;
                 return false;
             }
-            match has_matching_flow(reader, source, &slot.shape_key) {
+            match has_matching_flow(flows, source, &slot.shape_key) {
                 Ok(Some(true)) => {}
                 Ok(Some(false)) => return true,
                 Ok(None) => {

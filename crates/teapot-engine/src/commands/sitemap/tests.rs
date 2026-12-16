@@ -290,3 +290,65 @@ fn the_sitemap_command_never_carries_a_filters_credentials() {
         "teapot sitemap show"
     );
 }
+
+// ---- one snapshot (bn-2ydc8) ------------------------------------------------
+
+mod snapshot {
+    use super::*;
+    use teapot_store::open::open_write;
+    use teapot_store::project::ProjectDir;
+
+    use crate::commands::snapshot::hook;
+
+    const SHAPE: &str = "s1-0000000000000000000000000000000b";
+
+    /// bn-2ydc8: the site-map follower folds a flow while `sitemap show`
+    /// reads. The counts are read first (flow 1 is not folded yet: backlog
+    /// 1), the follower commits its node and the watermark, and the hosts
+    /// are read next. Without one snapshot the page says "behind: 1 flow"
+    /// and lists the host of that very flow; with it the page is the map as
+    /// the counts saw it, and the next page is the map after the commit.
+    #[test]
+    fn a_node_folded_while_the_page_is_read_is_not_half_on_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ProjectDir::new(tmp.path());
+        let acquired = dir.acquire("test").expect("acquire");
+        let conn = open_write(&dir, &acquired.lock).expect("writer");
+        conn.execute_batch(
+            "INSERT INTO flows (state, origin, provenance, started_at) \
+             VALUES ('complete', 'proxy', 'relayed', 1);",
+        )
+        .expect("flow");
+        let folded = std::cell::RefCell::new(Some(conn));
+        let _hook = hook::set(move || {
+            // The follower's commit: the node of flow 1 and the watermark.
+            let Some(conn) = folded.borrow_mut().take() else {
+                return;
+            };
+            conn.execute_batch(&format!(
+                "INSERT INTO sitemap_nodes (shape_key, scheme, host, port, method, template, count) \
+                 VALUES ('{SHAPE}', 'https', 'shop.example', 443, 'GET', '/orders', 1); \
+                 UPDATE sitemap_state SET watermark = 1 WHERE singleton = 1;"
+            ))
+            .expect("fold");
+        });
+        let ctx = Offline::new(Some(tmp.path().to_owned()));
+        let args = SitemapShowArgs::default();
+
+        // The page began before the commit: the map as the counts saw it.
+        let first = show(&ctx, &args).expect("show").value;
+        hook::clear();
+        assert_eq!(first.backlog, 1, "{first:#?}");
+        assert!(first.map.starts_with("behind"), "{first:#?}");
+        assert_eq!(first.hosts, 0, "{first:#?}");
+        assert!(first.rows.is_empty(), "{first:#?}");
+
+        // The next page began after it.
+        let second = show(&ctx, &args).expect("show").value;
+        assert_eq!(second.backlog, 0, "{second:#?}");
+        assert!(second.map.starts_with("current"), "{second:#?}");
+        assert_eq!(second.hosts, 1, "{second:#?}");
+        assert_eq!(second.nodes, 1, "{second:#?}");
+        assert!(!second.rows.is_empty(), "{second:#?}");
+    }
+}
