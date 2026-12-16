@@ -1236,3 +1236,69 @@ fn the_demo_history_at_standard_sends_at_most_half_of_thorough_when_silent() {
         "standard {standard} against thorough {thorough}"
     );
 }
+
+/// bn-s7kt3: a passive check whose detail strings are each over four times
+/// the cleaner's 4 KiB string bound, with a secret where the old rough cut
+/// fell (the 16384th byte): a URL password just before its `@`, the same
+/// before `%40`, and an AWS key cut in half. Before them a long URL
+/// password the rules mask, so what is left once it is masked fits the
+/// bound and a piece cut from what the redactor needs would be kept.
+const SECRET_AT_THE_CUT: &str = r#"local t = require("teapot")
+local function at_cut(tail, into)
+  local n = 16384 - into - 100 - 13
+  return "https://u:" .. string.rep("c", n) .. "@h\n" .. string.rep("x", 100) .. tail
+end
+t.check.passive{
+  id = "lab.cut", title = "A secret at the cut", severity = "info",
+  run = function(flow)
+    return { detail = {
+      url_at = at_cut("/https://alice:TopSecret123@host/", 27),
+      url_pct = at_cut("/https://alice:TopSecret123%40host/", 27),
+      aws = at_cut("=AKIAIOSFODNN7EXAMPLE&", 11),
+      short = "/https://alice:TopSecret123@host/",
+    } }
+  end,
+}
+"#;
+
+/// bn-s7kt3: a detail string too long to scrub whole is withheld whole,
+/// never cut first and then scrubbed, so no piece of a secret at the cut is
+/// in the stored detail, `findings show` (JSON and text) or any export.
+#[test]
+fn a_detail_secret_at_the_cut_is_in_no_view_of_the_finding() {
+    let w = World::with_script(1_000, SECRET_AT_THE_CUT);
+    w.import("/hello");
+    let (exit, scanned) = w.scan(&["start", "--passive", "--wait"]);
+    assert_eq!(exit, 0, "{scanned:#}");
+    let (exit, found) = w.json(&["findings", "list", "--check", "lab.cut", "--ungrouped"]);
+    assert_eq!(exit, 0, "{found:#}");
+    let rows = found["findings"]["rows"].as_array().expect("rows");
+    assert_eq!(rows.len(), 1, "{found:#}");
+    let id = rows[0]["id"].as_i64().expect("an id").to_string();
+    let pieces = ["TopS", "Secr", "t123", "IOSF", "ODNN", "EXAM"];
+    let hidden = |what: &str, text: &str| {
+        for piece in pieces {
+            assert!(!text.contains(piece), "{what} shows {piece}: {text}");
+        }
+    };
+    let (exit, shown) = w.json(&["findings", "show", &id]);
+    assert_eq!(exit, 0, "{shown:#}");
+    hidden("findings show --json", &shown.to_string());
+    // Not vacuous: each long field is there, withheld; the short one is
+    // scrubbed whole and kept.
+    let detail = &shown["finding"]["detail"];
+    for field in ["url_at", "url_pct", "aws"] {
+        assert_eq!(detail[field], "[withheld: too long]", "{shown:#}");
+    }
+    assert_eq!(detail["short"], "/https:[REDACTED]@host/", "{shown:#}");
+    let out = w.run(&["findings", "show", &id]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    hidden("findings show", &stdout(&out));
+    for format in ["json", "sarif", "markdown"] {
+        let out = w.run(&["findings", "export", "--as", format]);
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+        let text = stdout(&out);
+        assert!(text.contains("lab.cut"), "{format}: {text}");
+        hidden(format, &text);
+    }
+}

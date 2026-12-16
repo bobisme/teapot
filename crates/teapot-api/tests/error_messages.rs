@@ -988,7 +988,9 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
         "form_request",
         "caps the list of a form's pairs and marks it `too_large` (refused); no text is cut",
     ),
-    ("teapot-engine/src/findings/clean.rs", "text", SLICE),
+    // bn-s7kt3: the findings cleaner cuts only text it scrubbed whole
+    // (`clean::kept`: a text too long to scrub whole is withheld, never cut
+    // first; a cut a second scrub would change is withheld too).
     ("teapot-engine/src/findings/clean.rs", "cut", SLICE),
     ("teapot-engine/src/connect.rs", "port_of", SLICE),
     ("teapot-engine/src/connect.rs", "peek", SLICE),
@@ -1482,8 +1484,9 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ("teapot-engine/src/commands/oob.rs", "mint_label", CAP),
     // bn-bpe4: a blind finding keeps each interaction's text fields cut to
     // their own bounds (bytes as written in JSON), so the kept list stays
-    // bounded; only text already scrubbed whole is cut (`kept_text`,
-    // review th-zpzef8), and the cut fields are named in `shortened`.
+    // bounded; only text already scrubbed whole is cut (`kept_text`, by the
+    // cleaner's one rule `clean::kept`, review th-zpzef8, bn-s7kt3), and the
+    // cut fields are named in `shortened`.
     ("teapot-engine/src/oob_blind.rs", "json_cut", CAP),
     // bn-3mc2: a failed start's refusal is its final line, found by its
     // newline in the end of the capture; the parts are whole lines, and one

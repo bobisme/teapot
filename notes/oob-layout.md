@@ -1364,11 +1364,10 @@ Scourge's follow-ups for the blind checks, with the lead's design calls.
     `findings show`) shows the id, protocol, DNS question, source and
     time, as kept; `code` and `wrap` cut nothing. The doubt's `source`
     is copied whole. `store::keep_interaction` stores the entry as given.
-  - Not oob: `findings::clean::Cleaner::text` cuts a text over four
-    times its bound roughly (at a space) before it redacts. No string of
-    a blind detail reaches that size (every kept field is at most 256
-    bytes before it), so it does not apply here; it is a follow-up for
-    the cleaner itself.
+  - bn-s7kt3: the rule is now the cleaner's one rule,
+    `findings::clean::kept`, and `kept_text` calls it. Every finding
+    and lead text goes through it (`Cleaner::text`): a text over four
+    times its bound is withheld whole, never cut roughly first.
 - **Tests.** Unit: the reviewer's padding (`@` and `%40`) masks the
   password, and the entry is final under a second cleaning; a field over
   `SCRUB_WHOLE` is withheld; a proptest puts a URL password or an AWS key

@@ -210,6 +210,7 @@ use teapot_store::oob::{self as store, InteractionRow, Jobs, LabelRow, SendRow, 
 use crate::commands::findings::reader;
 use crate::commands::oob::{LabelAsk, collect_ours, mint_label, nanos, store_error, write_in};
 use crate::engine::EngineCtx;
+use crate::findings::clean;
 use crate::findings::{CheckInfo, CheckReport, point_ref};
 use crate::jobs::JobRef;
 use crate::oob::Api;
@@ -1451,42 +1452,23 @@ const fn json_len(c: char) -> usize {
 /// bn-bpe4 (review th-zpzef8): longest text a kept field is scrubbed from
 /// whole.
 ///
-/// Past it the field is withheld ([`WITHHELD`]), never cut first: a cut
+/// Past it the field is withheld ([`clean::WITHHELD`]), never cut first: a cut
 /// can split a credential from the delimiter the redactor needs
 /// (`user:secret@host` cut before its `@`). Four times the cleaner's
 /// string bound (`findings::clean::MAX_STRING`), the most it scans whole.
 /// The server's longest field, a target, is under 24 KiB; a host is at
 /// most 8 KiB.
-pub const SCRUB_WHOLE: usize = 16 * 1024;
-
-/// bn-bpe4 (review th-zpzef8): what takes the place of a kept field that
-/// could not be scrubbed whole and then cut (cut to the field's bound when
-/// that is shorter). The field is named in `shortened`.
-pub const WITHHELD: &str = "[withheld: too long]";
+pub const SCRUB_WHOLE: usize = clean::SCAN_FACTOR * clean::MAX_STRING;
 
 /// bn-bpe4 (review th-zpzef8): one text field of a kept interaction, and
-/// whether it was shortened. The one way every kept field is made:
-///
-/// 1. A value longer than [`SCRUB_WHOLE`] is withheld whole.
-/// 2. Otherwise it is scrubbed whole (`scrub`, the recorder's redactor),
-///    and only the scrubbed text is cut to `max` written bytes
-///    ([`json_cut`]).
-/// 3. A result that scrubbing again would change (a cut at the edge of a
-///    mask) is withheld too. So the detail's later cleaning leaves every
-///    kept field as it is, and the entry stays within its bound.
-///
-/// Never cut, then scrub.
+/// whether it was shortened, by the cleaner's one rule
+/// ([`clean::kept`], bn-s7kt3): withheld whole over [`SCRUB_WHOLE`], else
+/// scrubbed whole (`scrub`, the recorder's redactor) and only then cut to
+/// `max` written bytes ([`json_cut`]), and withheld when scrubbing the cut
+/// text again would change it. So the detail's later cleaning leaves every
+/// kept field as it is, and the entry stays within its bound.
 fn kept_text(scrub: &dyn Fn(&str) -> String, value: &str, max: usize) -> (String, bool) {
-    let withheld = || (json_cut(WITHHELD, max).0, true);
-    if value.len() > SCRUB_WHOLE {
-        return withheld();
-    }
-    let clean = scrub(value);
-    let (kept, cut) = json_cut(&clean, max);
-    if scrub(&kept) != kept {
-        return withheld();
-    }
-    (kept, cut)
+    clean::kept(scrub, value, SCRUB_WHOLE, &|t| json_cut(t, max))
 }
 
 /// bn-bpe4: `text` cut so that, written as a JSON string, its content takes
@@ -1932,6 +1914,7 @@ pub async fn end_stage(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::findings::clean::WITHHELD;
 
     fn label(egress: &str, asked: i64, server: i64, answered: i64) -> LabelRow {
         LabelRow {

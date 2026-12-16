@@ -28,7 +28,9 @@
 //! detail, and every evidence note (`clean`). A finding never stores a
 //! session secret, only the session's name. Values are cut to the store's
 //! bounds at a character boundary with a visible mark ([`clean::CUT_MARK`])
-//! before the call, never relying on the store's refusal. No error message
+//! before the call, never relying on the store's refusal. A text is
+//! scrubbed whole before it is cut, and one too long to scrub whole is
+//! withheld whole ([`clean::kept`], bn-s7kt3). No error message
 //! and no log line of this module holds a value.
 //!
 //! # Merging, and a check that becomes surer

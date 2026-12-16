@@ -530,7 +530,7 @@ fn a_dismissed_finding_stays_dismissed_and_leaves_the_open_count() {
 // ---- Bounds ----------------------------------------------------------------------------
 
 #[test]
-fn an_oversized_value_is_cut_with_a_mark_not_refused() {
+fn an_oversized_value_is_cut_with_a_mark_or_withheld_not_refused() {
     let w = world();
     let info = check("inj.sql");
     let mut r = report(SHAPE_A, "/a", Some("id"));
@@ -552,7 +552,20 @@ fn an_oversized_value_is_cut_with_a_mark_not_refused() {
         "{}",
         row.title.len()
     );
-    assert!(row.description.ends_with("[cut]"));
+    // bn-s7kt3: a text over four times its bound is not scrubbed in parts:
+    // it is withheld whole, never cut first.
+    assert_eq!(
+        row.description,
+        teapot_engine::findings::clean::WITHHELD,
+        "{}",
+        row.description.len()
+    );
+    assert_eq!(
+        row.detail["blob"],
+        teapot_engine::findings::clean::WITHHELD,
+        "{}",
+        row.detail
+    );
     assert!(row.detail.to_string().len() <= store::MAX_JSON);
     // A title of several lines is one line.
     let mut r = report(SHAPE_B, "/b", None);

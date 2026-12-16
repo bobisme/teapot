@@ -7,10 +7,14 @@
 //! a text, and the value of a sensitive key in JSON) and cuts second, at a
 //! character boundary, with a visible mark. Order matters: cutting first
 //! could split a credential in two halves that no pattern recognises.
-//! A text far over its bound is first cut roughly (to a multiple of the
-//! bound, at a space when there is one near) so the patterns never scan
-//! megabytes; that cut also happens at a boundary a credential rarely
-//! spans, and the second pass sees only whole tokens.
+//!
+//! bn-s7kt3: every text is kept by one rule, [`kept`] (the rule bn-bpe4
+//! made for a blind finding's callback fields). A text over
+//! [`SCAN_FACTOR`] times its bound is too long to scrub whole, and it is
+//! withheld whole ([`WITHHELD`]), never cut roughly first. Any other text
+//! is scrubbed whole and only the scrubbed text is cut. A cut text that
+//! scrubbing again would change (a cut at the edge of a mask) is withheld
+//! too, so a kept text is final: cleaning it again leaves it as it is.
 
 use serde_json::{Map, Value};
 use teapot_store::export::redact::{MASK, Redactor};
@@ -18,11 +22,14 @@ use teapot_store::export::redact::{MASK, Redactor};
 /// What marks a cut text.
 pub const CUT_MARK: &str = " [cut]";
 
-/// Texts are scanned up to this many times their bound before the cut.
-const SCAN_FACTOR: usize = 4;
+/// bn-s7kt3: a text is scrubbed whole when it is at most this many times
+/// its bound; a longer one is withheld ([`kept`]).
+pub const SCAN_FACTOR: usize = 4;
 
-/// How far back from a rough cut a space is looked for.
-const SPACE_WINDOW: usize = 256;
+/// bn-bpe4 (review th-zpzef8), bn-s7kt3: what takes the place of a text
+/// that could not be scrubbed whole and then cut (cut to the text's bound
+/// when that is shorter).
+pub const WITHHELD: &str = "[withheld: too long]";
 
 /// Longest key kept in a JSON object, in bytes.
 const MAX_KEY: usize = 256;
@@ -74,24 +81,18 @@ impl Cleaner {
         }
     }
 
-    /// `text` redacted and then at most `max` bytes. The flag is true when
-    /// it was cut.
+    /// `text` redacted and then at most `max` bytes, by the one rule
+    /// ([`kept`]): withheld when it is over [`SCAN_FACTOR`] times `max`,
+    /// else scrubbed whole and cut with [`CUT_MARK`]. The flag is true when
+    /// it was cut or withheld.
     #[must_use]
     pub fn text(&self, text: &str, max: usize) -> (String, bool) {
-        let scan = max.saturating_mul(SCAN_FACTOR);
-        let rough = if text.len() > scan {
-            let end = floor(text, scan);
-            let head = &text[..end];
-            let back = floor(head, head.len().saturating_sub(SPACE_WINDOW));
-            // Back up to the last space in the window, so a token is not
-            // cut in half; none: keep the rough cut.
-            head[back..].rfind(' ').map_or(head, |i| &head[..back + i])
-        } else {
-            text
-        };
-        let clean = self.redactor.text(rough);
-        let (clean, cut) = cut(&clean, max);
-        (clean, cut || rough.len() < text.len())
+        kept(
+            &|t| self.redactor.text(t),
+            text,
+            max.saturating_mul(SCAN_FACTOR),
+            &|t| cut(t, max),
+        )
     }
 
     /// bn-bpe4 (review th-zpzef8): `text` redacted whole, nothing cut. The
@@ -208,6 +209,39 @@ impl Cleaner {
     }
 }
 
+/// bn-s7kt3: the one way a finding's or a lead's text is kept (bn-bpe4's
+/// rule for a blind finding's callback fields, review th-zpzef8, made the
+/// rule for every text):
+///
+/// 1. A text longer than `whole` bytes is withheld whole ([`WITHHELD`],
+///    through `cut`).
+/// 2. Otherwise it is scrubbed whole (`scrub`, the recorder's redactor),
+///    and only the scrubbed text is cut (`cut`, which says whether it cut).
+/// 3. A result that scrubbing again would change (a cut at the edge of a
+///    mask) is withheld too. So a later cleaning leaves a kept text as it
+///    is.
+///
+/// Never cut, then scrub: a cut can split a credential from what the
+/// redactor needs to see it (`user:secret@host` cut before its `@`, a key
+/// cut in half). The flag is true when the text was cut or withheld.
+pub fn kept(
+    scrub: &dyn Fn(&str) -> String,
+    text: &str,
+    whole: usize,
+    cut: &dyn Fn(&str) -> (String, bool),
+) -> (String, bool) {
+    let withheld = || (cut(WITHHELD).0, true);
+    if text.len() > whole {
+        return withheld();
+    }
+    let clean = scrub(text);
+    let (kept, was_cut) = cut(&clean);
+    if scrub(&kept) != kept {
+        return withheld();
+    }
+    (kept, was_cut)
+}
+
 /// The largest char boundary of `text` at or below `at`.
 fn floor(text: &str, at: usize) -> usize {
     let mut i = at.min(text.len());
@@ -245,13 +279,15 @@ mod tests {
         let c = Cleaner::standard();
         let (t, cut) = c.text(&format!("key {AWS} here"), 100);
         assert!(!cut && !t.contains(AWS) && t.contains("[REDACTED]"), "{t}");
-        let long = "\u{e9}".repeat(100);
+        let long = "\u{e9}".repeat(60);
         let (t, cut) = c.text(&long, 31);
         assert!(cut && t.len() <= 31 && t.ends_with(CUT_MARK), "{t:?}");
-        // Over the scan limit: still bounded, and a secret near the front is masked.
+        // bn-s7kt3: over the scan limit, withheld whole: never cut first.
         let huge = format!("{AWS} {}", "word ".repeat(100_000));
-        let (t, cut) = c.text(&huge, 64);
-        assert!(cut && t.len() <= 64 && !t.contains(AWS), "{t}");
+        assert_eq!(c.text(&huge, 64), (WITHHELD.to_owned(), true));
+        // A bound shorter than WITHHELD: withheld, the mark cut to the bound.
+        let (t, cut) = c.text(&"x".repeat(40), 9);
+        assert!(cut && t.len() <= 9, "{t:?}");
     }
 
     /// bn-13yf round 16 (th-1b61vc): a stored finding's text reads a field
@@ -299,6 +335,70 @@ mod tests {
         for max in 20..text.len() {
             let (t, _) = c.text(&text, max);
             assert!(!t.contains("AKIAIOSF"), "max {max}: {t}");
+        }
+    }
+
+    /// Secrets the rules mask whole in a text: the text around one, and
+    /// the secret.
+    const SECRETS: &[(&str, &str)] = &[
+        ("/https://alice:TopSecret123@host/", "TopSecret123"),
+        ("/https://alice:TopSecret123%40host/", "TopSecret123"),
+        (" AKIAIOSFODNN7EXAMPLE ", "AKIAIOSFODNN7EXAMPLE"),
+        (
+            "\nAuthorization: Bearer Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5\n",
+            "Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5",
+        ),
+    ];
+
+    /// Every 4-byte piece of `secret` that `shown` holds.
+    fn pieces_of(secret: &str, shown: &str) -> Vec<String> {
+        secret
+            .as_bytes()
+            .windows(4)
+            .filter_map(|w| std::str::from_utf8(w).ok())
+            .filter(|w| shown.contains(w))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The bound of the proptest's text.
+    const MAX: usize = 256;
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(1024))]
+
+        /// bn-s7kt3: a secret at every offset around a cut, after filler
+        /// JSON writes long or short, multi-byte or a space. The cut is the
+        /// final one (at `MAX`) or the old rough one (at `SCAN_FACTOR`
+        /// times `MAX`), there after a long URL password the rules mask,
+        /// so that what is left once it is masked fits `MAX` and a piece of
+        /// the secret cut from what the redactor needs would be kept. No 4-byte piece
+        /// of the secret is in the kept text, which is at most `MAX` bytes.
+        #[test]
+        fn no_piece_of_a_secret_survives_the_cut_at_any_offset(
+            rough in proptest::bool::ANY,
+            into in 0_usize..64,
+            filler in proptest::sample::select(vec!['x', '"', '\u{1}', '\u{e9}', ' ']),
+            which in 0_usize..SECRETS.len(),
+        ) {
+            let c = Cleaner::standard();
+            let (tail, secret) = SECRETS[which];
+            // The cut falls `into` bytes after 4 bytes before the tail.
+            let (at, head) = if rough {
+                let at = SCAN_FACTOR * MAX;
+                (at, format!("https://u:{}@h\n", "c".repeat(at - 64 - 14)))
+            } else {
+                (MAX, String::new())
+            };
+            let pad = (at + 4).saturating_sub(into + head.len());
+            let text = format!(
+                "{head}{}{tail}",
+                filler.to_string().repeat(pad / filler.len_utf8())
+            );
+            proptest::prop_assume!(!c.scrub(&text).contains(secret));
+            let (kept, _) = c.text(&text, MAX);
+            proptest::prop_assert!(pieces_of(secret, &kept).is_empty(), "{kept:?}");
+            proptest::prop_assert!(kept.len() <= MAX, "{}", kept.len());
         }
     }
 
