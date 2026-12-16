@@ -36,6 +36,15 @@
 //! attribute name holding a secret format masks the body whole, since a
 //! name is written back as it is.
 //!
+//! A PEM private key is read across parts too (bn-207fy, review
+//! cr-1pv26f): a read before the one that writes collects the text of every
+//! text node, CDATA section, raw text, comment, PI and attribute value, in
+//! document order ([`Redactor::across_nodes`]), and the read that writes
+//! masks what a key found there covers in each of them ([`Out::node`]). A
+//! key runs from its opening line to a whole closing line of its label, or
+//! to the end of the body. So a key whose lines markup splits keeps no
+//! line, wherever it opens or closes, and the markup between them is kept.
+//!
 //! Both readers are one pass with a token cap and one body-wide [`Budget`],
 //! shared by both reads and charged before the work: [`MAX_REFERENCES`]
 //! character references (review th-39foz6) and URL tokens of at most
@@ -53,6 +62,7 @@
 //! kept.
 
 use std::cell::Cell;
+use std::ops::Range;
 
 use super::{MASK, Redactor};
 
@@ -125,8 +135,14 @@ impl Redactor {
             if b.len() > MAX_MARKUP {
                 return None;
             }
+            let spans = self.across_nodes(b, kind)?;
             let limit = b.len().checked_mul(2)?.checked_add(64)?;
             let mut out = Out::new(limit, b.len(), &budget);
+            out.across = Across::Mask {
+                spans,
+                next: 0,
+                at: 0,
+            };
             let ok = match kind {
                 Markup::Xml => super::xml::redact(self, b, &mut out),
                 Markup::Html => super::html::redact(self, b, &mut out),
@@ -149,6 +165,54 @@ impl Redactor {
 }
 
 impl Redactor {
+    /// Where a PEM private key stands across the parts of `bytes`
+    /// (bn-207fy, review cr-1pv26f), in the places of the text of every part
+    /// end to end ([`Out::node`]: text nodes, CDATA sections, raw text,
+    /// comments, PIs and attribute values, in document order, decoded as
+    /// the reader decodes them). A read of its own, that scrubs and writes
+    /// nothing; `None` when the reader does not read the body whole (the
+    /// read that writes would not either), or past the meter.
+    ///
+    /// An opening line is looked for in two views: every part, so a key
+    /// may open in any of them; and the text a reader sees (text nodes,
+    /// CDATA, raw text) alone, so a comment or tag inside an opening line
+    /// splits nothing (a line found there starts where its first byte
+    /// stands among every part). Where each key closes is judged once, in
+    /// the view of every part, by the one rule of [`super::pem_spans`]:
+    /// every opening line starts its own key, inside another or not, which
+    /// runs to the first whole closing line of its own label after it, in
+    /// any part, or with none to `usize::MAX`, past the last part; the
+    /// union is masked. Past [`super::MAX_PEM_LABELS`] labels, `None`.
+    fn across_nodes(&self, bytes: &[u8], kind: Markup) -> Option<Vec<Range<usize>>> {
+        let budget = Budget::default();
+        let limit = bytes.len().checked_mul(2)?.checked_add(64)?;
+        let mut out = Out::new(limit, 0, &budget);
+        out.across = Across::Collect(Collected::default());
+        match kind {
+            Markup::Xml => super::xml::redact(self, bytes, &mut out)?,
+            Markup::Html => super::html::redact(self, bytes, &mut out)?,
+        }
+        let Across::Collect(c) = out.across else {
+            return None;
+        };
+        if !super::work::charge(2 * super::work::SCAN + c.all.len() + c.text.len()) {
+            return None;
+        }
+        // A place in the text view, as a place in the view of every part.
+        let place = |k: usize| {
+            let i = c.starts.partition_point(|&(t, _)| t <= k) - 1;
+            let (t, a) = c.starts[i];
+            a + (k - t)
+        };
+        let mut heads = super::pem_openings(&c.all);
+        heads.extend(
+            super::pem_openings(&c.text)
+                .into_iter()
+                .map(|(r, label)| (place(r.start)..place(r.end - 1) + 1, label)),
+        );
+        super::pem_spans(&c.all, &c.all_bounds, &heads, None)
+    }
+
     /// One read of a declared markup body, as the first read of
     /// [`Redactor::markup`] does it, with its output dropped: whether it
     /// was whole. With a recording on ([`super::record`], review
@@ -305,6 +369,47 @@ pub struct Out<'b> {
     buf: Vec<u8>,
     limit: usize,
     budget: &'b Budget,
+    /// The text read across nodes ([`Out::node`], bn-207fy).
+    across: Across,
+}
+
+/// What a read does with the text of its parts (bn-207fy).
+#[derive(Debug)]
+enum Across {
+    /// It collects it, end to end, and writes nothing
+    /// ([`Redactor::across_nodes`]).
+    Collect(Collected),
+    /// It masks in each part what these ranges of the text of every part
+    /// cover: `next` is the first range that may still reach the next
+    /// part, `at` where the next part starts.
+    Mask {
+        spans: Vec<Range<usize>>,
+        next: usize,
+        at: usize,
+    },
+}
+
+/// The text of the parts of a body, collected ([`Redactor::across_nodes`]).
+#[derive(Debug, Default)]
+struct Collected {
+    /// Every part, end to end.
+    all: Vec<u8>,
+    /// The text parts alone ([`Part::Text`]), end to end.
+    text: Vec<u8>,
+    /// Where each text part starts in `text` and in `all`, in order (empty
+    /// parts left out).
+    starts: Vec<(usize, usize)>,
+    /// Where each part starts and ends in `all`, in order.
+    all_bounds: Vec<usize>,
+}
+
+/// What kind of part [`Out::node`] is given (bn-207fy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    /// Text a reader sees: a text node, a CDATA section, raw text.
+    Text,
+    /// A comment, a PI or an attribute value.
+    Other,
 }
 
 #[cfg(test)]
@@ -335,9 +440,88 @@ impl<'b> Out<'b> {
             buf: Vec::with_capacity(hint.min(limit).min(MAX_PREALLOCATED)),
             limit,
             budget,
+            across: Across::Mask {
+                spans: Vec::new(),
+                next: 0,
+                at: 0,
+            },
         };
         out.peak();
         out
+    }
+
+    /// The read collects the text of its nodes and writes nothing
+    /// ([`Redactor::across_nodes`]): no scrub, URL or name check runs.
+    const fn collecting(&self) -> bool {
+        matches!(self.across, Across::Collect(_))
+    }
+
+    /// A part of the body that holds text, as the reader reads it
+    /// (bn-207fy, review cr-1pv26f): a text node, CDATA section or raw text
+    /// ([`Part::Text`]), or a comment, PI or attribute value
+    /// ([`Part::Other`]). Every reader gives every one here, in document
+    /// order, before it decides anything else about it, in each read, so
+    /// the read that collects and the read that writes see the same parts.
+    ///
+    /// Collecting, the text is added to the text of the parts. Else it is
+    /// `text` with what a key covers in it masked: each piece covered that
+    /// is not all white space is the mask, the white space around it kept.
+    /// `Some(None)` when nothing is covered; `None` past the bound.
+    pub fn node(&mut self, text: &[u8], part: Part) -> Option<Option<Temp<'b>>> {
+        let (spans, next, at) = match &mut self.across {
+            Across::Collect(c) => {
+                if part == Part::Text && !text.is_empty() {
+                    c.starts.push((c.text.len(), c.all.len()));
+                    c.text.extend_from_slice(text);
+                }
+                c.all_bounds.push(c.all.len());
+                c.all.extend_from_slice(text);
+                c.all_bounds.push(c.all.len());
+                return Some(None);
+            }
+            Across::Mask { spans, next, at } => (spans, next, at),
+        };
+        let start = *at;
+        let end = start + text.len();
+        *at = end;
+        while spans.get(*next).is_some_and(|s| s.end < start) {
+            *next += 1;
+        }
+        let covered: Vec<Range<usize>> = spans[*next..]
+            .iter()
+            .take_while(|s| s.start < end)
+            .map(|s| s.start.max(start) - start..s.end.min(end) - start)
+            .collect();
+        self.masked(text, covered)
+    }
+
+    /// `text` with each of `covered` that is not all white space masked,
+    /// the white space around it kept; `Some(None)` when none is.
+    #[allow(clippy::option_option)] // Past the bound, unchanged, or changed.
+    fn masked(
+        &self,
+        text: &[u8],
+        covered: impl IntoIterator<Item = Range<usize>>,
+    ) -> Option<Option<Temp<'b>>> {
+        let covered: Vec<Range<usize>> = covered
+            .into_iter()
+            .filter(|r| !text[r.clone()].iter().all(u8::is_ascii_whitespace))
+            .collect();
+        if covered.is_empty() {
+            return Some(None);
+        }
+        let mut new = Temp::with_capacity(text.len() + covered.len() * MASK.len(), self)?;
+        let mut last = 0;
+        for r in covered {
+            let piece = &text[r.clone()];
+            let lead = piece.len() - piece.trim_ascii_start().len();
+            let trail = piece.len() - piece.trim_ascii_end().len();
+            new.push(&text[last..r.start + lead], self)?;
+            new.push(MASK, self)?;
+            last = r.end - trail;
+        }
+        new.push(&text[last..], self)?;
+        Some(Some(new))
     }
 
     /// The body's budget.
@@ -394,6 +578,9 @@ impl<'b> Out<'b> {
 
     /// Writes `bytes`, or fails past the limit.
     pub fn put(&mut self, bytes: &[u8]) -> Option<()> {
+        if self.collecting() {
+            return Some(());
+        }
         self.room(bytes.len())?;
         let need = self.buf.len() + bytes.len();
         if need > self.buf.capacity() {
@@ -556,21 +743,32 @@ fn read_urls<'b>(
 /// An attribute value as written back (reviews th-2hos8s, th-13b31a).
 ///
 /// Masked when `mask`; else read as [`scrubbed`] does in
-/// [`Context::Attribute`]; `None` when it is unchanged.
+/// [`Context::Attribute`]; `None` when it is unchanged. `withheld` is what
+/// [`Out::node`] gave for the value (bn-207fy): with a key masked in it,
+/// that is read, and always written.
 #[must_use]
 pub fn attribute_value<'b>(
     r: &Redactor,
     decoded: &[u8],
     mask: bool,
+    withheld: Option<Temp<'b>>,
     out: &Out<'b>,
 ) -> Option<Option<Temp<'b>>> {
+    if out.collecting() {
+        return Some(None);
+    }
     if mask {
         if decoded.is_empty() {
             return Some(None);
         }
         return Temp::held(MASK.to_vec(), out).map(Some);
     }
-    scrubbed(r, decoded, Context::Attribute, out)
+    let Some(withheld) = withheld else {
+        return scrubbed(r, decoded, Context::Attribute, out);
+    };
+    Some(Some(
+        scrubbed(r, &withheld, Context::Attribute, out)?.unwrap_or(withheld),
+    ))
 }
 
 /// A text node, comment, CDATA section, PI, script or attribute value, read.
@@ -590,6 +788,9 @@ pub fn scrubbed<'b>(
     context: Context,
     out: &Out<'b>,
 ) -> Option<Option<Temp<'b>>> {
+    if out.collecting() {
+        return Some(None);
+    }
     out.budget().work()?;
     let bound = growth(r, text.len());
     let held = out.hold(bound)?;
@@ -615,10 +816,33 @@ pub fn scrubbed<'b>(
     Some((*read != *text).then_some(read))
 }
 
+/// A text node, comment, CDATA section, PI or raw text, read (bn-207fy).
+///
+/// [`scrubbed`] over what [`Out::node`] gave for it. `withheld` is that
+/// text with a multi-line secret masked, when one covers part of it: then
+/// it is always written, scrubbed or not.
+#[must_use]
+pub fn scrubbed_node<'b>(
+    r: &Redactor,
+    text: &[u8],
+    withheld: Option<Temp<'b>>,
+    out: &Out<'b>,
+) -> Option<Option<Temp<'b>>> {
+    let Some(withheld) = withheld else {
+        return scrubbed(r, text, Context::Text, out);
+    };
+    Some(Some(
+        scrubbed(r, &withheld, Context::Text, out)?.unwrap_or(withheld),
+    ))
+}
+
 /// Whether `name`, written back as it is, holds no secret format: the
 /// scrub leaves it as it is. Charged to the budget ([`Budget::scrub`]).
 #[must_use]
 pub fn name_clean(r: &Redactor, name: &[u8], out: &Out<'_>) -> Option<()> {
+    if out.collecting() {
+        return Some(());
+    }
     out.budget().work()?;
     (r.scrub(name) == name).then_some(())
 }

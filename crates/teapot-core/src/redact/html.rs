@@ -45,9 +45,9 @@
 use std::ops::Range;
 
 use super::markup::{
-    Budget, Context, Hold, MAX_ATTRIBUTES, MAX_DEPTH, MAX_MARKUP, MAX_NAME, MAX_TOKENS, Out,
+    Budget, Hold, MAX_ATTRIBUTES, MAX_DEPTH, MAX_MARKUP, MAX_NAME, MAX_TOKENS, Out, Part,
     attribute_sensitive, attribute_value, contains_ignore_case, control_sensitive, meta_sensitive,
-    name_clean, name_sensitive, scrubbed,
+    name_clean, name_sensitive, scrubbed_node,
 };
 use super::{MASK, Redactor, record};
 
@@ -353,6 +353,7 @@ impl<'b> Reader<'_, 'b> {
         self.i = end;
         let _hold = self.out.hold(raw.len())?;
         let decoded = decode(std::str::from_utf8(raw).ok()?, false, self.references)?;
+        let withheld = self.out.node(decoded.as_bytes(), Part::Text)?;
         if let Some(select) = self.select.as_mut().filter(|s| s.sensitive) {
             select.had = true;
             return Some(());
@@ -366,7 +367,7 @@ impl<'b> Reader<'_, 'b> {
             }
             return Some(());
         }
-        match scrubbed(self.r, decoded.as_bytes(), Context::Text, self.out)? {
+        match scrubbed_node(self.r, decoded.as_bytes(), withheld, self.out)? {
             Some(new) => self.out.text(&new),
             None => self.out.put(raw),
         }
@@ -386,11 +387,12 @@ impl<'b> Reader<'_, 'b> {
         let raw = &self.s[self.i..end + 3];
         self.i = end + 3;
         record::note(&[b"!--"]);
+        let withheld = self.out.node(content, Part::Other)?;
         if let Some(select) = self.select.as_mut().filter(|s| s.sensitive) {
             select.had = true;
             return Some(());
         }
-        match scrubbed(self.r, content, Context::Text, self.out)? {
+        match scrubbed_node(self.r, content, withheld, self.out)? {
             Some(new) => {
                 if memchr::memmem::find(&new, b"--").is_some()
                     || memchr::memmem::find(&new, b"<!").is_some()
@@ -595,6 +597,12 @@ impl<'b> Reader<'_, 'b> {
         }) {
             return None;
         }
+        // bn-207fy: every attribute value is a part of the text read across
+        // parts, in document order, whatever is written for it.
+        let mut withheld = Vec::with_capacity(attrs.len());
+        for a in &attrs {
+            withheld.push(self.out.node(a.decoded.as_bytes(), Part::Other)?);
+        }
         let raw_text = matches!(name.as_str(), "script" | "style" | "title" | "textarea");
         if let Some(select) = &mut self.select {
             // Review th-2h6dem: in a select, only `option` and `optgroup`
@@ -622,7 +630,7 @@ impl<'b> Reader<'_, 'b> {
         // Review th-3tvs3p: the decisions, made on the decoded values.
         record::decisions(&[b"!"], &[control, meta]);
         let mut last = start;
-        for a in &attrs {
+        for (a, withheld) in attrs.iter().zip(withheld) {
             let mask = attribute_sensitive(self.r, &a.name)
                 || (control && a.name == "value")
                 || (meta && a.name == "content");
@@ -638,7 +646,9 @@ impl<'b> Reader<'_, 'b> {
             };
             // review th-2hos8s: every value, not a list of URL attributes,
             // is read as a URL when it looks like one, then scrubbed.
-            let Some(new) = attribute_value(self.r, a.decoded.as_bytes(), mask, self.out)? else {
+            let Some(new) =
+                attribute_value(self.r, a.decoded.as_bytes(), mask, withheld, self.out)?
+            else {
                 continue;
             };
             if span.start != a.raw.start && self.s[a.raw.clone()] == new[..] {
@@ -693,11 +703,15 @@ impl<'b> Reader<'_, 'b> {
             return None;
         }
         if masked {
+            // Masked whole; its text still counts in the text read across
+            // nodes, as written.
+            self.out.node(content, Part::Text)?;
             if !content.is_empty() {
                 self.out.put(MASK)?;
             }
         } else if script {
-            match scrubbed(self.r, content, Context::Text, self.out)? {
+            let withheld = self.out.node(content, Part::Text)?;
+            match scrubbed_node(self.r, content, withheld, self.out)? {
                 Some(new) => {
                     let end_tag = [b"</".as_slice(), name.as_bytes()].concat();
                     if contains_ignore_case(&new, &end_tag)
@@ -712,7 +726,8 @@ impl<'b> Reader<'_, 'b> {
         } else {
             let _hold = self.out.hold(content.len())?;
             let decoded = decode(std::str::from_utf8(content).ok()?, false, self.references)?;
-            match scrubbed(self.r, decoded.as_bytes(), Context::Text, self.out)? {
+            let withheld = self.out.node(decoded.as_bytes(), Part::Text)?;
+            match scrubbed_node(self.r, decoded.as_bytes(), withheld, self.out)? {
                 Some(new) => self.out.text(&new)?,
                 None => self.out.put(content)?,
             }

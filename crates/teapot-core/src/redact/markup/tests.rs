@@ -1056,3 +1056,860 @@ fn html_form_depth_is_capped() {
         assert_eq!(!whole(&out), read, "{depth}: {}", &out[..out.len().min(80)]);
     }
 }
+
+/// bn-207fy: the lines of a PEM private key, of letters no markup, filler
+/// or mask here holds four of together, so a 4-byte piece of one found in
+/// the output is the key's.
+const KEY_LINES: [&str; 3] = [
+    "QXZJVKqxzjvkQXZJ+/qxzjvkVKQX",
+    "zjvkQXZJVKqx/+ZJVKqxzjvkQXZJ",
+    "VKqxzjvk+QXZJVKqxzjvkQXZJ/VK",
+];
+
+const BEGIN: &str = "-----BEGIN RSA PRIVATE KEY-----";
+const END: &str = "-----END RSA PRIVATE KEY-----";
+
+/// The first 4-byte piece of a key line in `out`.
+fn key_piece(out: &str, lines: &[&str]) -> Option<String> {
+    lines
+        .iter()
+        .flat_map(|l| l.as_bytes().windows(4))
+        .find(|w| out.as_bytes().windows(4).any(|o| o == *w))
+        .map(|w| String::from_utf8_lossy(w).into_owned())
+}
+
+/// `lines` between `before` and `after`, each joined to the next by `sep`.
+fn split_key(lines: &[&str], sep: &str, before: &str, after: &str, end: bool) -> String {
+    let mut all = vec![BEGIN];
+    all.extend_from_slice(lines);
+    if end {
+        all.push(END);
+    }
+    format!("{before}{}{after}", all.join(sep))
+}
+
+/// bn-207fy: a PEM key whose lines markup splits into separate nodes is
+/// masked from its opening line to its closing line, in HTML and in XML,
+/// with and without a closing line (then to the end of the text), and the
+/// text around it is kept. The markup between its lines is kept.
+#[test]
+fn a_pem_key_split_into_nodes_keeps_no_line() {
+    let html_forms: &[(&str, &str, &str, &str)] = &[
+        ("br", "<br>", "<p>", "</p>"),
+        ("br/", "<br/>", "<p>", "</p>"),
+        ("br and newline", "<br>\n", "<pre>", "</pre>"),
+        ("paragraphs", "</p><p>", "<p>", "</p>"),
+        ("paragraphs and newline", "</p>\n<p>", "<p>", "</p>"),
+        ("divs", "</div><div>", "<div>", "</div>"),
+        ("spans", "</span>\n<span>", "<span>", "</span>"),
+        ("comment", "<!-- line -->", "<p>", "</p>"),
+        ("entity newline and wbr", "&#10;<wbr>", "<p>", "</p>"),
+        ("entity newline", "&#10;", "<p>", "</p>"),
+        ("list items", "</li><li>", "<ul><li>", "</li></ul>"),
+        (
+            "table cells",
+            "</td></tr><tr><td>",
+            "<table><tr><td>",
+            "</td></tr></table>",
+        ),
+    ];
+    let xml_forms: &[(&str, &str, &str, &str)] = &[
+        ("elements", "</l><l>", "<l>", "</l>"),
+        ("empty element", "<br/>", "<l>", "</l>"),
+        ("comment", "<!-- line -->", "<l>", "</l>"),
+        ("cdata", "]]><![CDATA[", "<l><![CDATA[", "]]></l>"),
+        (
+            "cdata and text",
+            "]]>\n<![CDATA[",
+            "<l><![CDATA[",
+            "]]></l>",
+        ),
+        ("pi", "<?br?>", "<l>", "</l>"),
+        ("entity newline and element", "&#10;<x/>", "<l>", "</l>"),
+    ];
+    for (ct, forms, page) in [
+        (
+            "text/html",
+            html_forms,
+            ("<html><body><h1>Keys</h1>", "<p>the end</p></body></html>"),
+        ),
+        (
+            "text/xml",
+            xml_forms,
+            ("<doc><h>Keys</h>", "<t>the end</t></doc>"),
+        ),
+    ] {
+        for &(name, sep, before, after) in forms {
+            for end in [true, false] {
+                let key = split_key(&KEY_LINES, sep, before, after, end);
+                let body = format!("{}{key}{}", page.0, page.1);
+                let out = run(&Redactor::standard(), ct, &body);
+                assert!(!whole(&out), "{ct} {name} {end}: read: {out}");
+                assert_eq!(
+                    key_piece(&out, &KEY_LINES),
+                    None,
+                    "{ct} {name}, closing line {end}: {out}"
+                );
+                assert!(out.contains("Keys"), "{ct} {name} {end}: {out}");
+                if end {
+                    assert!(out.contains("the end"), "{ct} {name}: {out}");
+                }
+            }
+        }
+    }
+}
+
+/// bn-207fy: the opening or closing line itself split by markup; text
+/// before the key and after its closing line in the same node is kept.
+#[test]
+fn a_pem_key_with_split_opening_and_closing_lines_keeps_no_line() {
+    let lines = KEY_LINES.join("<br>");
+    for body in [
+        format!("<p>-----BEGIN RSA <b>PRIVATE</b> KEY-----<br>{lines}<br>{END}</p>"),
+        format!("<p>{BEGIN}<br>{lines}<br>-----END RSA <i>PRIVATE KEY</i>-----</p>"),
+        format!("<p>-----BEGIN<!-- x --> RSA PRIVATE KEY-----<br>{lines}</p>"),
+        // A line in a comment, with and without a closing line after it.
+        format!("<p>{BEGIN}<br><!--{}--><br>{END}</p>", KEY_LINES[0]),
+        format!("<p>{BEGIN}<br>{}<!--{}--></p>", KEY_LINES[1], KEY_LINES[0]),
+    ] {
+        let out = html(&body);
+        assert!(!whole(&out), "{out}");
+        assert_eq!(key_piece(&out, &KEY_LINES), None, "{body}: {out}");
+    }
+    // Text on the closing line's own line would make it no closing line
+    // (review cr-1pv26f round 2): the text after it stands on a line of
+    // its own here.
+    let body = format!("<p>before it {BEGIN}<br>{lines}<br>{END}<br> after it</p>");
+    let out = html(&body);
+    assert_eq!(key_piece(&out, &KEY_LINES), None, "{out}");
+    assert!(
+        out.contains("before it ") && out.contains(" after it"),
+        "{out}"
+    );
+    assert!(out.contains("<br>"), "the markup is kept: {out}");
+    // A comment before the opening line or after the closing line is kept.
+    let body = format!("<p><!-- a -->{BEGIN}<br>{lines}<br>{END}<!-- b --></p>");
+    let out = html(&body);
+    assert!(
+        out.contains("<!-- a -->") && out.contains("<!-- b -->"),
+        "{out}"
+    );
+    // A quote in the page after a key with no closing line ends nothing.
+    let body = format!("<p>{BEGIN}<br>{lines}</p><p>he said \"hi\"</p>");
+    let out = html(&body);
+    assert_eq!(key_piece(&out, &KEY_LINES), None, "{out}");
+}
+
+mod split_key_property {
+    use proptest::prelude::*;
+
+    use super::{KEY_LINES, key_piece, run, split_key};
+    use crate::redact::Redactor;
+
+    /// A separator markup puts between two lines of a key, in HTML.
+    fn html_separator() -> impl Strategy<Value = String> {
+        let one = prop_oneof![
+            Just("<br>".to_owned()),
+            Just("<br/>".to_owned()),
+            Just("<br class=\"k\">".to_owned()),
+            Just("</p><p>".to_owned()),
+            Just("</div><div>".to_owned()),
+            Just("<span></span>".to_owned()),
+            Just("<!-- c -->".to_owned()),
+            Just("&#10;".to_owned()),
+            Just("&#x0A;".to_owned()),
+            Just("&#13;&#10;".to_owned()),
+            Just("\n".to_owned()),
+            Just(" ".to_owned()),
+            Just("<wbr>".to_owned()),
+            Just("<b>\"</b>".to_owned()),
+        ];
+        prop::collection::vec(one, 1..4).prop_map(|v| v.concat())
+    }
+
+    /// The same, in XML.
+    fn xml_separator() -> impl Strategy<Value = String> {
+        let one = prop_oneof![
+            Just("<br/>".to_owned()),
+            Just("</l><l>".to_owned()),
+            Just("<!-- c -->".to_owned()),
+            Just("<?pi x?>".to_owned()),
+            Just("<![CDATA[\n]]>".to_owned()),
+            Just("&#10;".to_owned()),
+            Just("&#xA;".to_owned()),
+            Just("\n".to_owned()),
+            Just("<e a=\"&quot;\"/>".to_owned()),
+        ];
+        prop::collection::vec(one, 1..4).prop_map(|v| v.concat())
+    }
+
+    /// Key lines: one to three of [`KEY_LINES`], each cut to a length.
+    fn lines() -> impl Strategy<Value = Vec<String>> {
+        prop::collection::vec((0..KEY_LINES.len(), 8_usize..=28), 1..=3).prop_map(|v| {
+            v.into_iter()
+                .map(|(i, n)| KEY_LINES[i][..n].to_owned())
+                .collect()
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// bn-207fy: whatever tags, entities and comments stand between
+        /// its lines, no 4-byte piece of a key's body lines survives.
+        #[test]
+        fn no_line_of_a_split_pem_key_survives(
+            lines in lines(),
+            html_seps in prop::collection::vec(html_separator(), 4),
+            xml_seps in prop::collection::vec(xml_separator(), 4),
+            end in any::<bool>(),
+        ) {
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            for (ct, seps, before, after) in [
+                ("text/html", &html_seps, "<html><body><p>", "</p></body></html>"),
+                ("text/xml", &xml_seps, "<doc><l>", "</l></doc>"),
+            ] {
+                // Each gap its own separator.
+                let joined = split_key(&lines, "\u{1}", before, after, end);
+                let mut body = String::new();
+                for (i, piece) in joined.split('\u{1}').enumerate() {
+                    if i > 0 {
+                        body.push_str(&seps[(i - 1) % seps.len()]);
+                    }
+                    body.push_str(piece);
+                }
+                let out = run(&Redactor::standard(), ct, &body);
+                prop_assert_eq!(key_piece(&out, &lines), None, "{} {}: {}", ct, body, out);
+            }
+        }
+    }
+}
+
+/// Review cr-1pv26f (th-1ok787, th-2ebzv7): a key may open, run on or
+/// close in any part (a comment, a PI, an attribute value), and only a
+/// whole closing line of its own label ends it: a part line or another
+/// label leaves it running to the end of the body.
+#[test]
+fn a_pem_key_opening_in_any_part_or_with_no_whole_closing_line_keeps_no_line() {
+    let [a, b, c] = KEY_LINES;
+    let cases: &[(&str, String)] = &[
+        // th-1ok787: the opening line in a comment, a PI or an attribute.
+        (
+            "text/html",
+            format!("<div><!-- {BEGIN} --><p>{a}<br>{b}<br>{END}</p></div>"),
+        ),
+        (
+            "text/xml",
+            // An XML comment cannot hold `--`, so not an opening line: a
+            // line there.
+            format!("<r><p>{BEGIN}</p><!--{a}--><p>{b}</p><p>{END}</p></r>"),
+        ),
+        (
+            "text/xml",
+            format!("<r><?x {BEGIN}?><p>{a}</p><p>{b}</p><p>{END}</p></r>"),
+        ),
+        (
+            "text/html",
+            format!("<div data-note=\"{BEGIN}\"><p>{a}<br>{b}<br>{END}</p></div>"),
+        ),
+        (
+            "text/xml",
+            format!("<r note=\"{BEGIN}\"><p>{a}</p><p>{b}</p></r>"),
+        ),
+        // A key in attributes and comments only.
+        (
+            "text/html",
+            format!(
+                "<p title=\"{BEGIN}\"></p><p title=\"{a}\"></p><!--{b}--><p title=\"{END}\"></p>"
+            ),
+        ),
+        // th-2ebzv7: a part of a closing line, or another label's, closes
+        // nothing; the comment or PI after it is in the key.
+        (
+            "text/html",
+            format!("<p>{BEGIN}<br>{a}<br>-----END incomplete</p><!--{b}-->"),
+        ),
+        (
+            "text/xml",
+            format!("<r><p>{BEGIN}</p><p>{a}</p><p>-----END incomplete</p><!--{b}--></r>"),
+        ),
+        (
+            "text/xml",
+            format!("<r><p>{BEGIN}</p><p>{a}</p><p>-----END incomplete</p><?x {b}?></r>"),
+        ),
+        (
+            "text/html",
+            format!("<p>{BEGIN}<br>{a}<br>-----END EC PRIVATE KEY-----</p><!--{b}--><p>{c}</p>"),
+        ),
+        (
+            "text/html",
+            format!("<p>{BEGIN}<br>{a}<br>-----END RSA PRIVATE KEY</p><p title=\"{b}\">{c}</p>"),
+        ),
+    ];
+    for (ct, body) in cases {
+        let out = run(&Redactor::standard(), ct, body);
+        assert!(!whole(&out), "{ct}: read: {body}");
+        assert_eq!(key_piece(&out, &KEY_LINES), None, "{ct}: {body}: {out}");
+    }
+    // A whole closing line of the label ends the key: what follows is kept.
+    let out = html(&format!(
+        "<p>{BEGIN}<br>{a}<br>{END}</p><!-- keep me --><p title=\"me too\">x</p>"
+    ));
+    assert!(
+        out.contains("<!-- keep me -->") && out.contains("me too"),
+        "{out}"
+    );
+}
+
+/// Review cr-1pv26f round 2 (th-2ebzv7): a closing line closes only when
+/// it is a whole line, in every view: only white space between it and a
+/// line break, a part boundary or the end. Anything attached to it closes
+/// nothing, and the key runs on. An opening line starts a key whatever is
+/// attached to it.
+#[test]
+fn only_a_whole_closing_line_ends_a_pem_key() {
+    let [a, b, _] = KEY_LINES;
+    // The reviewer's reproducer, and the same in other spellings and parts.
+    for close in [
+        format!("{END}x"),
+        format!("x{END}"),
+        format!("{END}-"),
+        format!("-{END}"),
+        format!("{END}+"),
+        format!("{END}9"),
+        format!("{END}'"),
+        format!("{END}&quot;"),
+        format!("{END} x"),
+        format!("{END}&#120;"),
+        format!("x {END}"),
+    ] {
+        for body in [
+            format!("<p>{BEGIN}<br>{a}<br>{close}</p><!--{b}-->"),
+            format!("<p>{BEGIN}<br>{a}<br>{close}</p><p>{b}</p>"),
+            format!("<p>{BEGIN}<br>{a}<br>{close}</p><p title=\"{b}\">t</p>"),
+            format!("<p>{BEGIN}<br>{a}<br><span title=\"{close}\"></span>{b}</p>"),
+        ] {
+            let out = html(&body);
+            assert!(!whole(&out), "{body}");
+            assert_eq!(key_piece(&out, &KEY_LINES), None, "{body}: {out}");
+        }
+        for body in [
+            format!("<r><p>{BEGIN}</p><p>{a}</p><p>{close}</p><!--{b}--></r>"),
+            format!("<r><p>{BEGIN}</p><p>{a}</p><p>{close}</p><?x {b}?></r>"),
+            format!("<r><p>{BEGIN}</p><p>{a}</p><p>{close}</p><p>{b}</p></r>"),
+        ] {
+            let out = xml(&body);
+            assert!(!whole(&out), "{body}");
+            assert_eq!(key_piece(&out, &KEY_LINES), None, "{body}: {out}");
+        }
+    }
+    // A marker that two parts make is no line: the key runs on.
+    let body = format!("<p>{BEGIN}<br>{a}<br>-----END RSA PRI<b>VATE KEY-----</b></p><p>{b}</p>");
+    let out = html(&body);
+    assert_eq!(key_piece(&out, &KEY_LINES), None, "{body}: {out}");
+    // A whole closing line: white space around it, on its own line, alone
+    // in its part. The key ends there and what follows is kept, also when
+    // a marker that is no closing line shares its dashes.
+    for body in [
+        format!(
+            "<p>{BEGIN}<br>{a}<br><i>-----END RSA PRIVATE KEY</i><b>{END}</b>keep the tail</p>"
+        ),
+        format!("<p>{BEGIN}<br>{a}<br>  {END} \t</p><p>keep the tail</p>"),
+        format!("<p>{BEGIN}<br>{a}\n{END}\nkeep the tail</p>"),
+        format!("<p>{BEGIN}<br>{a}&#10;{END}&#13;&#10;keep the tail</p>"),
+        format!("<p>{BEGIN}<br>{a}<br><b>{END}</b>keep the tail</p>"),
+        format!("<p>{BEGIN}<br>{a}<br><span title=\"{END}\"></span>keep the tail</p>"),
+    ] {
+        let out = html(&body);
+        assert_eq!(key_piece(&out, &KEY_LINES), None, "{body}: {out}");
+        assert!(out.contains("keep the tail"), "{body}: {out}");
+    }
+    let out = xml(&format!(
+        "<r><p>{BEGIN}</p><p>{a}</p><p> {END}\n</p><p>keep the tail</p></r>"
+    ));
+    assert_eq!(key_piece(&out, &KEY_LINES), None, "{out}");
+    assert!(out.contains("keep the tail"), "{out}");
+    // An opening line with anything attached starts a key.
+    for begin in [
+        format!("x{BEGIN}"),
+        format!("{BEGIN}x"),
+        format!("Q9+{BEGIN}=/"),
+    ] {
+        let body = format!("<p>{begin}<br>{a}<br>{b}<br>{END}</p>");
+        let out = html(&body);
+        assert_eq!(key_piece(&out, &KEY_LINES), None, "{body}: {out}");
+    }
+}
+
+mod split_key_any_part {
+    use proptest::prelude::*;
+
+    use super::{BEGIN, END, KEY_LINES, key_piece, run};
+    use crate::redact::Redactor;
+
+    /// The part a line of the key is written in.
+    #[derive(Debug, Clone, Copy)]
+    enum Kind {
+        Text,
+        Comment,
+        Attribute,
+        /// XML: CDATA; HTML: a `script`.
+        Raw,
+        /// XML only: a PI (HTML reads text there).
+        Pi,
+    }
+
+    fn wrap(xml: bool, kind: Kind, line: &str) -> String {
+        match (xml, kind) {
+            (_, Kind::Text) => format!("<i>{line}</i>"),
+            (_, Kind::Comment) => format!("<!--{line}-->"),
+            (false, Kind::Attribute) => format!("<i title=\"{line}\"></i>"),
+            (true, Kind::Attribute) => format!("<i t=\"{line}\"/>"),
+            (false, Kind::Raw) => format!("<script>{line}</script>"),
+            (true, Kind::Raw) => format!("<![CDATA[{line}]]>"),
+            (false, Kind::Pi) => format!("<b>{line}</b>"),
+            (true, Kind::Pi) => format!("<?p {line}?>"),
+        }
+    }
+
+    fn kind() -> impl Strategy<Value = Kind> {
+        prop_oneof![
+            Just(Kind::Text),
+            Just(Kind::Comment),
+            Just(Kind::Attribute),
+            Just(Kind::Raw),
+            Just(Kind::Pi),
+        ]
+    }
+
+    /// What may stand between two lines: markup, and closing lines that
+    /// close nothing (a part of one, another label's).
+    fn gap() -> impl Strategy<Value = String> {
+        prop_oneof![
+            Just(String::new()),
+            Just("<br/>".to_owned()),
+            Just("\n".to_owned()),
+            Just("<!-- c -->".to_owned()),
+            Just("<i a=\"x\"/>".to_owned()),
+            Just("<i>-----END incomplete</i>".to_owned()),
+            Just("<i>-----END RSA PRIVATE KEY</i>".to_owned()),
+            Just("<i>-----END EC PRIVATE KEY-----</i>".to_owned()),
+            Just("<!-- -----END RSA PRIVATE -->".to_owned()),
+            Just("<i t=\"-----END \"/>".to_owned()),
+        ]
+    }
+
+    /// What may be attached before or after an opening or closing line:
+    /// white space (a closing line still closes), or a byte of a line
+    /// (letters, digits, base64, dashes, quotes: it closes nothing).
+    fn attached() -> impl Strategy<Value = String> {
+        prop_oneof![
+            Just(String::new()),
+            Just(" ".to_owned()),
+            Just("\t ".to_owned()),
+            Just("\n".to_owned()),
+            Just("\r\n  ".to_owned()),
+            Just("x".to_owned()),
+            Just("Q9".to_owned()),
+            Just("+".to_owned()),
+            Just("/".to_owned()),
+            Just("=".to_owned()),
+            Just("-".to_owned()),
+            Just("'".to_owned()),
+            Just("&quot;".to_owned()),
+            Just(" x".to_owned()),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        /// Review cr-1pv26f: wherever the opening line, each line and the
+        /// closing line stand (text, comment, attribute, CDATA or script,
+        /// PI), whatever closing lines that close nothing stand between,
+        /// and whatever is attached to the opening and closing lines, no
+        /// 4-byte piece of a line survives, in HTML and XML. A closing line
+        /// with anything but white space attached closes nothing, so a line
+        /// after it is in the key; a clean one, white space around it,
+        /// closes it and the text after it is kept.
+        #[test]
+        fn no_line_of_a_pem_key_in_any_part_survives(
+            kinds in prop::collection::vec(kind(), 5),
+            gaps in prop::collection::vec(gap(), 4),
+            lines in prop::collection::vec(0..KEY_LINES.len(), 1..=3),
+            end in any::<bool>(),
+            begin_attached in (attached(), attached()),
+            end_attached in (attached(), attached()),
+            after in kind(),
+        ) {
+            let lines: Vec<&str> = lines.into_iter().map(|i| KEY_LINES[i]).collect();
+            let begin = format!("{}{BEGIN}{}", begin_attached.0, begin_attached.1);
+            let close = format!("{}{END}{}", end_attached.0, end_attached.1);
+            let clean = end
+                && [&end_attached.0, &end_attached.1]
+                    .iter()
+                    .all(|a| a.bytes().all(|b| b.is_ascii_whitespace()));
+            for xml in [false, true] {
+                let mut items = vec![begin.as_str()];
+                items.extend_from_slice(&lines);
+                if end {
+                    items.push(&close);
+                }
+                let mut body = String::new();
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        body.push_str(&gaps[(i - 1) % gaps.len()]);
+                    }
+                    body.push_str(&wrap(xml, kinds[i % kinds.len()], item));
+                }
+                // With no whole closing line, a part after the key is in
+                // it; after a whole one, the text is kept.
+                if clean {
+                    body.push_str("<i>keep the tail</i>");
+                } else {
+                    body.push_str(&wrap(xml, after, KEY_LINES[0]));
+                }
+                let (ct, body) = if xml {
+                    ("text/xml", format!("<r>{body}</r>"))
+                } else {
+                    ("text/html", format!("<html><body>{body}</body></html>"))
+                };
+                let out = run(&Redactor::standard(), ct, &body);
+                let checked: Vec<&str> = if clean { lines.clone() } else { KEY_LINES.to_vec() };
+                prop_assert_eq!(key_piece(&out, &checked), None, "{} {}: {}", ct, body, out);
+                if clean && out.as_bytes() != crate::redact::MASK {
+                    prop_assert!(out.contains("keep the tail"), "{} {}: {}", ct, body, out);
+                }
+            }
+        }
+    }
+}
+
+/// A PEM opening line of `label` (`"RSA "`, `"EC "`, `""`).
+fn begin_of(label: &str) -> String {
+    format!("-----BEGIN {label}PRIVATE KEY-----")
+}
+
+/// A PEM closing line of `label`.
+fn end_of(label: &str) -> String {
+    format!("-----END {label}PRIVATE KEY-----")
+}
+
+/// Review cr-1pv26f round 3 (th-1l3vyo): every opening line starts its own
+/// key, inside another or not, which runs to the first whole closing line
+/// of its own label after it, or to the end; the union is masked. The
+/// lines are given one per `<br>`; `a`, `b`, `c` stand for key lines and
+/// must be masked, `keep` must be kept.
+#[test]
+#[allow(clippy::too_many_lines)] // One table of cases.
+fn every_pem_opening_line_starts_its_own_key() {
+    let [a, b, c] = KEY_LINES;
+    let (rsa, ec) = ("RSA ", "EC ");
+    let cases: Vec<(&str, Vec<String>)> = vec![
+        // The reviewer's reproducer: the EC key never closes.
+        (
+            "nested, the inner key left open",
+            vec![begin_of(rsa), begin_of(ec), a.into(), end_of(rsa), b.into()],
+        ),
+        (
+            "nested, the inner key closing after the outer",
+            vec![
+                begin_of(rsa),
+                begin_of(ec),
+                a.into(),
+                end_of(rsa),
+                b.into(),
+                end_of(ec),
+                "keep".into(),
+            ],
+        ),
+        // Two keys of one label close at the same closing line.
+        (
+            "nested, the same label",
+            vec![
+                begin_of(rsa),
+                a.into(),
+                begin_of(rsa),
+                b.into(),
+                end_of(rsa),
+                "keep".into(),
+            ],
+        ),
+        (
+            "interleaved",
+            vec![
+                begin_of(rsa),
+                a.into(),
+                begin_of(ec),
+                b.into(),
+                end_of(rsa),
+                c.into(),
+                end_of(ec),
+                "keep".into(),
+            ],
+        ),
+        (
+            "interleaved, the second left open",
+            vec![
+                begin_of(rsa),
+                a.into(),
+                begin_of(ec),
+                end_of(rsa),
+                b.into(),
+                end_of(rsa),
+                c.into(),
+            ],
+        ),
+        // An opening line inside a closing marker that closes nothing.
+        (
+            "an opening line in a rejected closing line",
+            vec![
+                begin_of(rsa),
+                a.into(),
+                format!("{}{}", &end_of(rsa)[..end_of(rsa).len() - 5], begin_of(ec)),
+                end_of(rsa),
+                b.into(),
+            ],
+        ),
+        // Two opening lines sharing their dashes.
+        (
+            "opening lines sharing dashes",
+            vec![
+                format!(
+                    "{}{}",
+                    &begin_of(rsa)[..begin_of(rsa).len() - 5],
+                    begin_of(ec)
+                ),
+                a.into(),
+                end_of(rsa),
+                b.into(),
+            ],
+        ),
+        // No label and a label are not one label.
+        (
+            "an unlabelled key and a labelled closing line",
+            vec![
+                begin_of(""),
+                a.into(),
+                end_of(rsa),
+                b.into(),
+                end_of(""),
+                "keep".into(),
+            ],
+        ),
+    ];
+    for (name, lines) in &cases {
+        let keep = lines.last().is_some_and(|l| l == "keep");
+        for (ct, body) in [
+            ("text/html", format!("<p>{}</p>", lines.join("<br>"))),
+            ("text/xml", format!("<r><p>{}</p></r>", lines.join("<br/>"))),
+            (
+                "text/xml",
+                format!(
+                    "<r>{}</r>",
+                    lines.iter().fold(String::new(), |mut all, l| {
+                        all.push_str("<p>");
+                        all.push_str(l);
+                        all.push_str("</p>");
+                        all
+                    })
+                ),
+            ),
+        ] {
+            let out = run(&Redactor::standard(), ct, &body);
+            assert!(!whole(&out), "{name} {ct}: read: {body}");
+            assert_eq!(
+                key_piece(&out, &KEY_LINES),
+                None,
+                "{name} {ct}: {body}: {out}"
+            );
+            if keep {
+                assert!(out.contains("keep"), "{name} {ct}: {body}: {out}");
+            }
+        }
+        // Free text, a JSON string: the same rule.
+        let text = lines.join("\n");
+        let out = String::from_utf8(Redactor::standard().scrub(text.as_bytes())).expect("utf8");
+        assert_eq!(key_piece(&out, &KEY_LINES), None, "{name} text: {out:?}");
+        if keep {
+            assert!(out.ends_with("keep"), "{name} text: {out:?}");
+        }
+        let json = serde_json::json!({ "note": text, "other": "kept" }).to_string();
+        // Not through `run`: the JSON walker masks a string that holds the
+        // mask and more whole when read again, so its output is no fixed
+        // point (older than this rule).
+        let out = Redactor::standard().body_bytes(&typed("application/json"), json.as_bytes());
+        let out = String::from_utf8(out).expect("utf8");
+        assert_eq!(key_piece(&out, &KEY_LINES), None, "{name} json: {out}");
+        assert!(out.contains("kept"), "{name} json: {out}");
+    }
+}
+
+/// Review cr-1pv26f round 3: many opening lines cost work linear in the
+/// body, not in their count squared; more labels than the rule reads mask
+/// the body whole.
+#[test]
+fn many_pem_opening_lines_are_read_in_linear_work() {
+    use crate::redact::work;
+    let r = Redactor::standard();
+    let page = |n: usize| {
+        let labels = ["RSA ", "EC ", "", "OPENSSH "];
+        let mut body = String::from("<p>");
+        for i in 0..n {
+            body.push_str(&begin_of(labels[i % labels.len()]));
+            body.push_str("<br>");
+        }
+        body.push_str(KEY_LINES[0]);
+        body.push_str("</p>");
+        body
+    };
+    let mut used = Vec::new();
+    for n in [500, 4000] {
+        let body = page(n);
+        let out = r.body_bytes(&typed("text/html"), body.as_bytes());
+        let out = String::from_utf8(out).expect("utf8");
+        assert_eq!(key_piece(&out, &KEY_LINES), None, "{n}");
+        assert!(!whole(&out), "{n}: within the meter");
+        used.push(work::take_used());
+    }
+    // 8 times the opening lines: about 8 times the work, never 64.
+    assert!(used[1] < 12 * used[0], "{used:?}");
+    // One label more than the rule reads: masked whole.
+    let mut body = String::from("<p>");
+    for i in 0..=crate::redact::MAX_PEM_LABELS {
+        let label: String = std::iter::repeat_n('A', i + 1).collect();
+        body.push_str(&begin_of(&format!("{label} ")));
+        body.push_str("<br>");
+    }
+    body.push_str(KEY_LINES[0]);
+    body.push_str("</p>");
+    assert!(whole(&run(&r, "text/html", &body)));
+}
+
+mod pem_keys_model {
+    use proptest::prelude::*;
+
+    use super::{KEY_LINES, begin_of, end_of, key_piece, run};
+    use crate::redact::Redactor;
+
+    const LABELS: [&str; 4] = ["RSA ", "EC ", "", "OPENSSH "];
+
+    /// One line of a page.
+    #[derive(Debug, Clone, Copy)]
+    enum Item {
+        Begin(usize),
+        /// A closing line: its label, and whether it is whole.
+        End(usize, bool),
+        Line,
+    }
+
+    /// The part a line is written in.
+    #[derive(Debug, Clone, Copy)]
+    enum Kind {
+        Text,
+        Comment,
+        Attribute,
+        Raw,
+        Pi,
+    }
+
+    fn item() -> impl Strategy<Value = Item> {
+        prop_oneof![
+            2 => (0..LABELS.len()).prop_map(Item::Begin),
+            3 => (0..LABELS.len(), any::<bool>()).prop_map(|(l, w)| Item::End(l, w)),
+            4 => Just(Item::Line),
+        ]
+    }
+
+    fn kind() -> impl Strategy<Value = Kind> {
+        prop_oneof![
+            Just(Kind::Text),
+            Just(Kind::Comment),
+            Just(Kind::Attribute),
+            Just(Kind::Raw),
+            Just(Kind::Pi),
+        ]
+    }
+
+    fn wrap(xml: bool, kind: Kind, line: &str) -> String {
+        // An XML comment holds no `--`: a marker there goes in text.
+        let kind = match kind {
+            Kind::Comment if xml && line.contains("--") => Kind::Text,
+            k => k,
+        };
+        match (xml, kind) {
+            (_, Kind::Text) => format!("<i>{line}</i>"),
+            (_, Kind::Comment) => format!("<!-- {line} -->"),
+            (false, Kind::Attribute) => format!("<i title=\"{line}\"></i>"),
+            (true, Kind::Attribute) => format!("<i t=\"{line}\"/>"),
+            (false, Kind::Raw) => format!("<script>{line}</script>"),
+            (true, Kind::Raw) => format!("<![CDATA[{line}]]>"),
+            (false, Kind::Pi) => format!("<b>{line}</b>"),
+            (true, Kind::Pi) => format!("<?p {line}?>"),
+        }
+    }
+
+    /// Which items the rule masks: every opening line to the first whole
+    /// closing line of its own label after it, or to the end.
+    fn covered(items: &[Item]) -> Vec<bool> {
+        let mut inside = vec![false; items.len()];
+        for (i, item) in items.iter().enumerate() {
+            let Item::Begin(label) = *item else {
+                continue;
+            };
+            let close = items[i + 1..]
+                .iter()
+                .position(|x| matches!(*x, Item::End(l, true) if l == label))
+                .map_or(items.len(), |p| i + 1 + p + 1);
+            for c in &mut inside[i..close] {
+                *c = true;
+            }
+        }
+        inside
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        /// Review cr-1pv26f round 3: several keys of random labels, nested
+        /// and interleaved, with whole, dirty and missing closing lines,
+        /// each line in a part of any kind. Every line the model puts in a
+        /// key is masked; every line outside every key is kept.
+        #[test]
+        fn pem_keys_are_masked_as_the_model_says(
+            items in prop::collection::vec(item(), 1..14),
+            kinds in prop::collection::vec(kind(), 14),
+        ) {
+            let inside = covered(&items);
+            for xml in [false, true] {
+                let mut body = String::new();
+                let mut kept = Vec::new();
+                for (i, item) in items.iter().enumerate() {
+                    let line = match *item {
+                        Item::Begin(l) => begin_of(LABELS[l]),
+                        Item::End(l, true) => end_of(LABELS[l]),
+                        Item::End(l, false) => format!("{}x", end_of(LABELS[l])),
+                        Item::Line if inside[i] => KEY_LINES[i % KEY_LINES.len()].to_owned(),
+                        Item::Line => {
+                            let word = format!("bodhi{i}bodhi");
+                            kept.push(word.clone());
+                            word
+                        }
+                    };
+                    body.push_str(&wrap(xml, kinds[i], &line));
+                }
+                let (ct, body) = if xml {
+                    ("text/xml", format!("<r>{body}</r>"))
+                } else {
+                    ("text/html", format!("<html><body>{body}</body></html>"))
+                };
+                let out = run(&Redactor::standard(), ct, &body);
+                prop_assert_ne!(out.as_bytes(), crate::redact::MASK, "{} {}", ct, body);
+                prop_assert_eq!(key_piece(&out, &KEY_LINES), None, "{} {}: {}", ct, body, out);
+                for word in &kept {
+                    prop_assert!(out.contains(word.as_str()), "{} {}: {} lost: {}", ct, body, word, out);
+                }
+            }
+        }
+    }
+}

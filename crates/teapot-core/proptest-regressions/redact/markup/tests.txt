@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 6456dc6d21cdca2baa20df61bfca26f397b1778754109f67c237d3f3c5e7115e # shrinks to lines = ["QXZJVKqx"], html_seps = ["<br>", "<br>", "<br>", "<br>"], xml_seps = ["<br/>", "<br/>", "<br/>", "<br/>"], end = false
+cc a3de3118661585527f5161b9086d345a9c1e0ab7091b6428931b8a440da9b019 # shrinks to kinds = [Comment, Text, Text, Text, Text], gaps = ["", "", "", ""], lines = [0], end = false, after = Text
+cc 98c6598d02b4e768f5ba0b20d0a21bda9152a6a3cbea6736a61ff369a809c88c # shrinks to kinds = [Text, Text, Comment, Text, Text], gaps = ["", "", "", ""], lines = [0], end = true, begin_attached = ("", ""), end_attached = ("", ""), after = Text
+cc b08baf9554c7869cceb5cbe434c0a8f3e53fc654f603b49b17fa1bd5b6c919a9 # shrinks to kinds = [Attribute, Text, Pi, Text, Text], gaps = ["", "<i>-----END RSA PRIVATE KEY</i>", "", ""], lines = [0], end = true, begin_attached = ("", ""), end_attached = ("", ""), after = Text
+cc b3ca577eb06ef28743be4c9df5677aa1ca16b0fe63aa1294f29647834ea29ede # shrinks to items = [Begin(1), Begin(2), End(1, true), Line], kinds = [Text, Text, Text, Text, Text, Text, Text, Text, Text, Text, Text, Text, Text, Text]

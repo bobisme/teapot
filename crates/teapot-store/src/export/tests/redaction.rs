@@ -533,7 +533,15 @@ fn secret_formats_are_masked_wherever_they_appear() {
             json.as_bytes(),
         );
         let parsed: Value = serde_json::from_slice(&out).expect("still JSON");
-        assert_eq!(parsed["note"], "x [REDACTED] y");
+        // bn-207fy (review cr-1pv26f round 2): a PEM closing line with text
+        // on it (` y`) is no closing line, so the key runs to the end of
+        // the string.
+        let want = if secret.starts_with("-----BEGIN") {
+            "x [REDACTED]"
+        } else {
+            "x [REDACTED] y"
+        };
+        assert_eq!(parsed["note"], want, "{secret}");
     }
     let text = redactor.scrub(
         b"login at https://bob:hunter2@host.test/x with password=hunter3 and Bearer abcdefgh12345",

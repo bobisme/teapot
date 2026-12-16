@@ -564,6 +564,29 @@ first challenge prints the command that does. See
   `[withheld: body not whole]` and a note says why the body is not whole
   (`bn-3ds12`). `flows show` and the TUI show stored bytes as they are,
   unredacted, as they show a whole body.
+  In an HTML or XML body the redactor reads each text node on its own, but
+  a PEM private key is read across every part that holds text: text nodes,
+  CDATA sections, scripts and other raw text, comments, PIs and attribute
+  values, in document order. So a key whose lines `<br>`, `</p><p>`,
+  wrapper elements, comments or CDATA sections split, or that opens or
+  closes in a comment, PI or attribute, is masked from its `BEGIN` line to
+  the first whole `END` line of the same label (`BEGIN RSA PRIVATE KEY`
+  closes at `END RSA PRIVATE KEY` only). A whole `END` line has only white
+  space between it and a line break, the edge of its part or the end of the
+  text, on both sides. A part of an `END` line, another label's, one split
+  across two parts, or one with anything else on its line ends nothing:
+  the key then runs to the end of the body. A `BEGIN` line starts a key
+  whatever is attached to it, and every `BEGIN` line starts its own, inside
+  another key or not: each runs to its own label's next whole `END` line,
+  and all of them are masked. A body with more than 16 key labels is
+  masked whole. The markup between its lines is kept; tag and
+  attribute names are written as they are (`bn-207fy`). The same closing
+  rule holds in free text, headers and JSON strings, where a key with no
+  whole `END` line runs to the next quote or the end of the text, so a
+  mask never crosses a quote. Other formats are still read one node at a time:
+  a secret split across nodes by markup is not matched. A PGP private key
+  block and the SSH2 and PuTTY key files are not secret formats the
+  redactor knows.
   See [Capture](capture.md) and [M5 exit §9](../notes/m5-exit.md#9-decisions-and-deviations-of-m5).
 - TUI updates are scheduled around input and render ticks. The flow table
   displays up to the newest 100,000 matches for the current filter. Initial

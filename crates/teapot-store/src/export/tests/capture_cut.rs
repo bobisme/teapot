@@ -27,7 +27,7 @@ const FILLER: &str = "the old man sat on a bench. ";
 
 /// How a body reached the export not whole.
 #[derive(Debug, Clone, Copy)]
-enum Cut {
+pub(super) enum Cut {
     /// Cut at the capture cap.
     Truncated,
     /// The peer stopped sending.
@@ -157,7 +157,12 @@ fn page(
 
 /// A flow whose request and response carry `full` cut to `stored` bytes
 /// (whole with no `cut`), and the bodies an export reads for it.
-fn flow(full: &[u8], stored: usize, cut: Option<Cut>, content_type: &str) -> (Flow, Bodies) {
+pub(super) fn flow(
+    full: &[u8],
+    stored: usize,
+    cut: Option<Cut>,
+    content_type: &str,
+) -> (Flow, Bodies) {
     let fields: &[(&[u8], &[u8])] = &[
         (b"Host", b"app.test"),
         (b"Content-Type", content_type.as_bytes()),
@@ -205,7 +210,7 @@ fn flow(full: &[u8], stored: usize, cut: Option<Cut>, content_type: &str) -> (Fl
 
 /// Every redacted export of `flow`, and the redacted request and response
 /// bodies as the findings export embeds them.
-fn exports(flow: &Flow, bodies: &Bodies) -> Vec<(String, Vec<u8>)> {
+pub(super) fn exports(flow: &Flow, bodies: &Bodies) -> Vec<(String, Vec<u8>)> {
     let item = [ExportItem { flow, bodies }];
     let mut out = Vec::new();
     for format in Format::ALL {

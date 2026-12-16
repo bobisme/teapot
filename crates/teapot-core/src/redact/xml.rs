@@ -21,8 +21,8 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use super::markup::{
-    Budget, Context, Hold, MAX_ATTRIBUTES, MAX_DEPTH, MAX_MARKUP, MAX_NAME, MAX_TOKENS, Out,
-    attribute_value, control_sensitive, meta_sensitive, name_clean, name_sensitive, scrubbed,
+    Budget, Hold, MAX_ATTRIBUTES, MAX_DEPTH, MAX_MARKUP, MAX_NAME, MAX_TOKENS, Out, Part, Temp,
+    attribute_value, control_sensitive, meta_sensitive, name_clean, name_sensitive, scrubbed_node,
 };
 use super::{MASK, Redactor, record};
 
@@ -271,11 +271,12 @@ impl<'b> Reader<'_, 'b> {
         let raw = &self.s[self.i..end + 3];
         self.i = end + 3;
         record::note(&[b"!--"]);
+        let withheld = self.out.node(content, Part::Other)?;
         if self.masking.is_some() {
             self.had = true;
             return Some(());
         }
-        match scrubbed(self.r, content, Context::Text, self.out)? {
+        match scrubbed_node(self.r, content, withheld, self.out)? {
             Some(new) => {
                 if memchr::memmem::find(&new, b"--").is_some() || new.ends_with(b"-") {
                     return None;
@@ -298,11 +299,12 @@ impl<'b> Reader<'_, 'b> {
         let raw = &self.s[self.i..end + 3];
         self.i = end + 3;
         record::note(&[b"<![CDATA["]);
+        let withheld = self.out.node(content, Part::Text)?;
         if self.masking.is_some() {
             self.had = true;
             return Some(());
         }
-        match scrubbed(self.r, content, Context::Text, self.out)? {
+        match scrubbed_node(self.r, content, withheld, self.out)? {
             Some(new) => {
                 if memchr::memmem::find(&new, b"]]>").is_some() {
                     return None;
@@ -334,11 +336,12 @@ impl<'b> Reader<'_, 'b> {
         record::note(&[b"<?", target.as_bytes()]);
         let head = &self.s[self.i..data_start];
         self.i = end + 2;
+        let withheld = self.out.node(data, Part::Other)?;
         if self.masking.is_some() {
             self.had = true;
             return Some(());
         }
-        match scrubbed(self.r, data, Context::Text, self.out)? {
+        match scrubbed_node(self.r, data, withheld, self.out)? {
             Some(new) => {
                 if memchr::memmem::find(&new, b"?>").is_some() {
                     return None;
@@ -565,10 +568,16 @@ impl<'b> Reader<'_, 'b> {
             }
         }
         record::decisions(&[b"!"], &[masked, by_name, element]);
+        // bn-207fy: every attribute value is a part of the text read across
+        // parts, in document order, whatever is written for it.
+        let mut withheld = Vec::with_capacity(attrs.len());
+        for a in &attrs {
+            withheld.push(self.out.node(a.decoded.as_bytes(), Part::Other)?);
+        }
         if masked {
             self.had = true;
         } else {
-            self.write_start(start..j, name_end, &attrs, by_name, element)?;
+            self.write_start(start..j, name_end, &attrs, withheld, by_name, element)?;
         }
         if self_closing {
             self.unbind(&bound.prefixes);
@@ -631,6 +640,7 @@ impl<'b> Reader<'_, 'b> {
         tag: Range<usize>,
         name_end: usize,
         attrs: &[Attr],
+        withheld: Vec<Option<Temp<'b>>>,
         by_name: bool,
         element: bool,
     ) -> Option<()> {
@@ -646,7 +656,7 @@ impl<'b> Reader<'_, 'b> {
         };
         record::decisions(&[b"!control"], &[control, meta]);
         let mut last = tag.start;
-        for a in attrs {
+        for (a, withheld) in attrs.iter().zip(withheld) {
             let attr = self.str_of(a.name.clone());
             let attr_local = self.local(a.name.clone());
             let mask = by_name
@@ -654,7 +664,9 @@ impl<'b> Reader<'_, 'b> {
                 || ((control || element) && attr_local == "value")
                 || (meta && attr_local == "content");
             record::decisions(&[b"@"], &[mask]);
-            let Some(new) = attribute_value(self.r, a.decoded.as_bytes(), mask, self.out)? else {
+            let Some(new) =
+                attribute_value(self.r, a.decoded.as_bytes(), mask, withheld, self.out)?
+            else {
                 continue;
             };
             self.out.put(&self.s[last..a.value.start])?;
@@ -680,11 +692,12 @@ impl<'b> Reader<'_, 'b> {
         }
         let _hold = self.out.hold(raw.len())?;
         let decoded = decode(std::str::from_utf8(raw).ok()?, self.references)?;
+        let withheld = self.out.node(decoded.as_bytes(), Part::Text)?;
         if self.masking.is_some() {
             self.had = true;
             return Some(());
         }
-        match scrubbed(self.r, decoded.as_bytes(), Context::Text, self.out)? {
+        match scrubbed_node(self.r, decoded.as_bytes(), withheld, self.out)? {
             Some(new) => self.out.text(&new),
             None => self.out.put(raw),
         }

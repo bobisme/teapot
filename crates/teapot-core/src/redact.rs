@@ -27,7 +27,9 @@
 //!   masked); a declared XML or HTML body by its own strict reader
 //!   ([`markup`], bn-2k90): a sensitive element's whole content, a
 //!   sensitive attribute, a sensitive form control's value and a sensitive
-//!   `meta` content are masked, the rest scanned for the secret formats;
+//!   `meta` content are masked, the rest scanned for the secret formats
+//!   (a PEM key across nodes, from its opening line to its closing line,
+//!   whatever markup splits its lines: bn-207fy);
 //!   anything the reader cannot prove masks the body whole, as every other
 //!   body that is not proven is. A body that is a JSON document is read
 //!   as one: the secret formats and `password=...` pairs below are looked
@@ -542,6 +544,8 @@ struct Patterns {
     /// The built-in secret formats ([`FORMATS`]) as one alternation, read
     /// in one pass.
     formats: Regex,
+    /// [`KEY_BEGIN`].
+    across: Regex,
 }
 
 /// The built-in secret formats, one alternative each. A JWT is not one of
@@ -554,6 +558,168 @@ const FORMATS: &[&str] = &[
     r"\bAIza[0-9A-Za-z_-]{35,}",
     r#"-----BEGIN [A-Z ]*PRIVATE KEY-----[^"]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)"#,
 ];
+
+/// The opening line of a PEM private key, its label (`RSA `, `EC `, empty)
+/// captured: the one format of [`FORMATS`] that runs over lines, as the
+/// markup readers look for it across the parts of a body (bn-207fy, review
+/// cr-1pv26f, [`markup`]). There a key runs from this line to the first
+/// whole closing line of the same label, in any part, whatever markup or
+/// quote stands between, or to the end of the body when it has none.
+const KEY_BEGIN: &str = r"-----BEGIN ([A-Z ]*)PRIVATE KEY-----";
+
+/// Every opening line of a PEM private key in `text` ([`KEY_BEGIN`]) and
+/// its label (`RSA `, `EC `, empty), wherever it stands and whatever is
+/// attached to it: liberal, an opening line starts masking (bn-207fy).
+/// Overlapping ones too: the next search starts at the last five dashes of
+/// a match, the only place inside one another opening line can start (a
+/// label holds no dash), so every search moves on and the whole is linear.
+fn pem_openings(text: &[u8]) -> Vec<(std::ops::Range<usize>, Vec<u8>)> {
+    let mut heads = Vec::new();
+    let mut from = 0;
+    while let Some(c) = PATTERNS.across.captures_at(text, from) {
+        let (Some(head), Some(label)) = (c.get(0), c.get(1)) else {
+            break;
+        };
+        heads.push((head.range(), label.as_bytes().to_vec()));
+        from = head.end() - 5;
+    }
+    heads
+}
+
+/// Most distinct labels [`pem_spans`] reads in one text; past it the text
+/// is masked whole (every label costs one pass over the text).
+pub(super) const MAX_PEM_LABELS: usize = 16;
+
+/// The places of every PEM private key in `text`, whose parts meet at
+/// `bounds` (bn-207fy, review cr-1pv26f): the one rule of where a key is,
+/// of the markup readers' view of every part and of the secret formats in
+/// free text ([`Redactor::formats`]).
+///
+/// Order-independent (round 3): every opening line of `heads` (as places
+/// in `text`, with its label) starts its own key, whatever stands before
+/// it, inside another key or not, of the same label or not. Each key runs
+/// to the end of the first whole closing line of its own label that
+/// starts after its opening line ([`pem_closing_line`]:
+/// `-----BEGIN RSA PRIVATE KEY-----` closes at `-----END RSA PRIVATE
+/// KEY-----` alone on its line, or alone in its part); a part of a line,
+/// another label's line, or a line with anything attached ends nothing.
+/// What is masked is the union of all keys, merged and in order.
+///
+/// With `stop` (free text: a quote), a key never runs past the first
+/// `stop` byte after its opening line, so a mask never crosses a quote; a
+/// key with no closing line before it runs to it, or to the end of the
+/// text. With none (markup), a key with no closing line runs to
+/// `usize::MAX`, past the last part.
+///
+/// The closing lines of each label are found once (one pass over the text
+/// a label, every marker, overlapping ones too), and each opening line
+/// finds its own by a binary search. `None` past [`MAX_PEM_LABELS`] labels
+/// or the work meter: the caller masks the text whole.
+fn pem_spans(
+    text: &[u8],
+    bounds: &[usize],
+    heads: &[(std::ops::Range<usize>, Vec<u8>)],
+    stop: Option<u8>,
+) -> Option<Vec<std::ops::Range<usize>>> {
+    use std::collections::BTreeMap;
+    if heads.is_empty() {
+        return Some(Vec::new());
+    }
+    // Where each label's whole closing lines start, and their length.
+    let mut closings: BTreeMap<Vec<u8>, (Vec<usize>, usize)> = BTreeMap::new();
+    for (_, label) in heads {
+        if closings.contains_key(label) {
+            continue;
+        }
+        if closings.len() >= MAX_PEM_LABELS || !work::charge(work::SCAN + 2 * text.len()) {
+            return None;
+        }
+        let end = [b"-----END ", label.as_slice(), b"PRIVATE KEY-----"].concat();
+        let finder = memchr::memmem::Finder::new(&end);
+        let mut whole = Vec::new();
+        let mut look = 0;
+        // Every place the marker stands, overlapping ones too: a marker
+        // that is no closing line may share bytes with one that is.
+        while let Some(p) = finder.find(&text[look..]) {
+            let at = look + p;
+            if pem_closing_line(text, bounds, at..at + end.len()) {
+                whole.push(at);
+            }
+            look = at + 1;
+        }
+        closings.insert(label.clone(), (whole, end.len()));
+    }
+    let stops: Vec<usize> = stop.map_or_else(Vec::new, |q| memchr::memchr_iter(q, text).collect());
+    if !work::charge(work::PART * heads.len()) {
+        return None;
+    }
+    let mut spans: Vec<std::ops::Range<usize>> = Vec::with_capacity(heads.len());
+    for (head, label) in heads {
+        let after = head.end.min(text.len());
+        let (whole, len) = &closings[label];
+        let close = whole
+            .get(whole.partition_point(|&at| at < after))
+            .map(|&at| at + len);
+        let end = match stop {
+            Some(_) => {
+                let quote = stops
+                    .get(stops.partition_point(|&q| q < after))
+                    .copied()
+                    .unwrap_or(text.len());
+                close.filter(|&c| c <= quote).unwrap_or(quote)
+            }
+            None => close.unwrap_or(usize::MAX),
+        };
+        spans.push(head.start..end);
+    }
+    spans.sort_by_key(|r| r.start);
+    let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(spans.len());
+    for r in spans {
+        match merged.last_mut() {
+            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => merged.push(r),
+        }
+    }
+    Some(merged)
+}
+
+/// Whether the closing marker at `marker` in `text` is a whole line
+/// (bn-207fy, review cr-1pv26f): before it only white space back to the
+/// start of the text, a line break or a part boundary (`bounds`); after it
+/// only spaces and tabs up to the end of the text, a line break or a part
+/// boundary. A letter, digit, base64 character, dash, quote or any other
+/// byte attached on either side makes it no closing line, and so does a
+/// part boundary inside it (a marker made of two parts is no line).
+fn pem_closing_line(text: &[u8], bounds: &[usize], marker: std::ops::Range<usize>) -> bool {
+    let bound = |i: usize| bounds.binary_search(&i).is_ok();
+    let first_after = bounds.partition_point(|&b| b <= marker.start);
+    if bounds.get(first_after).is_some_and(|&b| b < marker.end) {
+        return false;
+    }
+    let mut i = marker.start;
+    let before = loop {
+        if i == 0 || bound(i) {
+            break true;
+        }
+        match text[i - 1] {
+            b'\n' | b'\r' => break true,
+            b' ' | b'\t' | b'\x0c' => i -= 1,
+            _ => break false,
+        }
+    };
+    let mut j = marker.end;
+    let after = loop {
+        if j == text.len() || bound(j) {
+            break true;
+        }
+        match text[j] {
+            b'\n' | b'\r' => break true,
+            b' ' | b'\t' => j += 1,
+            _ => break false,
+        }
+    };
+    before && after
+}
 
 /// The bytes before a cut that [`Redactor::cut_body_bytes`] withholds at
 /// least (bn-3ds12): a floor under its rule ([`cut`]).
@@ -599,6 +765,7 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| {
         // judged by `is_sensitive_name`, the one list.
         path_param: re(r";([A-Za-z0-9_.-]+)=([^;/?#\s]*)"),
         formats: re(&alternation(FORMATS.iter().copied())),
+        across: re(KEY_BEGIN),
     }
 });
 
@@ -898,6 +1065,17 @@ impl Redactor {
                 .filter(|m| !m.is_empty())
                 .map(|m| m.range()),
         );
+        // bn-207fy (review cr-1pv26f): a PEM key closes only at a whole
+        // closing line of its label; the format's pattern closes at any
+        // `-----END ... PRIVATE KEY-----` and, with no closing line and a
+        // quote after it, matches nothing. The one closing rule, never past
+        // a quote, masked with the pattern's matches as one union.
+        if memchr::memmem::find(text, b"-----BEGIN ").is_some() {
+            let Some(keys) = pem_spans(text, &[], &pem_openings(text), Some(b'"')) else {
+                return MASK.to_vec();
+            };
+            spans.extend(keys);
+        }
         let cur = crate::token::select::masked(text, &spans, MASK);
         if !spans.is_empty() && crate::token::select::record_holds(&cur) {
             return MASK.to_vec();
@@ -2882,10 +3060,11 @@ mod tests {
 
         /// A PEM key cut on any of its lines: the format's DFA is alive from
         /// the opening line over every line, so it is withheld from there.
-        /// A quote after the opening line stops the format (`[^"]`), and
-        /// the whole-body redactor then masks no line either: the cut rule
-        /// withholds nothing the redactor would mask (review cr-2teoo3,
-        /// round 3; the opening-mark rule of round 2 is gone).
+        /// A quote after the opening line stops the format (`[^"]`), but in
+        /// a markup body the readers read the key across nodes, where a
+        /// quote stops nothing (bn-207fy): the whole page masks every line,
+        /// and so does the page cut on any line (review cr-2teoo3, round 3;
+        /// the opening-mark rule of round 2 is gone).
         #[test]
         fn a_pem_key_cut_on_any_line_is_withheld() {
             let lines = [
@@ -2901,7 +3080,11 @@ mod tests {
             let quoted = key.replacen("KEY-----\n", "KEY-----\"\n", 1);
             let whole = format!("{PAGE}{quoted}</p></body></html>");
             let whole = Redactor::standard().body_bytes(&html(), whole.as_bytes());
-            assert!(piece(&String::from_utf8_lossy(&whole), &lines).is_some());
+            assert_eq!(piece(&String::from_utf8_lossy(&whole), &lines), None);
+            for (at, _) in quoted.char_indices().skip(40) {
+                let out = cut(&quoted[..at]);
+                assert_eq!(piece(&out, &lines), None, "{at}: {out}");
+            }
         }
 
         #[test]
@@ -3079,5 +3262,75 @@ mod tests {
             }
             assert!(checked > 1000, "{checked}");
         }
+    }
+}
+
+/// bn-207fy (review cr-1pv26f round 2): the PEM closing rule in free text
+/// and JSON strings is the markup readers' one ([`pem_spans`]).
+#[cfg(test)]
+mod pem_closing_tests {
+    use super::{Headers, Redactor};
+
+    const BEGIN: &str = "-----BEGIN RSA PRIVATE KEY-----";
+    const END: &str = "-----END RSA PRIVATE KEY-----";
+    const A: &str = "QXZJVKqxzjvkQXZJ+/qxzjvkVKQX";
+    const B: &str = "zjvkQXZJVKqx/+ZJVKqxzjvkQXZJ";
+
+    fn scrub(text: &str) -> String {
+        String::from_utf8(Redactor::standard().scrub(text.as_bytes())).expect("utf8")
+    }
+
+    fn survives(out: &str) -> bool {
+        [A, B]
+            .iter()
+            .flat_map(|l| l.as_bytes().windows(4))
+            .any(|w| out.as_bytes().windows(4).any(|o| o == w))
+    }
+
+    #[test]
+    fn a_closing_marker_with_anything_attached_closes_nothing_in_free_text() {
+        for close in [
+            format!("{END}x"),
+            format!("x{END}"),
+            format!("{END}-"),
+            format!("{END}+"),
+            format!("{END} y"),
+            "-----END EC PRIVATE KEY-----".to_owned(),
+            "-----END RSA PRIVATE KEY".to_owned(),
+        ] {
+            let text = format!("key:\n{BEGIN}\n{A}\n{close}\n{B}\nthe end");
+            let out = scrub(&text);
+            assert!(!survives(&out), "{text:?}: {out:?}");
+        }
+        // No closing line, then a quote: masked to the quote (the pattern
+        // alone matched nothing here).
+        let out = scrub(&format!("{BEGIN}\n{A}\n{B} he said \"hi\""));
+        assert!(!survives(&out), "{out:?}");
+        assert!(out.ends_with("\"hi\""), "{out:?}");
+        // A whole closing line ends the key; what follows is kept.
+        for text in [
+            format!("{BEGIN}\n{A}\n{END}\nkeep the tail"),
+            format!("{BEGIN}\r\n{A}\r\n  {END} \t\r\nkeep the tail"),
+        ] {
+            let out = scrub(&text);
+            assert!(!survives(&out), "{out:?}");
+            assert!(out.ends_with("keep the tail"), "{out:?}");
+        }
+        // An opening line with anything attached starts a key.
+        let out = scrub(&format!("x{BEGIN}y\n{A}\n{B}"));
+        assert!(!survives(&out), "{out:?}");
+    }
+
+    #[test]
+    fn a_closing_marker_with_anything_attached_closes_nothing_in_a_json_string() {
+        let mut headers = Headers::new();
+        headers.push("Content-Type", "application/json");
+        let key = format!("{BEGIN}\n{A}\n{END}x\n{B}");
+        let body = serde_json::json!({ "note": key, "other": "keep me" }).to_string();
+        let out = Redactor::standard().body_bytes(&headers, body.as_bytes());
+        let out = String::from_utf8(out).expect("utf8");
+        assert!(!survives(&out), "{out}");
+        let parsed: serde_json::Value = serde_json::from_str(&out).expect("still JSON");
+        assert_eq!(parsed["other"], "keep me");
     }
 }
