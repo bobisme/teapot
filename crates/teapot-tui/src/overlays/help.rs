@@ -16,6 +16,7 @@ use std::cell::Cell;
 
 use crate::app::keymap::Keymap;
 use crate::app::{App, Msg, actions};
+use crate::render_backend::cols;
 use crate::render_backend::help::{HelpRow, draw_rows};
 use crate::render_backend::{
     Cmd, Event, Handled, KeyCode, Line, Modal, MouseKind, Rect, Role, Span, Style, Surface,
@@ -188,19 +189,14 @@ const WIDTH: u16 = 84;
 /// the border and margins).
 const WRAP_AT: usize = 70;
 
-/// `text` broken into lines of at most `width` characters at spaces.
+/// `text` broken into lines of at most `width` columns at spaces, a run of
+/// blanks being one space; no lines for a text with no word.
 fn wrap(text: &str, width: usize) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    for word in text.split_whitespace() {
-        match lines.last_mut() {
-            Some(line) if line.chars().count() + 1 + word.chars().count() <= width => {
-                line.push(' ');
-                line.push_str(word);
-            }
-            _ => lines.push(word.to_owned()),
-        }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.is_empty() {
+        return Vec::new();
     }
-    lines
+    cols::wrap(&words.join(" "), width)
 }
 
 /// The help page for some contexts: what to draw, and how far it is scrolled.

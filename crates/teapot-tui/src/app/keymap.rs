@@ -99,6 +99,7 @@ impl fmt::Debug for Keymap {
 /// Whether two chords of one hint are shown as one entry: two single keys,
 /// `h/l`.
 fn pairs(a: &str, b: &str) -> bool {
+    // cap: one character, a key name, not a width
     a != b && a.chars().count() == 1 && b.chars().count() == 1
 }
 

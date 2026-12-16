@@ -62,6 +62,7 @@ use crate::app::actions::ActionId;
 use crate::app::client::{Call, SharedClient};
 use crate::app::{App, Msg};
 use crate::bridge::Feed;
+use crate::render_backend::cols::display_cols;
 use crate::render_backend::input::TextInput;
 use crate::render_backend::{
     Cmd, Event, Handled, Key, KeyCode, Line, Modal, MouseButton, MouseKind, Rect, Role, Span,
@@ -951,7 +952,7 @@ impl Modal<Msg> for FilterOverlay {
         surface.fill(areas.footer, Role::Text.style());
         let right = counts_text(&s);
         let right_w = u16::try_from(TextInput::width_of(&right)).unwrap_or(0);
-        let label_w = u16::try_from(LABEL.len()).unwrap_or(0);
+        let label_w = u16::try_from(display_cols(LABEL)).unwrap_or(0);
         surface.print(line.x, line.y, LABEL, Role::Accent.style());
         let input_w = line
             .width

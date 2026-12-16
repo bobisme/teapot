@@ -532,7 +532,7 @@ pub fn fit(text: &str, width: usize, mark: Option<char>) -> String {
 /// The caller bounds the input and handles explicit line breaks.
 pub(crate) fn wrap_escaped(text: &str, width: usize) -> Vec<String> {
     let (escaped, _) = escape(text, text.len());
-    ftui_text::wrap_text(&escaped, width, ftui_text::WrapMode::WordChar)
+    super::cols::wrap(&escaped, width)
 }
 
 /// Display columns of `text`, measured as toasts do.
@@ -540,10 +540,15 @@ fn cols(text: &str) -> usize {
     Span::raw(text).width()
 }
 
-/// `text` with control and invisible characters as escapes, tabs as a space
-/// and a leading zero-width character as an escape. Looks at no more than a
-/// few characters per column of `width`; the flag says whether it saw all.
-fn escape(text: &str, width: usize) -> (String, bool) {
+/// `text` escaped, ready to measure and cut.
+///
+/// Control and invisible characters become escapes, tabs a space, and a
+/// leading zero-width character an escape. Looks at no more than a few
+/// characters per column of `width`; the flag says whether it saw all. This is
+/// the escape of every text a view draws (bn-y6tby): what a user value is
+/// before it is measured.
+#[must_use]
+pub fn escape(text: &str, width: usize) -> (String, bool) {
     let limit = width.saturating_mul(CHARS_PER_COLUMN).saturating_add(8);
     let mut out = String::new();
     let mut leading = true;

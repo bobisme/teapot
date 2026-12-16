@@ -43,6 +43,7 @@ use teapot_api::commands::flows::{FlowCount, FlowsListArgs};
 use crate::app::actions::{ActionId, FLOWS};
 use crate::app::client::Call;
 use crate::app::{App, Msg};
+use crate::render_backend::cols::display_cols;
 use crate::render_backend::{Cmd, Role, Surface};
 use crate::shell::toasts::Level;
 
@@ -522,7 +523,7 @@ pub fn draw(app: &App, surface: &mut Surface<'_, '_>, area: crate::render_backen
         return;
     };
     let text = format!("{text} ");
-    let width = u16::try_from(text.chars().count()).unwrap_or(u16::MAX);
+    let width = u16::try_from(display_cols(&text)).unwrap_or(u16::MAX);
     let x = area.right().saturating_sub(width).max(area.x);
     surface.print(x, area.y, &text, role.style());
 }

@@ -20,6 +20,7 @@
 use serde_json::Value;
 
 use super::toasts::escape;
+use crate::render_backend::cols::{display_cols, prefix};
 use crate::render_backend::{Line, Rect, Role, Span, Surface};
 
 /// A commit older than this, in milliseconds, is lag.
@@ -593,9 +594,11 @@ impl Header {
             words(name),
             if paused { Role::Warning } else { Role::Text },
         );
-        if name.chars().count() > SHORT_NAME {
-            let cut: String = name.chars().take(SHORT_NAME).collect();
-            item.short = Some(words(&format!("{cut}…")));
+        // The short form: the escaped name cut to SHORT_NAME columns.
+        let shown = escape(name);
+        if display_cols(&shown) > SHORT_NAME {
+            let (end, _) = prefix(&shown, SHORT_NAME);
+            item.short = Some(words(&format!("{}…", &shown[..end])));
         }
         Some(item)
     }
@@ -951,5 +954,21 @@ mod tests {
             (" intercept on, 3 held ".to_owned(), Role::Warning)
         );
         assert_eq!(item(None).0, " intercept - ");
+    }
+
+    /// bn-y6tby: the short form of a session name is the name cut to
+    /// `SHORT_NAME` columns, not characters.
+    #[test]
+    fn a_session_name_is_cut_by_columns_in_the_short_form() {
+        let header = Header {
+            session: SessionState::Active("日本語日本語日本語日本語".to_owned()),
+            ..Header::default()
+        };
+        let item = header.session_item().expect("a session item");
+        let short = item.short.expect("a short form");
+        // " session: " + the name in SHORT_NAME columns + "… ".
+        let room = display_cols(" session:  ") + SHORT_NAME + 1;
+        assert!(display_cols(&short) <= room, "{short}");
+        assert!(short.contains("日本語日本…"), "{short}");
     }
 }

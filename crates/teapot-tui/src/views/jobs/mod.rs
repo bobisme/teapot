@@ -478,6 +478,7 @@ impl JobsView {
                     .chain(r.diff.iter())
                     .chain(std::iter::once(&r.outcome))
             })
+            // cap: the bound is on characters held (MAX_CELL_CHARS)
             .map(|s| s.chars().count())
             .max()
             .unwrap_or(0)

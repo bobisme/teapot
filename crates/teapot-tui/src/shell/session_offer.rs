@@ -48,6 +48,8 @@ use teapot_api::registry::Advice;
 
 use crate::app::client::Call;
 use crate::app::{App, Msg};
+use crate::render_backend::cols::display_cols;
+use crate::render_backend::grid::{escape, fit};
 use crate::render_backend::{Cmd, Line, Rect, Role, Span, Surface};
 use crate::shell::toasts::Level;
 
@@ -402,26 +404,36 @@ pub fn draw(offer: &SessionOfferHandle, surface: &mut Surface<'_, '_>, area: Rec
         return;
     };
     // The keys always show: on a narrow row the words are fewer, then the
-    // subject is cut to what is left.
-    let subject = crate::shell::toasts::escape(&offer.subject);
+    // subject is cut to what is left. The subject is text the engine took
+    // from traffic: it is escaped (the grid's escape, so a control or hidden
+    // character is shown as what it is), then measured and cut in columns.
     let width = usize::from(area.width);
+    let (mut subject, whole) = escape(&offer.subject, width);
+    if !whole {
+        // Far more text than the row holds: what was read, then the cut.
+        subject.push('…');
+    }
     let long = (" seen, no session holds it. ", " saves it   ");
     let short = (" seen. ", " saves  ");
     let fixed = |(seen, saves): (&str, &str)| {
-        " Session: ".len() + seen.len() + 1 + saves.len() + "X dismisses".len()
+        display_cols(" Session: ")
+            + display_cols(seen)
+            + 1
+            + display_cols(saves)
+            + display_cols("X dismisses")
     };
-    let words = if fixed(long) + subject.chars().count() <= width {
+    let words = if fixed(long) + display_cols(&subject) <= width {
         long
     } else {
         short
     };
     let room = width.saturating_sub(fixed(words));
-    let subject = if subject.chars().count() <= room {
+    let subject = if display_cols(&subject) <= room {
         subject
     } else {
-        let mut cut: String = subject.chars().take(room.saturating_sub(1)).collect();
-        cut.push('…');
-        cut
+        // Cut in columns, with the `…`; blanks that pad a wide character
+        // that did not fit go.
+        fit(&subject, room, None).trim_end().to_owned()
     };
     let line = Line::from_spans([
         Span::raw(" "),

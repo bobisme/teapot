@@ -86,7 +86,9 @@ use crate::app::actions::ActionId;
 use crate::app::client::{Call, SharedClient};
 use crate::app::{App, Msg};
 use crate::bridge::store::ViewStore;
+use crate::render_backend::cols::display_cols;
 use crate::render_backend::surface::needs_escape;
+use crate::render_backend::text_area::graphemes;
 use crate::render_backend::tree::{Expander, Tree, TreeColumn, TreeEvent, TreeRow};
 use crate::render_backend::{Cmd, Direction, Line, Mouse, Rect, Role, Span, Split, Surface, Wrap};
 use crate::shell::toasts::Level;
@@ -373,14 +375,18 @@ fn plural(n: u64, one: &str, many: &str) -> String {
 fn clip(text: &str, width: usize) -> String {
     let mut pieces: Vec<(String, usize)> = Vec::new();
     let mut used = 0;
-    let mut chars = text.chars();
-    for c in chars.by_ref() {
-        let piece = if needs_escape(c) {
-            format!("\\u{{{:x}}}", u32::from(c))
-        } else {
-            c.to_string()
-        };
-        let w = Span::raw(piece.as_str()).width();
+    // By grapheme cluster, so the cut never splits an emoji or a letter from
+    // its marks; each character of it is escaped (a tab is a blank).
+    for g in graphemes(text) {
+        let piece: String = g
+            .chars()
+            .map(|c| match c {
+                '\t' => " ".to_owned(),
+                c if needs_escape(c) => format!("\\u{{{:x}}}", u32::from(c)),
+                c => c.to_string(),
+            })
+            .collect();
+        let w = display_cols(&piece);
         used += w;
         pieces.push((piece, w));
         if used > width {
@@ -1569,7 +1575,7 @@ impl SitemapView {
     /// `width`.
     fn header_line(&self, width: usize) -> Line<'static> {
         let mut parts = self.header_parts(false);
-        let len: usize = parts.iter().map(|(t, _)| t.chars().count()).sum();
+        let len: usize = parts.iter().map(|(t, _)| display_cols(t)).sum();
         if len > width {
             parts = self.header_parts(true);
         }

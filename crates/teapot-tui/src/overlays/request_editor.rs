@@ -102,10 +102,11 @@ use crate::app::actions::{self, ActionId};
 use crate::app::client::{Call, SharedClient};
 use crate::app::{App, Msg};
 use crate::overlays::{diff, help, scope};
+use crate::render_backend::cols::display_cols;
 use crate::render_backend::highlight::{self, Class, Lang, Piece, Pieces};
 use crate::render_backend::hit::wheel_over;
 use crate::render_backend::keys::{Chord, Keys};
-use crate::render_backend::text_area::{Pos, TextArea};
+use crate::render_backend::text_area::{Pos, TextArea, graphemes};
 use crate::render_backend::{
     Cmd, Event, Handled, KeyCode, Line, Modal, Mouse, MouseButton, MouseKind, Rect, Role, Span,
     Style, Surface, Wrap,
@@ -548,13 +549,12 @@ fn selected_spans(
 fn columns(spans: Vec<Span<'static>>, left: usize, width: usize) -> Vec<Span<'static>> {
     let mut out = Vec::new();
     let mut col = 0;
-    let mut buf = [0_u8; 4];
     for span in spans {
         let mut keep = String::new();
-        for c in span.text.chars() {
-            let w = highlight::width(c.encode_utf8(&mut buf));
+        for g in graphemes(&span.text) {
+            let w = display_cols(g);
             if col >= left && col + w <= left + width {
-                keep.push(c);
+                keep.push_str(g);
             }
             col += w;
         }
@@ -1346,7 +1346,7 @@ impl Modal<Msg> for RequestEditor {
         // bn-1k0b: the destination hint goes whole or not at all.
         let tail = " · destination: use absolute URL ";
         let used: usize = rule.iter().map(Span::width).sum();
-        if used + tail.chars().count() <= usize::from(body.width) {
+        if used + display_cols(tail) <= usize::from(body.width) {
             rule.push(Span::role(tail, Role::Border));
         }
         let used: usize = rule.iter().map(Span::width).sum();
@@ -1492,7 +1492,7 @@ fn footer_entries(s: &Session, width: usize) -> Vec<(String, String)> {
     entries.push(("Esc".to_owned(), "close".to_owned()));
     let total = |e: &[(String, String)]| {
         e.iter()
-            .map(|(c, h)| c.chars().count() + 1 + h.chars().count() + 2)
+            .map(|(c, h)| display_cols(c) + 1 + display_cols(h) + 2)
             .sum::<usize>()
     };
     for name in FOOTER_DROP {

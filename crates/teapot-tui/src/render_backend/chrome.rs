@@ -10,6 +10,7 @@
 //!
 //! Owner: bn-2kd.
 
+use super::cols::display_cols;
 use super::style::Role;
 use super::surface::{Line, Rect, Span, Surface};
 
@@ -21,7 +22,7 @@ use super::surface::{Line, Rect, Span, Surface};
 /// that does not fit, the tabs farthest from the selected one are left out
 /// until it does.
 fn tab_labels(titles: &[&str], selected: usize, width: usize) -> Vec<(usize, String)> {
-    let len = |t: &str| t.chars().count() + 2;
+    let len = |t: &str| display_cols(t) + 2;
     let total = |labels: &[(usize, String)]| {
         labels.iter().map(|(_, t)| len(t)).sum::<usize>() + labels.len().saturating_sub(1)
     };
@@ -73,7 +74,7 @@ pub fn tabs(
     let mut x = area.x;
     for (n, (index, title)) in labels.iter().enumerate() {
         let text = format!(" {title} ");
-        let width = u16::try_from(text.chars().count()).unwrap_or(u16::MAX);
+        let width = u16::try_from(display_cols(&text)).unwrap_or(u16::MAX);
         let rect = Rect::new(x, area.y, width, 1).intersection(area);
         if rect.is_empty() {
             break;
@@ -151,6 +152,7 @@ pub fn toast_stack(
 #[cfg(test)]
 mod tab_tests {
     use super::tab_labels;
+    use crate::render_backend::cols::display_cols;
 
     const TITLES: [&str; 7] = [
         "Flows", "Scripts", "Sitemap", "Sessions", "Findings", "Leads", "Jobs",
@@ -190,9 +192,24 @@ mod tab_tests {
         assert_eq!(labels[0].1, "1");
         let used: usize = labels
             .iter()
-            .map(|(_, t)| t.chars().count() + 2)
+            .map(|(_, t)| display_cols(t) + 2)
             .sum::<usize>()
             + 6;
         assert!(used <= 40, "{used} columns");
+    }
+
+    /// bn-y6tby: a title of wide text is measured in columns.
+    #[test]
+    fn titles_of_wide_text_fit_by_columns() {
+        let titles = ["日本語日本語", "日本語日本語", "Jobs"];
+        for width in [10, 20, 30, 40] {
+            let labels = tab_labels(&titles, 2, width);
+            let used: usize = labels
+                .iter()
+                .map(|(_, t)| display_cols(t) + 2)
+                .sum::<usize>()
+                + labels.len().saturating_sub(1);
+            assert!(used <= width || labels.len() == 1, "{width}: {labels:?}");
+        }
     }
 }

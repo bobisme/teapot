@@ -71,6 +71,7 @@ use crate::app::actions::{ActionId, CommandDone};
 use crate::app::client::Call;
 use crate::app::{App, Msg};
 use crate::overlays::command_line;
+use crate::render_backend::cols::{display_cols, prefix};
 use crate::render_backend::{
     Cmd, Event, Handled, Key, KeyCode, Line, Modal, MouseButton, MouseKind, Rect, Role, Span,
     Style, Surface, Wrap,
@@ -671,25 +672,24 @@ pub(crate) fn on_mouse(app: &App, mouse: &crate::render_backend::Mouse) -> Cmd<M
 
 // Drawing.
 
-/// `text` escaped, cut to `width` columns (with `…`) and padded to it.
+/// `text` escaped, cut to `width` columns (with `…`) and padded to it. The
+/// cut is between grapheme clusters, in columns (bn-y6tby).
 fn fit(text: &str, width: usize) -> String {
     let text = escape(text);
-    let mut out = String::new();
-    let mut used = 0;
-    let total = Span::raw(text.as_str()).width();
-    for c in text.chars() {
-        let w = Span::raw(c.to_string()).width();
-        let room = if total > width {
-            width.saturating_sub(1)
-        } else {
-            width
-        };
-        if used + w > room {
-            break;
-        }
-        out.push(c);
-        used += w;
-    }
+    let total = display_cols(&text);
+    let room = if total > width {
+        width.saturating_sub(1)
+    } else {
+        width
+    };
+    let (end, cols) = prefix(&text, room);
+    // `prefix` keeps one cluster at least: none when that one is too wide.
+    let (kept, mut used) = if cols > room {
+        ("", 0)
+    } else {
+        (&text[..end], cols)
+    };
+    let mut out = kept.to_owned();
     if total > width {
         out.push('…');
         used += 1;

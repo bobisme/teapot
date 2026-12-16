@@ -12,7 +12,7 @@ use super::{
     LIST_PANE, LIST_ROW, LeadsView, ListLine, MAX_LINKS, MAX_TEXT_CHARS, MAX_TEXT_LINES, RulesKind,
 };
 use crate::app::App;
-use crate::render_backend::grid::fit;
+use crate::render_backend::grid::{fit, wrap_escaped};
 use crate::render_backend::{Line, Rect, Role, Span, Surface};
 
 /// Characters of a detail value shown on its line.
@@ -41,39 +41,16 @@ fn value_text(value: &Value) -> String {
     text.chars().take(NOTE_CHARS).collect()
 }
 
-/// `text` as lines of at most `width` characters, broken at blanks where it
-/// can (a longer word is cut); at most [`MAX_TEXT_LINES`] lines read from
-/// [`MAX_TEXT_CHARS`] characters.
+/// `text` escaped and wrapped at display columns, broken at blanks where it
+/// can (a longer word is cut between grapheme clusters); at most
+/// [`MAX_TEXT_LINES`] lines read from [`MAX_TEXT_CHARS`] characters.
 fn wrap(text: &str, width: usize, out: &mut Vec<String>) {
     let width = width.max(8);
     let start = out.len();
     let bounded: String = text.chars().take(MAX_TEXT_CHARS).collect();
     for source in bounded.split('\n') {
-        let mut cur = String::new();
-        let mut n = 0;
-        for word in source.split(' ') {
-            let mut word: Vec<char> = word.chars().collect();
-            if n > 0 && n + 1 + word.len() > width {
-                out.push(std::mem::take(&mut cur));
-                n = 0;
-            }
-            while word.len() > width {
-                let rest = word.split_off(width);
-                if n > 0 {
-                    out.push(std::mem::take(&mut cur));
-                    n = 0;
-                }
-                out.push(word.iter().collect());
-                word = rest;
-            }
-            if n > 0 {
-                cur.push(' ');
-                n += 1;
-            }
-            cur.extend(word.iter());
-            n += word.len();
-        }
-        out.push(cur);
+        // Leading blanks never drew (the first word started the line).
+        out.extend(wrap_escaped(source.trim_start_matches(' '), width));
         if out.len() - start >= MAX_TEXT_LINES {
             out.truncate(start + MAX_TEXT_LINES);
             out.push("…".to_owned());

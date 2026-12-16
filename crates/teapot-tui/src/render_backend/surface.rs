@@ -266,10 +266,10 @@ impl<'a> Span<'a> {
         Self::styled(text, role.style())
     }
 
-    /// Columns the text takes on screen (wide characters count two).
+    /// Columns the text takes on screen ([`super::cols::display_cols`]).
     #[must_use]
     pub fn width(&self) -> usize {
-        ftui_text::display_width(&self.text)
+        super::cols::display_cols(&self.text)
     }
 }
 
@@ -444,7 +444,7 @@ impl<'f, 'p> Surface<'f, 'p> {
             return 0;
         }
         self.line(area, &Line::styled(text, style));
-        u16::try_from(ftui_text::display_width(text))
+        u16::try_from(super::cols::display_cols(text))
             .unwrap_or(u16::MAX)
             .min(area.width)
     }

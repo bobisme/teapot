@@ -52,7 +52,9 @@ use super::{body, hex};
 use crate::app::actions::ActionId;
 use crate::app::client::{Call, SharedClient};
 use crate::app::{App, Msg};
-use crate::render_backend::highlight::{self, Class, Piece, Pieces};
+use crate::render_backend::cols::display_cols;
+use crate::render_backend::highlight::{Class, Piece, Pieces};
+use crate::render_backend::text_area::graphemes;
 use crate::render_backend::{Cmd, Line, Mouse, MouseKind, Rect, Role, Span, Style, Surface};
 use crate::shell::toasts::Level;
 
@@ -668,11 +670,10 @@ fn to_line(pieces: &[Piece]) -> Line<'_> {
 fn wrap(pieces: Pieces, width: usize, out: &mut Vec<Pieces>) {
     let mut row: Pieces = Vec::new();
     let mut used = 0;
-    let mut buf = [0_u8; 4];
     for piece in pieces {
         let mut run = String::new();
-        for c in piece.text.chars() {
-            let w = highlight::width(c.encode_utf8(&mut buf));
+        for g in graphemes(&piece.text) {
+            let w = display_cols(g);
             if used + w > width && used > 0 {
                 if !run.is_empty() {
                     row.push(Piece::new(std::mem::take(&mut run), piece.class));
@@ -680,7 +681,7 @@ fn wrap(pieces: Pieces, width: usize, out: &mut Vec<Pieces>) {
                 out.push(std::mem::take(&mut row));
                 used = 0;
             }
-            run.push(c);
+            run.push_str(g);
             used += w;
         }
         if !run.is_empty() {

@@ -126,6 +126,7 @@
 pub mod cells;
 pub mod chrome;
 pub mod clipboard;
+pub mod cols;
 pub mod event;
 // bn-1tuw (M4, notes/m4-layout.md): the grid adapter.
 pub mod grid;

@@ -46,6 +46,7 @@ use super::completion::{Candidate, Completion, ITEM, Popover, SeenValues, ValueF
 use crate::app::actions::{self, ActionId};
 use crate::app::client::Call;
 use crate::app::{App, Msg};
+use crate::render_backend::cols::display_cols;
 use crate::render_backend::input::TextInput;
 use crate::render_backend::{
     Cmd, Event, Handled, Key, KeyCode, Modal, MouseButton, MouseKind, Rect, Role, Surface,
@@ -507,7 +508,7 @@ impl Modal<Msg> for CommandLine {
         surface.fill(line, Role::Text.style());
         surface.fill(areas.status, Role::Text.style());
         surface.fill(areas.footer, Role::Text.style());
-        let prompt_w = u16::try_from(PROMPT.len()).unwrap_or(1);
+        let prompt_w = u16::try_from(display_cols(PROMPT)).unwrap_or(1);
         surface.print(line.x, line.y, PROMPT, Role::Accent.style());
         let input_area = Rect::new(
             line.x + prompt_w,

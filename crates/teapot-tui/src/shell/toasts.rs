@@ -11,6 +11,9 @@
 use std::time::Duration;
 
 use crate::render_backend::Role;
+use crate::render_backend::cols::{display_cols, wrap as wrap_cols};
+use crate::render_backend::surface::needs_escape;
+use crate::render_backend::text_area::graphemes;
 
 /// The most toasts kept; the oldest goes first.
 pub const MAX: usize = 4;
@@ -81,8 +84,12 @@ pub struct Toasts {
     items: Vec<Toast>,
 }
 
-/// `text` with control characters shown as `\u{..}` escapes and cut to
-/// [`MAX_CHARS`] characters.
+/// `text` with the shared escape set shown as `\u{..}` escapes.
+///
+/// Control characters and the invisible and reordering ones
+/// ([`needs_escape`]) are named. The text is cut to [`MAX_CHARS`] characters,
+/// a cap on what is held, not a width: measure the result with
+/// [`display_cols`].
 #[must_use]
 pub fn escape(text: &str) -> String {
     let mut out = String::new();
@@ -91,7 +98,7 @@ pub fn escape(text: &str) -> String {
             out.push('…');
             break;
         }
-        if c.is_control() {
+        if c.is_control() || needs_escape(c) {
             out.push_str(&c.escape_unicode().to_string());
         } else {
             out.push(c);
@@ -103,60 +110,20 @@ pub fn escape(text: &str) -> String {
 /// A path shown inline only when at least this many columns are left.
 const MIN_INLINE_PATH: usize = 16;
 
-/// Display columns of `text`: wide characters take two, combining marks none.
-fn cols(text: &str) -> usize {
-    crate::render_backend::Span::raw(text).width()
-}
-
-fn char_cols(c: char) -> usize {
-    cols(c.encode_utf8(&mut [0; 4]))
-}
-
-/// `text` broken at spaces into lines of at most `width` columns; a word
-/// wider than a line is broken inside.
+/// `text` broken at spaces into lines of at most `width` columns (a run of
+/// spaces is one); a word wider than a line is broken inside, between
+/// grapheme clusters.
 fn wrap(text: &str, width: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut cur = String::new();
-    let mut used = 0;
-    for word in text.split(' ').filter(|w| !w.is_empty()) {
-        let w = cols(word);
-        if used > 0 && used + 1 + w <= width {
-            cur.push(' ');
-            cur.push_str(word);
-            used += 1 + w;
-            continue;
-        }
-        if used > 0 {
-            lines.push(std::mem::take(&mut cur));
-            used = 0;
-        }
-        if w <= width {
-            cur.push_str(word);
-            used = w;
-            continue;
-        }
-        for c in word.chars() {
-            let cw = char_cols(c);
-            if used > 0 && used + cw > width {
-                lines.push(std::mem::take(&mut cur));
-                used = 0;
-            }
-            cur.push(c);
-            used += cw;
-        }
-    }
-    if !cur.is_empty() || lines.is_empty() {
-        lines.push(cur);
-    }
-    lines
+    let words: Vec<&str> = text.split(' ').filter(|w| !w.is_empty()).collect();
+    wrap_cols(&words.join(" "), width)
 }
 
 /// `path` in at most `width` columns: when it is wider, the middle is
-/// replaced by `…` and the file name stays. A combining mark is never parted
-/// from its base character.
+/// replaced by `…` and the file name stays. A grapheme cluster (a letter and
+/// its marks, an emoji) is never parted.
 #[must_use]
 pub fn shorten_middle(path: &str, width: usize) -> String {
-    if cols(path) <= width {
+    if display_cols(path) <= width {
         return path.to_owned();
     }
     if width <= 1 {
@@ -167,31 +134,36 @@ pub fn shorten_middle(path: &str, width: usize) -> String {
     // The whole name does not fit with an ellipsis: keep its end.
     let budget = width - 1;
     let mut keep = String::new();
-    if cols(tail) > budget {
+    if display_cols(tail) > budget {
         let mut used = 0;
         let mut from = tail.len();
-        for (i, c) in tail.char_indices().rev() {
-            let cw = char_cols(c);
+        let clusters: Vec<&str> = graphemes(tail).collect();
+        for g in clusters.iter().rev() {
+            let cw = display_cols(g);
             if used + cw > budget {
                 break;
             }
             used += cw;
-            from = i;
+            from -= g.len();
         }
         tail = &tail[from..];
         // A mark at the cut would be left without its base.
-        tail = tail.trim_start_matches(|c| char_cols(c) == 0);
+        while let Some(g) = graphemes(tail).next()
+            && display_cols(g) == 0
+        {
+            tail = &tail[g.len()..];
+        }
         return format!("…{tail}");
     }
-    let room = budget - cols(tail);
+    let room = budget - display_cols(tail);
     let mut used = 0;
-    for c in path[..start].chars() {
-        let cw = char_cols(c);
+    for g in graphemes(&path[..start]) {
+        let cw = display_cols(g);
         if used + cw > room {
             break;
         }
         used += cw;
-        keep.push(c);
+        keep.push_str(g);
     }
     format!("{keep}…{tail}")
 }
@@ -208,9 +180,9 @@ pub fn layout(text: &str, path: Option<&str>, inner: usize) -> Vec<String> {
     let Some(path) = path.filter(|p| !p.is_empty()) else {
         return lines;
     };
-    let last = lines.last().map_or(0, |l| cols(l));
+    let last = lines.last().map_or(0, |l| display_cols(l));
     let room = inner.saturating_sub(last + 1);
-    let inline = if cols(path) <= room {
+    let inline = if display_cols(path) <= room {
         Some(path.to_owned())
     } else if lines.len() > 1 && room >= MIN_INLINE_PATH {
         Some(shorten_middle(path, room))
@@ -333,7 +305,7 @@ mod tests {
         assert_eq!(layout("a b", Some("/x/y.lua"), 20), ["a b /x/y.lua"]);
         let text = "script orders was disabled: line 5: attempt to index a nil value";
         let lines = layout(text, None, 30);
-        assert!(lines.iter().all(|l| cols(l) <= 30), "{lines:?}");
+        assert!(lines.iter().all(|l| display_cols(l) <= 30), "{lines:?}");
         assert_eq!(lines.join(" "), text);
     }
 
@@ -343,7 +315,7 @@ mod tests {
         let lines = layout("script orders was disabled: boom", Some(path), 40);
         assert_eq!(lines[0], "script orders was disabled: boom");
         assert_eq!(lines.len(), 2, "{lines:?}");
-        assert!(cols(&lines[1]) <= 40, "{lines:?}");
+        assert!(display_cols(&lines[1]) <= 40, "{lines:?}");
         assert!(lines[1].starts_with("/home/"), "{lines:?}");
         assert!(lines[1].contains('…') && lines[1].ends_with("/orders.lua"));
         // Room for it all: the whole path, no ellipsis.
@@ -356,17 +328,17 @@ mod tests {
         // Each of these is two columns wide.
         let wide = "界".repeat(10);
         let lines = layout(&wide, None, 8);
-        assert!(lines.iter().all(|l| cols(l) <= 8), "{lines:?}");
+        assert!(lines.iter().all(|l| display_cols(l) <= 8), "{lines:?}");
         assert_eq!(lines.concat(), wide);
         // `e` + combining acute: one column, two chars.
         let path = "/dir/é́é́é́é́é́é́é́é́/fi\u{301}le.lua";
         let short = shorten_middle(path, 14);
-        assert!(cols(&short) <= 14, "{short}");
+        assert!(display_cols(&short) <= 14, "{short}");
         assert!(short.ends_with("le.lua") && short.contains('…'), "{short}");
         assert!(!short.starts_with('\u{301}') && !short.contains("…\u{301}"));
         // Far too narrow for anything: still within the width.
         for w in 0..6 {
-            assert!(cols(&shorten_middle(path, w)) <= w, "{w}");
+            assert!(display_cols(&shorten_middle(path, w)) <= w, "{w}");
         }
     }
 
@@ -375,5 +347,28 @@ mod tests {
         assert_eq!(escape("a\x1b[31mb\r\n"), "a\\u{1b}[31mb\\u{d}\\u{a}");
         let long = "x".repeat(MAX_CHARS * 2);
         assert_eq!(escape(&long).chars().count(), MAX_CHARS + 1);
+    }
+
+    /// bn-y6tby: the shared escape set: a hidden or reordering character is
+    /// named like a control one, and the result is measured in columns.
+    #[test]
+    fn hidden_characters_are_named_and_clusters_are_not_split() {
+        assert_eq!(escape("a\u{202e}b\u{200b}c"), "a\\u{202e}b\\u{200b}c");
+        // A cut at the end of a path never parts a flag or an emoji.
+        let path = "/dir/🇯🇵🇺🇸👍🏽.lua";
+        for width in 0..16 {
+            let short = shorten_middle(path, width);
+            assert!(display_cols(&short) <= width, "{width}: {short}");
+            for g in graphemes(&short) {
+                assert!(
+                    path.contains(g) || g == "…",
+                    "{width}: {g:?} of {short:?} is not a cluster of the path"
+                );
+            }
+        }
+        // Wide words wrap by columns, cut between clusters.
+        let lines = wrap("日本語日本語日本語 日本語", 8);
+        assert!(lines.iter().all(|l| display_cols(l) <= 8), "{lines:?}");
+        assert_eq!(lines.concat().replace(' ', ""), "日本語日本語日本語日本語");
     }
 }

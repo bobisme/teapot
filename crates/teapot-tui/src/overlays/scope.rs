@@ -42,6 +42,12 @@ use crate::render_backend::{
 };
 use crate::shell::toasts::Level;
 
+/// `text` as drawn: escaped (the shared set), for a host or a path that came
+/// from traffic or from what a person typed.
+fn shown(text: &str) -> String {
+    crate::render_backend::grid::escape(text, 400).0
+}
+
 /// The action a confirmed dialog emits: runs the change it left in the
 /// [`ScopeHandle`].
 pub const APPLY: &str = "scope.apply";
@@ -310,7 +316,7 @@ impl Modal<Msg> for AddDialog {
         let height = rows.saturating_add(8).min(screen.height.saturating_sub(2));
         let area = screen.centered(width, height);
         crate::render_backend::modal::fill_overlay(surface, area, Style::new());
-        let inner = surface.panel(area, &self.title, Style::new());
+        let inner = surface.panel(area, &shown(&self.title), Style::new());
         let body = Rect::new(
             inner.x + 1,
             inner.y + 1,
@@ -319,7 +325,7 @@ impl Modal<Msg> for AddDialog {
         );
         surface.text(
             Rect::new(body.x, body.y, body.width, 1),
-            &[Line::raw(self.prompt.as_str())],
+            &[Line::raw(shown(&self.prompt))],
             Wrap::Clip,
         );
         let mut y = body.y + 2;
@@ -332,13 +338,16 @@ impl Modal<Msg> for AddDialog {
                 head,
                 &Line::from_spans([
                     Span::role(format!("{marker} {} ", i + 1), role),
-                    Span::role(choice.label.as_str(), role),
-                    Span::role(format!("  {}", choice.entry.target_text()), Role::Muted),
+                    Span::role(shown(&choice.label), role),
+                    Span::role(
+                        format!("  {}", shown(&choice.entry.target_text())),
+                        Role::Muted,
+                    ),
                 ]),
             );
             surface.line(
                 Rect::new(body.x + 4, y + 1, body.width.saturating_sub(4), 1),
-                &Line::from_spans([Span::role(choice.entry.add_command(), Role::Muted)]),
+                &Line::from_spans([Span::role(shown(&choice.entry.add_command()), Role::Muted)]),
             );
             surface.record_hit(Rect::new(body.x, y, body.width, 2), CHOICE, i);
             y += 3;
@@ -346,7 +355,7 @@ impl Modal<Msg> for AddDialog {
         for note in &self.notes {
             surface.line(
                 Rect::new(body.x, y, body.width, 1),
-                &Line::from_spans([Span::role(note.as_str(), Role::Error)]),
+                &Line::from_spans([Span::role(shown(note), Role::Error)]),
             );
             y += 1;
         }
@@ -814,12 +823,15 @@ impl Modal<Msg> for ScopeList {
             } else {
                 Role::Text
             };
-            let mut spans = vec![Span::role(row.entry.as_str(), role)];
+            let mut spans = vec![Span::role(shown(&row.entry), role)];
             if row.subdomains {
                 spans.push(Span::role("  with subdomains", Role::Muted));
             }
             if row.path != "/*" {
-                spans.push(Span::role(format!("  path {}", row.path), Role::Muted));
+                spans.push(Span::role(
+                    format!("  path {}", shown(&row.path)),
+                    Role::Muted,
+                ));
             }
             surface.line(line, &Line::from_spans(spans));
             surface.record_hit(line, ENTRY, i);

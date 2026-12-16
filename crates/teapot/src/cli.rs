@@ -29,8 +29,8 @@ use teapot_api::registry::{
     ValueType, reason,
 };
 
-use crate::format::text::display_cols;
 use crate::globals::{self, Globals};
+use teapot_tui::render_backend::cols::display_cols;
 
 /// A command list the CLI cannot turn into a clap tree (the grammar's
 /// [`argv::CatalogError`]).

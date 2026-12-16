@@ -108,6 +108,7 @@ use crate::overlays::request_editor::{
     BannerLayout, FIX_PREFIX, RequestText, escaped, fix_host, retarget_host,
 };
 use crate::overlays::{help, scope};
+use crate::render_backend::cols::display_cols;
 use crate::render_backend::input::TextInput;
 use crate::render_backend::keys::{Chord, Keys};
 use crate::render_backend::{
@@ -916,7 +917,7 @@ impl QueueOverlay {
 /// (or what Enter does), then the hint.
 fn draw_rule_field(surface: &mut Surface<'_, '_>, area: Rect, field: &RuleField) {
     const LABEL: &str = "New rule: ";
-    let label_w = u16::try_from(LABEL.len()).unwrap_or(0);
+    let label_w = u16::try_from(display_cols(LABEL)).unwrap_or(0);
     // Drawn within `area`: `Surface::print` would run over the border.
     let put = |surface: &mut Surface<'_, '_>, x: u16, y: u16, text: &str, role: Role| {
         let width = area.right().saturating_sub(x);
@@ -1277,7 +1278,7 @@ impl Modal<Msg> for HeldEditor {
         };
         let rule = format!(
             "{hint}{}",
-            "─".repeat(usize::from(body.width).saturating_sub(hint.chars().count()))
+            "─".repeat(usize::from(body.width).saturating_sub(display_cols(hint)))
         );
         surface.line(
             Rect::new(body.x, rule_y, body.width, 1),

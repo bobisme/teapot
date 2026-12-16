@@ -55,6 +55,7 @@ mod tick;
 mod values;
 // bn-f6h6: a command that waits never holds the rest of the TUI.
 mod waiting;
+mod width;
 
 // M6 (notes/m6-layout.md): one test module per feature or suite.
 mod m6_diff;

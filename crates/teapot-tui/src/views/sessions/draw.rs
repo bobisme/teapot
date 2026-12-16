@@ -15,6 +15,7 @@ use super::{
     LIST_PANE, LIST_ROW, ListState, MacroLine, PANEL_TAB, Panel, SessionLine, SessionsView,
 };
 use crate::app::App;
+use crate::render_backend::cols::display_cols;
 use crate::render_backend::grid::{GridCell, GridColumn, GridSpec, fit};
 use crate::render_backend::{Line, Rect, Role, Span, Style, Surface};
 
@@ -882,7 +883,7 @@ impl SessionsView {
             .enumerate()
             .map(|(i, s)| {
                 let head = m.abbreviations.get(i).unwrap_or(s);
-                let width = u16::try_from(head.chars().count().clamp(7, 10)).unwrap_or(7);
+                let width = u16::try_from(display_cols(head).clamp(7, 10)).unwrap_or(7);
                 GridColumn::new(head.as_str(), width)
             })
             .collect();

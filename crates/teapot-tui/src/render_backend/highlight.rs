@@ -244,10 +244,10 @@ const fn class_of(kind: TokenKind) -> Class {
     }
 }
 
-/// The columns `text` takes on screen (wide characters count two).
+/// The columns `text` takes on screen ([`super::cols::display_cols`]).
 #[must_use]
 pub fn width(text: &str) -> usize {
-    ftui_text::display_width(text)
+    super::cols::display_cols(text)
 }
 
 #[cfg(test)]

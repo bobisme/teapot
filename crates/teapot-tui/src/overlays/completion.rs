@@ -24,6 +24,9 @@ use std::ops::Range;
 
 use teapot_core::filter::fields::{self, FieldKind};
 
+use crate::render_backend::cols::display_cols;
+use crate::render_backend::grid::escape;
+use crate::render_backend::surface::needs_escape;
 use crate::render_backend::{Line, Rect, Role, Span, Surface};
 
 /// Most distinct values kept per field. Past it new values are not added
@@ -139,9 +142,16 @@ impl Popover {
         let screen = surface.area();
         let shown = self.items.len().min(POPOVER_ROWS);
         let first = self.selected.saturating_sub(shown - 1);
-        let width = self.items[first..first + shown]
+        // What is drawn is escaped (a label can hold a host or a tag as
+        // traffic named it) and measured in columns.
+        let at_most = usize::from(screen.width);
+        let texts: Vec<(String, String)> = self.items[first..first + shown]
             .iter()
-            .map(|c| c.label.chars().count() + c.detail.chars().count() + 3)
+            .map(|c| (escape(&c.label, at_most).0, escape(&c.detail, at_most).0))
+            .collect();
+        let width = texts
+            .iter()
+            .map(|(label, detail)| display_cols(label) + display_cols(detail) + 3)
             .max()
             .unwrap_or(0)
             .min(usize::from(screen.width));
@@ -159,12 +169,10 @@ impl Popover {
         let x = x.min(screen.right().saturating_sub(width));
         let area = Rect::new(x, y, width, height).intersection(screen);
         surface.fill(area, Role::Text.style().reverse());
-        for (row, (i, c)) in self
-            .items
+        for (row, (i, (label, detail))) in texts
             .iter()
             .enumerate()
-            .skip(first)
-            .take(shown)
+            .map(|(n, t)| (first + n, t))
             .enumerate()
         {
             let Ok(row) = u16::try_from(row) else { break };
@@ -176,11 +184,11 @@ impl Popover {
             };
             let mut spans = vec![
                 Span::styled(" ", role.style()),
-                Span::styled(c.label.as_str(), role.style()),
+                Span::styled(label.as_str(), role.style()),
             ];
-            if !c.detail.is_empty() {
+            if !detail.is_empty() {
                 spans.push(Span::styled("  ", role.style()));
-                spans.push(Span::role(c.detail.as_str(), Role::Muted));
+                spans.push(Span::role(detail.as_str(), Role::Muted));
             }
             surface.fill(rect, role.style());
             surface.line(rect, &Line::from_spans(spans));
@@ -240,12 +248,17 @@ pub struct SeenValues {
 
 impl SeenValues {
     /// Records `value` for `field`. Values are kept lower case for hosts,
-    /// as written for tags and sessions. Empty, over-long or control-character
-    /// values are left out, and nothing is added past [`MAX_VALUES`]. True when
-    /// it was new.
+    /// as written for tags and sessions. Empty, over-long, control-character
+    /// and hidden-character values (the escape set, [`needs_escape`]: bidi
+    /// controls, zero-width characters) are left out, so what is inserted into
+    /// the filter is what is shown; nothing is added past [`MAX_VALUES`]. True
+    /// when it was new.
     pub fn insert(&mut self, field: ValueField, value: &str) -> bool {
         let value = value.trim();
-        if value.is_empty() || value.len() > MAX_VALUE_LEN || value.chars().any(char::is_control) {
+        if value.is_empty()
+            || value.len() > MAX_VALUE_LEN
+            || value.chars().any(|c| c.is_control() || needs_escape(c))
+        {
             return false;
         }
         let set = &mut self.sets[field.index()];
@@ -568,5 +581,17 @@ mod tests {
         assert_eq!(p.selected_index(), 0);
         p.prev();
         assert_eq!(p.selected_index(), 1);
+    }
+
+    /// bn-y6tby: a value that would be inserted into the filter is one that
+    /// is shown as it is: a hidden or reordering character leaves it out.
+    #[test]
+    fn hidden_characters_keep_a_value_out() {
+        let mut s = SeenValues::default();
+        assert!(s.insert(ValueField::Host, "日本語.test"));
+        assert!(!s.insert(ValueField::Host, "evil\u{202e}rtl.test"));
+        assert!(!s.insert(ValueField::Host, "zero\u{200b}width.test"));
+        assert!(!s.insert(ValueField::Host, "tab\there.test"));
+        assert_eq!(s.len(ValueField::Host), 1);
     }
 }

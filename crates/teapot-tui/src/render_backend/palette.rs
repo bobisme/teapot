@@ -163,6 +163,7 @@ impl Palette {
                 None
             }
             Event::Key(_) => {
+                // cap: characters typed, not columns
                 if self.inner.query().chars().count() >= MAX_QUERY
                     && matches!(event, Event::Key(k) if k.typed().is_some())
                 {

@@ -418,3 +418,42 @@ fn an_older_dismissal_file_is_read_as_keys_and_rewritten_without_subjects() {
         assert!(!kept.contains(text), "{text} kept: {kept}");
     }
 }
+
+/// bn-y6tby: a subject of wide, emoji, combining or control text is measured
+/// in columns, so the keys after it always show whole, and no control byte
+/// is drawn.
+#[test]
+fn a_subject_of_hard_text_is_cut_by_columns_and_keeps_the_keys() {
+    for text in super::support::HARD_TEXT {
+        for (w, h) in [SMALL, LARGE] {
+            let mut rig = rig();
+            let subject = format!("login at POST https://{text}.example.com");
+            let advice = Advice::new(
+                AdviceLevel::Info,
+                "session-offer",
+                format!("{subject}: flow 12 logged in and no session holds it yet; save it"),
+            )
+            .with_command("teapot sessions capture alice --from 12");
+            rig.set(&[10, 11, 12], vec![advice]);
+            rig.read();
+            let screen = rig.sim.screen(w, h);
+            super::support::assert_no_control(&screen, "the session offer");
+            if text.contains('\u{1b}') && w == LARGE.0 {
+                // The bytes are named, not dropped unseen.
+                assert!(screen.contains("\\x1b"), "{}", screen.text());
+            }
+            let y = (0..screen.height())
+                .find(|&y| screen.row(y).contains("Session:"))
+                .unwrap_or_else(|| panic!("no offer row for {text:?}:\n{}", screen.text()));
+            // The keys show whole at the end of the row, and the row is
+            // not wider than the screen: a cut that counted characters
+            // would push them off.
+            let row = screen.row(y);
+            assert!(row.contains("X dismisses"), "{w}: {row}");
+            assert!(
+                screen.find_in_row(y, "c saves").is_some(),
+                "{w} {text:?}: {row}"
+            );
+        }
+    }
+}

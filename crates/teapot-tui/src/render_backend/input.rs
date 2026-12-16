@@ -119,9 +119,9 @@ impl TextInput {
         let cursor = self.cursor_byte();
         let (cursor_x, _) = self.inner.cursor_position(area.to_ftui());
         // How far the text is scrolled, from where the widget puts the cursor.
-        let cursor_cells = ftui_text::display_width(&value[..cursor]);
+        let cursor_cells = super::cols::display_cols(&value[..cursor]);
         let scroll = cursor_cells.saturating_sub(usize::from(cursor_x.saturating_sub(area.x)));
-        let cells = ftui_text::display_width(&value[..at]);
+        let cells = super::cols::display_cols(&value[..at]);
         let rel = cells.checked_sub(scroll)?;
         let rel = u16::try_from(rel).ok()?;
         (rel < area.width).then(|| area.x + rel)
@@ -130,7 +130,7 @@ impl TextInput {
     /// Display width of `text` in cells (for lining marks up under it).
     #[must_use]
     pub fn width_of(text: &str) -> usize {
-        ftui_text::display_width(text)
+        super::cols::display_cols(text)
     }
 
     /// Draws the input in `area` (one row is used), with the terminal cursor

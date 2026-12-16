@@ -56,7 +56,10 @@ use crate::app::actions::ActionId;
 use crate::app::client::{Call, SharedClient};
 use crate::app::{App, Msg};
 use crate::bridge::store::Row;
+use crate::render_backend::cols::{display_cols, pad};
+use crate::render_backend::grid::escape;
 use crate::render_backend::highlight::{self, Class, Piece, Pieces};
+use crate::render_backend::text_area::graphemes;
 use crate::render_backend::{
     Cmd, Line, Mouse, MouseButton, MouseKind, Rect, RenderCell, Role, Span, Surface,
 };
@@ -327,7 +330,7 @@ fn jwt_lines(jwts: &[HeaderJwt], refused: &[RefusedJwt], side: &str) -> Vec<Piec
         ]);
         let field = |name: &str, value: String, class: Class| {
             vec![
-                Piece::new(format!("  {name:<10}"), Class::Muted),
+                Piece::new(format!("  {}", pad(name, 10)), Class::Muted),
                 Piece::new(value, class),
             ]
         };
@@ -556,7 +559,7 @@ impl MessagePane {
                 .map(|s| s.text.to_string())
                 .collect();
             let prefix = LOGIN_LEAD;
-            let rows = wrap_command(&command, width, prefix.chars().count());
+            let rows = wrap_command(&command, width, display_cols(prefix));
             rows.into_iter()
                 .enumerate()
                 .map(|(n, row)| {
@@ -677,7 +680,9 @@ impl MessagePane {
         let command = prepared.detail.login.as_ref()?;
         Some(Line::from_spans(vec![
             Span::role(LOGIN_LEAD, Role::Accent),
-            Span::role(command.as_str().to_owned(), Role::Muted),
+            // The command carries names from traffic: escaped before it is
+            // measured and wrapped.
+            Span::role(escape(command, 1024).0, Role::Muted),
         ]))
     }
 
@@ -797,7 +802,7 @@ fn facts(d: &FlowDetail, tab: Tab) -> Vec<(Pieces, Option<FoldPoint>)> {
     let field = |name: &str, value: String| {
         (
             body::escape_line(&[
-                Piece::new(format!("{name:<11}"), Class::Key),
+                Piece::new(pad(name, 11), Class::Key),
                 Piece::new(value, Class::Plain),
             ]),
             None,
@@ -873,8 +878,7 @@ fn wrap_command(command: &str, width: usize, lead: usize) -> Vec<String> {
     let mut current = String::new();
     for word in command.split(' ') {
         let start = if rows.is_empty() { lead } else { 2 };
-        if !current.is_empty() && start + current.chars().count() + 1 + word.chars().count() > width
-        {
+        if !current.is_empty() && start + display_cols(&current) + 1 + display_cols(word) > width {
             rows.push(std::mem::take(&mut current));
         }
         if !current.is_empty() {
@@ -895,11 +899,12 @@ fn wrap(lines: Vec<(Pieces, Option<FoldPoint>)>, width: usize) -> Vec<(Pieces, O
         let mut row: Pieces = Vec::new();
         let mut used = 0;
         let mut fold = fold;
-        let mut buf = [0_u8; 4];
         for piece in pieces {
             let mut run = String::new();
-            for c in piece.text.chars() {
-                let w = highlight::width(c.encode_utf8(&mut buf));
+            // By grapheme cluster: a cut never splits an emoji or a letter
+            // from its marks, and a cluster counts what it takes (bn-y6tby).
+            for g in graphemes(&piece.text) {
+                let w = display_cols(g);
                 if used + w > width && used > 0 {
                     if !run.is_empty() {
                         row.push(Piece::new(std::mem::take(&mut run), piece.class));
@@ -907,7 +912,7 @@ fn wrap(lines: Vec<(Pieces, Option<FoldPoint>)>, width: usize) -> Vec<(Pieces, O
                     rows.push((std::mem::take(&mut row), fold.take()));
                     used = 0;
                 }
-                run.push(c);
+                run.push_str(g);
                 used += w;
             }
             if !run.is_empty() {
@@ -1192,11 +1197,11 @@ mod tests {
     #[test]
     fn a_long_capture_command_wraps_at_its_spaces_and_is_not_cut() {
         let command = "teapot sessions capture flow-4 --from 4 --dry-run";
-        let rows = wrap_command(command, 40, LOGIN_LEAD.chars().count());
+        let rows = wrap_command(command, 40, display_cols(LOGIN_LEAD));
         assert!(rows.len() > 1, "{rows:?}");
         assert_eq!(rows.join(" "), command);
-        assert!(rows[0].chars().count() + LOGIN_LEAD.chars().count() <= 40);
-        assert!(rows[1..].iter().all(|r| r.chars().count() + 2 <= 40));
+        assert!(display_cols(&rows[0]) + display_cols(LOGIN_LEAD) <= 40);
+        assert!(rows[1..].iter().all(|r| display_cols(r) + 2 <= 40));
         assert_eq!(wrap_command(command, 120, 13), [command]);
     }
 

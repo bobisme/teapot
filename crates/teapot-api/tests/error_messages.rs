@@ -1362,11 +1362,6 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ("teapot/src/format/escape.rs", "unicode_escape", SLICE),
     ("teapot/src/format/text.rs", "table", SLICE),
     ("teapot/src/format/text.rs", "blocks", SLICE),
-    (
-        "teapot/src/format/text.rs",
-        "wrap",
-        "wraps output that was recorded where it was made",
-    ),
     ("teapot/src/main.rs", "script_commands", RECORDED),
     ("teapot/src/cli.rs", "compact_globals", SLICE),
     ("teapot/src/cli.rs", "fit_columns", SLICE),
@@ -1410,6 +1405,10 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ("teapot-tui/src/views/sitemap/mod.rs", "cut", DISPLAY),
     ("teapot-tui/src/views/sitemap/mod.rs", "children_of", LIST),
     ("teapot-tui/src/views/scripts.rs", "apply", LIST),
+    ("teapot-tui/src/views/scripts.rs", "fit", DISPLAY),
+    // bn-y6tby: the one wrap of the CLI's text output and the TUI; the text
+    // it wraps was escaped (and recorded where it was made) first.
+    ("teapot-tui/src/render_backend/cols.rs", "wrap", DISPLAY),
     ("teapot-tui/src/views/leads/draw.rs", "value_text", DISPLAY),
     ("teapot-tui/src/views/leads/draw.rs", "wrap", DISPLAY),
     ("teapot-tui/src/views/leads/mod.rs", "take_page", LIST),
@@ -1438,7 +1437,6 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
         DISPLAY,
     ),
     ("teapot-tui/src/shell/session_offer.rs", "arrival", LIST),
-    ("teapot-tui/src/shell/session_offer.rs", "draw", SLICE),
     (
         "teapot-tui/src/shell/scope_offer.rs",
         "suggestion_filter",
@@ -1474,7 +1472,6 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ("teapot-tui/src/overlays/request_editor.rs", "draw", SLICE),
     ("teapot-tui/src/overlays/request_editor.rs", "view", SLICE),
     ("teapot-tui/src/overlays/tour/items.rs", "origin", SLICE),
-    ("teapot-tui/src/overlays/tour/items.rs", "wrap", DISPLAY),
     ("teapot-tui/src/overlays/intercept.rs", "view", SLICE),
     ("teapot-tui/src/app/attach.rs", "newest", LIST),
     ("teapot-tui/src/app/attach.rs", "load_pages", LIST),

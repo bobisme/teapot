@@ -201,7 +201,7 @@ impl LogBuffer {
     }
 }
 
-/// `text` with control characters and bidirectional overrides as `\u{..}`
+/// `text` with control, invisible and reordering characters as `\u{..}`
 /// (newline as `\n`), cut to [`MAX_LINE_BYTES`].
 fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len().min(MAX_LINE_BYTES));
@@ -213,9 +213,7 @@ fn escape(text: &str) -> String {
         match c {
             '\n' => out.push_str("\\n"),
             '\t' => out.push(' '),
-            c if c.is_control()
-                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
-            {
+            c if c.is_control() || super::surface::needs_escape(c) => {
                 let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
             }
             c => out.push(c),
@@ -392,5 +390,15 @@ mod tests {
         });
         assert_eq!(b.lines().len(), 1);
         assert_eq!(b.lines()[0].text, "kept");
+    }
+
+    /// bn-y6tby: a log line is escaped with the shared set: a control
+    /// character and a hidden one are named, never drawn.
+    #[test]
+    fn a_log_line_names_control_and_hidden_characters() {
+        let b = LogBuffer::new(3);
+        b.push(Level::Info, "t", "a\u{1b}[31mb\u{200b}c\u{202e}d\te");
+        let text = &b.lines()[0].text;
+        assert_eq!(text, "a\\u{1b}[31mb\\u{200b}c\\u{202e}d e");
     }
 }

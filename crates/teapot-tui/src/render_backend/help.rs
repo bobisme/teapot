@@ -6,6 +6,7 @@
 //!
 //! Owner: bn-pcp.
 
+use super::cols::{display_cols, pad};
 use super::style::Role;
 use super::surface::{Line, Rect, Span, Surface, Wrap};
 
@@ -32,7 +33,7 @@ pub enum HelpRow {
 pub fn chord_width(rows: &[HelpRow]) -> usize {
     rows.iter()
         .filter_map(|row| match row {
-            HelpRow::Key { chord, .. } => Some(chord.chars().count()),
+            HelpRow::Key { chord, .. } => Some(display_cols(chord)),
             _ => None,
         })
         .max()
@@ -50,7 +51,7 @@ pub fn draw_rows(surface: &mut Surface<'_, '_>, area: Rect, rows: &[HelpRow], sk
         .map(|row| match row {
             HelpRow::Title(text) => Line::from_spans([Span::role(text.as_str(), Role::Header)]),
             HelpRow::Key { chord, help } => Line::from_spans([
-                Span::role(format!("{chord:<width$}  "), Role::Accent),
+                Span::role(format!("{}  ", pad(chord, width)), Role::Accent),
                 Span::raw(help.as_str()),
             ]),
             HelpRow::Text(text) => Line::from_spans([Span::raw(text.as_str())]),

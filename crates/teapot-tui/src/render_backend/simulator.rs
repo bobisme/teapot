@@ -248,23 +248,41 @@ impl Screen {
     /// The cell `(x, y)` where `needle` first appears within one row.
     #[must_use]
     pub fn find(&self, needle: &str) -> Option<(u16, u16)> {
+        (0..self.height).find_map(|y| Some((self.find_in_row(y, needle)?, y)))
+    }
+
+    /// The column where `needle` first appears in row `y` (the columns the
+    /// cells before it take, so a wide character counts two).
+    #[must_use]
+    pub fn find_in_row(&self, y: u16, needle: &str) -> Option<u16> {
+        if y >= self.height {
+            return None;
+        }
         let w = usize::from(self.width);
-        for y in 0..self.height {
-            let row = &self.cells[usize::from(y) * w..usize::from(y + 1) * w];
-            let text: String = row.iter().map(|(t, _)| t.as_str()).collect();
-            let Some(byte) = text.find(needle) else {
-                continue;
-            };
-            // Back from a byte offset to a column.
-            let mut seen = 0;
-            for (x, (t, _)) in row.iter().enumerate() {
-                if seen >= byte {
-                    return Some((u16::try_from(x).ok()?, y));
-                }
-                seen += t.len();
+        let row = &self.cells[usize::from(y) * w..usize::from(y + 1) * w];
+        let text: String = row.iter().map(|(t, _)| t.as_str()).collect();
+        let byte = text.find(needle)?;
+        // Back from a byte offset to a column.
+        let mut seen = 0;
+        for (x, (t, _)) in row.iter().enumerate() {
+            if seen >= byte {
+                return u16::try_from(x).ok();
             }
+            seen += t.len();
         }
         None
+    }
+
+    /// The text of the cell `(x, y)`: "" for the right half of a wide
+    /// character, `None` off the screen.
+    #[must_use]
+    pub fn cell(&self, x: u16, y: u16) -> Option<&str> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        self.cells
+            .get(usize::from(y) * usize::from(self.width) + usize::from(x))
+            .map(|(t, _)| t.as_str())
     }
 
     /// The style of the cell `(x, y)`.

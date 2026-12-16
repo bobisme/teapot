@@ -9,6 +9,7 @@
 //! Owner: bn-2kd.
 
 use crate::app::keymap::FooterKey;
+use crate::render_backend::cols::display_cols;
 use crate::render_backend::{Line, Rect, Role, Span, Surface};
 
 /// The hints that are never dropped (`move`: the flow table's navigation).
@@ -18,7 +19,7 @@ const KEEP: &[&str] = &["stop", "help", "move"];
 const GAP: usize = 2;
 
 fn entry_width(key: &FooterKey) -> usize {
-    key.chord.chars().count() + 1 + key.hint.chars().count()
+    display_cols(&key.chord) + 1 + display_cols(key.hint)
 }
 
 /// The keys that fit in `width` cells, in their order.
@@ -96,5 +97,22 @@ mod tests {
         ];
         let hints: Vec<_> = fit(&keys, 40).iter().map(|k| k.hint).collect();
         assert_eq!(hints, ["stop", "toggle", "cancel"]);
+    }
+
+    /// bn-y6tby: a chord or hint of wide text takes its columns, so fewer
+    /// keys fit, and what is kept still fits.
+    #[test]
+    fn keys_are_measured_in_columns() {
+        let keys = [
+            key("Ctrl+x", "stop"),
+            key("日本語", "help"),
+            key("a", "日本語日本語"),
+        ];
+        assert_eq!(entry_width(&keys[1]), 6 + 1 + 4);
+        assert_eq!(entry_width(&keys[2]), 1 + 1 + 12);
+        let shown = fit(&keys, 24);
+        let used: usize = shown.iter().map(|k| entry_width(k)).sum::<usize>()
+            + GAP * shown.len().saturating_sub(1);
+        assert!(used <= 24, "{used} columns for {} keys", shown.len());
     }
 }

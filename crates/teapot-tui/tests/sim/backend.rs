@@ -110,6 +110,45 @@ fn no_ftui_path_outside_render_backend() {
     );
 }
 
+/// bn-y6tby: a width is `display_cols`, never a character count. A line of
+/// non-test code that counts characters says why on the line before it
+/// (`// cap:`: a bound on what is held, not on columns). Nothing outside
+/// `render_backend/cols.rs` asks the toolkit for a width itself, so there is
+/// one measure.
+#[test]
+fn widths_are_display_cols_never_character_counts() {
+    let root = crate_dir();
+    let mut files = Vec::new();
+    rust_files(&root.join("src"), &mut files);
+    let cols = root.join("src/render_backend/cols.rs");
+    let count = ["chars()", ".count()"].concat();
+    let width = ["display", "_width("].concat();
+    let mut found = Vec::new();
+    for file in files {
+        let text = std::fs::read_to_string(&file).expect("read source");
+        let mut previous = "";
+        for (n, line) in text.lines().enumerate() {
+            // Tests sit at the end of a file: they may count characters.
+            if line.trim_start().starts_with("#[cfg(test)]") {
+                break;
+            }
+            let code = line.trim_start();
+            let comment = code.starts_with("//");
+            let counts = code.contains(&count) && !comment && !previous.contains("// cap:");
+            let measures = code.contains(&width) && !comment && file != cols;
+            if counts || measures {
+                found.push(format!("{}:{}: {line}", file.display(), n + 1));
+            }
+            previous = line;
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "a width measured by characters or by the toolkit, not display_cols:\n{}",
+        found.join("\n")
+    );
+}
+
 #[test]
 fn only_the_tui_crate_depends_on_ftui() {
     let crates = crate_dir().join("..");

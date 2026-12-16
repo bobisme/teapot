@@ -852,6 +852,7 @@ pub fn line_for(follow_up: &str) -> Result<String, String> {
     if follow_up.chars().any(unsafe_char) {
         return Err("its follow-up holds a control or invisible character".to_owned());
     }
+    // cap: characters of input, not columns
     if follow_up.chars().count() > MAX_FOLLOW_UP {
         return Err("its follow-up is too long to put on the line".to_owned());
     }

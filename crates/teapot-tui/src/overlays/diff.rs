@@ -50,7 +50,9 @@ use self::build::{Built, Row};
 use crate::app::actions::{self, ActionId};
 use crate::app::client::{Call, SharedClient};
 use crate::app::{App, Msg};
+use crate::render_backend::cols::display_cols;
 use crate::render_backend::highlight::{self, Piece, Pieces};
+use crate::render_backend::text_area::graphemes;
 use crate::render_backend::{
     Cmd, Event, Handled, KeyCode, Line, Modal, MouseKind, Rect, Role, Span, Style, Surface,
 };
@@ -225,18 +227,17 @@ fn clipped(pieces: &[Piece], width: usize) -> Vec<Span<'_>> {
     let limit = width.saturating_sub(1);
     let mut used = 0;
     let mut out = Vec::new();
-    let mut buf = [0_u8; 4];
     'pieces: for piece in pieces {
         let mut keep = String::new();
-        for c in piece.text.chars() {
-            let w = highlight::width(c.encode_utf8(&mut buf));
+        for g in graphemes(&piece.text) {
+            let w = display_cols(g);
             if used + w > limit {
                 if !keep.is_empty() {
                     out.push(Span::styled(keep, piece.class.style()));
                 }
                 break 'pieces;
             }
-            keep.push(c);
+            keep.push_str(g);
             used += w;
         }
         out.push(Span::styled(keep, piece.class.style()));

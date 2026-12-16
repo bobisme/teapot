@@ -16,7 +16,8 @@ use super::{
     COLUMNS, JobsView, LIST_PANE, LIST_ROW, ListLine, MAX_ENDPOINTS, Pane, RACE_COLUMNS, live,
 };
 use crate::app::App;
-use crate::render_backend::grid::{GridCell, GridColumn, GridSpec, fit};
+use crate::render_backend::cols::pad;
+use crate::render_backend::grid::{GridCell, GridColumn, GridSpec, fit, wrap_escaped};
 use crate::render_backend::{Line, Rect, Role, Span, Surface};
 
 /// Characters read of one word (a kind, a host, a reason) of a line.
@@ -26,7 +27,7 @@ const WIDE: u16 = 150;
 /// Cells of the budget bar.
 const BAR: u64 = 8;
 
-/// `text` escaped and cut to `n` characters, without the padding.
+/// `text` escaped and cut to `n` columns, without the padding.
 fn words(text: &str, n: usize) -> String {
     fit(text, n, None).trim_end().to_owned()
 }
@@ -36,32 +37,13 @@ fn short(text: &str) -> String {
     text.chars().take(WORD_CHARS).collect()
 }
 
-/// `text` (read from at most 600 characters) as lines of at most `width`
-/// characters, broken at blanks (a longer word is cut).
+/// `text` (read from at most 600 characters), escaped, as lines of at most
+/// `width` columns, broken at blanks (a longer word is cut between grapheme
+/// clusters).
 fn wrap(text: &str, width: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut cur = String::new();
-    let mut n = 0;
-    for word in text.chars().take(600).collect::<String>().split(' ') {
-        let mut word: Vec<char> = word.chars().collect();
-        if n > 0 && n + 1 + word.len() > width {
-            lines.push(std::mem::take(&mut cur));
-            n = 0;
-        }
-        while word.len() > width {
-            let rest = word.split_off(width);
-            lines.push(word.iter().collect());
-            word = rest;
-        }
-        if n > 0 {
-            cur.push(' ');
-            n += 1;
-        }
-        cur.extend(word.iter());
-        n += word.len();
-    }
-    lines.push(cur);
-    lines
+    let bounded: String = text.chars().take(600).collect();
+    // Leading blanks never drew (the first word started the line): the same.
+    wrap_escaped(bounded.trim_start_matches(' '), width.max(1))
 }
 
 fn plural(n: u64, one: &str, many: &str) -> String {
@@ -366,9 +348,9 @@ fn scan_endpoint_lines(r: &ScanReport, lines: &mut Vec<DLine>) {
         };
         lines.push(DLine::new(
             format!(
-                "  {:<8} {:<6} {}{} {}/{} work",
-                words(&e.state, 8),
-                words(&e.method, 6),
+                "  {} {} {}{} {}/{} work",
+                pad(&words(&e.state, 8), 8),
+                pad(&words(&e.method, 6), 6),
                 words(&e.origin, 60),
                 words(&e.template, 120),
                 e.ran,

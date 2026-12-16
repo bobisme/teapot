@@ -694,6 +694,53 @@ fn methods_all_reads_a_new_estimate_and_the_question_says_state_changes_repeat()
     assert_eq!(sim.model().overlays().top(), None);
 }
 
+/// bn-y6tby: a refusal's words wrap inside the scan dialog by columns: wide,
+/// emoji and combining text keep the box closed, and control bytes in the
+/// words are shown, never sent to the terminal.
+#[test]
+fn a_refusal_of_hard_text_wraps_inside_the_scan_dialog() {
+    for text in super::support::HARD_TEXT {
+        let fake = Fake::default();
+        shop(&fake);
+        fake.with(|e| {
+            e.dry_run_refused = Some(CommandError::refused(
+                "out-of-scope",
+                // The escapes of control bytes are long: one copy of it.
+                if text.contains('\u{1b}') {
+                    format!("{text} is not in scope")
+                } else {
+                    format!("{text} {text} is not in scope")
+                },
+            ));
+        });
+        let (mut sim, _feed) = app(&fake);
+        sim.key(Key::char('a'));
+        settle(&mut sim);
+        assert_eq!(sim.model().overlays().top(), Some("scan.dialog"));
+        for (w, h) in [SMALL, LARGE] {
+            let screen = sim.screen(w, h);
+            super::support::assert_no_control(&screen, "the scan dialog");
+            assert!(screen.contains("Estimate refused"), "{}", screen.text());
+            super::support::assert_box_closed(&screen, "Scan", "the scan dialog");
+            // The whole refusal shows: wrapped by columns, not cut short.
+            let rows: String = (0..screen.height())
+                .map(|y| screen.row(y))
+                .filter(|r| r.contains("Estimate refused") || r.contains("out-of-scope"))
+                .collect();
+            assert!(
+                rows.contains("(out-of-scope)"),
+                "{text:?}\n{}",
+                screen.text()
+            );
+            assert!(
+                !rows.contains('…'),
+                "{text:?} cut short:\n{}",
+                screen.text()
+            );
+        }
+    }
+}
+
 #[test]
 fn esc_starts_nothing() {
     let fake = Fake::default();

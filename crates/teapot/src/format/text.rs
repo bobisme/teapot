@@ -46,7 +46,7 @@ use std::fmt::Write as _;
 
 use serde_json::{Map, Value};
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Envelope};
-use teapot_tui::render_backend::{Span, text_area::graphemes};
+use teapot_tui::render_backend::cols::{display_cols, wrap};
 
 use super::escape::{Mode, escape_str};
 use super::{Format, Style};
@@ -484,94 +484,6 @@ fn blocks(
     }
 }
 
-/// The columns a tab counts: the most a tab stop can advance a line, so a
-/// line measured with it never passes its width on a terminal whatever column
-/// the tab starts at (bn-3sxnn). A block keeps its tabs (data, as printed), so
-/// the measure must say something about them; a cell escapes its tabs first.
-const TAB_COLS: usize = 8;
-
-/// The columns one grapheme cluster takes: [`TAB_COLS`] for a tab, else what
-/// the TUI draws it with.
-fn cluster_cols(g: &str) -> usize {
-    if g == "\t" {
-        TAB_COLS
-    } else {
-        Span::raw(g).width()
-    }
-}
-
-/// The columns `s` takes on a terminal (a wide character counts two, a
-/// combining mark none, a tab [`TAB_COLS`]): the sum of its clusters, each
-/// the width the TUI draws with, so a line the CLI folds to 80 columns is 80
-/// columns in the TUI too (bn-2c6hk). The one measure of every column in this
-/// file: tables, blocks, facts, wraps.
-#[must_use]
-pub fn display_cols(s: &str) -> usize {
-    graphemes(s).map(cluster_cols).sum()
-}
-
-/// The byte length of the longest prefix of `word` that takes at most `width`
-/// columns, cut between grapheme clusters, and the columns it takes; one
-/// cluster at least, so a caller that cuts always moves on. It reads no
-/// further than the cut, so cutting a long word piece by piece is linear
-/// (bn-3sxnn).
-fn fit(word: &str, width: usize) -> (usize, usize) {
-    let (mut end, mut cols) = (0, 0);
-    for g in graphemes(word) {
-        let next = cols + cluster_cols(g);
-        if end > 0 && next > width {
-            break;
-        }
-        end += g.len();
-        cols = next;
-    }
-    (end, cols)
-}
-
-/// Breaks `text` at spaces into lines of at most `width` columns
-/// ([`display_cols`]); a word wider than that is cut between grapheme
-/// clusters, never inside one. Every space but the one a break consumes is
-/// kept: a run of spaces stays a run, a leading one stays (bn-3sxnn).
-pub fn wrap(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(1);
-    let mut lines: Vec<String> = Vec::new();
-    let mut line = String::new();
-    // Whether `line` holds a word yet (an empty one, between two spaces, too).
-    let mut started = false;
-    let mut used = 0;
-    for mut word in text.split(' ') {
-        loop {
-            let (end, cols) = fit(word, width);
-            let whole = end == word.len() && cols <= width;
-            if whole && !started {
-                line.push_str(word);
-                used = cols;
-                started = true;
-                break;
-            }
-            if whole && used + 1 + cols <= width {
-                line.push(' ');
-                line.push_str(word);
-                used += 1 + cols;
-                break;
-            }
-            if started {
-                lines.push(std::mem::take(&mut line));
-                started = false;
-                used = 0;
-                continue;
-            }
-            lines.push(word[..end].to_owned());
-            word = &word[end..];
-            if word.is_empty() {
-                break;
-            }
-        }
-    }
-    lines.push(line);
-    lines
-}
-
 /// One line of a block as lines of at most `width` columns: a line that fits
 /// is kept as it is, a longer one breaks at spaces (or between grapheme
 /// clusters) and repeats its own leading spaces (as many as fit half the
@@ -803,6 +715,7 @@ mod tests {
 
     use serde_json::json;
     use teapot_api::registry::Exit;
+    use teapot_tui::render_backend::{Span, text_area::graphemes};
 
     use super::*;
 

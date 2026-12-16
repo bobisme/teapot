@@ -101,17 +101,19 @@ impl TourHandle {
 }
 
 impl App {
-    /// Supplies the demo app address to the open tour.
+    /// Supplies the demo app address to the open tour. The tour only draws
+    /// it, so it is kept escaped (the shared set), ready to measure.
     #[must_use]
     pub fn with_demo_url(self, url: Option<String>) -> Self {
-        self.tour.lock().demo_url = url;
+        self.tour.lock().demo_url = url.map(|u| shown(&u));
         self
     }
 
-    /// Supplies the proxy address that the demo browser should use.
+    /// Supplies the proxy address that the demo browser should use (kept
+    /// escaped, like the app address).
     #[must_use]
     pub fn with_demo_proxy(self, proxy: Option<String>) -> Self {
-        self.tour.lock().demo_proxy = proxy;
+        self.tour.lock().demo_proxy = proxy.map(|p| shown(&p));
         self
     }
 
@@ -376,6 +378,11 @@ fn save(path: &std::path::Path, done: [bool; 6]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+/// `address` as it is drawn: escaped, and no longer than an address needs.
+fn shown(address: &str) -> String {
+    crate::render_backend::grid::escape(address, 200).0
 }
 
 #[cfg(test)]

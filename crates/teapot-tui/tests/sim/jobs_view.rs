@@ -2154,6 +2154,41 @@ fn hostile_text_is_escaped_and_bounded_everywhere_it_is_drawn() {
     assert!(sim.model().jobs().fuzz_longest_value() <= MAX_CELL_CHARS);
 }
 
+/// bn-y6tby: the outcome column of a fuzz grid holds text of any width, and
+/// the columns after it still line up and no control byte is drawn.
+#[test]
+fn the_outcome_column_lines_up_for_wide_emoji_combining_and_control_text() {
+    let fake = Fake::default();
+    shop(&fake);
+    fake.with(|e| {
+        let mut rows = fuzz_rows(6);
+        for (row, text) in rows.iter_mut().zip(super::support::HARD_TEXT) {
+            row.outcome = text.to_owned();
+        }
+        for row in &mut rows {
+            row.flow = Some(47);
+        }
+        e.rows.insert(9, Rows::Held(rows));
+        e.fuzz.insert(9, fuzz_report(9, "completed", 6, 0));
+    });
+    let (mut sim, _feed) = opened(&fake);
+    select(&mut sim, 9);
+    key(&mut sim, KeyCode::Tab);
+    // The grid scrolls to the flow column, the last, past the outcome.
+    for _ in 0..8 {
+        sim.key(Key::char('l'));
+    }
+    for (w, h) in [SMALL, LARGE] {
+        let screen = sim.screen(w, h);
+        super::support::assert_no_control(&screen, "the outcome column");
+        if w == LARGE.0 {
+            assert!(screen.contains("日本語"), "{}", screen.text());
+            // Every row of the grid ends at the same flow column.
+            super::support::assert_aligned(&screen, "#47", 6, "the flow column");
+        }
+    }
+}
+
 #[test]
 fn a_field_the_view_does_not_know_is_never_drawn() {
     let fake = Fake::default();

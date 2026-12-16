@@ -24,7 +24,8 @@ use teapot_api::registry::{CommandError, Confirmation, Envelope, WILL_DO, reason
 
 use crate::app::client::Call;
 use crate::app::{App, Msg};
-use crate::render_backend::grid::fit;
+use crate::render_backend::cols;
+use crate::render_backend::grid::{escape, fit};
 use crate::render_backend::{
     Cmd, Event, Handled, KeyCode, Line, Modal, MouseButton, MouseKind, Rect, Role, Span, Style,
     Surface,
@@ -327,20 +328,16 @@ fn question(what: &str, call: &Call, error: &CommandError) -> String {
     text
 }
 
-/// `text` broken at spaces into rows of at most `width` characters (a word
-/// longer than a row is cut by the drawing).
+/// `text` escaped (it is an engine's refusal, which names what traffic
+/// named: a host, a path), then broken at spaces into rows of at most `width`
+/// columns; a word wider than a row is cut between grapheme clusters.
 fn wrap(text: &str, width: usize) -> Vec<String> {
-    let mut rows: Vec<String> = Vec::new();
-    for word in text.split_whitespace() {
-        match rows.last_mut() {
-            Some(row) if row.chars().count() + 1 + word.chars().count() <= width => {
-                row.push(' ');
-                row.push_str(word);
-            }
-            _ => rows.push(word.to_owned()),
-        }
+    let (escaped, _) = escape(text, 600);
+    let words: Vec<&str> = escaped.split_whitespace().collect();
+    if words.is_empty() {
+        return Vec::new();
     }
-    rows
+    cols::wrap(&words.join(" "), width)
 }
 
 /// The estimate rows: what a dry run of the dialog's choices says.

@@ -225,3 +225,73 @@ pub fn assert_narrow_modal_gutters(screen: &Screen, title: &str) {
         );
     }
 }
+
+// bn-y6tby: wide, emoji, combining and control-byte text.
+
+/// Text a user-influenced field carries in these tests, each with a part
+/// that is hard to measure: a cell that cannot be cut in two.
+pub const HARD_TEXT: [&str; 4] = [
+    // Wide characters: two columns each.
+    "日本語日本語日本語日本語",
+    // A skin-tone emoji and flags: one cluster of two or more code points,
+    // two columns each.
+    "👍🏽🇯🇵👍🏽🇯🇵🇺🇸x",
+    // Letters with combining marks: the marks take no column.
+    "e\u{301}e\u{301}e\u{301}e\u{301}a\u{308}\u{323}a\u{308}\u{323}a\u{308}\u{323}",
+    // Terminal control bytes: a colour, a bell, a title, a bidi override, a
+    // zero-width space and a tab.
+    "\u{1b}[31mred\u{7}\u{1b}]0;title\u{7}\u{202e}rtl\u{200b}z\tq",
+];
+
+/// Panics when a cell of `screen` holds a control or hidden character: what
+/// is in the buffer is what the terminal receives.
+pub fn assert_no_control(screen: &Screen, what: &str) {
+    for c in screen.text().chars() {
+        assert!(
+            c == '\n' || !(c.is_control() || teapot_tui::render_backend::surface::needs_escape(c)),
+            "{what}: {c:?} reached the buffer:\n{}",
+            screen.text()
+        );
+    }
+}
+
+/// The column of `needle` in every row of `screen` that holds it.
+pub fn columns_of(screen: &Screen, needle: &str) -> Vec<u16> {
+    (0..screen.height())
+        .filter_map(|y| screen.find_in_row(y, needle))
+        .collect()
+}
+
+/// Panics unless `needle` is in at least `rows` rows of `screen`, all at one
+/// column: a column that lines up whatever the cells before it hold.
+pub fn assert_aligned(screen: &Screen, needle: &str, rows: usize, what: &str) {
+    let cols = columns_of(screen, needle);
+    assert!(
+        cols.len() >= rows && cols.windows(2).all(|w| w[0] == w[1]),
+        "{what}: {needle:?} at columns {cols:?}, want {rows}+ rows at one column:\n{}",
+        screen.text()
+    );
+}
+
+/// Panics unless the box titled `title` is closed on its right: every row
+/// from the top border to the bottom one has its border in the column of the
+/// top-right corner, so no row of text pushed it aside.
+pub fn assert_box_closed(screen: &Screen, title: &str, what: &str) {
+    let top = (0..screen.height())
+        .find(|&y| screen.row(y).contains(&format!("┌{title}")))
+        .unwrap_or_else(|| panic!("{what}: no box {title}:\n{}", screen.text()));
+    let right = (0..screen.width())
+        .find(|&x| screen.cell(x, top) == Some("┐"))
+        .unwrap_or_else(|| panic!("{what}: no corner:\n{}", screen.text()));
+    let bottom = (top..screen.height())
+        .find(|&y| screen.cell(right, y) == Some("┘"))
+        .unwrap_or_else(|| panic!("{what}: no bottom corner:\n{}", screen.text()));
+    for y in top + 1..bottom {
+        assert_eq!(
+            screen.cell(right, y),
+            Some("│"),
+            "{what}: row {y} breaks the border:\n{}",
+            screen.text()
+        );
+    }
+}
