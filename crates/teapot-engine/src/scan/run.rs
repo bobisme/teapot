@@ -661,6 +661,7 @@ fn findings_of(engine: &EngineCtx, job: u64, report: &mut ScanReport) {
     let f = &mut report.findings;
     f.new = 0;
     f.ids.clear();
+    f.doubtful.clear();
     f.by_severity = teapot_api::commands::findings::SeverityCounts::default();
     for row in &rows {
         if row.first_job == Some(job) {
@@ -668,6 +669,9 @@ fn findings_of(engine: &EngineCtx, job: u64, report: &mut ScanReport) {
         }
         if f.ids.len() < LISTED {
             f.ids.push(row.id);
+        }
+        if row.doubt.is_some() && f.doubtful.len() < LISTED {
+            f.doubtful.push(row.id);
         }
         if row.state != FindingState::Open {
             continue;

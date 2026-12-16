@@ -52,6 +52,11 @@
 //! interaction fields the server gives besides the HTTP request (the SNI,
 //! the DNS question, the note, the handshake flags, whether the source is
 //! verified) and a label's other callback names.
+//! Version 19 is `sql/v19_oob_doubt.sql` (bn-9ys7f, plan 9.12): the
+//! server's two times of a mint (`arrived_ns`, `replied_ns`) and a finding's
+//! `doubt` (a path-fetch control called after the finding was recorded),
+//! a control label's `late_checked_ns` (its points' findings were searched
+//! once) and the `oob_labels_control` index the search reads.
 //!
 //! Migrations run only under the engine lock (plan 5.1): see
 //! [`crate::project::ProjectDir::acquire`]. Every connection checks the result
@@ -185,6 +190,12 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 18,
         sql: &[include_str!("../sql/v18_oob_fields.sql")],
+    },
+    // bn-9ys7f (plan 9.12): the mint's server times and a finding's doubt
+    // (tests/schema_v19.rs).
+    Migration {
+        version: 19,
+        sql: &[include_str!("../sql/v19_oob_doubt.sql")],
     },
 ];
 

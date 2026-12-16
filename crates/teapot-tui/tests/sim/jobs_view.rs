@@ -576,6 +576,7 @@ fn scan_report(job: u64) -> ScanReport {
                 info: 0,
             },
             ids: vec![7, 8, 9],
+            doubtful: Vec::new(),
         },
         passive: None,
         started: Some("2026-11-22T10:00:00Z".to_owned()),

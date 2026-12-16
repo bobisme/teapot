@@ -39,11 +39,11 @@ use teapot_api::registry::{ArgClass, CommandLine};
 
 use serde_json::{Map, Value};
 use teapot_api::commands::findings::{
-    EvidenceFlow, FindingDetail, FindingDismissed, FindingEndpoint, FindingListRow, FindingPoint,
-    FindingRepro, FindingStateChanged, FindingsActivity, FindingsDismiss, FindingsDismissArgs,
-    FindingsFix, FindingsList, FindingsListArgs, FindingsListed, FindingsReopen, FindingsShow,
-    FindingsShowArgs, FindingsStateArgs, MAX_EVIDENCE, MAX_LIMIT, MAX_REASON, MAX_STATE_REASON,
-    RaceFindingEvidence, SeverityCounts, release_span_text,
+    EvidenceFlow, FindingDetail, FindingDismissed, FindingDoubt, FindingEndpoint, FindingListRow,
+    FindingPoint, FindingRepro, FindingStateChanged, FindingsActivity, FindingsDismiss,
+    FindingsDismissArgs, FindingsFix, FindingsList, FindingsListArgs, FindingsListed,
+    FindingsReopen, FindingsShow, FindingsShowArgs, FindingsStateArgs, MAX_EVIDENCE, MAX_LIMIT,
+    MAX_REASON, MAX_STATE_REASON, RaceFindingEvidence, SeverityCounts, release_span_text,
 };
 use teapot_api::commands::flows_race::{
     CHECK_ID as RACE_CHECK_ID, JOB_KIND as RACE_JOB_KIND, REPRO_STATE,
@@ -840,6 +840,23 @@ pub(crate) fn fact(page: &mut String, label: &str, value: &str) {
     }
 }
 
+/// bn-9ys7f: a doubt in words, for the `findings show` page.
+fn doubt_text(doubt: &FindingDoubt) -> String {
+    format!(
+        "{}: control {} called at {} from {}{}, after this finding was recorded; it still counts (teapot oob show {})",
+        doubt.reason,
+        doubt.label,
+        doubt.at,
+        doubt.source,
+        match doubt.source_verified {
+            Some(true) => "",
+            Some(false) => " (a claim)",
+            None => " (not reported)",
+        },
+        doubt.interaction
+    )
+}
+
 /// The page `findings show` prints in text.
 fn page(d: &FindingDetail) -> String {
     let mut page = String::new();
@@ -858,6 +875,9 @@ fn page(d: &FindingDetail) -> String {
     fact(&mut page, "state", &d.state);
     if let Some(reason) = &d.dismissed_reason {
         fact(&mut page, "reason", reason);
+    }
+    if let Some(doubt) = &d.doubt {
+        fact(&mut page, "doubt", &doubt_text(doubt));
     }
     let e = &d.endpoint;
     fact(
@@ -1105,6 +1125,14 @@ pub fn show_reply(
             verify: found.verify_state.clone(),
             verified_at: found.verified_at.map(time_text),
         },
+        doubt: found.doubt.as_ref().map(|d| FindingDoubt {
+            reason: d.reason.clone(),
+            at: d.at.clone(),
+            interaction: d.interaction.clone(),
+            label: d.label.clone(),
+            source: d.source.clone(),
+            source_verified: d.source_verified,
+        }),
         evidence,
         evidence_more: more,
         values_shown: args.values,

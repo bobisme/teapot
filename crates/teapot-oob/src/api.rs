@@ -225,7 +225,7 @@ fn handle(shared: &Shared, request: &Request, peer: SocketAddr) -> Answer {
     drop(store);
     match path {
         b"/v1/labels" => match method {
-            b"POST" => mint(shared, client, &request.body, peer),
+            b"POST" => mint(shared, client, request, peer),
             _ => not_allowed("POST"),
         },
         b"/v1/interactions" => match method {
@@ -267,7 +267,12 @@ fn raw_id(path: &[u8]) -> Option<&[u8]> {
         .strip_suffix(b"/raw")
 }
 
-fn mint(shared: &Shared, client: i64, body: &[u8], peer: SocketAddr) -> Answer {
+/// `POST /v1/labels`. bn-9ys7f: the answer gives the time the request's
+/// first byte arrived (`request.started`) and the time the answer was made,
+/// after the store write: the client narrows its clock bounds by the time
+/// between them.
+fn mint(shared: &Shared, client: i64, http: &Request, peer: SocketAddr) -> Answer {
+    let body = http.body.as_slice();
     let request: wire::MintRequest = if body.iter().all(u8::is_ascii_whitespace) {
         wire::MintRequest::default()
     } else {
@@ -294,6 +299,7 @@ fn mint(shared: &Shared, client: i64, body: &[u8], peer: SocketAddr) -> Answer {
     match minted {
         Ok(store::Minted::StoreFull) => Answer::store_full(),
         Ok(store::Minted::Label(label)) => {
+            let answered = OffsetDateTime::now_utc();
             let (host, https, dns) = shared.host_urls(label);
             Answer::json(
                 201,
@@ -309,6 +315,8 @@ fn mint(shared: &Shared, client: i64, body: &[u8], peer: SocketAddr) -> Answer {
                     },
                     // bn-283t: the caller's egress as this server sees it.
                     client_address: Some(peer.ip().to_canonical().to_string()),
+                    received_at: Some(store::rfc3339(http.started)),
+                    answered_at: Some(store::rfc3339(answered)),
                 },
             )
         }

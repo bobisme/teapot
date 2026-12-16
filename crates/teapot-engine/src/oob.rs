@@ -109,6 +109,8 @@ pub struct Binding {
     pub session: SessionName,
     /// The secret's name in it.
     pub secret: SecretName,
+    /// bn-9ys7f: `oob.excluded-sources`; a blind label keeps them.
+    pub excluded: Vec<oob_config::SourceNet>,
 }
 
 impl Binding {
@@ -188,6 +190,13 @@ pub fn binding(project: &ProjectDir) -> Result<Binding, Failure> {
     };
     let (session, secret) =
         oob_config::parse_secret(secret_text).map_err(|why| config_error(why, secret_fix()))?;
+    let excluded = oob_config::parse_excluded(oob.excluded_sources.as_deref().unwrap_or_default())
+        .map_err(|why| {
+            config_error(
+                why,
+                CommandLine::fixed("teapot config set oob.excluded-sources '[]'"),
+            )
+        })?;
     let origin = server.origin();
     Ok(Binding {
         server,
@@ -195,6 +204,7 @@ pub fn binding(project: &ProjectDir) -> Result<Binding, Failure> {
         pin,
         session,
         secret,
+        excluded,
     })
 }
 

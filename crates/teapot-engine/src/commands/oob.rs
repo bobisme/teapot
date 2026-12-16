@@ -669,15 +669,37 @@ pub(crate) async fn mint_label(
         .as_deref()
         .and_then(|a| a.parse::<std::net::IpAddr>().ok())
         .map(|ip| ip.to_canonical().to_string());
-    let server_ns = OffsetDateTime::parse(&minted.created_at, &Rfc3339)
-        .ok()
-        .map(nanos);
-    if ask.blind.is_some() && (egress.is_none() || server_ns.is_none()) {
+    let time = |text: Option<&str>| {
+        text.and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok())
+            .map(nanos)
+    };
+    let server_ns = time(Some(&minted.created_at));
+    // bn-9ys7f: the server's times of the request's arrival and of its
+    // answer, which narrow the clock bounds (`oob_blind`, "Clock").
+    let arrived_ns = time(minted.received_at.as_deref());
+    let replied_ns = time(minted.answered_at.as_deref());
+    if ask.blind.is_some()
+        && (egress.is_none() || server_ns.is_none() || arrived_ns.is_none() || replied_ns.is_none())
+    {
         return Err(CommandError::system(
             crate::oob_blind::NO_EGRESS,
-            "the out-of-band server's mint answer does not say which address the request came from, or when: a callback from teapot's own address could not be told from the target's, so no blind check runs. Run a teapot oob serve of this version",
+            "the out-of-band server's mint answer does not say which address the request came from, or when it arrived and was answered: a callback from teapot's own address could not be told from the target's, or placed after a send, so no blind check runs. Run a teapot oob serve of this version",
         )
         .with_fix("teapot oob status"));
+    }
+    if let (Some(arrived), Some(server), Some(replied)) = (arrived_ns, server_ns, replied_ns)
+        && !crate::oob_blind::mint_times_fit(
+            answer.written_ns,
+            arrived,
+            server,
+            replied,
+            answer.read_ns,
+        )
+    {
+        return Err(CommandError::system(
+            "oob-api-error",
+            "the out-of-band server's mint times do not fit the mint: it says it arrived after it minted or answered, or took longer than the round trip, so its clock cannot be bounded",
+        ));
     }
     let row = LabelRow {
         label: label.clone(),
@@ -697,6 +719,8 @@ pub(crate) async fn mint_label(
         egress,
         asked_ns: Some(answer.written_ns),
         server_ns,
+        arrived_ns,
+        replied_ns,
         answered_ns: Some(answer.read_ns),
         blind: ask.blind,
     };

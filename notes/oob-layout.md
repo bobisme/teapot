@@ -797,7 +797,7 @@ later poll recorded a high finding.
 | SSRF-01: the probe interaction must arrive (a dead collector) | Not as a round. Teapot only reports positives, so a dead collector loses findings and never makes one. `oob status` checks the listener, and a scan that could not collect is incomplete (`oob-unpolled`). |
 | SSRF-02: no control interaction (a path that fetches every URL) | Yes: the path-fetch control rides in every payload's carrier and in the query, and has its own request; `path-fetch` (this section). A path that fetches URLs only from the path segments is not covered. |
 | SSRF-03: the interaction carries this round's token | Yes: a fresh label per point, check and scan, matched by the server; another project's labels are refused (section 9). |
-| SSRF-04: the source is outside the excluded set | Partly: the mint's address (teapot's egress) is excluded and shown as `source-excluded`. No operator list of other excluded sources. |
+| SSRF-04: the source is outside the excluded set | Partly: the mint's address (teapot's egress) is excluded and shown as `source-excluded`. No operator list of other excluded sources. (bn-9ys7f: `oob.excluded-sources`, section 17.) |
 | SSRF-05: after the send and within the window | Yes: `before-send` (certainly before, by the clock bounds) and `after-window` (`--oob-window`, default 60 s); a point is decided only after its window and the server's storage delay, `pending` until then; the scan's end waits for that (at most `--oob-wait`), and a scan that ends with a point not decided yet is incomplete (`oob-pending`). An interaction within one mint round trip before the send counts as after it. |
 | SSRF-06: the session did not drift | No: a blind finding does not claim an authenticated route, and the scan's session handling (logged-out answers) applies to its sends as to any check's. |
 | SSRF-07: an echoed URL is never a finding | Yes: the answer to a payload is never read; only interactions count. |
@@ -1079,3 +1079,140 @@ replies are typed, and engine-only commands say so in their help.
   `a_page_of_rows_at_every_bound_fits_the_answer_bound`; in the CLI,
   `a_hostile_host_is_collected_cut_and_later_callbacks_still_arrive` and
   `a_listing_without_source_verified_reads_as_unknown`.
+
+## 17. As built (bn-9ys7f)
+
+The follow-ups of bn-76hd's worker: the scourge ADR's remaining controls
+for the blind checks.
+
+- **Excluded sources (SSRF-04).** `[oob] excluded-sources` (kebab-case, as
+  every key; the ADR writes `excluded_sources`): addresses or
+  `ADDRESS/PREFIX` networks, at most `MAX_EXCLUDED_SOURCES` (64). The type
+  is `teapot_store::config::oob::SourceNet`: no host bits set, no
+  IPv4-mapped IPv6 network (the source is compared in canonical form, so
+  the IPv4 form is the one to write). `check_range` reads the list, so a
+  bad entry or a longer list fails the config load (`config set` refuses
+  it); nothing is skipped. `oob::binding` parses it into
+  `Binding::excluded`, and each label's `Blind::excluded` keeps it when it
+  is minted, as the label keeps its egress: a verdict depends only on the
+  label's row, and a later change of the list judges no old label again.
+  **Decision:** kept with the label, not read at the verdict.
+- **One exclusion rule.** `oob_blind::exclusion` is the only place the
+  verdict reads a source address. It returns `Unread` (the source or the
+  egress does not read: `unknown-source`), `Outside`, `Excluded(by)` or
+  `Claimed(by)`, `by` being `Egress` or `Listed`. `verdict` gives
+  `Verdict::SourceExcluded(by)` for `Excluded` (store word
+  `source-excluded` for both); the tally sets `same_egress` and counts
+  `excluded_egress` for `Egress`, and counts `excluded_listed` for
+  `Listed`; each warning names its own count (review th-lhkt6i: the
+  same-egress warning said `source_excluded`, which counted both); advice
+  `oob-excluded-source`.
+- **Verified sources only (bn-1at0's `source_verified` in the verdict).**
+  `exclusion` excludes only when `source_verified` is `Some(true)`. An
+  unverified (UDP) or unreported (`None`) source that names an excluded
+  address is `Claimed`: judged as from elsewhere, so a datagram that
+  forges teapot's egress as its source cannot hide a callback. A finding
+  from it says `source_claim` (bn-gg3q) and `excluded_claim` (`egress` or
+  `excluded-sources`). Every read of a source, and how it is covered:
+  - `oob_blind::exclusion` (the verdict, rule 6): verified only, as above.
+  - `oob_blind::record` (the finding's detail) and `doubt_late` (the
+    doubt's `source`): display only.
+  - `commands::oob::fetched`, `oob poll` and `oob show`: copy and display.
+  - The control: `store::called` reads no source. Any interaction of a
+    control label, from any source, verified or not, makes the point
+    `path-fetch`. That direction never makes a finding, so there is no
+    exclusion to fail open; there was no own-egress match on the control
+    to cover.
+  - The egress itself is the TCP peer of the mint request (verified by
+    the connection).
+  - Server side (`teapot-oob`): the unmatched table keeps verified sources
+    only (bn-1at0), and the DNS per-source rate limit is not a verdict.
+- **Late control.** Store v19 (`sql/v19_oob_doubt.sql`) adds
+  `findings.doubt`, a JSON object (`reason`, `at`, `interaction`, `label`,
+  `source`, `source_verified`) whose CHECK allows only `control-late`.
+  At the end of each batch (200 rows), `settle` calls `doubt_late` once
+  for each control the batch judged called (`control` verdicts written in
+  it). The batch keeps, per control, only the doubt its first call gives
+  (`LateControls`: the label, the interaction's id, time and source; at
+  most 603 bytes of text, never a head or body), so a pass holds at most
+  one batch of them, 120,600 bytes, however many controls are called.
+  Review th-2581tl: round 2 kept each control's whole first interaction
+  until the pass ended (3,000 controls with 96 KiB callbacks: over 281
+  MiB); test `a_batch_keeps_a_small_record_per_called_control`.
+  `doubt_late` runs
+  `store::doubt_controlled` in one write transaction. Its first call for
+  a control claims it (`oob_labels.late_checked_ns`), reads the findings
+  of the control's points through the `oob_labels_control` index (on
+  `json_extract(blind, '$.control')`) and `oob_verdicts_label`, and marks
+  each with `teapot_store::findings::mark_doubt`, which keeps a first
+  doubt. Every later call finds the claim and does no search: once a
+  control is called, its points make no new finding (path-fetch), so one
+  search finds them all. Review th-1u58og: 1,000 callbacks to one
+  control in a project with 10,000 earlier labels did 1,000 full scans;
+  now one indexed search (test
+  `a_controls_late_check_searches_once_and_only_its_own_points`). A
+  finding is recorded only after a whole listing found its control
+  uncalled (bn-76hd), so a control judged later was called after the
+  finding. Nothing else changes: the verdict, the state, the severity and
+  every gate. `OobBlind` counts `doubted` and lists `doubted_ids`, with
+  the advice `oob-control-late`; `ScanFindings::doubtful` lists the
+  scan's findings that carry a doubt; `findings show` (JSON `doubt`, a
+  `doubt` line in text) and the exports (JSON, SARIF properties, a
+  Markdown line) show it. **Decision** (lead): doubt is information, not
+  a pass; a doubtful finding still fails `--fail-on`.
+- **Mint time.** One server time cannot narrow the bounds: with `s` taken
+  anywhere between the request's arrival and the answer, the bounds are
+  `s - asked` and `s - answered`, which always differ by the round trip.
+  So the mint answer gives two more (`wire::Minted::received_at`, the
+  request's first byte, `http::Request::started`, and `answered_at`, taken
+  after the store write), and the label keeps them (`arrived_ns`,
+  `replied_ns`, store v19). `most_ahead` is `arrived - asked + 1 µs`,
+  `least_ahead` is `replied - answered`: the spread is the round trip
+  less the server's work (`replied - arrived`). The rest of bn-76hd's
+  clock rule stands: `before-send` reads the least, the window's end the
+  most, `decide_after` adds the spread. A blind label needs both times
+  (`oob-no-egress` names them now), and `oob_blind::mint_times_fit`
+  refuses times that do not fit (arrival after the mint or the answer, or
+  more server time than round trip, past the rounding): such times would
+  narrow the bounds past what holds. A v18 label takes its one server time
+  as both, which gives the bounds it had.
+- **Session drift (SSRF-06): not done.** The ADR asks for an identity
+  probe before (I1) and after (I2) the stimulus, by the acting principal,
+  and calls a round invalid when they differ (`SESSION_DRIFT`). Teapot has
+  no identity probe: nothing reads, at two times, a request whose answer
+  names the principal the server sees. What it has is not that: a
+  session's logged-out rule (logged in or not, per answer, and relogin
+  events), and declared identity values (`sessions set --identity`, read
+  only by `authz compare` to tell a page is the session's own). The data
+  needed: per session, a probe request and a rule that extracts the
+  principal from its answer, sent before a point's first send and after
+  its last. That would be new sends per point and a design call, so it is
+  left for a bone. A partial signal teapot could read today is whether a
+  send of the label met a logged-out answer (expiry, not a switch); it is
+  not the ADR's check and was not built.
+- **Tests.** Unit (`oob_blind::tests`): a listed network excluded like
+  the egress; an unverified or unreported source never excludes, the
+  clock still applies; the two server times narrow the spread, the decide
+  time, `before-send` and the window's end; `mint_times_fit`.
+  `teapot-store`: `config::oob` (`SourceNet`, the bound, the load error),
+  `schema_v19.rs` (the backfill, the doubt's first value and CHECK).
+  `teapot-oob` `serve.rs`: the mint answer's two times in order. CLI
+  (`oob_blind.rs`, 1 s windows): an excluded network gives
+  `source-excluded` and no finding, a bad list is refused, the list is
+  kept with the label, and without it the same callback is the finding;
+  a UDP query from teapot's own address is the finding with
+  `excluded_claim` `egress` while its TCP fetch is `source-excluded`; a
+  control flushed after the finding marks it doubtful, shown by `findings
+  show`, the three exports and the poll's tally, and a later scan with
+  `--fail-on high` still fails on it and lists it doubtful; the scan's
+  `decide_after` is the first send plus the narrowed spread, the window
+  and the delay, sooner than the one-time rule by the server's work.
+
+### The ADR's controls after bn-9ys7f
+
+| Control | Teapot |
+| --- | --- |
+| SSRF-04 | Yes: teapot's egress and `oob.excluded-sources`, verified sources only. |
+| SSRF-05 | Yes, with bounds narrowed by the server's work on the mint. |
+| SSRF-06 | No: needs an identity probe (above). |
+| SSRF-02 | Yes; a control called after the finding now marks it doubtful. |

@@ -1478,3 +1478,408 @@ fn the_fixtures_refuse_an_address_that_is_not_loopback() {
         .is_err()
     );
 }
+
+// ---- bn-9ys7f: the scourge ADR's remaining controls ---------------------------------
+
+/// The point label of the only blind point: its row's times (engine and
+/// server clocks, Unix nanos) and its first send.
+struct PointTimes {
+    asked: i64,
+    arrived: i64,
+    minted: i64,
+    replied: i64,
+    answered: i64,
+    first_send: i64,
+}
+
+impl World {
+    /// bn-9ys7f: the times of the one point label (not a control) of the
+    /// project.
+    fn point_times(&self) -> PointTimes {
+        self.store()
+            .query_row(
+                "SELECT asked_ns, arrived_ns, server_ns, replied_ns, answered_ns, \
+                 (SELECT min(sent_ns) FROM oob_sends s WHERE s.label = l.label) \
+                 FROM oob_labels l WHERE json_extract(l.blind, '$.control') IS NOT NULL",
+                [],
+                |r| {
+                    Ok(PointTimes {
+                        asked: r.get(0)?,
+                        arrived: r.get(1)?,
+                        minted: r.get(2)?,
+                        replied: r.get(3)?,
+                        answered: r.get(4)?,
+                        first_send: r.get(5)?,
+                    })
+                },
+            )
+            .expect("one point label")
+    }
+
+    /// bn-9ys7f: the `excluded` list each point label kept.
+    fn kept_excluded(&self) -> Vec<String> {
+        let conn = self.store();
+        let mut stmt = conn
+            .prepare(
+                "SELECT coalesce(json_extract(blind, '$.excluded'), '[]') FROM oob_labels \
+                 WHERE json_extract(blind, '$.control') IS NOT NULL ORDER BY created_at",
+            )
+            .expect("prepare");
+        stmt.query_map([], |r| r.get(0))
+            .expect("query")
+            .map(|r| r.expect("row"))
+            .collect()
+    }
+}
+
+/// Advice types of a reply.
+fn advice_types(reply: &Value) -> Vec<String> {
+    reply["advice"]
+        .as_array()
+        .expect("advice")
+        .iter()
+        .filter_map(|a| a["type"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// bn-9ys7f (scourge ADR SSRF-04): `oob.excluded-sources` lists networks
+/// whose callbacks are judged exactly as teapot's own egress: never a
+/// finding, counted under `source_excluded` (and `excluded_listed`), and
+/// shown in the scan's `oob` part. A bad entry or a list too long is a
+/// config error. The list is kept with each label when it is minted: a
+/// later change does not judge old labels again, and a scan after it is
+/// judged by the new list.
+#[test]
+fn a_callback_from_an_excluded_source_is_judged_as_teapots_own_egress() {
+    let oob = Oob::start();
+    oob.callbacks_from(TARGET, false);
+    let w = World::new(Some(&oob), "");
+    let too_many = format!(
+        "[{}]",
+        (0..65)
+            .map(|i| format!("\"10.0.{i}.0/24\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    for bad in [
+        r#"["127.0.0.2", "nope"]"#,
+        r#"["127.0.0.2/24"]"#,
+        r#"["::ffff:127.0.0.2"]"#,
+        too_many.as_str(),
+    ] {
+        let (exit, value) = w.json(&["config", "set", "oob.excluded-sources", bad]);
+        assert_ne!(exit, 0, "{bad}: {value:#}");
+        assert!(value["error"]["message"].is_string(), "{value:#}");
+    }
+    w.ok(&[
+        "config",
+        "set",
+        "oob.excluded-sources",
+        r#"["127.0.0.2", "2001:db8::/32"]"#,
+    ]);
+    let flow = w.import(
+        "GET",
+        "/app/blind/fetch?url=https%3A%2F%2Fexample.test%2F",
+        None,
+    );
+    // A wait past the 1 s window and the 3 s delay: decided at the end.
+    let window = ["--points", "query", "--oob-window", "1", "--oob-wait", "6"];
+    let reply = w.scan_reply(&flow, "ssrf.oob", &window);
+    let scan = &reply["scan"];
+    let (labels, _, findings) = oob_of(scan);
+    assert_eq!((labels, findings), (1, 0), "{scan:#}");
+    let matched = &scan["oob"]["matched"];
+    let excluded = matched["source_excluded"].as_u64().expect("count");
+    assert!(excluded >= 1, "{scan:#}");
+    assert_eq!(matched["excluded_listed"], excluded, "{scan:#}");
+    assert!(matched["same_egress"].is_null(), "{scan:#}");
+    let shown = matched["inconclusive"].as_array().expect("inconclusive");
+    assert_eq!(shown.len(), 1, "{scan:#}");
+    assert_eq!(shown[0]["verdict"], "source-excluded", "{scan:#}");
+    let types = advice_types(&reply);
+    assert!(
+        types.iter().any(|t| t == "oob-excluded-source"),
+        "{types:?}"
+    );
+    assert!(!types.iter().any(|t| t == "oob-same-egress"), "{types:?}");
+    assert_eq!(w.findings("ssrf.oob").len(), 0);
+    assert!(
+        w.verdicts().iter().all(|v| v.2 == "source-excluded"),
+        "{:?}",
+        w.verdicts()
+    );
+    assert_eq!(w.kept_excluded(), [r#"["127.0.0.2/32","2001:db8::/32"]"#]);
+
+    // Without the list, the same callbacks are the finding.
+    w.ok(&["config", "unset", "oob.excluded-sources"]);
+    let scan = w.scan(&flow, "ssrf.oob", &window);
+    assert_eq!(scan["oob"]["matched"]["findings"], 1, "{scan:#}");
+    assert_eq!(scan["oob"]["matched"]["excluded_listed"], 0, "{scan:#}");
+    assert_blind_finding(&w, &oob, "ssrf.oob", Some("http"), false);
+    let (detail, _) = &w.findings("ssrf.oob")[0];
+    assert!(
+        detail["excluded_sources"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "{detail:#}"
+    );
+}
+
+/// bn-9ys7f: a DNS query over UDP whose source claims teapot's own egress
+/// cannot hide a callback. A source the server did not verify is never
+/// excluded: the target (here at the engine's own address, so the claim
+/// is the egress) is judged as if elsewhere, and the finding says its
+/// source is a claim and which excluded address it claims. The same
+/// target's HTTP callback over TCP is verified and stays
+/// `source-excluded`.
+#[test]
+fn a_udp_query_that_claims_teapots_egress_cannot_hide_a_callback() {
+    let oob = Oob::start();
+    oob.callbacks_from(ENGINE, false);
+    let w = World::new(Some(&oob), "");
+    let flow = w.import("GET", "/app/blind/lookup?host=example.test", None);
+    let reply = w.scan_reply(
+        &flow,
+        "cmdi.oob",
+        &["--points", "query", "--oob-window", "1", "--oob-wait", "6"],
+    );
+    let scan = &reply["scan"];
+    let matched = &scan["oob"]["matched"];
+    assert_eq!(matched["findings"], 1, "{scan:#}");
+    assert!(
+        matched["source_excluded"].as_u64().is_some_and(|n| n >= 1),
+        "{scan:#}"
+    );
+    assert_eq!(matched["same_egress"], true, "{scan:#}");
+    let verdicts = w.verdicts();
+    assert!(
+        verdicts.iter().any(|v| v.1 == "dns" && v.2 == "finding"),
+        "{verdicts:?}"
+    );
+    assert!(
+        verdicts
+            .iter()
+            .filter(|v| v.1 == "http")
+            .all(|v| v.2 == "source-excluded"),
+        "{verdicts:?}"
+    );
+    assert!(verdicts.iter().all(|v| v.1 != "dns" || v.2 == "finding"));
+    let found = w.findings("cmdi.oob");
+    assert_eq!(found.len(), 1, "{found:#?}");
+    let (detail, _) = &found[0];
+    let interaction = &detail["interaction"];
+    assert_eq!(interaction["protocol"], "dns", "{detail:#}");
+    assert_eq!(interaction["dns"]["transport"], "udp", "{detail:#}");
+    assert!(
+        interaction["source"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("127.0.0.1:")),
+        "{detail:#}"
+    );
+    assert_eq!(interaction["source_verified"], false, "{detail:#}");
+    assert!(interaction["source_claim"].is_string(), "{detail:#}");
+    assert_eq!(detail["excluded_claim"], "egress", "{detail:#}");
+    assert_eq!(detail["egress"], "127.0.0.1", "{detail:#}");
+}
+
+/// bn-9ys7f: a control called after its point's finding was recorded marks
+/// the finding doubtful (`doubt`: `control-late`, the control's time,
+/// interaction, label and source) and nothing else: the finding stays, with
+/// its state, severity and verdict. The poll that judges the control counts
+/// it (`doubted`) and warns (`oob-control-late`); `findings show` (JSON and
+/// text) and every export show it. A doubtful finding still fails
+/// `--fail-on`: a later scan that finds it again fails its gate, and its
+/// reply lists it as doubtful.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one finding followed from its record through the late control to every view and the gate"
+)]
+fn a_control_called_after_the_finding_marks_it_doubtful_and_it_still_fails_the_gate() {
+    let oob = Oob::start();
+    oob.callbacks_from(TARGET, false);
+    let w = World::new(Some(&oob), "");
+    // The unfurler fetches the payload's URL at once and queues the
+    // control's: the scan decides at its end with no control called.
+    let flow = w.import(
+        "GET",
+        "/app/blind/unfurlfirst?url=https%3A%2F%2Fexample.test%2F",
+        None,
+    );
+    let window = ["--points", "query", "--oob-window", "1", "--oob-wait", "6"];
+    let scan = w.scan(&flow, "ssrf.oob", &window);
+    let matched = &scan["oob"]["matched"];
+    assert_eq!(matched["findings"], 1, "{scan:#}");
+    assert_eq!(matched["control"], 0, "{scan:#}");
+    assert_eq!(matched["doubted"], 0, "{scan:#}");
+    let id = matched["finding_ids"][0].as_i64().expect("finding id");
+    let (exit, before) = w.json(&["findings", "show", &id.to_string()]);
+    assert_eq!(exit, 0, "{before:#}");
+    assert!(before["finding"]["doubt"].is_null(), "{before:#}");
+    assert!(scan["findings"]["doubtful"].is_null(), "{scan:#}");
+
+    // The queue now calls the control's URLs, past the window.
+    assert!(blind::flush() >= 1);
+    let (exit, polled) = w.json(&["oob", "poll"]);
+    assert_eq!(exit, 0, "{polled:#}");
+    let tally = &polled["polled"]["blind"];
+    assert!(
+        tally["control"].as_u64().is_some_and(|n| n >= 1),
+        "{tally:#}"
+    );
+    assert_eq!(tally["doubted"], 1, "{tally:#}");
+    assert_eq!(tally["doubted_ids"], serde_json::json!([id]), "{tally:#}");
+    assert_eq!(tally["findings"], 0, "{tally:#}");
+    let types = advice_types(&polled);
+    assert!(types.iter().any(|t| t == "oob-control-late"), "{types:?}");
+
+    // findings show: the doubt, the finding as it was.
+    let (exit, shown) = w.json(&["findings", "show", &id.to_string()]);
+    assert_eq!(exit, 0, "{shown:#}");
+    let finding = &shown["finding"];
+    let doubt = &finding["doubt"];
+    assert_eq!(doubt["reason"], "control-late", "{shown:#}");
+    assert_eq!(finding["state"], "open", "{shown:#}");
+    assert_eq!(
+        finding["severity"], before["finding"]["severity"],
+        "{shown:#}"
+    );
+    let control = finding["detail"]["control"]
+        .as_str()
+        .expect("control label");
+    assert_eq!(doubt["label"], control, "{shown:#}");
+    assert!(
+        doubt["source"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("127.0.0.2:")),
+        "{shown:#}"
+    );
+    assert_eq!(doubt["source_verified"], true, "{shown:#}");
+    let at = OffsetDateTime::parse(doubt["at"].as_str().expect("at"), &Rfc3339).expect("a time");
+    let recorded = OffsetDateTime::parse(
+        finding["first_seen"].as_str().expect("first seen"),
+        &Rfc3339,
+    )
+    .expect("a time");
+    assert!(at > recorded, "{shown:#}");
+    let interaction = doubt["interaction"].as_str().expect("interaction");
+    let (exit, control_row) = w.json(&["oob", "show", interaction]);
+    assert_eq!(exit, 0, "{control_row:#}");
+    let page = finding["text"].as_str().expect("page");
+    assert!(page.contains("doubt"), "{page}");
+    assert!(page.contains("control-late"), "{page}");
+    let text = w.run(&["findings", "show", &id.to_string()]);
+    assert!(stdout(&text).contains("control-late"), "{}", stdout(&text));
+    // The finding's verdict stays; judged once, so another poll marks
+    // nothing more.
+    let judged = w.verdicts();
+    assert!(judged.iter().any(|v| v.2 == "finding"), "{judged:?}");
+    let (exit, again) = w.json(&["oob", "poll"]);
+    assert_eq!(exit, 0, "{again:#}");
+    assert!(again["polled"]["blind"].is_null(), "{again:#}");
+    assert_eq!(w.verdicts(), judged);
+
+    // Every export shows it.
+    let json_export = w.run(&["findings", "export", "--as", "json"]);
+    assert_eq!(code(&json_export), 0, "{}", stderr(&json_export));
+    let doc: Value = serde_json::from_str(&stdout(&json_export)).expect("json export");
+    let exported = doc["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .find(|f| f["id"] == id)
+        .expect("the finding");
+    assert_eq!(exported["doubt"]["reason"], "control-late", "{exported:#}");
+    let sarif = w.run(&["findings", "export", "--as", "sarif"]);
+    assert_eq!(code(&sarif), 0, "{}", stderr(&sarif));
+    assert!(stdout(&sarif).contains("control-late"));
+    let markdown = w.run(&["findings", "export", "--as", "markdown"]);
+    assert_eq!(code(&markdown), 0, "{}", stderr(&markdown));
+    assert!(
+        stdout(&markdown).contains("- Doubt: control-late"),
+        "{}",
+        stdout(&markdown)
+    );
+
+    // Doubt is information, not a pass: a scan that finds it again fails
+    // `--fail-on high` on the finding, and says it is doubtful.
+    let mut gated = window.to_vec();
+    gated.extend_from_slice(&["--fail-on", "high"]);
+    let (exit, reply) = w.scan_exit(&flow, "ssrf.oob", &gated);
+    assert_eq!(exit, 3, "{reply:#}");
+    assert_eq!(gates(&reply), ["findings"], "{reply:#}");
+    assert_eq!(
+        reply["scan"]["findings"]["ids"],
+        serde_json::json!([id]),
+        "{reply:#}"
+    );
+    assert_eq!(
+        reply["scan"]["findings"]["doubtful"],
+        serde_json::json!([id]),
+        "{reply:#}"
+    );
+}
+
+/// bn-9ys7f: the mint answer gives the server's time of the request's
+/// arrival and of its answer, and the bounds are narrowed by the server's
+/// work between them. The engine and the server share this machine's
+/// clock, so the times fall in order; the scan's decide time is the first
+/// send, plus the narrowed spread, the window and the storage delay, and
+/// comes sooner than the one-time rule by the server's work.
+#[test]
+fn the_mint_answer_narrows_the_clock_bounds_by_the_servers_work() {
+    let oob = Oob::start();
+    oob.callbacks_from(TARGET, false);
+    let w = World::new(Some(&oob), "");
+    let flow = w.import(
+        "GET",
+        "/app/blind/fetch?url=https%3A%2F%2Fexample.test%2F",
+        None,
+    );
+    let scan = w.scan(
+        &flow,
+        "ssrf.oob",
+        &["--points", "query", "--oob-window", "1"],
+    );
+    let t = w.point_times();
+    // The server rounds its times down to the microsecond.
+    let us = 1_000;
+    assert!(
+        t.asked <= t.arrived + us,
+        "asked {} arrived {}",
+        t.asked,
+        t.arrived
+    );
+    assert!(t.arrived <= t.minted && t.minted <= t.replied);
+    assert!(
+        t.replied <= t.answered,
+        "replied {} answered {}",
+        t.replied,
+        t.answered
+    );
+    // The server did work between the two: the label's store write.
+    assert!(
+        t.replied > t.arrived,
+        "arrived {} replied {}",
+        t.arrived,
+        t.replied
+    );
+    let round_trip = t.answered - t.asked;
+    let spread = (t.arrived - t.asked + us) - (t.replied - t.answered);
+    assert_eq!(spread, round_trip + us - (t.replied - t.arrived));
+    assert!(spread < round_trip + us);
+    // Window 1 s, storage delay 3 s (1 s read timeout and 2 s).
+    let expect = t.first_send + spread + 1_000_000_000 + 3_000_000_000;
+    let after = OffsetDateTime::parse(
+        scan["oob"]["decide_after"].as_str().expect("decide_after"),
+        &Rfc3339,
+    )
+    .expect("a time");
+    assert_eq!(
+        i64::try_from(after.unix_timestamp_nanos()).expect("ns"),
+        expect,
+        "{scan:#}"
+    );
+    let one_time = t.first_send + round_trip + us + 1_000_000_000 + 3_000_000_000;
+    assert_eq!(one_time - expect, t.replied - t.arrived);
+}

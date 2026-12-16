@@ -78,6 +78,7 @@ pub fn finding(f: &Exported) -> Value {
             "at": row.verified_at.map(rfc3339),
         },
         "note": row.note,
+        "doubt": row.doubt,
         "evidence": f.evidence.iter().map(|e| &e.json).collect::<Vec<_>>(),
         "evidence_total": f.evidence_total,
         "evidence_omitted": f.evidence_total.saturating_sub(f.evidence.len() as u64),

@@ -73,10 +73,19 @@
 //!    a finding.
 //! 5. `unknown-source`: its source address does not read, so it cannot be
 //!    told from teapot's own.
-//! 6. `source-excluded`: it came from the address the server saw the mint
-//!    come from: teapot itself, or a target that shares teapot's egress
-//!    (the same host, or the same NAT). Undecided, never a finding, and
-//!    shown (`OobBlind::inconclusive`, `same_egress`).
+//! 6. `source-excluded`: it came from the excluded set: the address the
+//!    server saw the mint come from (teapot itself, or a target that shares
+//!    teapot's egress: the same host, or the same NAT), or a network of
+//!    `oob.excluded-sources` kept with the label when it was minted
+//!    (bn-9ys7f, scourge ADR SSRF-04). Undecided, never a finding, and
+//!    shown (`OobBlind::inconclusive`; `same_egress` for the egress,
+//!    `excluded_listed` for the list). One rule decides both ([`exclusion`]).
+//!    bn-9ys7f: only a verified source is excluded. A source the server
+//!    did not verify (DNS over UDP, whose source address anyone can forge)
+//!    or did not report on is judged as if it came from elsewhere, and its
+//!    finding says the source is a claim (and, when the claim names an
+//!    excluded address, which: `excluded_claim`), so a forged datagram
+//!    that claims teapot's egress cannot hide a callback.
 //! 7. `before-send`: it certainly arrived before the first send that
 //!    carried the label. The server's clock is read against the engine's
 //!    with the mint's three times ("Clock" below): the interaction is
@@ -112,18 +121,35 @@
 //! interaction of the control label in the window is in the listing. If
 //! the control was called, rule 4 makes the point `path-fetch`; else the
 //! interaction is the finding. A control call after that is past the window
-//! and changes nothing.
+//! and decides nothing.
+//!
+//! bn-9ys7f: it does mark the finding doubtful. When a collection judges an
+//! interaction of a control label whose point already has a finding, the
+//! finding gets `doubt` (`control-late`, the control's time, interaction,
+//! label and source; [`doubt_late`]). Nothing is withdrawn: the verdict,
+//! the state and the severity stay, and a doubtful finding still fails
+//! `--fail-on`. The poll's (or scan's) tally counts it (`doubted`).
 //!
 //! # Clock
 //!
-//! The mint gives three times: the engine's just before the request was
-//! written (`asked_ns`), the server's when it minted (`server_ns`, to the
-//! microsecond, rounded down) and the engine's just after the answer was
-//! read (`answered_ns`). The server read the request after it was written
-//! and answered before the answer was read, so its clock runs ahead of the
-//! engine's by at least `server_ns - answered_ns` ([`least_ahead`]) and at
-//! most `server_ns - asked_ns + 1 µs` ([`most_ahead`]). The two differ by
-//! the mint's round trip.
+//! The mint gives four times: the engine's just before the request was
+//! written (`asked_ns`), the server's when the request's first byte arrived
+//! (`arrived_ns`) and when it made the answer, after the label was stored
+//! (`replied_ns`; both to the microsecond, rounded down), and the engine's
+//! just after the answer was read (`answered_ns`). The request arrived
+//! after it was written and the answer was made before it was read, so the
+//! server's clock runs ahead of the engine's by at least `replied_ns -
+//! answered_ns` ([`least_ahead`]) and at most `arrived_ns - asked_ns + 1 µs`
+//! ([`most_ahead`]). The two differ by the mint's round trip less the
+//! server's own work on it (`replied_ns - arrived_ns`).
+//!
+//! bn-9ys7f: before, the server gave one time, the mint's (`server_ns`),
+//! and the bounds differed by the whole round trip. One time cannot narrow
+//! them, wherever it is taken: it moves both bounds by the same amount.
+//! Two times, the arrival and the answer, take the server's work out. A
+//! mint answer whose times do not fit (`arrived` after the mint or the
+//! answer, or more server time than round trip) is refused
+//! ([`mint_times_fit`]). A label kept before has both set to its one time.
 //!
 //! bn-76hd: `before-send` uses the least, so a callback the target really
 //! made after the send is never judged before it, however close the
@@ -160,7 +186,7 @@
 //!
 //! Owner: bn-283t.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
@@ -177,6 +203,8 @@ use teapot_core::findings::{
 use teapot_core::points::Point;
 use teapot_lua::api::check::CheckReg;
 use teapot_lua::api::check_ctx::OobResult;
+use teapot_store::config::oob::SourceNet;
+use teapot_store::findings::{DOUBT_CONTROL_LATE, Doubt};
 use teapot_store::oob::{self as store, InteractionRow, Jobs, LabelRow, SendRow, VerdictRow};
 
 use crate::commands::findings::reader;
@@ -202,6 +230,10 @@ pub const PATH_FETCH: &str = "oob-path-fetch";
 pub const PENDING: &str = "oob-pending";
 /// bn-76hd: the advice when points were not tested for want of a control.
 pub const UNCONTROLLED: &str = "oob-uncontrolled";
+/// bn-9ys7f: the advice when a callback came from `oob.excluded-sources`.
+pub const EXCLUDED_SOURCE: &str = "oob-excluded-source";
+/// bn-9ys7f: the advice when a control called late made findings doubtful.
+pub const CONTROL_LATE: &str = "oob-control-late";
 
 /// Most bytes of a check's description or remediation a label keeps.
 const MAX_TEXT: usize = 4096;
@@ -243,8 +275,9 @@ pub enum Verdict {
     /// The check's finding.
     Finding,
     /// bn-76hd: from an excluded source: the address the server saw the
-    /// mint come from (teapot's own egress, or a target sharing it).
-    SourceExcluded,
+    /// mint come from (teapot's own egress, or a target sharing it), or
+    /// (bn-9ys7f) a network of `oob.excluded-sources`.
+    SourceExcluded(Excluded),
     /// Before the first send that carried the label.
     BeforeSend,
     /// bn-76hd: after the window from the first send.
@@ -267,7 +300,7 @@ impl Verdict {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Finding => "finding",
-            Self::SourceExcluded => "source-excluded",
+            Self::SourceExcluded(_) => "source-excluded",
             Self::BeforeSend => "before-send",
             Self::AfterWindow => "after-window",
             Self::NoSend => "no-send",
@@ -283,9 +316,43 @@ impl Verdict {
     pub const fn inconclusive(self) -> bool {
         matches!(
             self,
-            Self::SourceExcluded | Self::PathFetch | Self::NoControl
+            Self::SourceExcluded(_) | Self::PathFetch | Self::NoControl
         )
     }
+}
+
+/// bn-9ys7f: which part of the excluded set a source is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Excluded {
+    /// The address the server saw the mint come from: teapot's egress.
+    Egress,
+    /// A network of `oob.excluded-sources`, kept with the label.
+    Listed,
+}
+
+impl Excluded {
+    /// The word a finding's detail and the docs use.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Egress => "egress",
+            Self::Listed => "excluded-sources",
+        }
+    }
+}
+
+/// bn-9ys7f: what [`exclusion`] says of an interaction's source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exclusion {
+    /// The source, or the label's egress, does not read.
+    Unread,
+    /// Not in the excluded set.
+    Outside,
+    /// A verified source in the excluded set.
+    Excluded(Excluded),
+    /// An unverified source (or one the server did not report on) that
+    /// claims an address in the excluded set: a claim never excludes.
+    Claimed(Excluded),
 }
 
 /// bn-76hd: what the store says of a label's control when one of the
@@ -317,9 +384,9 @@ fn source_ip(source: &str) -> Option<IpAddr> {
 /// mint's times (module docs, "Clock"); `None` when the label does not have
 /// them.
 fn most_ahead(label: &LabelRow) -> Option<i64> {
-    let (asked, server) = (label.asked_ns?, label.server_ns?);
+    let (asked, arrived) = (label.asked_ns?, label.arrived_ns?);
     Some(
-        server
+        arrived
             .saturating_sub(asked)
             .saturating_add(SERVER_ROUNDING_NS),
     )
@@ -329,8 +396,32 @@ fn most_ahead(label: &LabelRow) -> Option<i64> {
 /// (negative when it runs behind); `None` when the label does not have the
 /// times.
 fn least_ahead(label: &LabelRow) -> Option<i64> {
-    let (server, answered) = (label.server_ns?, label.answered_ns?);
-    Some(server.saturating_sub(answered))
+    let (replied, answered) = (label.replied_ns?, label.answered_ns?);
+    Some(replied.saturating_sub(answered))
+}
+
+/// bn-9ys7f: whether a mint answer's server times fit the mint.
+///
+/// See the module docs, "Clock". The request arrived no later than the
+/// mint and the answer, and the server's time between arrival and answer is no more
+/// than the engine's round trip from `asked` to `answered` (each server
+/// time may be up to [`SERVER_ROUNDING_NS`] early). Times that do not fit
+/// would narrow the bounds past what holds, so the mint is refused.
+#[must_use]
+pub const fn mint_times_fit(
+    asked: i64,
+    arrived: i64,
+    minted: i64,
+    replied: i64,
+    answered: i64,
+) -> bool {
+    arrived <= minted
+        && minted <= replied
+        && asked <= answered
+        && replied.saturating_sub(arrived)
+            <= answered
+                .saturating_sub(asked)
+                .saturating_add(SERVER_ROUNDING_NS)
 }
 
 /// bn-76hd: whether a send at `sent_ns` (engine clock) may have come before
@@ -447,15 +538,51 @@ pub async fn storage_delay(cx: &Cx, api: &Api<'_>) -> Result<i64, CommandError> 
         })
 }
 
+/// bn-9ys7f: the one exclusion rule (module docs, "Verdicts", rule 6):
+/// where interaction `i`'s source stands against `label`'s excluded set,
+/// its egress and the networks `listed` kept with it.
+///
+/// Every place the verdict reads a source address goes through here. Only
+/// a verified source (`source_verified` true) is excluded; an unverified or
+/// unreported one that names an excluded address is [`Exclusion::Claimed`],
+/// which excludes nothing.
+#[must_use]
+pub fn exclusion(label: &LabelRow, listed: &[SourceNet], i: &InteractionRow) -> Exclusion {
+    let Some(source) = source_ip(&i.source) else {
+        return Exclusion::Unread;
+    };
+    let Some(egress) = label
+        .egress
+        .as_deref()
+        .and_then(|e| e.parse::<IpAddr>().ok())
+        .map(|ip| ip.to_canonical())
+    else {
+        return Exclusion::Unread;
+    };
+    let by = if source == egress {
+        Excluded::Egress
+    } else if listed.iter().any(|net| net.contains(source)) {
+        Excluded::Listed
+    } else {
+        return Exclusion::Outside;
+    };
+    if i.source_verified == Some(true) {
+        Exclusion::Excluded(by)
+    } else {
+        Exclusion::Claimed(by)
+    }
+}
+
 /// The verdict on interaction `i` of `label`, whose recorded sends are
-/// `sends`, whose control is in `control` and whose window is `window_ns`
-/// (module docs, "Verdicts").
+/// `sends`, whose control is in `control`, whose window is `window_ns` and
+/// whose listed excluded networks are `listed` (module docs, "Verdicts").
 #[must_use]
 pub fn verdict(
     label: &LabelRow,
     sends: &[SendRow],
     control: ControlState,
     window_ns: Option<i64>,
+    listed: &[SourceNet],
     i: &InteractionRow,
 ) -> Verdict {
     if control == ControlState::IsControl {
@@ -469,19 +596,10 @@ pub fn verdict(
         ControlState::Missing => return Verdict::NoControl,
         ControlState::Called => return Verdict::PathFetch,
     }
-    let Some(source) = source_ip(&i.source) else {
-        return Verdict::UnknownSource;
-    };
-    let Some(egress) = label
-        .egress
-        .as_deref()
-        .and_then(|e| e.parse::<IpAddr>().ok())
-        .map(|ip| ip.to_canonical())
-    else {
-        return Verdict::UnknownSource;
-    };
-    if source == egress {
-        return Verdict::SourceExcluded;
+    match exclusion(label, listed, i) {
+        Exclusion::Unread => return Verdict::UnknownSource,
+        Exclusion::Excluded(by) => return Verdict::SourceExcluded(by),
+        Exclusion::Outside | Exclusion::Claimed(_) => {}
     }
     let (Some(least), Some(most)) = (least_ahead(label), most_ahead(label)) else {
         return Verdict::BeforeSend;
@@ -530,6 +648,10 @@ pub struct Blind {
     /// send (`scan start --oob-window`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_ns: Option<i64>,
+    /// bn-9ys7f: `oob.excluded-sources` when the label was minted: a
+    /// verified callback from one of them is `source-excluded`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded: Vec<SourceNet>,
 }
 
 fn cut(text: &str) -> String {
@@ -551,6 +673,7 @@ impl Blind {
             control: None,
             is_control: false,
             window_ns: None,
+            excluded: Vec::new(),
         }
     }
 
@@ -734,6 +857,7 @@ async fn mint(
     blind.control = control.map(str::to_owned);
     blind.is_control = control.is_none();
     blind.window_ns = Some(window_ns);
+    blind.excluded.clone_from(&api.binding.excluded);
     let blind = serde_json::to_string(&blind)
         .map_err(|e| CommandError::system("internal", e.to_string()))?;
     let role = if control.is_none() { "control " } else { "" };
@@ -852,9 +976,15 @@ impl Tally {
         out.judged += 1;
         match v {
             Verdict::Finding => {}
-            Verdict::SourceExcluded => {
+            Verdict::SourceExcluded(by) => {
                 out.source_excluded += 1;
-                out.same_egress = true;
+                match by {
+                    Excluded::Egress => {
+                        out.same_egress = true;
+                        out.excluded_egress += 1;
+                    }
+                    Excluded::Listed => out.excluded_listed += 1,
+                }
             }
             Verdict::BeforeSend => out.before_send += 1,
             Verdict::AfterWindow => out.after_window += 1,
@@ -878,6 +1008,15 @@ impl Tally {
         }
         if out.finding_ids.len() < BLIND_LISTED {
             out.finding_ids.push(id);
+        }
+    }
+
+    /// bn-9ys7f: counts finding `id` made doubtful by a late control.
+    fn doubted(&mut self, id: i64) {
+        let out = &mut self.out;
+        out.doubted += 1;
+        if out.doubted_ids.len() < BLIND_LISTED {
+            out.doubted_ids.push(id);
         }
     }
 
@@ -1012,6 +1151,10 @@ pub async fn settle(
             break;
         };
         after = Some((last.received_ns, last.id.clone()));
+        // The controls this batch judged called, for their late check at
+        // the batch's end: once per control, not per call, and never more
+        // than one batch of small records ([`LateControls`]).
+        let mut controls = LateControls::default();
         for (label, interaction) in batch {
             let blind = blind_of(&label)?;
             let (sends, control) = {
@@ -1020,7 +1163,14 @@ pub async fn settle(
                 let control = control_state(&conn, &blind, &sends)?;
                 (sends, control)
             };
-            let v = verdict(&label, &sends, control, blind.window_ns, &interaction);
+            let v = verdict(
+                &label,
+                &sends,
+                control,
+                blind.window_ns,
+                &blind.excluded,
+                &interaction,
+            );
             let finding = if v == Verdict::Finding {
                 let at = decide.and_then(|d| {
                     decide_after(&label, &sends, blind.window_ns, d.delay_ns)
@@ -1060,9 +1210,87 @@ pub async fn settle(
             if v.inconclusive() {
                 tally.inconclusive(&label.label, &blind, v);
             }
+            if v == Verdict::Control {
+                controls.note(&label, &interaction);
+            }
+        }
+        for (control, doubt) in controls.0 {
+            for id in doubt_late(cx, ctx, control, doubt).await? {
+                tally.doubted(id);
+            }
         }
     }
     Ok(tally.out)
+}
+
+/// Review th-2581tl: the controls one batch of `settle` judged called, for
+/// their late check: per control, the doubt its first interaction gives
+/// (the label, the interaction's id, time and source, whether the source
+/// is verified), never the interaction's head, body or raw bytes.
+///
+/// Every field is bounded: the labels and the id are 26 ASCII bytes (their
+/// store columns), the time and the source at most 256 bytes each (the
+/// poll refuses a longer one, `wire::MAX_SHORT_TEXT`; the store takes at
+/// most 64 characters): 603 bytes of text an entry. `settle` runs the
+/// checks at the end of each batch and starts a new set, so a pass holds
+/// at most [`BATCH`] entries, at most 120,600 bytes of text, whatever the
+/// number of controls or the size of their callbacks.
+#[derive(Debug, Default)]
+struct LateControls(BTreeMap<String, Doubt>);
+
+/// The most text bytes one [`LateControls`] entry holds: the control label
+/// (the key and the doubt's `label`), the reason, the time, the
+/// interaction id and the source.
+#[cfg(test)]
+const MAX_LATE_CONTROL_BYTES: usize = 26
+    + 26
+    + DOUBT_CONTROL_LATE.len()
+    + teapot_oob::wire::MAX_SHORT_TEXT
+    + 26
+    + teapot_oob::wire::MAX_SHORT_TEXT;
+
+impl LateControls {
+    /// Notes that `i` called `control`; the first call in the batch stays.
+    fn note(&mut self, control: &LabelRow, i: &InteractionRow) {
+        self.0
+            .entry(control.label.clone())
+            .or_insert_with(|| Doubt {
+                reason: DOUBT_CONTROL_LATE.to_owned(),
+                at: i.received_at.clone(),
+                interaction: i.id.clone(),
+                label: control.label.clone(),
+                source: i.source.clone(),
+                source_verified: i.source_verified,
+            });
+    }
+}
+
+/// bn-9ys7f: `control` was judged called, first by the interaction
+/// `doubt` names in this batch: marks every finding already recorded for
+/// the control's points doubtful (`control-late`, module docs "Deciding"),
+/// and returns the ones it marked. A point's finding is recorded only once
+/// a collection that listed every interaction found its control uncalled,
+/// so a control judged after it was called after that collection. The
+/// finding is not withdrawn and its verdict, state and severity stay: doubt
+/// is information, and a doubtful finding still fails `--fail-on`. A
+/// finding already doubtful keeps its first doubt.
+///
+/// Review th-1u58og: the work is bounded. `settle` calls this once per
+/// control a batch judged called, not once per callback, and the store
+/// searches a control's points once in the project's life
+/// ([`store::doubt_controlled`]: a later call finds the control claimed
+/// and does no search), through an index on the control.
+async fn doubt_late(
+    cx: &Cx,
+    ctx: &EngineCtx,
+    control: String,
+    doubt: Doubt,
+) -> Result<Vec<i64>, CommandError> {
+    let at = nanos(ctx.clock.now_utc());
+    write_in(cx, ctx, move |tx| {
+        store::doubt_controlled(tx, &control, &doubt, at).map_err(|e| store_error(&e))
+    })
+    .await
 }
 
 /// bn-gg3q: what a finding says when its interaction's source address is
@@ -1157,10 +1385,15 @@ async fn record(
         "sends": sends.len(),
         "interaction": interaction_detail(i),
         "egress": label.egress,
+        "excluded_sources": blind.excluded,
+        "excluded_claim": match exclusion(label, &blind.excluded, i) {
+            Exclusion::Claimed(by) => Some(by.as_str()),
+            Exclusion::Unread | Exclusion::Outside | Exclusion::Excluded(_) => None,
+        },
         "late": late,
         "control": blind.control,
         "window_secs": blind.window_ns.map(|w| w / 1_000_000_000),
-        "matched_by": "an interaction with the label, from an address other than teapot's own, after the first send that carried it and within the window, the point's control label (sent with every payload, in the same carrier) uncalled when the window had closed",
+        "matched_by": "an interaction with the label, from a verified address outside the excluded set (teapot's own egress and oob.excluded-sources) or from an unverified one, after the first send that carried it and within the window, the point's control label (sent with every payload, in the same carrier) uncalled when the window had closed",
     });
     let outcome = ctx
         .findings
@@ -1185,9 +1418,32 @@ pub fn advice(blind: &OobBlind) -> Vec<Advice> {
             SAME_EGRESS,
             format!(
                 "{} callback(s) came from the address the out-of-band server sees teapot's own requests come from: the target shares teapot's egress (the same host, or the same NAT), so the blind checks cannot tell its callbacks from teapot's and recorded no finding for them (source-excluded, listed in inconclusive). Scan from a host with another egress address to decide",
-                blind.source_excluded
+                blind.excluded_egress
             ),
         ));
+    }
+    if blind.excluded_listed > 0 {
+        out.push(Advice::new(
+            AdviceLevel::Info,
+            EXCLUDED_SOURCE,
+            format!(
+                "{} callback(s) came from a network of oob.excluded-sources (kept with each label when it was minted): they are judged as teapot's own egress is, so no finding was recorded for them (source-excluded, listed in inconclusive)",
+                blind.excluded_listed
+            ),
+        ));
+    }
+    if blind.doubted > 0 {
+        out.push(
+            Advice::new(
+                AdviceLevel::Warn,
+                CONTROL_LATE,
+                format!(
+                    "{} finding(s) were marked doubtful (doubt: control-late): the point's control label, sent with every payload where no application reads it, was called after the finding was recorded, so something on the path may fetch the URLs it sees. The findings stay as they were and still fail --fail-on; see `teapot findings show ID`",
+                    blind.doubted
+                ),
+            )
+            .with_command("teapot findings list"),
+        );
     }
     if blind.path_fetch > 0 || blind.control > 0 {
         out.push(Advice::new(
@@ -1454,6 +1710,8 @@ mod tests {
             egress: Some(egress.to_owned()),
             asked_ns: Some(asked),
             server_ns: Some(server),
+            arrived_ns: Some(server),
+            replied_ns: Some(server),
             answered_ns: Some(answered),
             blind: None,
             callback_host: None,
@@ -1527,7 +1785,7 @@ mod tests {
             },
         ];
         let v = |control, window, source: &str, at| {
-            verdict(&l, &sends, control, window, &hit(source, at))
+            verdict(&l, &sends, control, window, &[], &hit(source, at))
         };
         // After the first send (200 s engine = about 205 s server).
         assert_eq!(
@@ -1538,13 +1796,13 @@ mod tests {
         // excluded source, shown, never a finding.
         assert_eq!(
             v(quiet, WINDOW, "10.0.0.1:4000", 206 * SECOND),
-            Verdict::SourceExcluded
+            Verdict::SourceExcluded(Excluded::Egress)
         );
         assert_eq!(
             v(quiet, WINDOW, "[::ffff:10.0.0.1]:53", 206 * SECOND),
-            Verdict::SourceExcluded
+            Verdict::SourceExcluded(Excluded::Egress)
         );
-        assert!(Verdict::SourceExcluded.inconclusive());
+        assert!(Verdict::SourceExcluded(Excluded::Egress).inconclusive());
         // Before the send even with the least the server can run ahead
         // (200 s + 4.999 s): certainly before. The server's time is rounded
         // down to the microsecond, so its last microsecond is not certain.
@@ -1588,17 +1846,36 @@ mod tests {
             v(quiet, WINDOW, "somewhere", 206 * SECOND),
             Verdict::UnknownSource
         );
+    }
+
+    /// A rule that lacks the data it reads never makes a finding.
+    #[test]
+    fn missing_sends_mint_times_or_egress_never_make_a_finding() {
+        let quiet = ControlState::Quiet;
+        let l = mint5();
+        let sends = [SendRow {
+            flow: 7,
+            sent_ns: 200 * SECOND,
+        }];
         // No send recorded: nothing the scan did can have caused it.
         assert_eq!(
-            verdict(&l, &[], quiet, WINDOW, &hit("10.0.0.9:4000", 206 * SECOND)),
+            verdict(
+                &l,
+                &[],
+                quiet,
+                WINDOW,
+                &[],
+                &hit("10.0.0.9:4000", 206 * SECOND)
+            ),
             Verdict::NoSend
         );
         // A label without its mint times cannot place anything after a send.
-        for drop in [0, 1, 2] {
+        for drop in [0, 1, 2, 3] {
             let mut no_clock = l.clone();
             match drop {
                 0 => no_clock.asked_ns = None,
-                1 => no_clock.server_ns = None,
+                1 => no_clock.arrived_ns = None,
+                2 => no_clock.replied_ns = None,
                 _ => no_clock.answered_ns = None,
             }
             assert_eq!(
@@ -1607,6 +1884,7 @@ mod tests {
                     &sends,
                     quiet,
                     WINDOW,
+                    &[],
                     &hit("10.0.0.9:4000", 206 * SECOND)
                 ),
                 Verdict::BeforeSend,
@@ -1614,7 +1892,7 @@ mod tests {
             );
         }
         // Nor one without an egress tell a source from teapot's own.
-        let mut no_egress = l.clone();
+        let mut no_egress = l;
         no_egress.egress = None;
         assert_eq!(
             verdict(
@@ -1622,6 +1900,7 @@ mod tests {
                 &sends,
                 quiet,
                 WINDOW,
+                &[],
                 &hit("10.0.0.9:4000", 206 * SECOND)
             ),
             Verdict::UnknownSource
@@ -1649,11 +1928,273 @@ mod tests {
                 &sends,
                 ControlState::Quiet,
                 WINDOW,
+                &[],
                 &hit("10.0.0.9:1", at),
             )
         };
         assert_eq!(v(196 * SECOND + 990 * MS), Verdict::BeforeSend);
         assert_eq!(v(197 * SECOND), Verdict::Finding);
+    }
+
+    /// bn-9ys7f (scourge ADR SSRF-04): a verified callback from a network of
+    /// `oob.excluded-sources` is `source-excluded` by the same rule as
+    /// teapot's egress, said apart (`Listed`); one from outside every
+    /// network is the finding.
+    #[test]
+    fn a_listed_network_is_excluded_like_the_egress() {
+        let l = mint5();
+        let sends = [SendRow {
+            flow: 7,
+            sent_ns: 200 * SECOND,
+        }];
+        let listed: Vec<SourceNet> = ["10.9.0.0/16", "2001:db8::/32"]
+            .iter()
+            .map(|t| t.parse().expect("net"))
+            .collect();
+        let v = |source: &str| {
+            verdict(
+                &l,
+                &sends,
+                ControlState::Quiet,
+                WINDOW,
+                &listed,
+                &hit(source, 206 * SECOND),
+            )
+        };
+        let listed_v = Verdict::SourceExcluded(Excluded::Listed);
+        assert_eq!(v("10.9.3.4:80"), listed_v);
+        assert_eq!(v("[::ffff:10.9.3.4]:80"), listed_v);
+        assert_eq!(v("[2001:db8::7]:80"), listed_v);
+        assert_eq!(v("10.0.0.1:80"), Verdict::SourceExcluded(Excluded::Egress));
+        assert_eq!(v("10.8.3.4:80"), Verdict::Finding);
+        assert_eq!(v("[2001:db9::7]:80"), Verdict::Finding);
+        assert_eq!(listed_v.as_str(), "source-excluded");
+        assert!(listed_v.inconclusive());
+        let mut t = Tally::default();
+        t.verdict(listed_v);
+        assert_eq!((t.out.source_excluded, t.out.excluded_listed), (1, 1));
+        assert!(
+            !t.out.same_egress,
+            "a listed network is not teapot's egress"
+        );
+        assert!(advice(&t.out).iter().any(|a| a.kind == EXCLUDED_SOURCE));
+    }
+
+    /// Review th-2581tl, the reviewer's case at a smaller scale: 300
+    /// controls, each called twice with a 32 KiB head, a 64 KiB body and
+    /// their raw bytes. A batch keeps one small record per control (the
+    /// first call's time, id and source), never a callback's bytes.
+    #[test]
+    fn a_batch_keeps_a_small_record_per_called_control() {
+        const CONTROLS: usize = 300;
+        let mut kept = LateControls::default();
+        for call in ["2026-12-15T10:01:00.000001Z", "2026-12-15T10:02:00.000001Z"] {
+            for n in 0..CONTROLS {
+                let mut control = mint5();
+                control.label = format!("{n:a>26}");
+                let mut i = hit("[2001:db8::1234:5678:9abc]:40000", 206 * SECOND);
+                i.id = format!("{n:0>26}");
+                call.clone_into(&mut i.received_at);
+                i.head = vec![b'h'; 32 * 1024];
+                i.body = vec![b'b'; 64 * 1024];
+                i.raw = [i.head.as_slice(), i.body.as_slice()].concat();
+                kept.note(&control, &i);
+            }
+        }
+        assert_eq!(kept.0.len(), CONTROLS);
+        assert!(
+            kept.0
+                .values()
+                .all(|d| d.at == "2026-12-15T10:01:00.000001Z"),
+            "the first call stays"
+        );
+        let bytes: usize = kept
+            .0
+            .iter()
+            .map(|(control, d)| {
+                control.len()
+                    + d.reason.len()
+                    + d.at.len()
+                    + d.interaction.len()
+                    + d.label.len()
+                    + d.source.len()
+            })
+            .sum();
+        assert!(
+            bytes <= CONTROLS * MAX_LATE_CONTROL_BYTES,
+            "{bytes} bytes kept for {CONTROLS} controls"
+        );
+        assert!(bytes < 64 * 1024, "{bytes} bytes: no callback's bytes");
+    }
+
+    /// Review th-lhkt6i: one callback from teapot's egress and one from a
+    /// listed network are counted apart, and each warning names its own
+    /// count: the same-egress one says one callback, not two.
+    #[test]
+    fn egress_and_listed_exclusions_are_counted_apart() {
+        let mut t = Tally::default();
+        t.verdict(Verdict::SourceExcluded(Excluded::Egress));
+        t.verdict(Verdict::SourceExcluded(Excluded::Listed));
+        assert_eq!(
+            (
+                t.out.source_excluded,
+                t.out.excluded_egress,
+                t.out.excluded_listed
+            ),
+            (2, 1, 1)
+        );
+        assert!(t.out.same_egress);
+        let advice = advice(&t.out);
+        let said = |kind: &str| {
+            advice
+                .iter()
+                .find(|a| a.kind == kind)
+                .map(|a| a.message.clone())
+                .expect(kind)
+        };
+        assert!(
+            said(SAME_EGRESS).starts_with("1 callback(s) "),
+            "{advice:?}"
+        );
+        assert!(
+            said(EXCLUDED_SOURCE).starts_with("1 callback(s) "),
+            "{advice:?}"
+        );
+    }
+
+    /// bn-9ys7f: only a verified source is excluded. A DNS query over UDP
+    /// that claims teapot's egress, or a listed network, is judged as from
+    /// elsewhere, and so is one whose verification the server did not
+    /// report: a forged source cannot hide a callback.
+    #[test]
+    fn an_unverified_source_never_excludes() {
+        let l = mint5();
+        let sends = [SendRow {
+            flow: 7,
+            sent_ns: 200 * SECOND,
+        }];
+        let listed: Vec<SourceNet> = vec!["10.9.0.0/16".parse().expect("net")];
+        for verified in [Some(false), None] {
+            for (source, by) in [
+                ("10.0.0.1:53", Excluded::Egress),
+                ("10.9.3.4:53", Excluded::Listed),
+            ] {
+                let mut i = hit(source, 206 * SECOND);
+                i.protocol = "dns".to_owned();
+                i.source_verified = verified;
+                assert_eq!(exclusion(&l, &listed, &i), Exclusion::Claimed(by));
+                assert_eq!(
+                    verdict(&l, &sends, ControlState::Quiet, WINDOW, &listed, &i),
+                    Verdict::Finding,
+                    "{source} {verified:?}"
+                );
+                // The window and the clock still apply to it.
+                i.received_ns = 204 * SECOND;
+                assert_eq!(
+                    verdict(&l, &sends, ControlState::Quiet, WINDOW, &listed, &i),
+                    Verdict::BeforeSend
+                );
+            }
+            let mut outside = hit("10.8.0.1:53", 206 * SECOND);
+            outside.source_verified = verified;
+            assert_eq!(exclusion(&l, &listed, &outside), Exclusion::Outside);
+        }
+        let mut unread = hit("nowhere", 206 * SECOND);
+        unread.source_verified = Some(false);
+        assert_eq!(exclusion(&l, &listed, &unread), Exclusion::Unread);
+    }
+
+    /// bn-9ys7f: the server's arrival and answer times narrow the clock
+    /// bounds by the server's own work on the mint. With one time (both
+    /// equal) the spread is the whole round trip; here the mint's round
+    /// trip is 2 ms and the server worked 1.5 ms of it, so the spread is
+    /// 0.5 ms (and the 1 µs of rounding), and the decide time comes that
+    /// much sooner. `before-send` and the window move with it.
+    #[test]
+    fn the_servers_arrival_and_answer_times_narrow_the_bounds() {
+        let one = mint5();
+        let mut two = mint5();
+        // Arrived 0.25 ms into the round trip, answered 1.5 ms later.
+        two.arrived_ns = Some(105 * SECOND + MS / 4);
+        two.replied_ns = Some(105 * SECOND + MS / 4 + 3 * MS / 2);
+        let sends = [SendRow {
+            flow: 7,
+            sent_ns: 200 * SECOND,
+        }];
+        let spread = |l: &LabelRow| most_ahead(l).expect("most") - least_ahead(l).expect("least");
+        assert_eq!(spread(&one), 2 * MS + US);
+        assert_eq!(spread(&two), MS / 2 + US);
+        let at = |l: &LabelRow| decide_after(l, &sends, WINDOW, 3 * SECOND).expect("at");
+        assert_eq!(at(&one) - at(&two), 3 * MS / 2);
+        // The least ahead is now 105.00175 - 100.002 = 4.99975 s, so a
+        // callback at 204.9997 s (server) is certainly before the send; with
+        // one time (4.999 s) it was not.
+        let early = hit("10.0.0.9:4000", 204 * SECOND + 9997 * MS / 10);
+        let v = |l: &LabelRow| verdict(l, &sends, ControlState::Quiet, WINDOW, &[], &early);
+        assert_eq!(v(&one), Verdict::Finding);
+        assert_eq!(v(&two), Verdict::BeforeSend);
+        // The window's end comes sooner too: most ahead 5.00025 s + 1 µs.
+        let late = hit("10.0.0.9:4000", 265 * SECOND + MS / 2);
+        let v = |l: &LabelRow| verdict(l, &sends, ControlState::Quiet, WINDOW, &[], &late);
+        assert_eq!(v(&one), Verdict::Finding);
+        assert_eq!(v(&two), Verdict::AfterWindow);
+    }
+
+    /// bn-9ys7f: a mint answer whose server times do not fit the mint is
+    /// refused: arrival after the mint or the answer, or more server time
+    /// than round trip (beyond the server's microsecond rounding).
+    #[test]
+    fn mint_times_must_fit_the_round_trip() {
+        let (asked, answered) = (100 * SECOND, 100 * SECOND + 2 * MS);
+        assert!(mint_times_fit(
+            asked,
+            5 * SECOND,
+            5 * SECOND,
+            5 * SECOND,
+            answered
+        ));
+        assert!(mint_times_fit(
+            asked,
+            5 * SECOND,
+            5 * SECOND + MS,
+            5 * SECOND + 2 * MS,
+            answered
+        ));
+        assert!(mint_times_fit(
+            asked,
+            5 * SECOND,
+            5 * SECOND,
+            5 * SECOND + 2 * MS + US,
+            answered
+        ));
+        assert!(!mint_times_fit(
+            asked,
+            5 * SECOND,
+            5 * SECOND,
+            5 * SECOND + 2 * MS + US + 1,
+            answered
+        ));
+        assert!(!mint_times_fit(
+            asked,
+            5 * SECOND + 1,
+            5 * SECOND,
+            5 * SECOND + 1,
+            answered
+        ));
+        assert!(!mint_times_fit(
+            asked,
+            5 * SECOND,
+            5 * SECOND + 1,
+            5 * SECOND,
+            answered
+        ));
+        assert!(!mint_times_fit(
+            answered,
+            5 * SECOND,
+            5 * SECOND,
+            5 * SECOND,
+            asked
+        ));
     }
 
     /// bn-76hd: the control decides before the source and the clock: a
@@ -1667,7 +2208,7 @@ mod tests {
             sent_ns: 200 * SECOND,
         }];
         let good = hit("10.0.0.9:4000", 206 * SECOND);
-        let v = |control| verdict(&l, &sends, control, WINDOW, &good);
+        let v = |control| verdict(&l, &sends, control, WINDOW, &[], &good);
         assert_eq!(v(ControlState::Quiet), Verdict::Finding);
         assert_eq!(v(ControlState::Called), Verdict::PathFetch);
         assert_eq!(v(ControlState::Missing), Verdict::NoControl);
@@ -1680,6 +2221,7 @@ mod tests {
                 &[],
                 ControlState::IsControl,
                 WINDOW,
+                &[],
                 &hit("10.0.0.1:1", 1)
             ),
             Verdict::Control
@@ -1691,6 +2233,7 @@ mod tests {
                 &sends,
                 ControlState::Called,
                 WINDOW,
+                &[],
                 &hit("10.0.0.1:1", 206 * SECOND)
             ),
             Verdict::PathFetch
@@ -1727,6 +2270,7 @@ mod tests {
             control: None,
             is_control: false,
             window_ns: None,
+            excluded: Vec::new(),
         }
     }
 
@@ -1816,9 +2360,9 @@ mod tests {
     fn undecided_points_are_shown_once_each() {
         let mut t = Tally::default();
         let b = blind();
-        t.verdict(Verdict::SourceExcluded);
-        t.inconclusive("l1", &b, Verdict::SourceExcluded);
-        t.inconclusive("l1", &b, Verdict::SourceExcluded);
+        t.verdict(Verdict::SourceExcluded(Excluded::Egress));
+        t.inconclusive("l1", &b, Verdict::SourceExcluded(Excluded::Egress));
+        t.inconclusive("l1", &b, Verdict::SourceExcluded(Excluded::Listed));
         t.inconclusive("l1", &b, Verdict::PathFetch);
         t.pending("l2", &b, Some(1_797_000_000 * SECOND));
         t.pending("l2", &b, Some(1_797_000_000 * SECOND));

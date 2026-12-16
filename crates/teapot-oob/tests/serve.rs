@@ -294,6 +294,33 @@ fn a_mint_answer_names_the_callers_address() {
     assert_eq!(minted.client_address.as_deref(), Some("127.0.0.3"));
 }
 
+/// bn-9ys7f: the mint answer gives when the request arrived and when the
+/// answer was made, around the mint time; the client's clock is the same
+/// here, so they fall between the client's write and its read.
+#[test]
+fn a_mint_answer_gives_its_arrival_and_answer_times() {
+    let f = fixture(Limits::default());
+    let read = |text: Option<&str>| {
+        time::OffsetDateTime::parse(
+            text.expect("a time"),
+            &time::format_description::well_known::Rfc3339,
+        )
+        .expect("RFC 3339")
+    };
+    let before = time::OffsetDateTime::now_utc() - time::Duration::microseconds(1);
+    let minted = f.mint(&f.a, None);
+    let after = time::OffsetDateTime::now_utc();
+    let (received, created, answered) = (
+        read(minted.received_at.as_deref()),
+        read(Some(&minted.created_at)),
+        read(minted.answered_at.as_deref()),
+    );
+    assert!(before <= received, "{before} {received}");
+    assert!(received <= created, "{received} {created}");
+    assert!(created <= answered, "{created} {answered}");
+    assert!(answered <= after, "{answered} {after}");
+}
+
 #[test]
 fn a_full_flow_records_the_raw_bytes_exactly() {
     let f = fixture(Limits::default());

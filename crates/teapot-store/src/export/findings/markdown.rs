@@ -277,6 +277,18 @@ fn finding_section(out: &mut dyn Write, f: &Exported) -> Result<(), ExportError>
     if let Some(reason) = &row.dismissed_reason {
         writeln!(out, "- Dismissed: {}", text(reason))?;
     }
+    // bn-9ys7f: a doubt is information; the finding still counts.
+    if let Some(doubt) = &row.doubt {
+        writeln!(
+            out,
+            "- Doubt: {}: control label {} was called at {} from {}, after the finding was recorded (interaction {})",
+            text(&doubt.reason),
+            code(&doubt.label),
+            text(&doubt.at),
+            code(&doubt.source),
+            code(&doubt.interaction)
+        )?;
+    }
     writeln!(out, "- Reproduction: {}", text(&row.repro_state))?;
     // bn-26qq: a race finding's reproduction is the command that re-runs it.
     if let Some(command) = row

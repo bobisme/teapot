@@ -382,6 +382,29 @@ pub struct FindingRepro {
     pub verified_at: Option<String>,
 }
 
+/// Why a finding is doubtful. Doubt is information: the finding
+/// keeps its state and severity, and still fails `--fail-on`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FindingDoubt {
+    /// `control-late`: the blind check's path-fetch control label, sent
+    /// with every payload where no application reads it, was called after
+    /// the finding was recorded, so the callback may have been a path's
+    /// (a proxy, scanner or link unfurler) rather than the target's.
+    pub reason: String,
+    /// When the control's interaction arrived (RFC 3339, the out-of-band
+    /// server's clock).
+    pub at: String,
+    /// The control's interaction (`teapot oob show ID`).
+    pub interaction: String,
+    /// The control label.
+    pub label: String,
+    /// The interaction's source address and port.
+    pub source: String,
+    /// Whether that source is verified (TCP); false for DNS over UDP,
+    /// null when the server did not say.
+    pub source_verified: Option<bool>,
+}
+
 /// One group of outcomes from a recorded race observation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RaceEvidenceGroup {
@@ -491,6 +514,9 @@ pub struct FindingDetail {
     pub race_evidence: Option<RaceFindingEvidence>,
     /// The reproduction.
     pub reproduction: FindingRepro,
+    /// Why the finding is doubtful; absent when it is not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doubt: Option<FindingDoubt>,
     /// The flows behind it.
     pub evidence: Vec<EvidenceFlow>,
     /// More evidence rows exist than were listed.

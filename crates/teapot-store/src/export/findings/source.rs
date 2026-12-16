@@ -245,7 +245,7 @@ impl<'a> Source<'a> {
     }
 
     /// `row` with its own text redacted (title, description, remediation,
-    /// notes, detail, point), as every export writes it.
+    /// notes, detail, point, a doubt's source), as every export writes it.
     fn scrub_row(&self, mut row: FindingRow) -> FindingRow {
         row.title = self.text(&row.title);
         row.description = self.text(&row.description);
@@ -257,6 +257,9 @@ impl<'a> Source<'a> {
         row.group_key = row.group_key.map(|t| self.text(&t));
         row.session = row.session.map(|t| self.text(&t));
         row.endpoint.template = self.text(&row.endpoint.template);
+        if let Some(doubt) = &mut row.doubt {
+            doubt.source = self.text(&doubt.source);
+        }
         if let Some(point) = &mut row.point {
             point.point = self.json(std::mem::take(&mut point.point));
         }

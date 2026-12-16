@@ -292,6 +292,17 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "doubt": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/FindingDoubt"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the finding is doubtful; absent when it is not."
+          },
           "endpoint": {
             "$ref": "#/$defs/FindingEndpoint",
             "description": "The endpoint."
@@ -437,6 +448,46 @@ expression: pretty(schema)
           "evidence_more",
           "values_shown",
           "text"
+        ],
+        "type": "object"
+      },
+      "FindingDoubt": {
+        "description": "Why a finding is doubtful. Doubt is information: the finding\nkeeps its state and severity, and still fails `--fail-on`.",
+        "properties": {
+          "at": {
+            "description": "When the control's interaction arrived (RFC 3339, the out-of-band\nserver's clock).",
+            "type": "string"
+          },
+          "interaction": {
+            "description": "The control's interaction (`teapot oob show ID`).",
+            "type": "string"
+          },
+          "label": {
+            "description": "The control label.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "`control-late`: the blind check's path-fetch control label, sent\nwith every payload where no application reads it, was called after\nthe finding was recorded, so the callback may have been a path's\n(a proxy, scanner or link unfurler) rather than the target's.",
+            "type": "string"
+          },
+          "source": {
+            "description": "The interaction's source address and port.",
+            "type": "string"
+          },
+          "source_verified": {
+            "description": "Whether that source is verified (TCP); false for DNS over UDP,\nnull when the server did not say.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "reason",
+          "at",
+          "interaction",
+          "label",
+          "source"
         ],
         "type": "object"
       },

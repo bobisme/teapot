@@ -157,6 +157,8 @@ fn the_new_columns_round_trip_and_refuse_bad_values() {
         egress: None,
         asked_ns: None,
         server_ns: None,
+        arrived_ns: None,
+        replied_ns: None,
         answered_ns: None,
         blind: None,
         callback_host: Some(format!("http://{LABEL}.oob.test/")),

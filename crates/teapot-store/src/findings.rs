@@ -57,7 +57,7 @@
 
 use rusqlite::types::{Type, Value};
 use rusqlite::{Connection, OptionalExtension as _, Row, params, params_from_iter};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use teapot_core::findings::{
     Confidence, Endpoint, EvidenceRole, FINGERPRINT_VERSION, Finding, FindingSource, FindingState,
     Fingerprint, PointRef, Severity, TestKind,
@@ -214,6 +214,37 @@ pub struct FindingRow {
     pub verified_at: Option<OffsetDateTime>,
     /// A person's note (a promoted lead's note).
     pub note: Option<String>,
+    /// bn-9ys7f: why the finding is doubtful, if it is ([`Doubt`]). Doubt
+    /// is information: the state, severity and gates are as without it.
+    pub doubt: Option<Doubt>,
+}
+
+/// bn-9ys7f: the reason word of a blind finding whose path-fetch control
+/// label was called after the finding was recorded.
+pub const DOUBT_CONTROL_LATE: &str = "control-late";
+
+/// bn-9ys7f: why a finding is doubtful (`findings.doubt`, a JSON object).
+///
+/// Only [`DOUBT_CONTROL_LATE`] today: the blind check's control label,
+/// sent with every payload where no application reads it, was called after
+/// the finding was recorded, so something on the path may fetch the URLs
+/// it sees, and the finding's callback may have been that path's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Doubt {
+    /// `control-late`.
+    pub reason: String,
+    /// When the control's interaction arrived (RFC 3339, the out-of-band
+    /// server's clock).
+    pub at: String,
+    /// The control's interaction (`teapot oob show ID`).
+    pub interaction: String,
+    /// The control label.
+    pub label: String,
+    /// The interaction's source address and port.
+    pub source: String,
+    /// Whether that source is verified (TCP); false for DNS over UDP, null
+    /// when the server did not say.
+    pub source_verified: Option<bool>,
 }
 
 /// One stored evidence row.
@@ -735,6 +766,32 @@ pub fn set_verify(
     Ok(n > 0)
 }
 
+/// bn-9ys7f: marks finding `id` doubtful, unless it is already: the first
+/// doubt is kept. Returns true when the row changed.
+///
+/// # Errors
+///
+/// [`FindingError::Invalid`] for a doubt over its bound or with another
+/// reason; SQLite errors.
+pub fn mark_doubt(conn: &Connection, id: i64, doubt: &Doubt) -> Result<bool, FindingError> {
+    if doubt.reason != DOUBT_CONTROL_LATE {
+        return Err(FindingError::Invalid(format!(
+            "a doubt's reason is {DOUBT_CONTROL_LATE}"
+        )));
+    }
+    let text = serde_json::to_string(doubt)?;
+    bounded("doubt", &text, MAX_DOUBT)?;
+    let n = conn.execute(
+        "UPDATE findings SET doubt = ?2 WHERE id = ?1 AND doubt IS NULL",
+        params![id, text],
+    )?;
+    Ok(n > 0)
+}
+
+/// bn-9ys7f: the most bytes a finding's doubt holds as JSON (the column's
+/// CHECK).
+const MAX_DOUBT: usize = 4096;
+
 /// The state a `--verify` leaves a finding in (bn-29js).
 ///
 /// With `fixed`, an open finding becomes `fixed`; without, a `fixed`
@@ -810,7 +867,7 @@ const FINDING_COLUMNS: &str = "id, fingerprint, fingerprint_version, check_id, g
      severity, confidence, state, dismissed_reason, dismissed_at, title, description, \
      remediation, detail, source, shape_key, scheme, host, port, method, template, point_id, \
      point, session, first_job, last_job, first_seen_at, last_seen_at, seen_count, repro_flow, \
-     repro_state, repro_note, verify_state, verified_at, note";
+     repro_state, repro_note, verify_state, verified_at, note, doubt";
 
 fn finding_row(r: &Row<'_>) -> rusqlite::Result<FindingRow> {
     Ok(FindingRow {
@@ -850,6 +907,10 @@ fn finding_row(r: &Row<'_>) -> rusqlite::Result<FindingRow> {
         verify_state: r.get(32)?,
         verified_at: opt_time_at(r, 33)?,
         note: r.get(34)?,
+        doubt: opt_json_at(r, 35)?
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| rusqlite::Error::FromSqlConversionFailure(35, Type::Text, Box::new(e)))?,
     })
 }
 

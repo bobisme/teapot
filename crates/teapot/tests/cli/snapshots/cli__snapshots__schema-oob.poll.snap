@@ -256,6 +256,35 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "doubted": {
+            "default": 0,
+            "description": "Findings this collection marked doubtful (`doubt:\ncontrol-late`): their point's control label was called after the\nfinding was recorded. They stay findings and still fail `--fail-on`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "doubted_ids": {
+            "description": "Their ids (the first 50). Absent when none.",
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "excluded_egress": {
+            "default": 0,
+            "description": "Of `source_excluded`, those from teapot's own egress address.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "excluded_listed": {
+            "default": 0,
+            "description": "Of `source_excluded`, those from a network of\n`oob.excluded-sources`. With `excluded_egress` it makes\n`source_excluded`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "finding_ids": {
             "description": "Their ids (the first 50).",
             "items": {
@@ -325,7 +354,7 @@ expression: pretty(schema)
             "type": "boolean"
           },
           "source_excluded": {
-            "description": "From an excluded source, the address the server saw the\nmint come from: teapot's own egress, or a target on the same host or\nbehind the same NAT. Inconclusive, never a finding (`inconclusive`).",
+            "description": "From an excluded source (verified only): the address the server saw\nthe mint come from (teapot's own egress, or a target on the same\nhost or behind the same NAT), or a network of\n`oob.excluded-sources`. Inconclusive, never a finding\n(`inconclusive`).",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"

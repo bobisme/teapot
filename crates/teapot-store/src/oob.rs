@@ -36,6 +36,9 @@ pub enum OobStoreError {
     /// SQLite.
     #[error("oob store: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    /// A finding's doubt could not be written.
+    #[error("a finding's doubt: {0}")]
+    Doubt(#[from] crate::findings::FindingError),
 }
 
 type Result<T> = std::result::Result<T, OobStoreError>;
@@ -80,6 +83,12 @@ pub struct LabelRow {
     pub asked_ns: Option<i64>,
     /// bn-283t: the server's clock at the mint (Unix nanos).
     pub server_ns: Option<i64>,
+    /// bn-9ys7f: the server's clock when the mint request arrived, its
+    /// first byte (Unix nanos).
+    pub arrived_ns: Option<i64>,
+    /// bn-9ys7f: the server's clock when it made the mint's answer, after
+    /// the label was stored (Unix nanos).
+    pub replied_ns: Option<i64>,
     /// bn-76hd: the engine's clock just after the mint's answer was read
     /// (Unix nanos).
     pub answered_ns: Option<i64>,
@@ -196,9 +205,9 @@ pub fn insert_label(conn: &Connection, row: &LabelRow) -> Result<()> {
     let written = conn.execute(
         "INSERT INTO oob_labels (label, server, pin, purpose, job, check_id, flow, point, \
          callback_http, minted_at, created_at, egress, asked_ns, server_ns, blind, \
-         answered_ns, callback_host, callback_https, callback_dns) \
+         answered_ns, callback_host, callback_https, callback_dns, arrived_ns, replied_ns) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-         ?18, ?19) ON CONFLICT (label) DO NOTHING",
+         ?18, ?19, ?20, ?21) ON CONFLICT (label) DO NOTHING",
         params![
             row.label,
             row.server,
@@ -219,6 +228,8 @@ pub fn insert_label(conn: &Connection, row: &LabelRow) -> Result<()> {
             row.callback_host,
             row.callback_https,
             row.callback_dns,
+            row.arrived_ns,
+            row.replied_ns,
         ],
     )?;
     if written == 0 {
@@ -229,7 +240,8 @@ pub fn insert_label(conn: &Connection, row: &LabelRow) -> Result<()> {
 
 const LABEL_COLUMNS: &str = "label, server, pin, purpose, job, check_id, flow, point, \
                              callback_http, minted_at, created_at, egress, asked_ns, server_ns, \
-                             blind, answered_ns, callback_host, callback_https, callback_dns";
+                             blind, answered_ns, callback_host, callback_https, callback_dns, \
+                             arrived_ns, replied_ns";
 
 fn label_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LabelRow> {
     Ok(LabelRow {
@@ -252,6 +264,8 @@ fn label_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LabelRow> {
         callback_host: r.get(16)?,
         callback_https: r.get(17)?,
         callback_dns: r.get(18)?,
+        arrived_ns: r.get(19)?,
+        replied_ns: r.get(20)?,
     })
 }
 
@@ -608,6 +622,55 @@ pub fn called(conn: &Connection, label: &str) -> Result<bool> {
         .exists([label])?)
 }
 
+/// bn-9ys7f: the findings recorded for the points whose control label is
+/// `control`, oldest first: what a control called after them makes
+/// doubtful. It reads the `oob_labels_control` index, so its work follows
+/// the control's own points, not the project's history.
+const CONTROLLED_FINDINGS: &str = "SELECT DISTINCT v.finding FROM oob_labels p JOIN oob_verdicts v ON v.label = p.label \
+     WHERE json_extract(p.blind, '$.control') = ?1 AND v.finding IS NOT NULL \
+     ORDER BY v.finding";
+
+/// bn-9ys7f: marks `doubt` on every finding of the points `control`
+/// controls, once per control, and returns the findings it marked.
+///
+/// The first call claims the control (`late_checked_ns` = `at_ns`) and
+/// searches; every later call finds the claim and does neither the search
+/// nor a write. Once a control is called, a point it controls makes no new
+/// finding (its verdict is path-fetch), so one search finds every finding
+/// there will be. A finding already doubtful keeps its first doubt. Run it
+/// in one transaction, so the claim and the marks are written together.
+///
+/// # Errors
+///
+/// SQLite errors, and a doubt that does not fit its column.
+pub fn doubt_controlled(
+    conn: &Connection,
+    control: &str,
+    doubt: &crate::findings::Doubt,
+    at_ns: i64,
+) -> Result<Vec<i64>> {
+    let claimed = conn
+        .prepare_cached(
+            "UPDATE oob_labels SET late_checked_ns = ?2 \
+             WHERE label = ?1 AND late_checked_ns IS NULL",
+        )?
+        .execute(params![control, at_ns])?;
+    if claimed == 0 {
+        return Ok(Vec::new());
+    }
+    let found: Vec<i64> = conn
+        .prepare_cached(CONTROLLED_FINDINGS)?
+        .query_map([control], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut marked = Vec::new();
+    for id in found {
+        if crate::findings::mark_doubt(conn, id, doubt)? {
+            marked.push(id);
+        }
+    }
+    Ok(marked)
+}
+
 /// bn-76hd: how many interactions of ended scans' check labels have no
 /// verdict yet.
 ///
@@ -808,6 +871,8 @@ mod tests {
             egress: None,
             asked_ns: None,
             server_ns: None,
+            arrived_ns: None,
+            replied_ns: None,
             answered_ns: None,
             blind: None,
             callback_host: None,
@@ -1086,5 +1151,143 @@ mod tests {
         assert_eq!(verdicts(&conn, L1).expect("read"), [verdict]);
         assert_eq!(ids(Jobs::Ended), [], "judged");
         assert_eq!(undecided(&conn, &server, &pin).expect("undecided"), 0);
+    }
+
+    /// A name of 26 characters from `alphabet` (32 of them) for `n`.
+    fn name(n: u128, alphabet: &[u8; 32]) -> String {
+        (0..26u32)
+            .rev()
+            .map(|k| char::from(alphabet[((n >> (5 * k)) & 31) as usize]))
+            .collect()
+    }
+
+    fn label_name(n: u128) -> String {
+        name(n, b"abcdefghijklmnopqrstuvwxyz234567")
+    }
+
+    fn interaction_id(n: u128) -> String {
+        name(n, b"0123456789ABCDEFGHJKMNPQRSTVWXYZ")
+    }
+
+    /// A point label of `control` with one interaction judged a finding.
+    fn judged_point(conn: &Connection, n: u128, control: &str, finding: i64) {
+        let mut point = label_row(&label_name(n));
+        point.blind = Some(serde_json::json!({ "control": control }).to_string());
+        insert_label(conn, &point).expect("point");
+        let id = interaction_id(n);
+        insert_interaction(
+            conn,
+            &interaction_row(&id, &point.label, b"GET / HTTP/1.1", 10),
+        )
+        .expect("interaction");
+        let verdict = VerdictRow {
+            interaction: id,
+            label: point.label,
+            verdict: "finding".to_owned(),
+            finding: Some(finding),
+            late: false,
+            at: 20,
+        };
+        assert!(insert_verdict(conn, &verdict).expect("verdict"));
+    }
+
+    /// Review th-1u58og: a control's late check does work bounded by the
+    /// control's own points, however much history the project holds and
+    /// however many callbacks the control gets. The reviewer's case: 10,000
+    /// earlier blind labels, then 1,000 calls for one control. The search
+    /// runs once, reads the control index, and steps through no table.
+    #[test]
+    fn a_controls_late_check_searches_once_and_only_its_own_points() {
+        use rusqlite::StatementStatus;
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const HISTORY: u128 = 10_000;
+        const CALLS: i64 = 1_000;
+        let mut conn = db();
+        let control = label_name(1);
+        conn.execute_batch("BEGIN").expect("begin");
+        insert_label(&conn, &label_row(&control)).expect("control");
+        conn.execute_batch(
+            "INSERT INTO findings (fingerprint, fingerprint_version, check_id, severity, \
+             confidence, title, source, shape_key, scheme, host, port, method, template, \
+             first_seen_at, last_seen_at) VALUES ('f1-0123456789abcdef0123456789abcdef', 1, \
+             'ssrf.blind', 'high', 'firm', 't', 'active', 's', 'http', 'h', 80, 'GET', '/', 1, 1)",
+        )
+        .expect("a finding");
+        let finding = conn.last_insert_rowid();
+        judged_point(&conn, 2, &control, finding);
+        // The history: other scans' points, each with its own control.
+        for n in 0..HISTORY {
+            judged_point(&conn, 100 + n, &label_name(1_000_000 + n), finding);
+        }
+        conn.execute_batch("COMMIT").expect("commit");
+
+        // The search reads the control index and visits only its points.
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {CONTROLLED_FINDINGS}"))
+            .expect("plan")
+            .query_map([control.as_str()], |r| r.get(3))
+            .expect("plan rows")
+            .collect::<rusqlite::Result<_>>()
+            .expect("plan rows");
+        assert!(
+            plan.iter()
+                .any(|d| d.contains("USING INDEX oob_labels_control")),
+            "{plan:?}"
+        );
+        assert!(!plan.iter().any(|d| d.starts_with("SCAN")), "{plan:?}");
+        let mut search = conn.prepare(CONTROLLED_FINDINGS).expect("search");
+        let found: Vec<i64> = search
+            .query_map([control.as_str()], |r| r.get(0))
+            .expect("found")
+            .collect::<rusqlite::Result<_>>()
+            .expect("found");
+        assert_eq!(found, [finding]);
+        assert_eq!(search.get_status(StatementStatus::FullscanStep), 0);
+        let steps = search.get_status(StatementStatus::VmStep);
+        assert!(
+            steps < 200,
+            "{steps} steps for one point in {HISTORY} labels"
+        );
+        drop(search);
+
+        // However many calls, the control is searched once.
+        let searches = Arc::new(AtomicUsize::new(0));
+        let traced = Arc::clone(&searches);
+        conn.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(move |event: TraceEvent<'_>| {
+                if let TraceEvent::Stmt(_, sql) = event
+                    && sql.contains("json_extract(p.blind")
+                {
+                    traced.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+        )
+        .expect("trace");
+        let doubt = crate::findings::Doubt {
+            reason: crate::findings::DOUBT_CONTROL_LATE.to_owned(),
+            at: "2026-12-15T10:01:00Z".to_owned(),
+            interaction: interaction_id(1),
+            label: control.clone(),
+            source: "10.0.0.9:4000".to_owned(),
+            source_verified: Some(true),
+        };
+        let mut marked = Vec::new();
+        for call in 0..CALLS {
+            marked.extend(doubt_controlled(&conn, &control, &doubt, 30 + call).expect("doubt"));
+        }
+        assert_eq!(marked, [finding]);
+        assert_eq!(searches.load(Ordering::Relaxed), 1, "searched once");
+        let claimed: Option<i64> = conn
+            .query_row(
+                "SELECT late_checked_ns FROM oob_labels WHERE label = ?1",
+                [control.as_str()],
+                |r| r.get(0),
+            )
+            .expect("claim");
+        assert_eq!(claimed, Some(30), "the first call claims the control");
     }
 }

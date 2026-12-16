@@ -161,6 +161,12 @@ fn result(f: &Exported, rule_index: Option<usize>) -> Value {
             "evidence_omitted": f.evidence_total.saturating_sub(f.evidence.len() as u64),
         }),
     );
+    // bn-9ys7f: a doubtful finding says why, beside its other properties.
+    if let (Some(doubt), Some(Value::Object(properties))) =
+        (&row.doubt, result.get_mut("properties"))
+    {
+        properties.insert("doubt".into(), json!(doubt));
+    }
     Value::Object(result)
 }
 

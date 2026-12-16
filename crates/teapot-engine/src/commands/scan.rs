@@ -2540,7 +2540,7 @@ impl Handler<EngineCtx> for ScanStart {
         );
         async move {
             checked?;
-            start(ctx, args).await
+            Box::pin(start(ctx, args)).await
         }
     }
 

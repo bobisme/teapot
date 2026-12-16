@@ -177,6 +177,16 @@ pub struct Minted {
     /// never counts an interaction from it as the target's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_address: Option<String>,
+    /// bn-9ys7f: when the mint request's first byte arrived (RFC 3339, UTC,
+    /// microseconds, rounded down). With [`Minted::answered_at`] and the
+    /// client's own times it bounds how far this server's clock runs ahead
+    /// of the client's, less the server's own work on the mint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received_at: Option<String>,
+    /// bn-9ys7f: when this answer was made, after the label was stored
+    /// (RFC 3339, UTC, microseconds, rounded down).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_at: Option<String>,
 }
 
 /// Where a target sends a label.

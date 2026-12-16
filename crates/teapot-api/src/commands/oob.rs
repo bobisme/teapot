@@ -401,9 +401,11 @@ pub struct OobBlind {
     /// Of the findings, those recorded after their scan ended (`late` in
     /// the finding's detail).
     pub late: u64,
-    /// From an excluded source, the address the server saw the
-    /// mint come from: teapot's own egress, or a target on the same host or
-    /// behind the same NAT. Inconclusive, never a finding (`inconclusive`).
+    /// From an excluded source (verified only): the address the server saw
+    /// the mint come from (teapot's own egress, or a target on the same
+    /// host or behind the same NAT), or a network of
+    /// `oob.excluded-sources`. Inconclusive, never a finding
+    /// (`inconclusive`).
     pub source_excluded: u64,
     /// Arrived before the first send that carried the label.
     pub before_send: u64,
@@ -440,6 +442,22 @@ pub struct OobBlind {
     /// checks cannot decide there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub same_egress: bool,
+    /// Of `source_excluded`, those from teapot's own egress address.
+    #[serde(default)]
+    pub excluded_egress: u64,
+    /// Of `source_excluded`, those from a network of
+    /// `oob.excluded-sources`. With `excluded_egress` it makes
+    /// `source_excluded`.
+    #[serde(default)]
+    pub excluded_listed: u64,
+    /// Findings this collection marked doubtful (`doubt:
+    /// control-late`): their point's control label was called after the
+    /// finding was recorded. They stay findings and still fail `--fail-on`.
+    #[serde(default)]
+    pub doubted: u64,
+    /// Their ids (the first 50). Absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub doubted_ids: Vec<i64>,
     /// The points that could not be decided (the first 50), once
     /// per label and verdict.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

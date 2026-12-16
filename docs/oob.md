@@ -121,10 +121,14 @@ what `poll` copied into the project, with or without an engine.
    server = "https://203.0.113.5:8443"   # the --api listener
    pin = "sha256:..."                    # as serve and client add print it
    client = "oob.client"                 # SESSION.NAME of the session secret
+   excluded-sources = ["198.51.100.0/24"] # optional: never a blind finding
    ```
 
    `oob.client` names where the secret is. The secret itself never goes in
    config.toml, and `config set` refuses a key named like a credential.
+   `oob.excluded-sources` is optional: addresses and networks whose
+   callbacks the blind checks judge as teapot's own (see
+   [Verdicts](#verdicts)).
 3. List the API's address and port in the engine's pass. The engine reaches
    the server only where the pass allows it, through the same address check
    as every upstream connection; under `--enforce`, playpen's policy holds
@@ -319,13 +323,35 @@ decides:
    teapot). Inconclusive.
 4. `path-fetch`: the point's control label was called. Inconclusive.
 5. `unknown-source`: the source address does not read.
-6. `source-excluded`: it came from the address the server saw the mint
-   come from. That is teapot itself, or a target that shares teapot's
-   egress: one on the same host, or behind the same NAT. Teapot cannot
-   tell the two apart, so this is never a finding. It is inconclusive, and
-   the result says the target shares teapot's egress (`same_egress`, advice
-   `oob-same-egress`). To decide, scan from a host with another egress
-   address.
+6. `source-excluded`: it came from the excluded set, over a verified
+   source (see below):
+   - the address the server saw the mint come from. That is teapot
+     itself, or a target that shares teapot's egress: one on the same host,
+     or behind the same NAT. Teapot cannot tell the two apart, so this is
+     never a finding. It is inconclusive, and the result says the target
+     shares teapot's egress (`same_egress`, counted under
+     `source_excluded` and `excluded_egress`, advice `oob-same-egress`). To
+     decide, scan from a host with another egress address.
+   - a network of `oob.excluded-sources`: other addresses of your own
+     (a second scanner, a proxy you run, a monitor) whose callbacks must
+     never count. Each entry is an address or `ADDRESS/PREFIX` with no
+     host bits set (`198.51.100.0/24`, `2001:db8::/32`; an IPv4-mapped
+     IPv6 network is refused: write the IPv4 form), at most 64. A bad entry
+     or a longer list is a config error, never skipped. The list is kept
+     with each label when it is minted, so changing it later does not
+     judge older labels again. It is judged exactly as the egress is, by
+     the same rule: inconclusive, counted under `source_excluded` and
+     `excluded_listed`, shown in `inconclusive`, with the advice
+     `oob-excluded-source`.
+
+   Only a verified source is excluded. A DNS query over UDP can be sent
+   with any source address, so its source is a claim (`source_verified`
+   false), and so is one the server did not report on. Such an interaction
+   is judged as if it came from elsewhere: a forged datagram that claims
+   teapot's egress or a listed network cannot hide a callback. If it
+   becomes a finding, the finding says the source is a claim
+   (`source_claim`) and which excluded address it claims (`excluded_claim`:
+   `egress` or `excluded-sources`).
 7. `before-send`: it came certainly before the first send that carried the
    label (see [The clock](#the-clock)).
 8. `after-window`: it came more than `--oob-window` seconds after the
@@ -338,7 +364,8 @@ decides:
    have come before the interaction. Its detail names the label, its
    control, the window, the first send's flow and time, the interaction
    (id, protocol, source, time, method, target, host, raw SHA-256 and
-   length) and the egress. The client secret is never in it.
+   length), the egress and the excluded networks kept with the label. The
+   client secret is never in it.
 
 `oob.matched` counts each verdict. `findings` counts distinct findings: a
 callback that merges into a finding already counted is not counted again,
@@ -366,6 +393,12 @@ poll`. A later poll that decides the points does not rewrite the scan's
 result: the scan stays incomplete, and the poll's reply counts the points
 it decided and their findings (late). The default wait decides every
 point within the scan ("The wait").
+
+The verdicts do not check that the session stayed the same principal
+from the first send to the last (session drift). That needs an identity
+probe: a request whose answer names the principal the server sees, read
+before and after. Teapot has none; a session's logged-out rule says only
+logged in or not. A blind finding names the session the scan sent as.
 
 ### Deciding
 
@@ -398,7 +431,30 @@ a collection that has a blind point to decide fails with `oob-no-delay`
 the delay has passed, every call of the control in the window is in the
 listing. If there is one, the point is `path-fetch`; otherwise the
 interaction is the finding. A control called after that is past the
-window and changes nothing.
+window and decides nothing.
+
+It does make the finding doubtful. A collection that judges an
+interaction of a control label whose point already has a finding marks
+that finding with `doubt`: `reason` `control-late`, `at` (the control's
+time, the server's clock), the control's `interaction` and `label`, its
+`source` and `source_verified`. The path may fetch what it sees on a
+queue slower than the window, so the finding's callback may have been the
+path's. `findings show` shows the doubt (JSON and text), and so does every
+export (`doubt` in JSON and SARIF, a `Doubt:` line in Markdown). The poll's
+tally counts what it marked (`doubted`, `doubted_ids`), with the advice
+`oob-control-late`, and a scan's `findings.doubtful` lists the doubtful
+findings it found. A finding keeps its first doubt.
+
+Teapot looks for a control's findings once: at the first collection that
+judges the control called. A target that calls the control again and
+again makes no more of this work.
+
+Doubt is information, not a pass. The finding is not removed, and its
+verdict, state and severity stay. A doubtful finding still fails
+`--fail-on` and counts in `findings.by_severity`, in baselines and in
+exports like any other. To decide it, look at the control's interaction
+(`teapot oob show ID`), then scan the point again or dismiss the finding
+with a reason.
 
 `teapot oob status` counts the interactions of ended scans that no
 collection has judged yet (`undecided`); a poll judges them.
@@ -453,13 +509,20 @@ send. That is the trade-off: scan time against completeness.
 ### The clock
 
 The server's clock and the engine's are not the same clock. The mint gives
-three times: the engine's just before the request was written, the
-server's when it minted (to the microsecond), and the engine's just after
-the answer was read. The server read the request after it was written and
-answered before the answer was read. So its clock runs ahead of the
-engine's by at least (server's time minus the answer's time) and at most
-(server's time minus the request's time). The two bounds differ by the
-mint's round trip.
+four times: the engine's just before the request was written, the
+server's when the request's first byte arrived and when it made its answer
+(after it stored the label; both to the microsecond), and the engine's
+just after the answer was read. The request arrived after it was written,
+and the answer was made before it was read. So the server's clock runs
+ahead of the engine's by at least (the server's answer time minus the
+engine's read time) and at most (the server's arrival time minus the
+engine's write time). The two bounds differ by the mint's round trip less
+the server's own work on it: the network's part. One server time could
+not narrow them, wherever it was taken, since it moves both bounds alike.
+A mint answer whose times do not fit (an arrival after the mint or the
+answer, or more time on the server than the round trip took) is refused
+(`oob-api-error`), and a server that does not give both times runs no
+blind check (`oob-no-egress`).
 
 - An interaction is `before-send` only when it is before the first send
   even with the least the server's clock can run ahead. A callback the
@@ -468,8 +531,8 @@ mint's round trip.
 - The window ends at the first send plus the window, read with the most the
   server's clock can run ahead.
 
-The cost: an interaction less than one mint round trip before the first
-recorded send counts as after it. Only a party that saw the label before
+The cost: an interaction less than the network part of one mint round
+trip before the first recorded send counts as after it. Only a party that saw the label before
 that send can make one, and only the run's own sends give the label out.
 
 ## The pin
@@ -705,7 +768,7 @@ interaction, an unknown one, and a spelling that is neither all get the same
 
 | Endpoint | Returns |
 | --- | --- |
-| `POST /v1/labels` with `{"purpose": "..."}` or an empty body | `201`: the label, the purpose (at most 128 bytes), when it was made, and `urls.http` (`http://<public-http>/<label>/`). With `--domain`, also `urls.host` (`http://<label>.<domain>/`, with the port of `--public-http`, else of `--http`, unless it is 80); with `--https`, `urls.https`; with `--dns`, `urls.dns` (`<label>.<domain>`). At the store cap: `507` with `{"error": "store-full", ...}`, and nothing is written. |
+| `POST /v1/labels` with `{"purpose": "..."}` or an empty body | `201`: the label, the purpose (at most 128 bytes), when it was made (`created_at`), when the request's first byte arrived (`received_at`) and when the answer was made (`answered_at`), the caller's address as the server saw it (`client_address`), and `urls.http` (`http://<public-http>/<label>/`). With `--domain`, also `urls.host` (`http://<label>.<domain>/`, with the port of `--public-http`, else of `--http`, unless it is 80); with `--https`, `urls.https`; with `--dns`, `urls.dns` (`<label>.<domain>`). At the store cap: `507` with `{"error": "store-full", ...}`, and nothing is written. |
 | `GET /v1/interactions?label=L&since=T&until=T&after=ID&limit=N` | The caller's interactions, oldest first. All parameters are optional. `since` is inclusive and `until` exclusive (RFC 3339; percent-encode a `+`). `limit` is 1 to 1000, default 100. Pass `next_after` as `after` for the next page. `head` and `body` are base64. An HTTPS handshake with no request has `"no_request": true`, and a handshake row kept for a request with no known label has `"request_unmatched": true` ([HTTPS](#https)); other interactions omit both fields. Every interaction has `source_verified`: `true` over TCP, `false` for DNS over UDP ([Sources](#sources)). `method`, `target` and `host` are escaped text within their bounds, and `cut` lists the fields cut to fit; it is omitted when none was ([Interactions](#interactions)). |
 | `GET /v1/interactions/ID/raw` | The raw bytes, `application/octet-stream`, with their SHA-256 in `teapot-raw-sha256` |
 | `GET /v1/health` | The listeners and their classes (`https` and `dns` too, when they run), the callback base and warnings, the store use and `store.errors` (store reads and writes that failed since `serve` started; each is also logged), every limit with its value and how often it was reached ([Limits](#limits)), unmatched counts (`requests`, the `sources` kept, and `unverified`: the UDP queries only counted), and the server clock. With `--domain`, a `dns` section: the domain, the DNS listener's address and class, `--ns`, `--public-ip`, the query counts (answered, refused, malformed, truncated), the UDP bytes received and sent (`udp_bytes_in`, `udp_bytes_out`) and the last result of the delegation check. |
