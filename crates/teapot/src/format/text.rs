@@ -30,9 +30,16 @@
 //!   column as an indented `name  value` line, wrapped to [`WIDTH`]. Empty
 //!   cells are left out.
 //!
+//! - Every width here is in display columns ([`display_cols`]), never
+//!   characters: a wide character counts two, a combining mark none, a tab
+//!   eight (the most a tab stop advances; a cell escapes its tabs, a block
+//!   keeps them). Padding, the [`WIDTH`] test, blocks and folding all use it.
+//!
 //! `pretty` is the same layout, with colour when colour is on (the header row
 //! bold).
-//! Every data string is escaped ([`super::escape`], line mode) unless `--raw`.
+//! Every data string is escaped ([`super::escape`], line mode) unless `--raw`:
+//! cells, and object keys, column names, block labels and headers too. The
+//! escape comes before a width is measured and before a line is cut.
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -209,7 +216,7 @@ pub fn error(err: &CommandError, style: &Style) -> String {
     let mut out = format!(
         "{on}Error:{off} {} ({})\n",
         text(err.message(), style),
-        err.reason()
+        text(err.reason(), style)
     );
     if let Some(fix) = err.fix() {
         let _ = writeln!(out, "Fix: {}", text(fix, style));
@@ -368,7 +375,7 @@ fn table(out: &mut String, items: &[Value], style: &Style) {
         }
     }
     let widths: Vec<usize> = (0..columns.len())
-        .map(|i| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0))
+        .map(|i| rows.iter().map(|r| display_cols(&r[i])).max().unwrap_or(0))
         .collect();
     let total = widths.iter().sum::<usize>() + 2 * widths.len().saturating_sub(1);
     // A multi-line string (a filter error with its caret line) only reads
@@ -423,10 +430,14 @@ fn blocks(
     items: &[Value],
     style: &Style,
 ) {
-    let label = columns
+    // A column name is data (an object key): it is escaped, as a cell is,
+    // before it is measured and before it is printed (bn-3sxnn, th-1fc17n).
+    // The raw name only looks the value up.
+    let shown: Vec<Cow<'_, str>> = columns.iter().map(|c| text(c, style)).collect();
+    let label = shown
         .iter()
         .skip(2)
-        .map(|c| c.chars().count())
+        .map(|c| display_cols(c))
         .max()
         .unwrap_or(0);
     let indent = 2 + label + 2;
@@ -437,11 +448,11 @@ fn blocks(
         // The first two columns, lined up under the header's.
         push_row(out, &row[..head.len()], head);
         out.push('\n');
-        for (name, value) in columns.iter().zip(row).skip(2) {
+        for ((name, shown), value) in columns.iter().zip(&shown).zip(row).skip(2) {
             if value == "-" {
                 continue;
             }
-            let gap = " ".repeat(label - name.chars().count() + 2);
+            let gap = " ".repeat(label - display_cols(shown) + 2);
             // A multi-line string keeps its lines (and the columns of a caret
             // under them): the first beside the name, the rest indented,
             // each escaped in block mode so data cannot start a line.
@@ -458,14 +469,14 @@ fn blocks(
                     escape_str(raw, Mode::Block)
                 };
                 let mut lines = body.trim_end_matches('\n').split('\n');
-                let _ = writeln!(out, "  {name}{gap}{}", lines.next().unwrap_or_default());
+                let _ = writeln!(out, "  {shown}{gap}{}", lines.next().unwrap_or_default());
                 for line in lines {
                     let _ = writeln!(out, "{}{line}", " ".repeat(indent));
                 }
                 continue;
             }
             let mut lines = wrap(value, WIDTH.saturating_sub(indent).max(20)).into_iter();
-            let _ = writeln!(out, "  {name}{gap}{}", lines.next().unwrap_or_default());
+            let _ = writeln!(out, "  {shown}{gap}{}", lines.next().unwrap_or_default());
             for line in lines {
                 let _ = writeln!(out, "{}{line}", " ".repeat(indent));
             }
@@ -473,59 +484,88 @@ fn blocks(
     }
 }
 
+/// The columns a tab counts: the most a tab stop can advance a line, so a
+/// line measured with it never passes its width on a terminal whatever column
+/// the tab starts at (bn-3sxnn). A block keeps its tabs (data, as printed), so
+/// the measure must say something about them; a cell escapes its tabs first.
+const TAB_COLS: usize = 8;
+
+/// The columns one grapheme cluster takes: [`TAB_COLS`] for a tab, else what
+/// the TUI draws it with.
+fn cluster_cols(g: &str) -> usize {
+    if g == "\t" {
+        TAB_COLS
+    } else {
+        Span::raw(g).width()
+    }
+}
+
 /// The columns `s` takes on a terminal (a wide character counts two, a
-/// combining mark none): the width the TUI draws with, so a line the CLI
-/// folds to 80 columns is 80 columns in the TUI too (bn-2c6hk).
+/// combining mark none, a tab [`TAB_COLS`]): the sum of its clusters, each
+/// the width the TUI draws with, so a line the CLI folds to 80 columns is 80
+/// columns in the TUI too (bn-2c6hk). The one measure of every column in this
+/// file: tables, blocks, facts, wraps.
 #[must_use]
 pub fn display_cols(s: &str) -> usize {
-    Span::raw(s).width()
+    graphemes(s).map(cluster_cols).sum()
 }
 
 /// The byte length of the longest prefix of `word` that takes at most `width`
-/// columns, cut between grapheme clusters; one cluster at least, so a caller
-/// that cuts always moves on.
-fn fit(word: &str, width: usize) -> usize {
-    let mut end = 0;
+/// columns, cut between grapheme clusters, and the columns it takes; one
+/// cluster at least, so a caller that cuts always moves on. It reads no
+/// further than the cut, so cutting a long word piece by piece is linear
+/// (bn-3sxnn).
+fn fit(word: &str, width: usize) -> (usize, usize) {
+    let (mut end, mut cols) = (0, 0);
     for g in graphemes(word) {
-        let next = end + g.len();
-        if end > 0 && display_cols(&word[..next]) > width {
+        let next = cols + cluster_cols(g);
+        if end > 0 && next > width {
             break;
         }
-        end = next;
+        end += g.len();
+        cols = next;
     }
-    end
+    (end, cols)
 }
 
 /// Breaks `text` at spaces into lines of at most `width` columns
 /// ([`display_cols`]); a word wider than that is cut between grapheme
-/// clusters, never inside one.
+/// clusters, never inside one. Every space but the one a break consumes is
+/// kept: a run of spaces stays a run, a leading one stays (bn-3sxnn).
 pub fn wrap(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut lines: Vec<String> = Vec::new();
     let mut line = String::new();
+    // Whether `line` holds a word yet (an empty one, between two spaces, too).
+    let mut started = false;
     let mut used = 0;
     for mut word in text.split(' ') {
         loop {
-            let len = display_cols(word);
-            if used == 0 && len <= width {
+            let (end, cols) = fit(word, width);
+            let whole = end == word.len() && cols <= width;
+            if whole && !started {
                 line.push_str(word);
-                used = len;
+                used = cols;
+                started = true;
                 break;
             }
-            if used > 0 && used + 1 + len <= width {
+            if whole && used + 1 + cols <= width {
                 line.push(' ');
                 line.push_str(word);
-                used += 1 + len;
+                used += 1 + cols;
                 break;
             }
-            if used > 0 {
+            if started {
                 lines.push(std::mem::take(&mut line));
+                started = false;
                 used = 0;
                 continue;
             }
-            let cut = fit(word, width);
-            lines.push(word[..cut].to_owned());
-            word = &word[cut..];
+            lines.push(word[..end].to_owned());
+            word = &word[end..];
+            if word.is_empty() {
+                break;
+            }
         }
     }
     lines.push(line);
@@ -534,7 +574,9 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
 
 /// One line of a block as lines of at most `width` columns: a line that fits
 /// is kept as it is, a longer one breaks at spaces (or between grapheme
-/// clusters) and keeps its own leading spaces on every piece.
+/// clusters) and repeats its own leading spaces (as many as fit half the
+/// width) before every piece. The leading spaces are all kept: those past the
+/// half stay on the first piece (bn-3sxnn).
 fn fold_line(line: &str, width: usize) -> Vec<String> {
     if display_cols(line) <= width {
         return vec![line.to_owned()];
@@ -542,7 +584,7 @@ fn fold_line(line: &str, width: usize) -> Vec<String> {
     let lead = line.len() - line.trim_start_matches(' ').len();
     let indent = lead.min(width / 2);
     let pad = " ".repeat(indent);
-    wrap(&line[lead..], width - indent)
+    wrap(&line[indent..], width - indent)
         .into_iter()
         .map(|piece| format!("{pad}{piece}"))
         .collect()
@@ -553,7 +595,7 @@ fn push_row(out: &mut String, row: &[Cow<'_, str>], widths: &[usize]) {
     for (i, value) in row.iter().enumerate() {
         out.push_str(value);
         if i < last {
-            let pad = widths[i].saturating_sub(value.chars().count()) + 2;
+            let pad = widths[i].saturating_sub(display_cols(value)) + 2;
             out.extend(std::iter::repeat_n(' ', pad));
         }
     }
@@ -634,7 +676,10 @@ fn record(out: &mut String, map: &Map<String, Value>, style: &Style) {
             escape_str(s, Mode::Block)
         };
         if style.fold_long {
-            for line in body.trim_end_matches('\n').split('\n') {
+            // The text as `out.push_str` below prints it: one final line
+            // break is the end of the last line, any other is a blank line.
+            let body = body.strip_suffix('\n').unwrap_or(&body);
+            for line in body.split('\n') {
                 for piece in fold_line(line, LINE_WIDTH) {
                     let _ = writeln!(out, "{piece}");
                 }
@@ -650,23 +695,21 @@ fn record(out: &mut String, map: &Map<String, Value>, style: &Style) {
     // bn-32pm: a command that opts in shows its nested objects one fact per
     // line, under dotted keys (`health.flows.total`).
     let mut facts: Vec<(String, &Value)> = Vec::new();
+    // A key is data: escaped here, once, before it is measured or printed
+    // (bn-3sxnn, th-1fc17n); the raw key only looks the value up.
     for key in &keys {
         let raw = map.get(key.as_str()).unwrap_or(&Value::Null);
+        let shown = text(key, style).into_owned();
         if style.facts {
-            flatten(
-                &mut facts,
-                text(key, style).into_owned(),
-                raw,
-                style,
-                FACT_DEPTH,
-            );
+            flatten(&mut facts, shown, raw, style, FACT_DEPTH);
         } else {
-            facts.push((key.clone(), raw));
+            facts.push((shown, raw));
         }
     }
     if style.omit_empty {
         facts.retain(|(key, value)| {
-            !holds_nothing(value) || (style.fields_given && style.fields.contains(key))
+            !holds_nothing(value)
+                || (style.fields_given && style.fields.iter().any(|f| text(f, style) == *key))
         });
     }
     let width = facts
@@ -908,10 +951,7 @@ mod tests {
         let mut s = style(Format::Text);
         s.blocks = true;
         let blocks = envelope(&e, &s);
-        assert!(
-            blocks.lines().all(|l| l.chars().count() <= WIDTH),
-            "{blocks}"
-        );
+        assert!(blocks.lines().all(|l| display_cols(l) <= WIDTH), "{blocks}");
         assert!(blocks.lines().count() > 3, "{blocks}");
         // One header, naming the two columns each block starts with.
         assert!(blocks.starts_with("id  kind\n1   a\n  url  u"), "{blocks}");
@@ -948,7 +988,7 @@ mod tests {
             vec![],
         );
         let out = envelope(&e, &style(Format::Text));
-        assert!(out.lines().all(|l| l.chars().count() <= 80), "{out}");
+        assert!(out.lines().all(|l| display_cols(l) <= 80), "{out}");
         assert!(out.contains("few      a; b\n"), "{out}");
         let listed: Vec<&str> = out
             .lines()
@@ -982,7 +1022,7 @@ mod tests {
             let path = format!("/{}", "d".repeat(len));
             let e = env(json!({"log": path}), vec![]);
             let out = envelope(&e, &fold);
-            assert!(out.lines().all(|l| l.chars().count() <= 80), "{len}: {out}");
+            assert!(out.lines().all(|l| display_cols(l) <= 80), "{len}: {out}");
             if 3 + 2 + path.len() > 80 {
                 // Nothing is lost: the path is all there, once the cuts are joined.
                 let kept: String = out.lines().skip(1).map(str::trim_start).collect();
@@ -1005,7 +1045,7 @@ mod tests {
         let e = env(json!({"waiting.on": words}), vec![]);
         let out = envelope(&e, &fold);
         assert!(out.starts_with("waiting.on\n  word word"), "{out}");
-        assert!(out.lines().all(|l| l.chars().count() <= 80), "{out}");
+        assert!(out.lines().all(|l| display_cols(l) <= 80), "{out}");
         let plain = envelope(&e, &style(Format::Text));
         assert_eq!(plain.lines().count(), 1, "{plain}");
     }
@@ -1047,6 +1087,351 @@ mod tests {
                 .iter()
                 .all(|l| display_cols(l) <= 40 && l.starts_with("    ")),
             "{lines:?}"
+        );
+    }
+
+    /// The columns the text before byte `at` of `line` takes, as a terminal
+    /// with eight-column tab stops draws it: the oracle for a block line, which
+    /// keeps its tabs (bn-3sxnn). It shares nothing with `display_cols`.
+    fn terminal_col(line: &str, at: usize) -> usize {
+        let mut col = 0;
+        for g in graphemes(&line[..at]) {
+            col = if g == "\t" {
+                (col / 8 + 1) * 8
+            } else {
+                col + Span::raw(g).width()
+            };
+        }
+        col
+    }
+
+    /// The column each row's second cell starts at, on a terminal.
+    fn second_cell_starts(out: &str, cells: &[&str]) -> Vec<usize> {
+        out.lines()
+            .zip(cells)
+            .map(|(line, cell)| terminal_col(line, line.rfind(cell).expect(cell)))
+            .collect()
+    }
+
+    /// bn-3sxnn: a table pads by display columns, not characters: wide
+    /// characters, an emoji and a combining mark all line the next column up.
+    #[test]
+    fn a_table_of_wide_emoji_and_combining_cells_lines_up() {
+        let rows = [
+            ("host", "plain"),
+            ("界界界", "wide"),
+            ("🎉🎉x", "emoji"),
+            ("e\u{301}e\u{301}e\u{301}", "marks"),
+            ("🇯🇵", "flag"),
+        ];
+        let items: Vec<Value> = rows
+            .iter()
+            .skip(1)
+            .map(|(id, name)| json!({"id": id, "name": name}))
+            .collect();
+        let out = envelope(&env(Value::Array(items), vec![]), &style(Format::Text));
+        // The header, then each row; every `name` cell starts in one column.
+        let cells: Vec<&str> = std::iter::once("name")
+            .chain(rows.iter().skip(1).map(|r| r.1))
+            .collect();
+        let starts = second_cell_starts(&out, &cells);
+        assert!(starts.iter().all(|s| *s == starts[0]), "{starts:?}\n{out}");
+        // Two spaces after the widest first cell (the wide one, 6 columns).
+        assert_eq!(starts[0], 3 * 2 + 2, "{out}");
+    }
+
+    /// bn-3sxnn: the first two columns of a block, and a block's `name  value`
+    /// lines, line up by display columns too; a wide table is blocked by its
+    /// columns, not its characters.
+    #[test]
+    fn blocks_line_up_wide_names_and_first_columns() {
+        let mut s = style(Format::Text);
+        s.blocks = true;
+        let items = json!([
+            {"id": "界界界界界界界界界界", "kind": "a", "網址": "u".repeat(60), "地": "x".repeat(60)},
+            {"id": "e\u{301}", "kind": "b", "網址": "v", "地": "y"},
+        ]);
+        let out = envelope(&env(items, vec![]), &s);
+        // Wide: 20 + 4 + 60 + 4... would pass WIDTH counted in characters
+        // either way; the point is where the values start.
+        let start = |line: &str, value: &str| terminal_col(line, line.find(value).expect(value));
+        let lines: Vec<&str> = out.lines().collect();
+        let at = |needle: &str| {
+            let line = lines
+                .iter()
+                .find(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("{needle}: {out}"));
+            start(line, needle)
+        };
+        assert_eq!(at("uuuu"), at("xxxx"), "{out}");
+        assert_eq!(at("v"), at("y"), "{out}");
+        assert_eq!(at("uuuu"), 2 + 4 + 2, "{out}");
+        assert_eq!(at("x"), 2 + 4 + 2, "{out}");
+        // The first two columns of the first block line up under the header.
+        let head = lines[0];
+        assert!(head.starts_with("id"), "{out}");
+        let kind = |line: &str, c: &str| terminal_col(line, line.rfind(c).expect(c));
+        assert_eq!(kind(head, "kind"), kind(lines[1], "a"), "{out}");
+    }
+
+    /// bn-3sxnn: a table is laid out as blocks when it is wide in columns:
+    /// forty wide characters are eighty columns.
+    #[test]
+    fn a_table_is_wide_by_columns_not_characters() {
+        let mut s = style(Format::Text);
+        s.blocks = true;
+        let cell = "界".repeat(40);
+        let items = json!([{"id": cell, "kind": "k", "more": cell}]);
+        let out = envelope(&env(items, vec![]), &s);
+        assert!(out.lines().all(|l| display_cols(l) <= WIDTH), "{out}");
+        assert!(out.contains("\n  more  "), "{out}");
+    }
+
+    /// bn-3sxnn: a tab in a block line counts as the most a tab stop can
+    /// advance (eight columns), so a folded line never passes its width on a
+    /// terminal whatever column the tab starts at.
+    #[test]
+    fn a_tab_counts_as_eight_columns() {
+        assert_eq!(display_cols("\t"), 8);
+        assert_eq!(display_cols("a\tb"), 10);
+        let fold = Style {
+            fold_long: true,
+            ..style(Format::Text)
+        };
+        for tabs in [10, 11, 25, 100] {
+            let value = format!("x\n{}", "\t".repeat(tabs));
+            let out = envelope(&env(json!({"reason": value, "job": 7}), vec![]), &fold);
+            for line in out.lines() {
+                assert!(terminal_col(line, line.len()) <= 80, "{tabs}: {line:?}");
+            }
+            assert_eq!(out.matches('\t').count(), tabs, "no tab is lost: {out}");
+        }
+        // A tab in the middle of text, after words, counts too.
+        let value = format!("x\n{}", "a\tb ".repeat(40));
+        let out = envelope(&env(json!({"reason": value, "job": 7}), vec![]), &fold);
+        for line in out.lines() {
+            assert!(terminal_col(line, line.len()) <= 80, "{line:?}");
+        }
+        // A cell escapes its tab, so a table measures the escape.
+        let out = envelope(
+            &env(
+                json!([{"id": "a\tb", "n": 1}, {"id": "ccccc", "n": 2}]),
+                vec![],
+            ),
+            &style(Format::Text),
+        );
+        assert_eq!(out, "id      n\na\\x09b  1\nccccc   2\n");
+    }
+
+    /// What `wrap` and `fold_line` pieces were cut from: the pieces joined by
+    /// the one space each break consumed.
+    fn unfolded(pieces: &[String], pad: usize) -> String {
+        pieces
+            .iter()
+            .map(|p| &p[pad..])
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// bn-3sxnn (th-t8hqbh): folding keeps every space but the one a break
+    /// consumes: a leading run, a run inside a line, a run at the cut.
+    #[test]
+    fn wrap_and_fold_keep_every_space() {
+        // Each text with the widths that hold its longest word whole.
+        let cases: [(String, &[usize]); 6] = [
+            ("a  b   c".into(), &[3, 10, 78]),
+            ("  lead and  gap".into(), &[5, 10, 78]),
+            ("trail  ".into(), &[5, 10]),
+            (format!("{}  b", "x".repeat(78)), &[78, 80]),
+            (
+                format!("{}   {} y", "x".repeat(40), "z".repeat(30)),
+                &[40, 78],
+            ),
+            (" ".repeat(200), &[10, 78]),
+        ];
+        for (text, widths) in &cases {
+            for &width in *widths {
+                let lines = wrap(text, width);
+                assert!(lines.iter().all(|l| display_cols(l) <= width), "{lines:?}");
+                assert_eq!(unfolded(&lines, 0), *text, "wrap {text:?} at {width}");
+            }
+        }
+        // A line of blanks longer than the width keeps all of them.
+        let line = format!("{}z", " ".repeat(80));
+        let pieces = fold_line(&line, 80);
+        assert!(pieces.iter().all(|p| display_cols(p) <= 80), "{pieces:?}");
+        assert_eq!(unfolded(&pieces, 40), line[40..], "{pieces:?}");
+        // A line that is indented and folds repeats its indent, all of it.
+        let line = format!("  {}  {}", "a".repeat(50), "b".repeat(50));
+        let pieces = fold_line(&line, 78);
+        assert!(pieces.iter().all(|p| p.starts_with("  ")), "{pieces:?}");
+        assert_eq!(unfolded(&pieces, 2), line[2..], "{pieces:?}");
+    }
+
+    /// bn-3sxnn (th-t8hqbh): a summary that is one multi-line string prints
+    /// its blank lines at the end as it did before it was folded.
+    #[test]
+    fn a_folded_single_text_keeps_its_trailing_blank_lines() {
+        let fold = Style {
+            fold_long: true,
+            ..style(Format::Text)
+        };
+        for text in ["x\n\n", "x\n\n\n", "x\n", "x\n  \ny"] {
+            let out = envelope(&env(json!({"reason": text}), vec![]), &fold);
+            let plain = envelope(&env(json!({"reason": text}), vec![]), &style(Format::Text));
+            assert_eq!(out, plain, "{text:?}");
+        }
+    }
+
+    /// bn-3sxnn (th-3qqled): cutting a long word measures a piece at a time,
+    /// not what is left of it each time. A megabyte takes milliseconds when
+    /// linear, minutes when each cut measures the rest.
+    #[test]
+    fn folding_a_huge_word_is_linear() {
+        let word = "a".repeat(1_000_000);
+        let start = std::time::Instant::now();
+        let lines = wrap(&word, 78);
+        assert_eq!(lines.len(), 1_000_000_usize.div_ceil(78));
+        let fold = Style {
+            fold_long: true,
+            ..style(Format::Text)
+        };
+        let out = envelope(
+            &env(json!({"reason": format!("x\n{word}"), "job": 7}), vec![]),
+            &fold,
+        );
+        assert!(out.lines().all(|l| display_cols(l) <= 80));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    /// Keys, column names and labels carrying ESC, CSI, BEL, CR and a C1
+    /// control (U+009B).
+    const HOSTILE: [&str; 3] = [
+        "a\u{1b}[2J\u{7}",
+        "bb\r\u{9b}31m",
+        "c\u{1b}]0;x\u{7}\u{202e}",
+    ];
+
+    /// No character of `out` but a line break reaches a terminal as a
+    /// control or a reordering mark.
+    fn assert_visible(out: &str) {
+        assert!(
+            out.chars().all(|c| c == '\n'
+                || !(super::super::escape::is_control(c) || super::super::escape::is_hidden(c))),
+            "{out:?}"
+        );
+    }
+
+    /// bn-3sxnn (th-1fc17n): an object key is data: a record prints it as a
+    /// visible escape, measured as printed, so the values still line up.
+    #[test]
+    fn a_hostile_key_in_a_record_prints_as_a_visible_escape() {
+        let map = json!({HOSTILE[0]: "x", HOSTILE[1]: "y", HOSTILE[2]: "z", "id": 1});
+        let all_styles = [
+            style(Format::Text),
+            style(Format::Pretty),
+            Style {
+                facts: true,
+                ..style(Format::Text)
+            },
+            Style {
+                fold_long: true,
+                ..style(Format::Text)
+            },
+        ];
+        for st in &all_styles {
+            for out in [
+                envelope(&env(map.clone(), vec![]), st),
+                script_result(&env(map.clone(), vec![]), st),
+            ] {
+                assert_visible(&out);
+                assert!(out.contains("a\\x1b[2J\\x07  "), "{out}");
+                assert!(out.contains("bb\\x0d\\u{9b}31m  "), "{out}");
+                // Every value starts in one column.
+                let at: Vec<usize> = out
+                    .lines()
+                    .map(|l| display_cols(&l[..l.len() - 1]))
+                    .collect();
+                assert!(at.windows(2).all(|w| w[0] == w[1]), "{at:?}\n{out}");
+            }
+        }
+        // A key beside a multi-line value (a block) and a long list.
+        let blocks = json!({HOSTILE[0]: "one\ntwo", "n": 1});
+        let out = envelope(&env(blocks, vec![]), &style(Format::Text));
+        assert_visible(&out);
+        assert!(out.starts_with("a\\x1b[2J\\x07\n  one\n"), "{out}");
+        let list = json!({HOSTILE[1]: ["x".repeat(40), "y".repeat(40)]});
+        assert_visible(&envelope(&env(list, vec![]), &style(Format::Text)));
+        // Only `--raw` leaves a key as it is.
+        let mut raw = style(Format::Text);
+        raw.raw = true;
+        assert!(envelope(&env(map, vec![]), &raw).contains('\u{1b}'));
+    }
+
+    /// bn-3sxnn (th-1fc17n): a column name is escaped in the header, in a
+    /// table's cells' padding, and as a block's label, whose values line up.
+    #[test]
+    fn a_hostile_column_name_prints_as_a_visible_escape_in_tables_and_blocks() {
+        let row = json!({
+            "id": "1", "kind": "k",
+            HOSTILE[0]: "x".repeat(101),
+            HOSTILE[1]: "y",
+            HOSTILE[2]: "p\nq",
+        });
+        let rows = Value::Array(vec![row.clone(), row]);
+        // `--fields` names the columns in order (a sorted key list would put
+        // the hostile names before `kind`).
+        let fields: Vec<String> = ["id", "kind"]
+            .into_iter()
+            .chain(HOSTILE)
+            .map(String::from)
+            .collect();
+        let table_style = Style {
+            fields,
+            ..style(Format::Text)
+        };
+        let table = envelope(&env(rows.clone(), vec![]), &table_style);
+        assert_visible(&table);
+        assert!(table.starts_with("id  kind  a\\x1b[2J\\x07"), "{table}");
+        let blocks_style = Style {
+            blocks: true,
+            ..table_style
+        };
+        let blocks = envelope(&env(rows, vec![]), &blocks_style);
+        assert_visible(&blocks);
+        for label in [
+            "a\\x1b[2J\\x07",
+            "bb\\x0d\\u{9b}31m",
+            "c\\x1b]0;x\\x07\\u{202e}",
+        ] {
+            assert!(blocks.contains(&format!("  {label}  ")), "{blocks}");
+        }
+        // The values start in one column: after the widest label.
+        let widest = HOSTILE
+            .iter()
+            .map(|k| display_cols(&escape_str(k, Mode::Line)))
+            .max()
+            .expect("three keys");
+        let starts: Vec<usize> = blocks
+            .lines()
+            .filter(|l| {
+                ["  a\\x1b", "  bb\\x0d", "  c\\x1b]"]
+                    .iter()
+                    .any(|p| l.starts_with(p))
+            })
+            .map(|l| {
+                let value = l.rsplit("  ").next().unwrap_or_default();
+                display_cols(&l[..l.len() - value.len()])
+            })
+            .collect();
+        assert_eq!(starts.len(), 6, "{blocks}");
+        assert!(
+            starts.iter().all(|s| *s == 2 + widest + 2),
+            "{starts:?}\n{blocks}"
         );
     }
 

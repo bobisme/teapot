@@ -8,13 +8,21 @@ use std::borrow::Cow;
 
 use serde_json::json;
 use teapot_api::registry::{Envelope, Exit};
-use teapot_tui::render_backend::Span;
+use teapot_tui::render_backend::{Span, text_area::graphemes};
 
 use super::{Format, Style, status_summary, text};
 
-/// The columns a line takes on screen, as the TUI measures it.
+/// The columns a line takes on a terminal: a character as the TUI measures
+/// it, a tab to the next eight-column stop (bn-3sxnn). Independent of the
+/// renderer's own measure, which takes a tab as the most a stop can advance.
 pub fn cols(line: &str) -> usize {
-    Span::raw(line).width()
+    graphemes(line).fold(0, |col, g| {
+        if g == "\t" {
+            (col / 8 + 1) * 8
+        } else {
+            col + Span::raw(g).width()
+        }
+    })
 }
 
 /// Kinds of input a summary fact can hold, each far past 80 columns.
@@ -29,6 +37,8 @@ pub fn cases() -> Vec<(&'static str, String)> {
             "indented block lines",
             format!("  {} \n\n  tail", "b".repeat(90)),
         ),
+        ("tabs", format!("x\n{}", "\t".repeat(11))),
+        ("tabs between words", format!("x\n{}", "ab\tcd ".repeat(20))),
         ("wide characters", "界".repeat(40)),
         ("wide words", "界界 ".repeat(30)),
         ("combining marks", "e\u{301}".repeat(90)),

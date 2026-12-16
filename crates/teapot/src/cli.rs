@@ -28,6 +28,7 @@ use teapot_api::registry::{
     ValueType, reason,
 };
 
+use crate::format::text::display_cols;
 use crate::globals::{self, Globals};
 
 /// A command list the CLI cannot turn into a clap tree (the grammar's
@@ -382,7 +383,8 @@ fn command_help(info: &CommandInfo) -> String {
 /// The column help prose is wrapped to.
 const PROSE_WIDTH: usize = 80;
 /// bn-2ru6: a paragraph of help prose longer than this is split at sentence
-/// ends into paragraphs of about [`PARAGRAPH_TARGET`] characters.
+/// ends into paragraphs of about [`PARAGRAPH_TARGET`] characters (a size
+/// budget counted in characters, not a column width).
 const PARAGRAPH_MAX: usize = 400;
 /// The length a split paragraph grows to before the next one starts.
 const PARAGRAPH_TARGET: usize = 320;
@@ -527,7 +529,7 @@ fn wrap_words(text: &str, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = String::new();
     for word in words {
-        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
+        if !line.is_empty() && display_cols(&line) + 1 + display_cols(word) > width {
             lines.push(std::mem::take(&mut line));
         }
         if !line.is_empty() {
@@ -822,7 +824,7 @@ pub fn compact_globals(catalog: &Catalog, words: &[String], help: &str) -> Strin
 /// `Examples:` and `Agent workflow:` sections are left as they are.
 fn fit_columns(help: &str) -> String {
     let lines: Vec<&str> = help.split('\n').collect();
-    let width = |l: &str| l.chars().count();
+    let width = display_cols;
     let mut out: Vec<String> = Vec::new();
     let mut verbatim = false;
     let mut i = 0;
@@ -949,7 +951,7 @@ mod tests {
         let out = prose(&long);
         assert!(
             out.lines()
-                .all(|l| l.chars().count() <= PROSE_WIDTH || !l.contains(' ')),
+                .all(|l| display_cols(l) <= PROSE_WIDTH || !l.contains(' ')),
             "{out}"
         );
         let paragraphs: Vec<&str> = out.split("\n\n").collect();
@@ -1031,7 +1033,7 @@ mod tests {
                 } else if !line.starts_with(' ') && !line.is_empty() {
                     verbatim = false;
                 }
-                let width = line.chars().count();
+                let width = display_cols(line);
                 // A single word (a long URL or code span) cannot be wrapped.
                 if !verbatim && width > 80 && line.trim().contains(' ') {
                     wide.push(format!("teapot {} ({width}): {line}", words.join(" ")));
