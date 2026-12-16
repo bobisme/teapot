@@ -1152,11 +1152,19 @@ fn master_pid(sshd: &Sshd, socket: &Path) -> Option<u32> {
     pid.trim().parse().ok()
 }
 
-/// The TUI's first connection and the wait until sshd has started `n`
-/// sessions; the one master directory.
-fn attached(world: &World, sshd: &Sshd, tui: &Tui, n: usize) -> PathBuf {
+/// The TUI's first connection and the wait until the engine has answered
+/// `polls` status requests (bn-wrh3k: not a count of sessions, which the
+/// pool of kept sessions decides); the one master directory. The caller
+/// has called [`Sshd::count_requests`] before it opened the TUI.
+fn attached(world: &World, sshd: &Sshd, tui: &Tui, polls: usize) -> PathBuf {
     tui.wait_for("fixture:my proj");
-    wait_for(&format!("{n} sessions"), || sshd.sessions() >= n);
+    wait_for(&format!("{polls} status polls"), || {
+        sshd.requests("proxy.status")
+            .iter()
+            .map(|r| r.1)
+            .sum::<usize>()
+            >= polls
+    });
     let dirs = control_dirs(world);
     assert_eq!(dirs.len(), 1, "{dirs:?}");
     dirs.into_iter().next().expect("one")
@@ -1164,11 +1172,11 @@ fn attached(world: &World, sshd: &Sshd, tui: &Tui, n: usize) -> PathBuf {
 
 /// bn-1j78: a TUI attach logs in to sshd once. Its first connection starts
 /// an ssh master, and the event stream and every status poll (one each
-/// 2 s) run through it as sessions of their own. Six sessions (the first
-/// connection, the event stream and at least four polls, about 8 s) are
-/// enough: without the master every session is its own login, so the
-/// logins would count six too, and the count does not grow with time, only
-/// with connections. The fixture's ssh config says `ControlMaster no`,
+/// 2 s) run through it on sessions. Four status polls (about 6 s) are
+/// enough, and bn-wrh3k counts them as requests, not sessions, since the
+/// pool decides how many sessions they use: without the master every
+/// session is its own login, and the login count does not grow with time,
+/// only with connections. The fixture's ssh config says `ControlMaster no`,
 /// `ControlPath none` and `ControlPersist no`: teapot's own options win.
 /// The master's directory is 0700 while the TUI runs; after quit it and the
 /// master are gone.
@@ -1183,9 +1191,9 @@ fn a_tui_attach_logs_in_once_for_all_its_connections() {
         }
     };
     world.start();
+    sshd.count_requests();
     let mut tui = Tui::open(&world, &sshd);
-    tui.wait_for("fixture:my proj");
-    wait_for("six sessions", || sshd.sessions() >= 6);
+    attached(&world, &sshd, &tui, 4);
     assert_eq!(sshd.logins(), 1, "{}", sshd.log());
 
     let dirs = control_dirs(&world);
@@ -1463,8 +1471,10 @@ fn a_new_engine_at_the_attached_root_is_refused() {
     assert_ne!(world.holder().expect("an engine").instance, first.instance);
     let requests = || -> usize { sshd.requests("").iter().map(|r| r.0).sum() };
     let (sessions, sent) = (sshd.sessions(), requests());
-    // The polls go on, each on a new session the new engine answers.
-    wait_for("three more sessions", || sshd.sessions() >= sessions + 3);
+    // The next poll needs a session: the kept ones ended with the old
+    // engine. How many more the pool opens after that is its own business
+    // (bn-wrh3k), so the wait is for one.
+    wait_for("a new session", || sshd.sessions() > sessions);
     tui.wait_for("proxy offline");
     assert_eq!(requests(), sent, "a request reached the new engine");
     let port = listener.rsplit(':').next().expect("a port");
@@ -1652,7 +1662,7 @@ fn a_tui_attach_under_debug3_logs_to_pipes_only() {
     sshd.count_requests();
     let status = || -> usize { sshd.requests("proxy.status").iter().map(|r| r.1).sum() };
     let mut tui = Tui::open_with(&world, &sshd, &[("PATH", Some(Path::new(&path)))]);
-    let dir = attached(&world, &sshd, &tui, 3);
+    let dir = attached(&world, &sshd, &tui, 2);
     let origin = origin();
     for i in 0..150 {
         let mut stream = bounded(TcpStream::connect(&listener).expect("proxy"));
@@ -1831,6 +1841,7 @@ fn no_ssh_master_or_engine_keeps_a_descriptor_teapot_inherited() {
         ),
     );
     let path = PathBuf::from(format!("{}:/usr/bin:/bin", stay.display()));
+    sshd.count_requests();
     let mut tui = Tui::open_with(
         &world,
         &sshd,
@@ -1839,7 +1850,7 @@ fn no_ssh_master_or_engine_keeps_a_descriptor_teapot_inherited() {
             ("PATH", Some(&path)),
         ],
     );
-    let dir = attached(&world, &sshd, &tui, 3);
+    let dir = attached(&world, &sshd, &tui, 2);
     let socket = dir.join("m");
     let master = master_pid(&sshd, &socket).expect("the master");
     let connections = processes_with(&format!("ControlPath={}", socket.display()));
@@ -1897,7 +1908,7 @@ fn a_refusal_the_remote_side_writes_is_not_one() {
     sshd.count_requests();
     let status = || -> usize { sshd.requests("proxy.status").iter().map(|r| r.1).sum() };
     let mut tui = Tui::open(&world, &sshd);
-    attached(&world, &sshd, &tui, 6);
+    attached(&world, &sshd, &tui, 4);
     let teapot = sshd.dir.join("remote-bin/teapot");
     let ran = sshd.dir.join("spoof-ran");
     fs::remove_file(&teapot).expect("the remote teapot");
@@ -1909,7 +1920,17 @@ fn a_refusal_the_remote_side_writes_is_not_one() {
         ),
     );
     let spoofed = || fs::read_to_string(&ran).map_or(0, |t| t.lines().count());
-    wait_for("three sessions of the stand-in", || spoofed() >= 3);
+    // bn-wrh3k: kept sessions run the real teapot and serve every call, so
+    // the stand-in runs only on a new session, and how many the pool opens
+    // is its own business. End the remote side of every kept session: the
+    // attach needs new ones, each of which runs the stand-in and fails
+    // until it is put back.
+    for (pid, line) in teapot_test_support::procs::mentioning(world.root()) {
+        if line.contains(" engine pipe ") && !line.contains("ssh") {
+            let _ = Command::new("kill").arg(pid.to_string()).status();
+        }
+    }
+    wait_for("the stand-in to run", || spoofed() >= 1);
     fs::remove_file(&teapot).expect("the stand-in");
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_teapot"), &teapot).expect("link teapot");
     let polled = status();
@@ -1951,6 +1972,7 @@ fn a_key_passphrase_is_asked_for_once() {
             shell::word(&asked.to_string_lossy())
         ),
     );
+    sshd.count_requests();
     let mut tui = Tui::open_with(
         &world,
         &sshd,
@@ -1959,7 +1981,7 @@ fn a_key_passphrase_is_asked_for_once() {
             ("SSH_ASKPASS_REQUIRE", Some(Path::new("force"))),
         ],
     );
-    attached(&world, &sshd, &tui, 6);
+    attached(&world, &sshd, &tui, 4);
     let prompts = fs::read_to_string(&asked).unwrap_or_default();
     assert_eq!(prompts.lines().count(), 1, "{prompts}");
     assert!(prompts.contains("passphrase"), "{prompts}");
@@ -1984,8 +2006,9 @@ fn a_tui_whose_shared_ssh_ends_never_logs_in_again() {
         }
     };
     world.start();
+    sshd.count_requests();
     let mut tui = Tui::open(&world, &sshd);
-    let dir = attached(&world, &sshd, &tui, 3);
+    let dir = attached(&world, &sshd, &tui, 2);
     let socket = dir.join("m");
     let pid = master_pid(&sshd, &socket).expect("a master");
     let killed = Command::new("kill")
