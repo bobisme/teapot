@@ -104,7 +104,11 @@ pub fn refused(api: &str) -> OpError {
 pub fn source_error(name: &str, reason: &'static str, error: &CommandError) -> CommandError {
     let out = CommandError::usage(
         reason,
-        format!("cmd:{name}: {} ({})", error.message(), error.reason()),
+        format!(
+            "the payload source cmd:{name} failed: {} ({})",
+            error.message(),
+            error.reason()
+        ),
     );
     match error.fix_line() {
         Some(fix) => out.with_fix(fix),

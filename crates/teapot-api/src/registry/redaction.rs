@@ -1024,6 +1024,31 @@ mod tests {
         }
     }
 
+    /// bn-3jw9m (review cr-2rybda, th-1hdluq): a `session:` term is masked
+    /// like any other `name:value` word (a label is not kept readable: holding
+    /// it out of the whole-text pass split `Bearer`/`Basic` credentials and
+    /// PEM blocks from their secret). Every credential that crosses a
+    /// `session:` word is masked.
+    #[test]
+    fn a_session_filter_term_never_shields_the_credential_next_to_it() {
+        for (filter, secret) in [
+            ("session:Bearer OPAQUETOKEN123", "OPAQUETOKEN123"),
+            ("session:bearer OPAQUETOKEN123", "OPAQUETOKEN123"),
+            ("session:Basic OPAQUETOKEN123", "OPAQUETOKEN123"),
+            ("session:Bearer\tOPAQUETOKEN123", "OPAQUETOKEN123"),
+            ("-session:Bearer OPAQUETOKEN123", "OPAQUETOKEN123"),
+            ("(session:Bearer OPAQUETOKEN123)", "OPAQUETOKEN123"),
+            (
+                "session:-----BEGIN PRIVATE KEY-----opaque12345-----END PRIVATE KEY-----",
+                "opaque12345",
+            ),
+        ] {
+            let recorded = filter_for_record(filter);
+            assert!(!recorded.contains(secret), "{filter:?} -> {recorded:?}");
+        }
+        assert_eq!(filter_for_record("session:admin"), "session:[REDACTED]");
+    }
+
     /// bn-13yf: a credential header is found at the first colon of a word,
     /// with no white space after it, in any case, quoted as JSON or not;
     /// a cookie keeps its name and a `Set-Cookie` its attributes

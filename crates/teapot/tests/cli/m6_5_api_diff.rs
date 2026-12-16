@@ -559,7 +559,7 @@ fn leads_are_raised_once_and_a_repeat_gives_the_same_leads_and_bytes() {
         "{titles:?}"
     );
     assert!(
-        titles.contains(&"Undocumented query parameter debug: GET /v1/orders/{orderId}"),
+        titles.contains(&"Undocumented query parameter debug on GET /v1/orders/{orderId}"),
         "{titles:?}"
     );
     // Each repeat merged into the same rows.
@@ -866,10 +866,10 @@ fn literal_names_spelled_like_a_placeholder_or_the_mask_are_compared_and_raise_l
         .collect();
     assert_eq!(titles.len(), 13, "{leads:#}");
     for title in [
-        "Undocumented query parameter debug%7Bmode%7D: GET /items",
-        "Undocumented query parameter %5BREDACTED%5D: GET /items",
-        "Undocumented body parameter %7Bid%7D: POST /form",
-        "Undocumented body parameter esc%7Bape: POST /json",
+        "Undocumented query parameter debug%7Bmode%7D on GET /items",
+        "Undocumented query parameter %5BREDACTED%5D on GET /items",
+        "Undocumented body parameter %7Bid%7D on POST /form",
+        "Undocumented body parameter esc%7Bape on POST /json",
     ] {
         assert!(titles.iter().any(|t| t == title), "{title}: {titles:#?}");
     }

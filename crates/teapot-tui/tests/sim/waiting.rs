@@ -317,7 +317,7 @@ fn esc_on_the_note_hangs_up_says_what_it_means_and_shows_no_answer() {
         assert_eq!(sim.model().overlays().top(), None, "no answer is shown");
         let text = sim.screen(LARGE.0, LARGE.1).text();
         assert!(
-            text.contains("stopped waiting for a login as alice: no session was stored"),
+            text.contains("stopped waiting for a login as alice; no session was stored"),
             "{text}"
         );
 

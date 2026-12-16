@@ -72,7 +72,7 @@ fn surprise_words(surprise: Surprise, row: &MatrixRow) -> String {
         Surprise::SeenOnlyAs => {
             let seen = row.seen_in.as_ref().map_or_default(|s| s.join(", "));
             format!(
-                "seen only as {}: and this session gets it too",
+                "seen only as {} and this session gets it too",
                 words(&seen, 80)
             )
         }

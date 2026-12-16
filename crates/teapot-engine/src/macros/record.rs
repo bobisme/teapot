@@ -1564,7 +1564,7 @@ pub fn build(name: &str, flows: &[StepFlow], opts: BuildOptions<'_>) -> Result<B
                 c.fate = Fate::Ref(Reference::SessionCookie(e.name.clone()));
             }
             rules.push(format!(
-                "session.cookie.{}: set by step {} (Set-Cookie) into the session's jar, sent by step {}",
+                "session.cookie.{} is set by step {} (Set-Cookie) into the session's jar, and sent by step {}",
                 clip(&e.name),
                 e.source_step + 1,
                 e.step + 1

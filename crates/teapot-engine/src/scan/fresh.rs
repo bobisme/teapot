@@ -772,7 +772,7 @@ impl MacroLink {
         let failed = CommandError::system(
             teapot_api::commands::scan::reasons::EARLIER_STEP_FAILED,
             format!(
-                "macro {}: before step {}: {} ({}); the scan stopped and nothing was retried",
+                "macro {} failed before step {}: {} ({}); the scan stopped and nothing was retried",
                 self.mac.name,
                 self.step,
                 error.message(),

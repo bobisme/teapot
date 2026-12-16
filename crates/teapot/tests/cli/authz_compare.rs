@@ -1434,7 +1434,7 @@ fn a_login_macros_literal_fields_never_prove_own_data_and_the_notice_names_the_f
         .collect();
     for user in ["alice", "bob"] {
         let named = format!(
-            "own-data needs a declared identity for {user}: the login macro sends the user-name fields `username`, `email`: declare them with `teapot sessions set {user} --identity <value>,<value>"
+            "own-data needs a declared identity for {user} (until then such a page keeps its class); the login macro sends the user-name fields `username`, `email`, so declare them with `teapot sessions set {user} --identity <value>,<value>"
         );
         assert_eq!(
             notices.iter().filter(|n| n.starts_with(&named)).count(),
@@ -1529,7 +1529,7 @@ fn a_login_macro_with_twenty_thousand_user_fields_keeps_the_compare_quick_and_th
     assert_eq!(notices.len(), 2, "{notices:?}");
     for user in ["alice", "bob"] {
         let named = format!(
-            "own-data needs a declared identity for {user}: the login macro sends the user-name fields `username`, `email`, `login0`, `login1` and many more: declare them with `teapot sessions set {user} --identity <value>,<value>"
+            "own-data needs a declared identity for {user} (until then such a page keeps its class); the login macro sends the user-name fields `username`, `email`, `login0`, `login1` and many more, so declare them with `teapot sessions set {user} --identity <value>,<value>"
         );
         assert_eq!(
             notices.iter().filter(|n| n.starts_with(&named)).count(),

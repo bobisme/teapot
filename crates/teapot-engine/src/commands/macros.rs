@@ -306,7 +306,7 @@ fn shown(mac: &Macro, loaded: &Loaded, file: String, last: Option<LastRun>) -> M
         many => (
             format!("`teapot macros verify {macro_word} --session SESSION`"),
             format!(
-                "; the macro names the secrets of sessions {}: select the session it was made for",
+                "; the macro names the secrets of sessions {}; select the session it was made for",
                 many.join(", ")
             ),
         ),

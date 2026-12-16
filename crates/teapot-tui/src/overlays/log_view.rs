@@ -397,6 +397,164 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// bn-3jw9m: `(where it is built, the message now, the message before)`,
+    /// `{n}` the name (`a_message_built_on_a_typed_name_stays_readable`).
+    const TYPED_NAME_ROWS: &[(&str, &str, &str)] = &[
+        (
+            "authz_compare identity advice",
+            "own-data needs a declared identity for {n} (until then such a page keeps its class); declare it with `teapot sessions set {n} --identity NAME,EMAIL,ID`",
+            "own-data needs a declared identity for {n}: `teapot sessions set {n} --identity NAME,EMAIL,ID` (until then such a page keeps its class)",
+        ),
+        (
+            "authz_compare identity advice with the login macro's fields",
+            "own-data needs a declared identity for {n} (until then such a page keeps its class); the login macro sends the user-name fields `username`, `email`, so declare them with `teapot sessions set {n} --identity <value>,<value>`",
+            "own-data needs a declared identity for {n}: the login macro sends the user-name fields `username`, `email`: declare them with `teapot sessions set {n} --identity <value>,<value>` (until then such a page keeps its class)",
+        ),
+        (
+            "crawl/browser/auth.rs",
+            "every request goes through the session sender as {n}, with its cookies by cookie matching (3 for the seeds)",
+            "every request goes through the session sender as {n}: its cookies by cookie matching (3 for the seeds)",
+        ),
+        (
+            "fuzz.rs macro note",
+            "step 2 of macro {n} is fuzzed; the 1 step(s) before it run once and bind the values step 2 needs",
+            "macro {n}: step 2 is fuzzed; the 1 step(s) before it run once and bind the values step 2 needs",
+        ),
+        (
+            "lua/commands.rs script failure",
+            "{n} failed: attempt to call a nil value",
+            "{n}: attempt to call a nil value",
+        ),
+        (
+            "lua/commands.rs stopped command",
+            "{n} was stopped: the engine is shutting down",
+            "{n}: the engine is shutting down",
+        ),
+        (
+            "lua/commands.rs removed command",
+            "no command named {n} (a script reload removed it)",
+            "no command named {n}: a script reload removed it",
+        ),
+        (
+            "lua/ops/cmd.rs standard input",
+            "{n} cannot read standard input in a script; text = \"-\" reads it, so put the text itself in text",
+            "{n}: text = \"-\" reads standard input, which a script does not have; put the text itself in text",
+        ),
+        (
+            "lua/payload.rs payload source",
+            "the payload source cmd:{n} failed: the command ended (script-error)",
+            "cmd:{n}: the command ended (script-error)",
+        ),
+        (
+            "scan.rs macro steps",
+            "steps 1 to 2 of macro {n} run first (3 request(s)); at most 9 with the allowance for expired values",
+            "macro {n}: steps 1 to 2 run first (3 request(s)); at most 9 with the allowance for expired values",
+        ),
+        (
+            "scan/fresh.rs earlier step failed",
+            "macro {n} failed before step 2: the login was refused (login-refused); the scan stopped and nothing was retried",
+            "macro {n}: before step 2: the login was refused (login-refused); the scan stopped and nothing was retried",
+        ),
+        (
+            "macros/run.rs foreign secret",
+            "macro m names the secrets of session {n}, and it runs as bob; a macro may use only the secrets of the session it runs as, and nothing was sent",
+            "macro m names the secrets of session {n}, and it runs as {n}: a macro may use only the secrets of the session it runs as; nothing was sent",
+        ),
+        (
+            "macros/run.rs needs a session",
+            "macro m uses a reference, which needs a named session, and it runs as {n}; pass --session with a session's name, and nothing was sent",
+            "macro m uses a reference, which needs a named session, and it runs as {n}: pass --session with a session's name; nothing was sent",
+        ),
+        (
+            "commands/macros.rs session list",
+            "; the macro names the secrets of sessions a, {n}; select the session it was made for",
+            "; the macro names the secrets of sessions a, {n}: select the session it was made for",
+        ),
+        (
+            "macros/record.rs cookie rule",
+            "session.cookie.{n} is set by step 1 (Set-Cookie) into the session's jar, and sent by step 2",
+            "session.cookie.{n}: set by step 1 (Set-Cookie) into the session's jar, sent by step 2",
+        ),
+        (
+            "teapot-store sessions error",
+            "the stored jar of session {n} is not valid (not JSON)",
+            "session {n}: the stored jar is not valid (not JSON)",
+        ),
+        (
+            "script_commands.rs bad argument type",
+            "argument a of script command {n} has unknown type \"x\"",
+            "script command {n}: argument a has unknown type \"x\"",
+        ),
+        (
+            "TUI sessions check line",
+            "sessions check {n} · logged-in · probe https://h.test/me as {n} 200, as anon 401 · 2 units",
+            "sessions check {n}: logged-in · probe https://h.test/me: as {n} 200, as anon 401 · 2 units",
+        ),
+        (
+            "TUI sessions check done",
+            "sessions check {n} · done",
+            "sessions check {n}: done",
+        ),
+        (
+            "TUI macro line",
+            "macro {n} · completed · 3 of 3 steps done (3 units, as bob)",
+            "macro {n}: completed: 3 of 3 steps done (3 units, as bob)",
+        ),
+        (
+            "TUI login wait",
+            "stopped waiting for a login as {n}; no session was stored",
+            "stopped waiting for a login as {n}: no session was stored",
+        ),
+        (
+            "lead title (params discover)",
+            "Discovered query parameter {n} on GET /items",
+            "Discovered query parameter {n}: GET /items",
+        ),
+        (
+            "lead title (api diff)",
+            "Undocumented query parameter {n} on GET /items",
+            "Undocumented query parameter {n}: GET /items",
+        ),
+    ];
+
+    /// bn-3jw9m: a message built on a name the user chose (a session, a
+    /// macro, a script command, a parameter) puts no colon after it, so the
+    /// recorder and the log view read its reason as prose even when the name
+    /// looks sensitive (`token`, `session`). Each row is `(where it is built,
+    /// the message now, the message before)`, `{n}` the name. A message that
+    /// was read as `name: value` (the old text) loses its reason in the
+    /// recorder or the log view, or in both.
+    #[test]
+    fn a_message_built_on_a_typed_name_stays_readable() {
+        let mut wrong = Vec::new();
+        for name in ["token", "session"] {
+            for (place, now, before) in TYPED_NAME_ROWS {
+                let (now, before) = (now.replace("{n}", name), before.replace("{n}", name));
+                // A lead title is stored through the core's name rule and read
+                // back through it (`leads list`), not through the recorder.
+                let title = place.starts_with("lead title");
+                let readable = |text: &str| {
+                    teapot_core::redact::message_for_record(text) == text
+                        && mask(text) == text
+                        && (!title || Redactor::standard().text(text) == text)
+                };
+                if !readable(&now) {
+                    wrong.push(format!(
+                        "{place} ({name}): the new text is masked\n  rec: {:?}\n  log: {:?}",
+                        teapot_core::redact::message_for_record(&now),
+                        mask(&now)
+                    ));
+                }
+                if readable(&before) {
+                    wrong.push(format!(
+                        "{place} ({name}): the old text was not masked, so the row proves nothing: {before:?}"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// bn-13yf round 12: every name of the one list, bare and in quotes,
     /// with `=` and `:` and any spacing, has its value hidden
     /// (TESTMARKER-13yf-log-view-matrix).

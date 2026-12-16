@@ -1857,16 +1857,16 @@ fn dry_run(prepared: &Prepared) -> Reply<ScanReport> {
         let b = e.stages.macro_steps;
         let text = if m.each == MacroEach::Request.as_str() {
             format!(
-                "macro {}: steps 1 to {} run before every request to step {} (--macro-each \
+                "steps 1 to {} of macro {} run before every request to step {} (--macro-each \
                  request): {} request(s) of them if nothing reacts, at most {}",
-                m.name, m.earlier_steps, m.step, b.exact_if_silent, b.at_most
+                m.earlier_steps, m.name, m.step, b.exact_if_silent, b.at_most
             )
         } else {
             format!(
-                "macro {}: steps 1 to {} run first ({} request(s)); at most {} with the allowance \
+                "steps 1 to {} of macro {} run first ({} request(s)); at most {} with the allowance \
                  for expired values (per request to step {}: one control, the earlier steps \
                  again and one retry)",
-                m.name, m.earlier_steps, b.exact_if_silent, b.at_most, m.step
+                m.earlier_steps, m.name, b.exact_if_silent, b.at_most, m.step
             )
         };
         reply = reply.advise(Advice::new(AdviceLevel::Info, "macro-steps", text));

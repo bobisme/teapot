@@ -11,7 +11,7 @@ expression: body
     },
     {
       "level": "info",
-      "message": "macro checkout: step 4 is fuzzed; the 3 step(s) before it run again for every tested request and bind the values step 4 needs",
+      "message": "step 4 of macro checkout is fuzzed; the 3 step(s) before it run again for every tested request and bind the values step 4 needs",
       "type": "payload-note"
     }
   ],
@@ -31,7 +31,7 @@ expression: body
     "method": "POST",
     "mode": "sniper",
     "notes": [
-      "macro checkout: step 4 is fuzzed; the 3 step(s) before it run again for every tested request and bind the values step 4 needs"
+      "step 4 of macro checkout is fuzzed; the 3 step(s) before it run again for every tested request and bind the values step 4 needs"
     ],
     "path": "/app/api/basket",
     "payloads": [

@@ -1131,7 +1131,7 @@ fn prepare_macro(
         .max_time
         .as_secs();
     notes.push(format!(
-        "macro {name}: step {step} is fuzzed; the {earlier} step(s) before it run {} and bind the values step {step} needs",
+        "step {step} of macro {name} is fuzzed; the {earlier} step(s) before it run {} and bind the values step {step} needs",
         if each == MacroEach::Request {
             "again for every tested request"
         } else {

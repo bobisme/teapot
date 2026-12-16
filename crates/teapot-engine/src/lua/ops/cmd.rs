@@ -329,7 +329,7 @@ impl Middleware for ScriptRules {
             return Err(CommandError::usage(
                 STDIN_REASON,
                 format!(
-                    "{name}: {arg} = \"-\" reads standard input, which a script does not have; put the text itself in {arg}"
+                    "{name} cannot read standard input in a script; {arg} = \"-\" reads it, so put the text itself in {arg}"
                 ),
             )
             .with_fix(CommandLine::for_command(&words).with_tail("--help")));

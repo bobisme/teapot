@@ -121,7 +121,7 @@ pub enum DescribeError {
     #[error(transparent)]
     Registry(#[from] RegistryError),
     /// An argument type that is not one of the five.
-    #[error("script command {command}: argument {arg} has unknown type {kind:?}")]
+    #[error("argument {arg} of script command {command} has unknown type {kind:?}")]
     BadType {
         /// The command.
         command: String,
@@ -131,7 +131,7 @@ pub enum DescribeError {
         kind: String,
     },
     /// A `redact` word that is not one of the seven.
-    #[error("script command {command}: argument {arg} has unknown redact {word:?}")]
+    #[error("argument {arg} of script command {command} has unknown redact {word:?}")]
     BadRedact {
         /// The command.
         command: String,

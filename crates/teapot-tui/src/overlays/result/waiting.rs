@@ -110,7 +110,7 @@ pub fn describe(call: &Call) -> Option<Wait> {
                      The wait ends after {seconds} s."
                 ),
                 esc: "Esc: stop waiting; no session is stored.".to_owned(),
-                ended: format!("stopped waiting for a login as {name}: no session was stored"),
+                ended: format!("stopped waiting for a login as {name}; no session was stored"),
             })
         }
         "intercept.queue.list" => {

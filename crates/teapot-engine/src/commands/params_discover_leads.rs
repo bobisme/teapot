@@ -240,7 +240,7 @@ fn new_lead(cleaner: &Cleaner, s: &Source<'_>) -> Result<NewLead, &'static str> 
     let location = id.location.as_str();
     let (title, _) = cleaner.text(
         &format!(
-            "Discovered {location} parameter {clean_name}: {} {template}",
+            "Discovered {location} parameter {clean_name} on {} {template}",
             id.method
         ),
         MAX_TITLE,

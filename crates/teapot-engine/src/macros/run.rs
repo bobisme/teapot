@@ -436,7 +436,7 @@ fn foreign_secret(mac: &Macro, others: &BTreeSet<&str>, runs_as: &str) -> Comman
     let error = CommandError::refused(
         "macro-foreign-secret",
         format!(
-            "macro {} names the secrets of session{} {}, and it runs as {runs_as}: a macro may use only the secrets of the session it runs as; nothing was sent",
+            "macro {} names the secrets of session{} {}, and it runs as {runs_as}; a macro may use only the secrets of the session it runs as, and nothing was sent",
             mac.name,
             if list.len() == 1 { "" } else { "s" },
             list.join(", ")
@@ -525,7 +525,7 @@ pub fn check(
             CommandError::usage(
                 "macro-needs-session",
                 format!(
-                    "macro {} uses {reference}, which needs a named session, and it runs as {as_words}: pass --session with a session's name; nothing was sent",
+                    "macro {} uses {reference}, which needs a named session, and it runs as {as_words}; pass --session with a session's name, and nothing was sent",
                     mac.name
                 ),
             )

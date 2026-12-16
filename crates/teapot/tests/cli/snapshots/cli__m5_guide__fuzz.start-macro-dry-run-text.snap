@@ -36,4 +36,4 @@ started           -
 ended             -
 results           ""
 Note: nothing was sent; the run sends at most 24 request(s) (3 answers to the original, then 21 payload request(s)) and spends a unit for each; every one repeats a state-changing POST request: 3 of them; unmetered (no pass ceiling)
-Note: macro checkout: step 4 is fuzzed; the 3 step(s) before it run again for every tested request and bind the values step 4 needs
+Note: step 4 of macro checkout is fuzzed; the 3 step(s) before it run again for every tested request and bind the values step 4 needs

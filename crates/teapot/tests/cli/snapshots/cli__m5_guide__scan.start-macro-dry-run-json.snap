@@ -31,7 +31,7 @@ expression: body
     },
     {
       "level": "info",
-      "message": "macro checkout: steps 1 to 3 run before every request to step 4 (--macro-each request): 426 request(s) of them if nothing reacts, at most 8082",
+      "message": "steps 1 to 3 of macro checkout run before every request to step 4 (--macro-each request): 426 request(s) of them if nothing reacts, at most 8082",
       "type": "macro-steps"
     }
   ],

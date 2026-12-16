@@ -994,7 +994,7 @@ fn take_done(app: &mut App, done: Done) -> Cmd<Msg> {
         (DoneKind::Use(name), Ok(envelope)) => {
             let line = teapot_api::registry::from_wire::<DefaultChange>(envelope.value)
                 .map_or_else(
-                    |_| format!("sessions use {name}: done"),
+                    |_| format!("sessions use {name} · done"),
                     |c| {
                         let previous = c.previous.unwrap_or_else(|| "none".to_owned());
                         format!(
@@ -1009,7 +1009,7 @@ fn take_done(app: &mut App, done: Done) -> Cmd<Msg> {
         }
         (DoneKind::Resume(name), Ok(envelope)) => {
             let line = teapot_api::registry::from_wire::<SessionResumed>(envelope.value)
-                .map_or_else(|_| format!("sessions resume {name}: done"), |r| r.text());
+                .map_or_else(|_| format!("sessions resume {name} · done"), |r| r.text());
             app.show_result(Role::Success, &line);
             reread_sessions(app)
         }
@@ -1101,7 +1101,7 @@ fn reread_sessions(app: &mut App) -> Cmd<Msg> {
 
 fn check_line(name: &str, envelope: &Envelope) -> String {
     let Ok(c) = teapot_api::registry::from_wire::<SessionCheck>(envelope.value.clone()) else {
-        return format!("sessions check {name}: done");
+        return format!("sessions check {name} · done");
     };
     let state = match (
         c.state.as_deref(),
@@ -1115,7 +1115,7 @@ fn check_line(name: &str, envelope: &Envelope) -> String {
     };
     let status = |s: Option<u16>| s.map_or_else(|| "-".to_owned(), |s| s.to_string());
     let mut line = format!(
-        "sessions check {}: {state} · probe {}: as {} {}, as anon {} · {} units",
+        "sessions check {} · {state} · probe {} as {} {}, as anon {} · {} units",
         c.name,
         c.url,
         c.name,
@@ -1142,7 +1142,7 @@ fn macro_line(run: &MacroRun) -> String {
         .map_or_else(|| "with no session".to_owned(), |s| format!("as {s}"));
     let job = run.job.map_or_default(|j| format!(", job {j}"));
     format!(
-        "macro {}: {}: {done} of {} steps done ({} units, {as_session}{job})",
+        "macro {} · {} · {done} of {} steps done ({} units, {as_session}{job})",
         run.name,
         run.outcome,
         run.steps.len(),
@@ -1497,7 +1497,7 @@ pub fn check(app: &mut App) -> Cmd<Msg> {
         return Cmd::None;
     };
     let name = item.row.name;
-    app.show_result(Role::Muted, &format!("sessions check {name}: probing…"));
+    app.show_result(Role::Muted, &format!("sessions check {name} · probing…"));
     let call = Call::new("sessions.check", json!({ "name": name }));
     send(app, DoneKind::Check(name), "sessions.check", call)
 }
@@ -1827,7 +1827,7 @@ fn ask_macro(app: &mut App, name: String, session: Option<String>, error: &Comma
         if let Some(s) = &session {
             args["session"] = json!(s);
         }
-        app.show_result(Role::Muted, &format!("macros run {name}: running…"));
+        app.show_result(Role::Muted, &format!("macros run {name} · running…"));
         send(
             app,
             DoneKind::MacroRun(name),

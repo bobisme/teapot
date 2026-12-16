@@ -830,7 +830,7 @@ fn leads(compared: &Compared, at: OffsetDateTime) -> (Vec<NewLead>, u64) {
                 push(base(
                     kinds::UNDOCUMENTED_PARAMETER,
                     format!(
-                        "Undocumented {location} parameter {name}: {} {template}",
+                        "Undocumented {location} parameter {name} on {} {template}",
                         row.method
                     ),
                     Some(PointRef {

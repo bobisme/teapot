@@ -282,7 +282,7 @@ fn the_8_1_command_runs_from_the_cli_and_is_listed_while_the_engine_runs() {
     assert_eq!(error["error"]["reason"], "script-error", "{error}");
     let message = error["error"]["message"].as_str().expect("message");
     assert!(
-        message.starts_with("orders.boom: orders:22: attempt to index a nil value"),
+        message.starts_with("orders.boom failed: orders:22: attempt to index a nil value"),
         "{message}"
     );
     insta::assert_snapshot!("boom-text", stderr(&lab.run(&["orders.boom"])));

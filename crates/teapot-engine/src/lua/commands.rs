@@ -400,7 +400,7 @@ pub fn job_error(name: &str, error: JobError) -> CommandError {
         // bn-pba0: ended by the stop path: exit 4 with the stop's reason.
         JobError::Script(ScriptError {
             stop: Some(stop), ..
-        }) => refused(*stop, &format!("{name}: ")),
+        }) => refused(*stop, &format!("{name} was stopped: ")),
         JobError::Script(e) => {
             let reason = match e.kind {
                 ErrorKind::InstructionLimit => "script-instruction-limit",
@@ -414,19 +414,19 @@ pub fn job_error(name: &str, error: JobError) -> CommandError {
                 }
                 _ => "script-error",
             };
-            CommandError::usage(reason, format!("{name}: {e}"))
+            CommandError::usage(reason, format!("{name} failed: {e}"))
         }
         JobError::Refused(op) => refused(op, ""),
         JobError::Cancelled => CommandError::system("cancelled", format!("{name} was cancelled")),
         JobError::NoCommand(_) => CommandError::usage(
             reason::UNKNOWN_COMMAND,
-            format!("no command named {name}: a script reload removed it"),
+            format!("no command named {name} (a script reload removed it)"),
         )
         .with_fix("teapot commands list"),
         JobError::Unavailable(why) => {
             CommandError::system("lua-unavailable", format!("{name} cannot run now: {why}"))
         }
-        other => CommandError::system(reason::INTERNAL, format!("{name}: {other}")),
+        other => CommandError::system(reason::INTERNAL, format!("{name} failed: {other}")),
     }
 }
 
@@ -465,7 +465,7 @@ mod tests {
         );
         assert_eq!(e.exit(), Exit::Usage);
         assert_eq!(e.reason(), "script-error");
-        assert_eq!(e.message(), "orders.dump: orders:7: boom");
+        assert_eq!(e.message(), "orders.dump failed: orders:7: boom");
         let e = job_error(
             "orders.dump",
             JobError::Refused(OpError {

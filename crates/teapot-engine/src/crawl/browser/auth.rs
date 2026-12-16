@@ -83,7 +83,7 @@ fn http_words(name: &str, cookies: u64, names: &str, origins: &str, has_headers:
         String::new()
     };
     format!(
-        "every request goes through the session sender as {name}: its cookies by cookie \
+        "every request goes through the session sender as {name}, with its cookies by cookie \
          matching ({cookies} for the seeds){headers}"
     )
 }

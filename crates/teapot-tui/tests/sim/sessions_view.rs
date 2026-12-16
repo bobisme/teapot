@@ -1090,7 +1090,7 @@ fn check_use_and_resume_run_their_commands_and_say_what_came_back() {
     assert_eq!(checks.len(), 1);
     assert_eq!(checks[0].args, json!({"name": "alice"}));
     let line = status(&sim);
-    assert!(line.contains("sessions check alice: logged-in"), "{line}");
+    assert!(line.contains("sessions check alice · logged-in"), "{line}");
     assert!(line.contains("as alice 200, as anon 401"), "{line}");
     // alice is the default already.
     sim.key(Key::char('u'));
@@ -1180,7 +1180,7 @@ fn the_macros_show_their_steps_and_a_run_confirm_names_the_state_changing_ones()
     assert_eq!(runs.len(), 2);
     assert_eq!(runs[1].confirmation, Confirmation::Yes);
     assert!(
-        status(&sim).contains("macro checkout: completed: 3 of 3 steps done (3 units"),
+        status(&sim).contains("macro checkout · completed · 3 of 3 steps done (3 units"),
         "{}",
         status(&sim)
     );

@@ -59,7 +59,7 @@ pub enum SessionStoreError {
     #[error("a secret is at most {MAX_SECRET_LEN} bytes")]
     SecretTooLong,
     /// A stored row does not decode or breaks a bound. No value is quoted.
-    #[error("session {session}: the stored {column} is not valid ({why})")]
+    #[error("the stored {column} of session {session} is not valid ({why})")]
     Corrupt {
         /// The session.
         session: String,

@@ -595,7 +595,7 @@ fn undeclared_notice(
                 .and_then(fields_words)
                 .map_or_else(
                     || format!(
-                        "own-data needs a declared identity for {name}: `teapot sessions set {word} --identity NAME,EMAIL,ID` (until then such a page keeps its class)"
+                        "own-data needs a declared identity for {name} (until then such a page keeps its class); declare it with `teapot sessions set {word} --identity NAME,EMAIL,ID`"
                     ),
                     |(fields, one)| {
                         let (it, values) = if one {
@@ -604,7 +604,7 @@ fn undeclared_notice(
                             ("them", "<value>,<value>")
                         };
                         format!(
-                            "own-data needs a declared identity for {name}: the login macro sends {fields}: declare {it} with `teapot sessions set {word} --identity {values}` (until then such a page keeps its class)"
+                            "own-data needs a declared identity for {name} (until then such a page keeps its class); the login macro sends {fields}, so declare {it} with `teapot sessions set {word} --identity {values}`"
                         )
                     },
                 );
@@ -1153,11 +1153,11 @@ mod tests {
         assert_eq!(
             notices,
             [
-                "own-data needs a declared identity for alice: the login macro sends a user-name field `login_hint`: declare it with `teapot sessions set alice --identity <value>` (until then such a page keeps its class)",
-                "own-data needs a declared identity for carol: the login macro sends the user-name fields `username`, `email`: declare them with `teapot sessions set carol --identity <value>,<value>` (until then such a page keeps its class)",
-                "own-data needs a declared identity for erin: the login macro sends the user-name fields `user0`, `user1`, `user2`, `user3` and many more: declare them with `teapot sessions set erin --identity <value>,<value>` (until then such a page keeps its class)",
-                "own-data needs a declared identity for frank: the login macro sends the user-name fields `login` and 12 more: declare them with `teapot sessions set frank --identity <value>,<value>` (until then such a page keeps its class)",
-                "own-data needs a declared identity for gina: the login macro sends 3 user-name fields whose names are not shown: declare them with `teapot sessions set gina --identity <value>,<value>` (until then such a page keeps its class)",
+                "own-data needs a declared identity for alice (until then such a page keeps its class); the login macro sends a user-name field `login_hint`, so declare it with `teapot sessions set alice --identity <value>`",
+                "own-data needs a declared identity for carol (until then such a page keeps its class); the login macro sends the user-name fields `username`, `email`, so declare them with `teapot sessions set carol --identity <value>,<value>`",
+                "own-data needs a declared identity for erin (until then such a page keeps its class); the login macro sends the user-name fields `user0`, `user1`, `user2`, `user3` and many more, so declare them with `teapot sessions set erin --identity <value>,<value>`",
+                "own-data needs a declared identity for frank (until then such a page keeps its class); the login macro sends the user-name fields `login` and 12 more, so declare them with `teapot sessions set frank --identity <value>,<value>`",
+                "own-data needs a declared identity for gina (until then such a page keeps its class); the login macro sends 3 user-name fields whose names are not shown, so declare them with `teapot sessions set gina --identity <value>,<value>`",
             ],
             "{notices:#?}"
         );

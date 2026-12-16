@@ -128,7 +128,10 @@ fn the_8_1_command_is_described_run_and_fails_with_its_line() {
             .expect_err("fails");
         assert_eq!(err.exit(), Exit::Usage);
         assert_eq!(err.reason(), "script-error");
-        assert_eq!(err.message(), "orders.boom: orders:10: no orders here");
+        assert_eq!(
+            err.message(),
+            "orders.boom failed: orders:10: no orders here"
+        );
     });
     lua.stop();
 }

@@ -40,7 +40,7 @@ POST /api/cart                           R       K       K
 
 
 
-bob on GET /api/orders/{id} https://shop.test: same: got what alice got · SURPRISING, seen only as alice: and this session gets it too
+bob on GET /api/orders/{id} https://shop.test: same: got what alice got · SURPRISING, seen only as alice and this session gets it too
 Enter: diff #57 and #59 · status 200 · 131 bytes · at 2026-11-21T10:00:00Z · seen in: alice
 Sp public · So seen only as · S! check · D different · N denied · B blocked · K skipped · R reference · . untested · ! surprising
 
