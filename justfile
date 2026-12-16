@@ -49,9 +49,17 @@ lint:
 # change that touches a `cfg(feature)` item or a crate's features.
 lint-crates:
     #!/usr/bin/env bash
-    set -u
+    set -euo pipefail
     failed=()
-    for crate in $(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[].name'); do
+    # bn-odlj3: the inventory is read into a variable first, so a failing
+    # cargo metadata or jq stops the recipe here (set -e, pipefail) instead of
+    # leaving the loop with no crates to check.
+    crates=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[].name')
+    if [ -z "$crates" ]; then
+        echo "lint-crates: the crate inventory is empty; nothing was checked" >&2
+        exit 1
+    fi
+    for crate in $crates; do
         echo "== cargo clippy -p $crate"
         cargo clippy -p "$crate" --all-targets --locked -- -D warnings || failed+=("$crate")
     done
