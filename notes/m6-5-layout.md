@@ -240,7 +240,8 @@ about mixed builds beyond this rule.
   of `--remote`.
 - New dependencies (YAML reader, QR encoder, word list) must build and
   pass `cargo deny` there.
-- "Every supported platform" in bn-23n5 means this one. Adding macOS,
+- "Every supported platform" in bn-23n5 means this one. What ran where,
+  and the limits, are in `notes/m6-5-qualification.md`. Adding macOS,
   Linux arm64, musl or Windows needs its own bone with a native `just
   check`, `teapot doctor`, capture through `teapot run`, a browser smoke
   and a CI job, as `docs/limits.md` says.
@@ -423,7 +424,7 @@ bn-15m8 own no files.
 | bn-cr34 | 1 | `testbed/endpoints/app/{api_docs,hidden_params,jwt}.rs` and their fixture files | App router and module lists, after the existing groups | bn-204y |
 | bn-3mos | 2 | v24 file and `schema_v24.rs` (planned as v15), body index rebuild, results added to `notes/m6-5-fts-design.md` | `store/index.rs` and `store/index/`; body phrase path in `store/filter_sql.rs`; start-up rebuild hook; `MIGRATIONS` tail after bn-i3c1 | bn-1u2z, bn-204y |
 | bn-2zg9 | 2 | `{api,engine}/commands/upstream_override.rs`, `lab-tests/m6_5_override.rs` | Override state in `engine/challenge/mod.rs` and `engine/upstream/mod.rs`; refusal text in `engine/upstream/impersonate.rs`; TUI notice action; `bot-protection` topic step | bn-204y, bn-2s4b, bn-2fg4 (new), bn-3nsj (new) |
-| bn-23n5 | 4 | `lab-tests/m6_5_containment.rs`, `cli-tests/leakage_m6_5.rs`, `cli-tests/m6_5_help.rs` (M6.5 surface check), help-alone agent trial | Reuses the fake ssh harness and setup lab | Every feature leaf (tracker list) |
+| bn-23n5 | 4 | `cli-tests/m6_5_release.rs` (containment, canary sweep, control ports, help-alone trial; planned as `lab-tests/m6_5_containment.rs`, `cli-tests/leakage_m6_5.rs`, `cli-tests/m6_5_help.rs`), the M6.5 surface check in `cli-tests/m6_surface.rs`, `notes/m6-5-qualification.md` | Reuses the fake ssh harness and setup lab | Every feature leaf (tracker list) |
 | bn-1844 | Exit | `notes/m6-5-exit.md`, `cli-tests/m6_5_exit.rs`, workspace version `0.2.0` | README, `docs/limits.md`, install text, plan section 11 | bn-1u2z, bn-23n5, bn-3mos |
 
 ### Other open m6-5 bones

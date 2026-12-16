@@ -182,6 +182,8 @@ mod m6_5_proxy_setup;
 mod m6_5_proxy_qr;
 // bn-2zg9: upstream override list|clear.
 mod m6_5_override;
+// bn-23n5: the release 1.1 qualification across features.
+mod m6_5_release;
 // bn-1n7m: --remote over ssh.
 mod fake_ssh;
 mod m6_5_remote;

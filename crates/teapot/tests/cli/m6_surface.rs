@@ -221,6 +221,92 @@ fn every_m6_command_has_exactly_one_surface_and_published_snapshots() {
     }
 }
 
+/// bn-23n5: the M6.5 slot of the registry (`commands/mod.rs`, from the
+/// M6.5 line to the M6 line, the M7 `oob` commands with it), declaration
+/// to command. The M6 check above reads only the M6 slot.
+pub const M6_5_DECLARATIONS: &[(&str, &str)] = &[
+    ("api_import::ApiImport", "api.import"),
+    ("api_infer::ApiInfer", "api.infer"),
+    ("api_diff::ApiDiff", "api.diff"),
+    ("params_discover::ParamsDiscover", "params.discover"),
+    ("token::TokenDecode", "token.decode"),
+    ("token_edit::TokenEdit", "token.edit"),
+    ("token_edit::TokenSign", "token.sign"),
+    ("token_crack::TokenCrack", "token.crack"),
+    ("token_attack::TokenAttack", "token.attack"),
+    ("baselines::BaselinesSave", "baselines.save"),
+    ("baselines::BaselinesList", "baselines.list"),
+    ("baselines::BaselinesShow", "baselines.show"),
+    ("baselines::BaselinesExport", "baselines.export"),
+    ("baselines::BaselinesImport", "baselines.import"),
+    ("baselines_diff::BaselinesDiff", "baselines.diff"),
+    ("proxy_setup::ProxySetupCommand", "proxy.setup"),
+    ("proxy_qr::ProxyQrCommand", "proxy.qr"),
+    (
+        "upstream_override::UpstreamOverrideList",
+        "upstream.override.list",
+    ),
+    (
+        "upstream_override::UpstreamOverrideClear",
+        "upstream.override.clear",
+    ),
+    ("oob::OobStatus", "oob.status"),
+    ("oob::OobMint", "oob.mint"),
+    ("oob::OobPoll", "oob.poll"),
+    ("oob::OobShow", "oob.show"),
+    ("oob::OobExport", "oob.export"),
+];
+
+/// bn-23n5: every command of the M6.5 slot is mapped, registered, owned by
+/// exactly one surface of [`SURFACES`] and has its help and schema
+/// snapshots (the M6 check above covers the M6 slot only).
+#[test]
+fn every_m6_5_command_has_exactly_one_surface_and_published_snapshots() {
+    use std::collections::BTreeSet;
+    use teapot_api::commands::all;
+
+    let registry = include_str!("../../../teapot-api/src/commands/mod.rs");
+    let slot = registry
+        .split("// M6.5 (notes/m6-5-layout.md): register each command")
+        .nth(1)
+        .expect("M6.5 registry slot")
+        .split("// M6 (notes/m6-layout.md): register each command")
+        .next()
+        .expect("end of slot");
+    let declarations: BTreeSet<_> = slot
+        .lines()
+        .filter_map(|line| {
+            line.trim()
+                .strip_prefix("CommandInfo::of::<")?
+                .split_once('>')
+                .map(|(name, _)| name)
+        })
+        .collect();
+    let mapped: BTreeSet<_> = M6_5_DECLARATIONS.iter().map(|(decl, _)| *decl).collect();
+    assert_eq!(
+        declarations, mapped,
+        "update the M6.5 declaration mapping and register a surface"
+    );
+    let infos = all().expect("registry");
+    let snapshots = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cli/snapshots");
+    for &(_, command) in M6_5_DECLARATIONS {
+        assert!(
+            infos.iter().any(|info| info.name() == command),
+            "{command} is not registered"
+        );
+        let owners: Vec<&str> = SURFACES
+            .iter()
+            .filter(|s| s.commands.contains(&command))
+            .map(|s| s.bone)
+            .collect();
+        assert_eq!(owners.len(), 1, "{command}: surfaces {owners:?}");
+        for kind in ["help", "schema"] {
+            let path = snapshots.join(format!("cli__snapshots__{kind}-{command}.snap"));
+            assert!(path.is_file(), "{command}: missing {}", path.display());
+        }
+    }
+}
+
 /// Run the public guide JSON and return the published lines in order.
 pub fn guide_commands(name: &str) -> Vec<String> {
     let out = crate::exit_codes::teapot(&["guide", name, "--json"]);
