@@ -1261,6 +1261,12 @@ fn stop_forwards_a_paused_websocket_message_without_waiting_for_the_open_upgrade
 )]
 fn shutdown_waits_for_the_released_flow_after_an_unrelated_flow_finishes() {
     let world = World::new();
+    // The drain bound is wall-clock (default 5 s) and this test releases the
+    // flows itself, in steps that a loaded machine can stretch past it. A
+    // grace far above any step keeps the drain waiting for the test's signal
+    // (bn-1s6bv); every read below still has its own `GUARD` bound.
+    let output = world.run(&["config", "set", "proxy.shutdown-grace-secs", "120"]);
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
     let origin = std::net::TcpListener::bind("127.0.0.1:0").expect("origin");
     let address = origin.local_addr().expect("address");
     let (tx, rx) = std::sync::mpsc::channel();
