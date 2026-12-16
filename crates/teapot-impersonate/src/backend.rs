@@ -1394,9 +1394,9 @@ async fn send_one_inner(
     order.insert("Host");
     for (name, value) in &request.scope.headers {
         let parsed_name = wreq::header::HeaderName::from_bytes(name.as_bytes())
-            .map_err(|error| format!("invalid header name {name:?}: {error}"))?;
+            .map_err(|error| format!("header name {name:?} is not valid ({error})"))?;
         let parsed_value = wreq::header::HeaderValue::from_bytes(value.as_bytes())
-            .map_err(|error| format!("invalid value for header {name:?}: {error}"))?;
+            .map_err(|error| format!("the value of header {name:?} is not valid ({error})"))?;
         order.insert(name.clone());
         builder = builder.header(parsed_name, parsed_value);
     }
@@ -1685,7 +1685,7 @@ fn validate_request_scope(request: &RequestScope) -> Result<(), String> {
         .map_err(|error| format!("invalid User-Agent header: {error}"))?;
     for (name, value) in &request.headers {
         wreq::header::HeaderName::from_bytes(name.as_bytes())
-            .map_err(|error| format!("invalid header name {name:?}: {error}"))?;
+            .map_err(|error| format!("header name {name:?} is not valid ({error})"))?;
         if [
             "host",
             "user-agent",
@@ -1708,7 +1708,7 @@ fn validate_request_scope(request: &RequestScope) -> Result<(), String> {
             ));
         }
         wreq::header::HeaderValue::from_bytes(value.as_bytes())
-            .map_err(|error| format!("invalid value for header {name:?}: {error}"))?;
+            .map_err(|error| format!("the value of header {name:?} is not valid ({error})"))?;
     }
     Ok(())
 }
@@ -2829,7 +2829,10 @@ mod tests {
         let error = gate
             .authorize_for(Duration::from_secs(30), &scope)
             .expect_err("newline-bearing header must not be authorized");
-        assert!(error.contains("invalid value"), "{error}");
+        assert!(
+            error.contains(r#"the value of header "X-Bad" is not valid"#),
+            "{error}"
+        );
     }
 
     #[test]
@@ -3006,6 +3009,46 @@ mod tests {
             "malformed Connection response header; rebuilt response was refused"
         );
         server.join().expect("join malformed response server");
+    }
+
+    /// bn-3ih89: an invalid header name or value is refused with no colon
+    /// after the name the user typed: a recorded message reads a sensitive
+    /// name before a colon (`"X-Api-Key": `) as one that gives a value and
+    /// withholds the reason after it.
+    #[test]
+    fn an_invalid_header_is_refused_with_no_colon_after_its_name() {
+        let address = "127.0.0.1:9".parse().expect("address");
+        let gate = AuthorizationGate::new();
+        for (name, value, said) in [
+            (
+                "X-Api-Key",
+                "a\nb",
+                r#"the value of header "X-Api-Key" is not valid ("#,
+            ),
+            (
+                "X Api Key",
+                "v",
+                r#"header name "X Api Key" is not valid ("#,
+            ),
+        ] {
+            let scope = RequestScope {
+                profile: BrowserProfile::Firefox(151),
+                head: false,
+                scheme: "http".to_owned(),
+                tls_server_name: "approved.invalid".to_owned(),
+                checked_addr: address,
+                host_header: "approved.example".to_owned(),
+                path_and_query: "/".to_owned(),
+                user_agent: FIREFOX_UA.to_owned(),
+                headers: vec![(name.to_owned(), value.to_owned())],
+                accept_invalid_certificate: false,
+            };
+            let error = gate
+                .authorize_for(Duration::from_secs(30), &scope)
+                .expect_err("an invalid header must not be authorized");
+            assert!(error.starts_with(said), "{name}: {error}");
+            assert!(!error.contains(&format!("{name:?}:")), "{error}");
+        }
     }
 
     #[test]

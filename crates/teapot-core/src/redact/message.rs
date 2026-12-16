@@ -54,7 +54,13 @@
 //! The error builders cite a spec in this grammar (`--at {spec:?}`,
 //! `p1:` ids); a mark the builder passes would not reach the job end
 //! messages, the macro texts, clap's errors and the other callers that
-//! record plain text, so the grammar is the one mechanism.
+//! record plain text, so the grammar is the one mechanism. An error that
+//! cites another name the user typed (a cookie, a header, a flag) puts no
+//! colon after it (bn-3ih89): `the value of --cookie is not valid: ...`,
+//! not `--cookie: ...`, whose reason the rules above withhold.
+//!
+//! [`hold_selectors`] is the one reading of selectors for every masker of
+//! free text: this recorder and the TUI's log view (bn-3ih89).
 
 use std::ops::Range;
 
@@ -93,30 +99,47 @@ pub fn message_for_record(text: &str) -> String {
     // secret format, a `secret:` parameter) may take the name for one.
     let cleaned = shield_secret_refs(&without_userinfo(text));
     let redactor = Redactor::standard();
-    // bn-1mmnk: each selector is held out of the name rules as one place
-    // mark, then written back with only the secret formats read in it. A
-    // text that already holds a mark's character is read with no selector
-    // (fail closed), and so is one whose marks did not come through whole.
-    let spans = if cleaned.contains(is_mark_char) {
-        Vec::new()
-    } else {
-        selectors(&cleaned)
-    };
-    if spans.is_empty() {
-        return record(&redactor, &cleaned);
+    hold_selectors(&cleaned, |marked| record(&redactor, marked))
+        .unwrap_or_else(|| record(&redactor, &cleaned))
+}
+
+/// `text` masked by `mask` with each selector of it ([`selectors`]) held
+/// out of `mask`'s rules, then written back (bn-1mmnk, bn-3ih89).
+///
+/// A selector is written back as it stood, with only the secret formats and
+/// the secret of a `user:secret@host` token masked in it (module docs "What
+/// is a value").
+///
+/// The one reading of selectors for every masker of free text: this
+/// recorder ([`message_for_record`]) and the TUI's log view (bn-3ih89). Each
+/// selector becomes a place mark (private-use characters, none of them a
+/// name, a separator, a quote or white space to any rule) while `mask`
+/// runs, so a selector where a value stands (`token: --at cookie:x`, a
+/// quoted value, a header field) is masked with that value and is gone.
+///
+/// `None` when no selector is held, and the caller masks the text with no
+/// selector: there is none, the text already holds a mark's character (fail
+/// closed), or the marks did not come back whole, once each and at a word
+/// start (a mark glued to the text before it was read inside a word).
+pub fn hold_selectors(text: &str, mask: impl FnOnce(&str) -> String) -> Option<String> {
+    if text.contains(is_mark_char) {
+        return None;
     }
-    let mut marked = String::with_capacity(cleaned.len());
+    let spans = selectors(text);
+    if spans.is_empty() {
+        return None;
+    }
+    let mut marked = String::with_capacity(text.len());
     let mut held = Vec::with_capacity(spans.len());
     let mut at = 0;
     for (i, span) in spans.into_iter().enumerate() {
-        marked.push_str(&cleaned[at..span.start]);
+        marked.push_str(&text[at..span.start]);
         push_mark(i, &mut marked);
-        held.push(&cleaned[span.clone()]);
+        held.push(&text[span.clone()]);
         at = span.end;
     }
-    marked.push_str(&cleaned[at..]);
-    let recorded = record(&redactor, &marked);
-    unmark(&redactor, &recorded, &held).unwrap_or_else(|| record(&redactor, &cleaned))
+    marked.push_str(&text[at..]);
+    unmark(&Redactor::standard(), &mask(&marked), &held)
 }
 
 /// [`message_for_record`] over `cleaned` (user information removed, secret
@@ -255,27 +278,8 @@ pub fn header_pairs(redactor: &Redactor, text: &str) -> Vec<HeaderPair> {
     let mut found = Vec::new();
     let reader = scan::Reader::new(bytes);
     for key in reader.keys() {
-        // bn-13yf round 14: a non-ASCII name is judged by the name it
-        // imitates (`ascii_projection`, the one rule of teapot-core).
-        let name = key.name.as_deref().map(|n| {
-            if n.is_ascii() {
-                n.to_owned()
-            } else {
-                ascii_projection(n)
-            }
-        });
-        // bn-13yf round 16: teapot-core's one header-kind decision. A field
-        // (`Authorization`, `Cookie`, `Set-Cookie`, their lookalikes and
-        // suffix forms), or another sensitive name written as a header line
-        // (`X-Api-Key: v`); a quoted key that hides its name is withheld
-        // whole (fail closed).
-        let kind = match name.as_deref() {
-            None => HeaderKind::Word,
-            Some(name) => match redactor.header_kind(name.as_bytes()) {
-                kind if kind.is_field() => kind,
-                HeaderKind::Word if reads_as_header_line(name) => HeaderKind::Word,
-                _ => continue,
-            },
+        let Some(kind) = header_line_kind(redactor, key.name.as_deref()) else {
+            continue;
         };
         if let Some(value) = reader.value(&key, End::Field) {
             // th-yscks1: what is kept per value is charged to the reader.
@@ -328,6 +332,36 @@ pub fn header_pairs(redactor: &Redactor, text: &str) -> Vec<HeaderPair> {
             }
         })
         .collect()
+}
+
+/// How free text gives the value of a key named `name` (decoded; `None` for
+/// a quoted key that hides its name): as a header field's, to the end of
+/// the field, or (`None`) not at all.
+///
+/// bn-13yf round 16: teapot-core's one header-kind decision. A field
+/// (`Authorization`, `Cookie`, `Set-Cookie`, their lookalikes and suffix
+/// forms) by its kind; another sensitive name written as a header line
+/// (`X-Api-Key: v`) and a key that hides its name as [`HeaderKind::Word`],
+/// withheld whole (fail closed). bn-13yf round 14: a non-ASCII name is
+/// judged by the name it imitates ([`ascii_projection`]). The recorder's
+/// pairs ([`header_pairs`]) and the TUI's log view read it (bn-3ih89).
+#[must_use]
+pub fn header_line_kind(redactor: &Redactor, name: Option<&str>) -> Option<HeaderKind> {
+    let Some(name) = name else {
+        return Some(HeaderKind::Word);
+    };
+    let projected;
+    let name = if name.is_ascii() {
+        name
+    } else {
+        projected = ascii_projection(name);
+        &projected
+    };
+    match redactor.header_kind(name.as_bytes()) {
+        kind if kind.is_field() => Some(kind),
+        HeaderKind::Word if reads_as_header_line(name) => Some(HeaderKind::Word),
+        _ => None,
+    }
 }
 
 /// The names whose value is a credential only where an authentication
@@ -466,7 +500,7 @@ fn push_mark(n: usize, out: &mut String) {
 }
 
 /// `recorded` with each place mark written back as its selector, the secret
-/// formats masked in it. A mark withheld with a value is gone, and so is
+/// formats and the secret of a `user:secret@host` token masked in it. A mark withheld with a value is gone, and so is
 /// its selector. `None` when a mark did not come through whole or comes
 /// twice: the caller reads the text again with no selector.
 ///
@@ -501,8 +535,10 @@ fn unmark(redactor: &Redactor, recorded: &str, held: &[&str]) -> Option<String> 
         if std::mem::replace(written.get_mut(n)?, true) {
             return None;
         }
+        // The user information is removed before a recorded text is read
+        // (a no-op there); the log view reads its text as it came.
         out.push_str(&String::from_utf8_lossy(
-            &redactor.formats(selector.as_bytes()),
+            &redactor.formats(&super::mask_userinfo(selector.as_bytes())),
         ));
         rest = &rest[end..];
     }
@@ -930,6 +966,39 @@ mod tests {
         }
         assert_eq!(selectors(&text).len(), 4000);
         assert_eq!(message_for_record(&text), text);
+    }
+
+    /// bn-3ih89: an error that cites a name the user typed puts no colon
+    /// after it, so its reason reads as prose; with the colon, the text
+    /// cannot tell the reason from a value, and it is withheld (fail
+    /// closed). The shapes of the error builders, as they write them.
+    #[test]
+    fn a_reason_after_a_typed_name_reads_as_prose() {
+        for (now, before) in [
+            (
+                "a cookie is refused: the session's jar does not take the cookie session (the cookie is for another host)",
+                "a cookie is refused: the session's jar does not take the cookie session: the cookie is for another host",
+            ),
+            (
+                "the value of --show-secret is not valid: a switch takes none",
+                "--show-secret: takes no value",
+            ),
+            (
+                r#"the value of header "X-Api-Key" is not valid (failed to parse header value)"#,
+                r#"invalid value for header "X-Api-Key": failed to parse header value"#,
+            ),
+            (
+                r#"header name "Cookie" is not valid (invalid HTTP header name)"#,
+                r#"invalid header name "Cookie": invalid HTTP header name"#,
+            ),
+            (
+                "cannot open the file named in --secret (not found)",
+                "cannot open the file named in --secret: not found",
+            ),
+        ] {
+            assert_eq!(message_for_record(now), now);
+            assert_ne!(message_for_record(before), before);
+        }
     }
 
     /// bn-1mmnk: a mark that comes twice, out of range or cut is no mark:

@@ -1069,7 +1069,7 @@ pub fn resolve_input(
                 let mut file = std::fs::File::open(cwd.join(path)).map_err(|e| {
                     CommandError::usage(
                         "value-file-unreadable",
-                        format!("cannot open the file named in --{key}: {}", e.kind()),
+                        format!("cannot open the file named in --{key} ({})", e.kind()),
                     )
                 })?;
                 read_value(&mut file, "the file")?

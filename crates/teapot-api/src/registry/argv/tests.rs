@@ -535,3 +535,40 @@ fn a_line_error_never_repeats_a_userinfo_secret() {
         made.report()
     );
 }
+
+/// bn-3ih89: a bad value's error puts no colon after the name the user
+/// typed, so a recorded message reads its reason as prose: under a
+/// sensitive name (`--show-secret`, `<TOKEN>`) the reason is kept whole.
+/// A reason quotes the value only for a typed flag (a number, a boolean,
+/// a choice), and no typed flag has a name the recorder reads as
+/// sensitive, so no value typed for a credential is quoted by one.
+#[test]
+fn a_bad_value_keeps_its_reason_when_recorded() {
+    let record = teapot_core::redact::message_for_record;
+    let c = catalog();
+    for (line, reason) in [
+        ("token crack --show-secret=yes x", "a switch takes none"),
+        ("flows list --format yaml", "is not one of"),
+        ("flows list --limit many", "is not a whole number"),
+    ] {
+        let e = c.parse_line(line).expect_err(line).to_string();
+        assert!(e.contains(reason), "{line}: {e}");
+        assert_eq!(record(&e), e, "{line}");
+    }
+    let sensitive = |name: &str| record(&format!("{name}: a b")) != format!("{name}: a b");
+    assert!(sensitive("--show-secret") && sensitive("<TOKEN>"));
+    let mut quoted = Vec::new();
+    for info in crate::commands::all()
+        .expect("valid")
+        .iter()
+        .chain(&crate::commands::debug::all().expect("valid"))
+    {
+        for arg in info.args() {
+            let typed = !matches!(arg.value, ValueType::String) && arg.kind != ArgKind::Switch;
+            if typed && sensitive(&flag_name(arg)) {
+                quoted.push(format!("{} {}", info.name(), flag_name(arg)));
+            }
+        }
+    }
+    assert!(quoted.is_empty(), "{quoted:?}");
+}

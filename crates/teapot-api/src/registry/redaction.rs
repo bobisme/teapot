@@ -998,6 +998,32 @@ mod tests {
         assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 
+    /// bn-3ih89: a filter term that names a header (`header:cookie`,
+    /// `req.header:authorization`, `has:cookie`) is a name and is recorded as
+    /// it is; a term that gives one a value (`header:x-api-key=v`), and a
+    /// word that is no filter term (`cookie:sid`: the filter has no
+    /// `cookie:` field), are withheld. A filter holds no point selector.
+    #[test]
+    fn a_filter_term_that_names_a_header_is_kept() {
+        for kept in [
+            "header:cookie",
+            "req.header:authorization",
+            "res.header:set-cookie or header:x-api-key",
+            "has:cookie host:a.test",
+            "body:token",
+        ] {
+            assert_eq!(filter_for_record(kept), kept);
+        }
+        for (filter, value) in [
+            ("header:x-api-key=V1ak", "V1ak"),
+            ("header:cookie=sid=V2ck", "V2ck"),
+            ("header:authorization=Bearer", "Bearer"),
+            ("cookie:V3ck", "V3ck"),
+        ] {
+            assert!(!filter_for_record(filter).contains(value), "{filter}");
+        }
+    }
+
     /// bn-13yf: a credential header is found at the first colon of a word,
     /// with no white space after it, in any case, quoted as JSON or not;
     /// a cookie keeps its name and a `Set-Cookie` its attributes

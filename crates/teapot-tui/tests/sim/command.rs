@@ -278,10 +278,12 @@ fn a_bad_value_error_never_repeats_a_typed_credential() {
         .collect();
     assert!(!error.is_empty(), "the error is shown: {text}");
     for line in error {
-        assert!(line.contains("--limit:"), "the flag is named: {line}");
+        // bn-3ih89: no colon after the flag's name.
+        let named = "the value of --limit is not valid:";
+        assert!(line.contains(named), "the flag is named: {line}");
         // The error is the text after the marked word; the typed line is
         // above it, where the person typed it.
-        let shown = line.rsplit_once("--limit:").map_or(line, |(_, e)| e);
+        let shown = line.rsplit_once(named).map_or(line, |(_, e)| e);
         for marker in ["T13u", "T13p", "AKIA13YFTUIXQ7Z3X9W2"] {
             assert!(!shown.contains(marker), "{marker} in {line}");
         }

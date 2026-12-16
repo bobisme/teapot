@@ -141,7 +141,11 @@ pub enum LineErrorKind {
     #[error("{0} needs a value")]
     MissingValue(String),
     /// A value of the wrong type.
-    #[error("{name}: {why}")]
+    ///
+    /// bn-3ih89: no colon follows the name. A recorded message reads a
+    /// sensitive name before a colon (`--cookie:`, `--session:`) as one
+    /// that gives a value, and withholds the reason after it.
+    #[error("the value of {name} is not valid: {why}")]
     BadValue {
         /// The flag or the positional's name.
         name: String,
@@ -335,7 +339,7 @@ impl GlobalFlags {
                 return Err(LineError::new(
                     LineErrorKind::BadValue {
                         name: long,
-                        why: "takes no value".to_owned(),
+                        why: "a switch takes none".to_owned(),
                     },
                     span,
                 ));
@@ -1279,7 +1283,7 @@ fn shorts(
                 return Err(LineError::new(
                     LineErrorKind::BadValue {
                         name: flag_name(spec),
-                        why: "takes no value".to_owned(),
+                        why: "a switch takes none".to_owned(),
                     },
                     word.span.clone(),
                 ));
@@ -1354,7 +1358,7 @@ fn arguments(
                 return Err(LineError::new(
                     LineErrorKind::BadValue {
                         name: flag_name(spec),
-                        why: "takes no value".to_owned(),
+                        why: "a switch takes none".to_owned(),
                     },
                     word.span.clone(),
                 ));

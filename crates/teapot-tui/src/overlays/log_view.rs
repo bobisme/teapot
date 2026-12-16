@@ -11,7 +11,10 @@
 //! [`mask`] replaces the value of anything that names a credential
 //! (`authorization`, `cookie`, `set-cookie`, `token`, `password`, ...) and
 //! any `Bearer`/`Basic` token with `[redacted]`. It errs on the side of
-//! hiding: a cookie or authorization value is hidden to the end of the line.
+//! hiding: a cookie or authorization value is hidden to the end of the line,
+//! and so is a sensitive name written as a header line (`X-Api-Key: v`).
+//! teapot's own point selectors (`--at cookie:session`) are read as the
+//! message recorder reads them, by its one rule (bn-3ih89).
 //!
 //! Keys: Up/Down or `k`/`j`, PageUp/PageDown, Home, End (follow), `w` toggles
 //! warnings and errors only, Esc or `L` closes.
@@ -21,7 +24,7 @@
 use std::borrow::Cow;
 
 use teapot_core::redact::scan::{self, End};
-use teapot_core::redact::{HeaderKind, Redactor};
+use teapot_core::redact::{HeaderKind, Redactor, message};
 
 use crate::app::{App, Msg, actions};
 use crate::render_backend::modal::fill_overlay;
@@ -35,6 +38,19 @@ pub const REDACTED: &str = "[redacted]";
 
 /// `text` with credential values replaced by [`REDACTED`].
 ///
+/// bn-3ih89: teapot's own point selectors (`--at cookie:session`,
+/// `p1:cookie:sid`) are read by the message recorder's one rule
+/// ([`message::hold_selectors`]): a selector stays readable, one where a
+/// value stands is hidden with that value, and the rest of the line is
+/// masked by [`mask_values`].
+#[must_use]
+pub fn mask(text: &str) -> Cow<'_, str> {
+    message::hold_selectors(text, |marked| mask_values(marked).into_owned())
+        .map_or_else(|| mask_values(text), Cow::Owned)
+}
+
+/// `text` with credential values replaced by [`REDACTED`], no selector read.
+///
 /// Policy only (bn-13yf round 14): keys and values are read by teapot-core's
 /// one tokenizer ([`scan`]: a name bare or quoted, decoded; a quoted key
 /// that hides its name is sensitive), and how a value is read by its one
@@ -45,8 +61,7 @@ pub const REDACTED: &str = "[redacted]";
 /// value. A `Bearer`/`Basic` word followed by a
 /// token hides the token anywhere, and so does the secret of a
 /// `user:secret@host` token, with a scheme before it or not (bn-3jfd).
-#[must_use]
-pub fn mask(text: &str) -> Cow<'_, str> {
+fn mask_values(text: &str) -> Cow<'_, str> {
     let bytes = text.as_bytes();
     let redactor = Redactor::standard();
     // (range, extent) of each value to replace ([`scan::union`]).
@@ -72,7 +87,10 @@ pub fn mask(text: &str) -> Cow<'_, str> {
             .name
             .as_deref()
             .map_or(HeaderKind::Word, |n| redactor.header_kind(n.as_bytes()));
-        if kind.is_field() {
+        // bn-3ih89: a field, a sensitive name written as a header line
+        // (`X-Api-Key: a b`) and a key that hides its name, by the
+        // recorder's one decision, are hidden to the end of the line.
+        if kind.is_field() || message::header_line_kind(&redactor, key.name.as_deref()).is_some() {
             // Policy: a field is hidden to the end of the line.
             let start = reader.value_start(&key);
             if start < text.len() && !keep(start..text.len(), start..text.len()) {
@@ -342,6 +360,41 @@ mod tests {
                 assert!(!shown.contains(value), "{:?} -> {shown:?}", case.text);
             }
         }
+    }
+
+    /// bn-3ih89: the log view reads a line's selectors by the recorder's
+    /// one rule. Every row of the selector table, the bypasses of review
+    /// cr-2pd8ut among them, read as the line came (not recorded first):
+    /// a text of selectors only is shown as it is, no value of a row is
+    /// shown, and each selector the recorder writes back is shown too.
+    #[test]
+    fn the_selector_table_reads_the_same_in_the_log() {
+        use teapot_core::redact::message::{SELECTOR_CASES, selectors};
+        let mut wrong = Vec::new();
+        for case in SELECTOR_CASES {
+            let shown = mask(case.text);
+            let recorded = teapot_core::redact::message_for_record(case.text);
+            let leaked = case.values.iter().any(|v| shown.contains(v));
+            let widened = case.values.is_empty() && shown != case.text;
+            // A selector the recorder withholds is never shown; one it
+            // shows is, but where the log hides a field to the end of the
+            // line (its policy: `{"Cookie": "a=1"} --at cookie:a`).
+            let lost = selectors(case.text)
+                .into_iter()
+                .map(|s| &case.text[s])
+                .any(|s| match (recorded.contains(s), shown.contains(s)) {
+                    (false, true) => true,
+                    (true, false) => !shown.ends_with(REDACTED),
+                    _ => false,
+                });
+            if leaked || widened || lost {
+                wrong.push(format!(
+                    "{:?}\n  log: {shown:?}\n  rec: {recorded:?}",
+                    case.text
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// bn-13yf round 12: every name of the one list, bare and in quotes,

@@ -199,7 +199,7 @@ fn fill_session(conn: &mut Connection, fill: &SessionFill) -> Result<(), Command
         for cookie in &fill.cookies {
             cookie.store_in(&mut session.jar, fill.now).map_err(|why| {
                 bad_cookie(&format!(
-                    "the session's jar does not take the cookie {}: {why}",
+                    "the session's jar does not take the cookie {} ({why})",
                     cookie.name.escape_default()
                 ))
             })?;
