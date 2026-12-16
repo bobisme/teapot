@@ -258,7 +258,7 @@ expression: pretty(schema)
           },
           "doubted": {
             "default": 0,
-            "description": "Findings this collection marked doubtful (`doubt:\ncontrol-late`): their point's control label was called after the\nfinding was recorded. They stay findings and still fail `--fail-on`.",
+            "description": "Findings this collection marked doubtful (`doubt:\ncontrol-late`): their point's control label was called after the\nfinding was decided. They stay findings and still fail `--fail-on`.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -624,7 +624,7 @@ expression: pretty(schema)
                 "type": "null"
               }
             ],
-            "description": "The verdicts on the blind checks' interactions this poll\njudged (labels of scans that ended); absent when it judged none."
+            "description": "The verdicts on the blind checks' interactions this poll\njudged (labels of scans that ended); absent when it judged none and\nmarked no finding doubtful."
           },
           "changed": {
             "description": "Listed with an id the project holds under another label, digest or\nlength: never copied over the stored row. Any makes the poll fail\nits gate (`oob-interaction-changed`, exit 3).",

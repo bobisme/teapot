@@ -655,7 +655,7 @@ pub struct ScanFindings {
     pub ids: Vec<i64>,
     /// Of them, the ids (the first [`LISTED`]) of those marked
     /// doubtful (`doubt` in `findings show`: a blind check's control label
-    /// called after the finding was recorded). They still count, by
+    /// called after the finding was decided). They still count, by
     /// severity and in every gate. Absent when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub doubtful: Vec<i64>,

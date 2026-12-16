@@ -54,13 +54,17 @@
 //! verified) and a label's other callback names.
 //! Version 19 is `sql/v19_oob_doubt.sql` (bn-9ys7f, plan 9.12): the
 //! server's two times of a mint (`arrived_ns`, `replied_ns`) and a finding's
-//! `doubt` (a path-fetch control called after the finding was recorded),
+//! `doubt` (a path-fetch control called after the finding was decided),
 //! a control label's `late_checked_ns` (its points' findings were searched
 //! once) and the `oob_labels_control` index the search reads.
 //! Version 20 is `sql/v20_oob_write_time.sql` (bn-bpe4, plan 9.12): a
 //! blind send's write time (`oob_sends.written_ns`, NULL when unknown) and
 //! the verdict word `write-unknown`; `oob_verdicts` is made again with its
 //! rows.
+//! Version 21 is `sql/v21_oob_doubt_source.sql` (bn-25qzi, plan 9.12):
+//! a control's `doubt_source` (the interaction of its first `control`
+//! verdict; filled from a v20 store's earliest) and the
+//! `oob_labels_unpropagated` index of the called controls never searched.
 //!
 //! Migrations run only under the engine lock (plan 5.1): see
 //! [`crate::project::ProjectDir::acquire`]. Every connection checks the result
@@ -206,6 +210,12 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 20,
         sql: &[include_str!("../sql/v20_oob_write_time.sql")],
+    },
+    // bn-25qzi (plan 9.12): a control's doubt source and the index of the
+    // controls never searched (tests/schema_v21.rs).
+    Migration {
+        version: 21,
+        sql: &[include_str!("../sql/v21_oob_doubt_source.sql")],
     },
 ];
 

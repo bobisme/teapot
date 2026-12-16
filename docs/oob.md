@@ -476,12 +476,16 @@ listing. If there is one, the point is `path-fetch`; otherwise the
 interaction is the finding. A control called after that is past the
 window and decides nothing.
 
-It does make the finding doubtful. A collection that judges an
-interaction of a control label whose point already has a finding marks
-that finding with `doubt`: `reason` `control-late`, `at` (the control's
-time, the server's clock), the control's `interaction` and `label`, its
-`source` and `source_verified`. The path may fetch what it sees on a
-queue slower than the window, so the finding's callback may have been the
+It does make the finding doubtful. A finding whose point's control has a
+callback judged `control` carries `doubt`: `reason` `control-late`, `at`
+(the time of the control's first callback judged `control`, the server's
+clock), the control's `interaction` and `label`, its `source` and
+`source_verified`. The rule holds whatever came first and whichever
+process wrote it: the control's first verdict marks the findings of its
+points in the same write, and a finding is written in one write with its
+verdict, which marks it when its control was judged called already (by
+another poll, say). The path may fetch what it sees on a queue slower
+than the window, so the finding's callback may have been the
 path's. `findings show` shows the doubt (JSON and text), and so does every
 export (`doubt` in JSON and SARIF, a `Doubt:` line in Markdown). The poll's
 tally counts what it marked (`doubted`, `doubted_ids`), with the advice
@@ -490,7 +494,12 @@ findings it found. A finding keeps its first doubt.
 
 Teapot looks for a control's findings once: at the first collection that
 judges the control called. A target that calls the control again and
-again makes no more of this work.
+again makes no more of this work: the doubt is decided at the control's
+first verdict, and each later callback or finding reads it by its key. A
+collection also looks for the findings of controls judged called whose
+findings were never looked for, at most 200 a collection (the next one
+goes on): an older teapot wrote the control's verdict and the search
+apart, so a process that stopped between them left them unsearched.
 
 Doubt is information, not a pass. The finding is not removed, and its
 verdict, state and severity stay. A doubtful finding still fails

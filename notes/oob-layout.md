@@ -1382,3 +1382,75 @@ Scourge's follow-ups for the blind checks, with the lead's design calls.
   exports. With round 1's order (cut, then scrub) the three unit tests
   and the CLI test fail (proptest's smallest case: 236 spaces before the
   URL in the target).
+
+## 19. As built (bn-25qzi)
+
+A late control's doubt is derived from the store, so neither a crash nor
+a settle in another process can leave a finding undoubted. bn-9ys7f
+claimed a control and searched its findings in a write after the
+control's verdict, and wrote a finding and its verdict in two writes.
+Two gaps: a process that stopped after the control's verdict never
+searched (a later poll found nothing left to judge), and a finding whose
+verdict another settle wrote after the search was never found.
+
+- **One rule, one place.** `teapot_store::oob::judge` writes every
+  verdict, in the caller's transaction, with the doubt it implies. A
+  `control` verdict decides the control's doubt source when it has none
+  (`oob_labels.doubt_source`, store v21: this, the first, `control`
+  interaction) and marks the findings of the control's points
+  (`doubt_controlled`, claimed once by `late_checked_ns`). A verdict that
+  names a finding marks it when its point's control has a source
+  (`doubt_finding`). The doubt is built from the source's interaction
+  (`control_doubt`), not carried by the settle. SQLite runs one write at
+  a time, so the later of the two writes sees the earlier, in any order
+  and from any process. `insert_verdict` is `judge` without the marked
+  list.
+- **Bounded by construction** (review th-2qfx3s). Round 1 read the
+  control's first `control` interaction from its verdicts on every later
+  verdict: a scan and sort of the control's whole history, so 100,000
+  callbacks to one control made a poll quadratic. Now the doubt is
+  decided once, and every statement of a verdict's doubt besides the one
+  search per control reads or writes one row by its key (`KEYED`). Tests:
+  `the_doubts_statements_read_by_key_and_the_unsearched_by_their_index`
+  (query plans) and
+  `a_controls_later_verdicts_cost_the_same_however_many_callbacks_came`
+  (the keyed statements' VM steps for a later control verdict and a
+  finding verdict are the same after 10,000 callbacks as after one).
+- **The finding and its verdict are one write.**
+  `teapot_store::findings::record_then` runs a step in the finding's
+  transaction; `Recorder::record_linked` takes it, and the blind check's
+  `record` writes the verdict (`judge`) and keeps the interaction there.
+  A verdict another settle wrote first undoes the finding's write: before,
+  the finding was merged (its `seen_count` grew) and left with no verdict.
+- **The settle's own check.** `settle` first runs `doubt_unclaimed`: the
+  controls of its jobs on its server with a source and no claim
+  (`store::unclaimed_controls`, through the partial index
+  `oob_labels_unpropagated`, which holds only them). Review th-3ap2ir: it
+  reads first and asks for the writer only when there is one, so a poll
+  with capture stopped and nothing to recover answers as before (CLI test
+  `a_poll_with_capture_stopped_and_nothing_to_recover_answers_empty`).
+  Review th-1omtp1: one settle searches at most `BATCH` (200) controls;
+  the rest stay in the store and the next settle goes on (test
+  `the_search_of_unsearched_controls_goes_on_past_its_cap`). With the
+  writes above, only a store an older build left has such controls. A
+  poll reports the tally when it marked a finding, even with nothing
+  judged.
+- **Store v21** (`sql/v21_oob_doubt_source.sql`): `doubt_source`, filled
+  in the migration from each control's earliest `control` verdict (by
+  arrival, then id) in one pass, and the index. **Decision** (lead): claims
+  stay. A v20 control that was claimed was searched; a finding a v20 race
+  missed after that search is not marked by the upgrade.
+- **Removed.** `LateControls` and `doubt_late`: the batch keeps nothing
+  per control now (review th-2581tl's bound is moot), and its test went
+  with it.
+- **Tests.** Store (`tests/oob_late_control.rs`, two connections on one
+  file): the finding written after another settle judged its control;
+  the control judged after the finding; two threads racing on 40 points.
+  `tests/schema_v21.rs`: a v20 project upgrades; a claimed control keeps
+  its claim and takes its earliest callback as source; an unclaimed one
+  is listed, searched and its finding marked once. CLI
+  `a_control_judged_before_a_crash_still_marks_the_finding_at_the_next_poll`:
+  a real scan and poll, then the store as a v20 crash leaves it after
+  the upgrade (a source, no claim, no doubt); the next poll marks the
+  finding with the first doubt, judging nothing. On main the store and
+  CLI tests fail.

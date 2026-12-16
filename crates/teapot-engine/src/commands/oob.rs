@@ -1378,7 +1378,9 @@ async fn poll(ctx: &EngineCtx, args: OobPollArgs) -> Result<Reply<OobPolled>, Co
         foreign: tally.foreign,
         matched,
         interactions,
-        blind: (blind.judged > 0 || blind.pending > 0).then(|| blind.clone()),
+        // bn-25qzi: a poll that judged nothing new can still mark a finding
+        // doubtful (a control judged by a process that stopped first).
+        blind: (blind.judged > 0 || blind.pending > 0 || blind.doubted > 0).then(|| blind.clone()),
     });
     reply = poll_advice(reply, ours.is_empty(), &tally);
     // bn-76hd: a target sharing teapot's egress, a path that fetches all.

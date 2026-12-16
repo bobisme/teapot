@@ -342,6 +342,11 @@ const fn invalid(field: &'static str, problem: &'static str) -> RecordError {
     RecordError::Invalid { field, problem }
 }
 
+/// bn-25qzi: what a finding write runs in its own transaction after the
+/// finding's row ([`Recorder::record_linked`]); `None` undoes the write.
+pub(crate) type Then<T> =
+    Arc<dyn Fn(&Connection, &store::Recorded) -> Result<Option<T>, FindingError> + Send + Sync>;
+
 /// One write for the store writer, run again when the job's row is missing.
 type WriteFn<R> = Arc<
     dyn Fn(&mut Connection) -> teapot_store::writer::WriterJobOutcome<Result<R, FindingError>>
@@ -720,6 +725,40 @@ impl Recorder {
         report: CheckReport,
         lifecycle: Option<FindingWrite>,
     ) -> Result<Outcome, RecordError> {
+        let then: Then<()> = Arc::new(|_, _| Ok(Some(())));
+        let (outcome, ()) = self
+            .record_inner(cx, check, report, lifecycle, then)
+            .await?
+            .ok_or_else(|| store_error(FindingError::Invalid("a finding write undone".into())))?;
+        Ok(outcome)
+    }
+
+    /// bn-25qzi: records one report of `check` and runs `then` in the same
+    /// transaction, after the finding's row is written
+    /// ([`store::record_then`]). `then` returning `None` undoes the write:
+    /// nothing is recorded and this returns `None`.
+    ///
+    /// # Errors
+    ///
+    /// [`RecordError`]; nothing is written on an error.
+    pub(crate) async fn record_linked<T: Send + 'static>(
+        &self,
+        cx: &Cx,
+        check: &CheckInfo,
+        report: CheckReport,
+        then: Then<T>,
+    ) -> Result<Option<(Outcome, T)>, RecordError> {
+        self.record_inner(cx, check, report, None, then).await
+    }
+
+    async fn record_inner<T: Send + 'static>(
+        &self,
+        cx: &Cx,
+        check: &CheckInfo,
+        report: CheckReport,
+        lifecycle: Option<FindingWrite>,
+        then: Then<T>,
+    ) -> Result<Option<(Outcome, T)>, RecordError> {
         let at = self.clock.now_utc();
         let job = report.job;
         let built = self.build(check, report, at)?;
@@ -746,12 +785,16 @@ impl Recorder {
                 job,
                 at,
             };
-            let recorded = match store::record(conn, &report, &tests) {
-                Ok(recorded) => recorded,
-                Err(error) => {
-                    return teapot_store::writer::WriterJobOutcome::no_flow_change(Err(error));
-                }
-            };
+            let (recorded, linked) =
+                match store::record_then(conn, &report, &tests, |c, r| then(c, r)) {
+                    Ok(Some(done)) => done,
+                    Ok(None) => {
+                        return teapot_store::writer::WriterJobOutcome::no_flow_change(Ok(None));
+                    }
+                    Err(error) => {
+                        return teapot_store::writer::WriterJobOutcome::no_flow_change(Err(error));
+                    }
+                };
             // bn-1b46: the row is committed: say so before anything else can
             // cancel the caller.
             if let Some(lifecycle) = &lifecycle {
@@ -774,11 +817,14 @@ impl Recorder {
                     severity: f.severity,
                     counts,
                 });
-                Ok((recorded, raised))
+                Ok(Some((recorded, raised, linked)))
             })();
             teapot_store::writer::WriterJobOutcome::changed(result, changed)
         });
-        let ((recorded, raised), attempts) = self.write(cx, job, write).await?;
+        let (done, attempts) = self.write(cx, job, write).await?;
+        let Some((recorded, raised, linked)) = done else {
+            return Ok(None);
+        };
         tracing::debug!(
             check = %finding.check_id,
             finding = recorded.id,
@@ -786,14 +832,17 @@ impl Recorder {
             raised,
             "finding recorded"
         );
-        Ok(Outcome {
-            recorded,
-            group_key: group,
-            confidence_raised: raised,
-            evidence_cut: built.evidence_cut,
-            text_cut: built.text_cut,
-            attempts,
-        })
+        Ok(Some((
+            Outcome {
+                recorded,
+                group_key: group,
+                confidence_raised: raised,
+                evidence_cut: built.evidence_cut,
+                text_cut: built.text_cut,
+                attempts,
+            },
+            linked,
+        )))
     }
 
     /// Records endpoint tests alone: a scan that found nothing still

@@ -506,7 +506,7 @@ expression: pretty(schema)
           },
           "doubted": {
             "default": 0,
-            "description": "Findings this collection marked doubtful (`doubt:\ncontrol-late`): their point's control label was called after the\nfinding was recorded. They stay findings and still fail `--fail-on`.",
+            "description": "Findings this collection marked doubtful (`doubt:\ncontrol-late`): their point's control label was called after the\nfinding was decided. They stay findings and still fail `--fail-on`.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -786,7 +786,7 @@ expression: pretty(schema)
             "description": "Open findings this scan found, by severity."
           },
           "doubtful": {
-            "description": "Of them, the ids (the first [`LISTED`]) of those marked\ndoubtful (`doubt` in `findings show`: a blind check's control label\ncalled after the finding was recorded). They still count, by\nseverity and in every gate. Absent when none.",
+            "description": "Of them, the ids (the first [`LISTED`]) of those marked\ndoubtful (`doubt` in `findings show`: a blind check's control label\ncalled after the finding was decided). They still count, by\nseverity and in every gate. Absent when none.",
             "items": {
               "format": "int64",
               "type": "integer"

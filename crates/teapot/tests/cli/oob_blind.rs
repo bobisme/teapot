@@ -429,6 +429,33 @@ impl World {
         polled["polled"]["blind"].clone()
     }
 
+    /// bn-25qzi: stops the engine, runs `edit` on the project's store
+    /// under the engine lock, and starts the engine again as [`World::new`]
+    /// did.
+    fn with_engine_stopped(&self, edit: impl FnOnce(&teapot_store::annotate::Connection)) {
+        self.ok(&["proxy", "stop", "--timeout", "10"]);
+        {
+            let dir = teapot_store::project::ProjectDir::new(self.project());
+            let acquired = dir.acquire("test").expect("acquire");
+            let conn = teapot_store::open::open_write(&dir, &acquired.lock).expect("open");
+            edit(&conn);
+        }
+        let pass = self
+            .root()
+            .join("engagement.pass.toml")
+            .display()
+            .to_string();
+        self.ok(&[
+            "proxy",
+            "start",
+            "--detach",
+            "--listen",
+            "127.0.0.1:0",
+            "--pass",
+            &pass,
+        ]);
+    }
+
     fn store(&self) -> teapot_store::annotate::Connection {
         let dir = teapot_store::project::ProjectDir::new(self.project());
         teapot_store::open::open_read(&dir).expect("open")
@@ -1818,6 +1845,101 @@ fn a_control_called_after_the_finding_marks_it_doubtful_and_it_still_fails_the_g
         serde_json::json!([id]),
         "{reply:#}"
     );
+}
+
+/// bn-25qzi, the crash case: a process judged the control's callback and
+/// stopped before it searched the control's findings (before bn-25qzi the
+/// verdict and the search were two writes). The store holds the control's
+/// verdict, no claim and an undoubted finding. The next poll has nothing
+/// left to judge, yet derives the doubt from the store and marks the
+/// finding, once.
+#[test]
+fn a_control_judged_before_a_crash_still_marks_the_finding_at_the_next_poll() {
+    let oob = Oob::start();
+    oob.callbacks_from(TARGET, false);
+    let w = World::new(Some(&oob), "");
+    let flow = w.import(
+        "GET",
+        "/app/blind/unfurlfirst?url=https%3A%2F%2Fexample.test%2F",
+        None,
+    );
+    let window = ["--points", "query", "--oob-window", "1", "--oob-wait", "6"];
+    let scan = w.scan(&flow, "ssrf.oob", &window);
+    let matched = &scan["oob"]["matched"];
+    assert_eq!(matched["findings"], 1, "{scan:#}");
+    let id = matched["finding_ids"][0].as_i64().expect("finding id");
+    assert!(blind::flush() >= 1);
+    let (exit, polled) = w.json(&["oob", "poll"]);
+    assert_eq!(exit, 0, "{polled:#}");
+    assert_eq!(polled["polled"]["blind"]["doubted"], 1, "{polled:#}");
+    let (_, shown) = w.json(&["findings", "show", &id.to_string()]);
+    let first = shown["finding"]["doubt"].clone();
+    assert_eq!(first["reason"], "control-late", "{shown:#}");
+
+    // What the crash left: the control's verdict is written, its search
+    // never ran.
+    w.with_engine_stopped(|conn| {
+        conn.execute("UPDATE findings SET doubt = NULL WHERE id = ?1", [id])
+            .expect("no doubt");
+        conn.execute_batch("UPDATE oob_labels SET late_checked_ns = NULL")
+            .expect("no claim");
+    });
+    let (_, shown) = w.json(&["findings", "show", &id.to_string()]);
+    assert!(shown["finding"]["doubt"].is_null(), "{shown:#}");
+    let judged = w.verdicts();
+    assert!(judged.iter().any(|v| v.2 == "control"), "{judged:?}");
+
+    let (exit, polled) = w.json(&["oob", "poll"]);
+    assert_eq!(exit, 0, "{polled:#}");
+    let tally = &polled["polled"]["blind"];
+    assert_eq!(tally["doubted"], 1, "{polled:#}");
+    assert_eq!(tally["doubted_ids"], serde_json::json!([id]), "{tally:#}");
+    assert_eq!(tally["judged"], 0, "nothing new was judged: {tally:#}");
+    assert!(
+        advice_types(&polled)
+            .iter()
+            .any(|t| t == "oob-control-late"),
+        "{polled:#}"
+    );
+    let (_, shown) = w.json(&["findings", "show", &id.to_string()]);
+    assert_eq!(shown["finding"]["doubt"], first, "{shown:#}");
+    assert_eq!(w.verdicts(), judged, "no verdict changed");
+    // Searched once: the next poll marks nothing.
+    let (exit, again) = w.json(&["oob", "poll"]);
+    assert_eq!(exit, 0, "{again:#}");
+    assert!(again["polled"]["blind"].is_null(), "{again:#}");
+}
+
+/// bn-25qzi, review th-3ap2ir: with capture stopped (a free-space floor no
+/// disk meets) and no labels, `teapot oob poll` answers an empty poll, as
+/// before the late-control check: the check reads the store first and
+/// asks for the writer only when it has a control to search.
+#[test]
+fn a_poll_with_capture_stopped_and_nothing_to_recover_answers_empty() {
+    let oob = Oob::start();
+    let w = World::new(Some(&oob), "");
+    w.ok(&["config", "set", "budget.min-free-mib", "1099511627776"]);
+    w.ok(&["config", "set", "budget.check-ms", "100"]);
+    // The engine reads the budget when it starts.
+    w.with_engine_stopped(|_| {});
+    let deadline = Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let (_, status) = w.json(&["proxy", "status"]);
+        if status["proxy"]["health"]["capture"]["state"] == "capture-failed" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "capture never stopped: {status:#}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let (exit, polled) = w.json(&["oob", "poll"]);
+    assert_eq!(exit, 0, "{polled:#}");
+    let polled = &polled["polled"];
+    assert_eq!(polled["listed"], 0, "{polled:#}");
+    assert_eq!(polled["matched"], 0, "{polled:#}");
+    assert!(polled["blind"].is_null(), "{polled:#}");
 }
 
 /// bn-9ys7f: the mint answer gives the server's time of the request's

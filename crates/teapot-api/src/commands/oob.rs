@@ -373,7 +373,8 @@ pub struct OobPolled {
     /// The first of them, oldest first (at most 1000).
     pub interactions: Vec<OobInteraction>,
     /// The verdicts on the blind checks' interactions this poll
-    /// judged (labels of scans that ended); absent when it judged none.
+    /// judged (labels of scans that ended); absent when it judged none and
+    /// marked no finding doubtful.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blind: Option<OobBlind>,
 }
@@ -453,7 +454,7 @@ pub struct OobBlind {
     pub excluded_listed: u64,
     /// Findings this collection marked doubtful (`doubt:
     /// control-late`): their point's control label was called after the
-    /// finding was recorded. They stay findings and still fail `--fail-on`.
+    /// finding was decided. They stay findings and still fail `--fail-on`.
     #[serde(default)]
     pub doubted: u64,
     /// Their ids (the first 50). Absent when none.

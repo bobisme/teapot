@@ -123,12 +123,20 @@
 //! interaction is the finding. A control call after that is past the window
 //! and decides nothing.
 //!
-//! bn-9ys7f: it does mark the finding doubtful. When a collection judges an
-//! interaction of a control label whose point already has a finding, the
-//! finding gets `doubt` (`control-late`, the control's time, interaction,
-//! label and source; [`doubt_late`]). Nothing is withdrawn: the verdict,
-//! the state and the severity stay, and a doubtful finding still fails
-//! `--fail-on`. The poll's (or scan's) tally counts it (`doubted`).
+//! bn-9ys7f: it does mark the finding doubtful. A finding whose point's
+//! control has an interaction judged `control` gets `doubt`
+//! (`control-late`, the control's time, interaction, label and source).
+//! Nothing is withdrawn: the verdict, the state and the severity stay, and
+//! a doubtful finding still fails `--fail-on`. The poll's (or scan's)
+//! tally counts it (`doubted`).
+//!
+//! bn-25qzi: the doubt is derived from the store, in one place
+//! ([`store::judge`]): every verdict write marks what it implies, so the
+//! later of a finding's verdict and its control's verdict marks the
+//! finding, whatever the order or the process. A finding and its verdict
+//! are one write ([`record`]), and a settle first searches every called
+//! control never searched ([`doubt_unclaimed`]: what an older build that
+//! stopped between the two writes left).
 //!
 //! # Clock
 //!
@@ -186,7 +194,7 @@
 //!
 //! Owner: bn-283t.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
@@ -204,14 +212,14 @@ use teapot_core::points::Point;
 use teapot_lua::api::check::CheckReg;
 use teapot_lua::api::check_ctx::OobResult;
 use teapot_store::config::oob::SourceNet;
-use teapot_store::findings::{DOUBT_CONTROL_LATE, Doubt};
+use teapot_store::findings::FindingError;
 use teapot_store::oob::{self as store, InteractionRow, Jobs, LabelRow, SendRow, VerdictRow};
 
 use crate::commands::findings::reader;
 use crate::commands::oob::{LabelAsk, collect_ours, mint_label, nanos, store_error, write_in};
 use crate::engine::EngineCtx;
 use crate::findings::clean;
-use crate::findings::{CheckInfo, CheckReport, point_ref};
+use crate::findings::{CheckInfo, CheckReport, Then, point_ref};
 use crate::jobs::JobRef;
 use crate::oob::Api;
 
@@ -1235,6 +1243,13 @@ pub async fn settle(
     let ctx = api.ctx();
     let (origin, pin) = (api.binding.origin.clone(), api.binding.pin_text());
     let mut tally = Tally::default();
+    // bn-25qzi: a called control whose points' findings were never
+    // searched (an older build stopped between the control's verdict and
+    // its search) is searched now, from the store. Every verdict written below carries its own doubt
+    // ([`store::judge`]).
+    for id in doubt_unclaimed(cx, ctx, &origin, &pin, jobs).await? {
+        tally.doubted(id);
+    }
     // Past the last interaction read: a pending one stays unjudged.
     let mut after: Option<(i64, String)> = None;
     for _ in 0..MAX_ROUNDS {
@@ -1248,10 +1263,6 @@ pub async fn settle(
             break;
         };
         after = Some((last.received_ns, last.id.clone()));
-        // The controls this batch judged called, for their late check at
-        // the batch's end: once per control, not per call, and never more
-        // than one batch of small records ([`LateControls`]).
-        let mut controls = LateControls::default();
         for (label, interaction) in batch {
             let blind = blind_of(&label)?;
             let (sends, control) = {
@@ -1268,7 +1279,7 @@ pub async fn settle(
                 &blind.excluded,
                 &interaction,
             );
-            let finding = if v == Verdict::Finding {
+            if v == Verdict::Finding {
                 let at = decide.and_then(|d| {
                     decide_after(&label, &sends, blind.window_ns, d.delay_ns)
                         .map(|at| (d.listed_ns, at))
@@ -1280,43 +1291,30 @@ pub async fn settle(
                         continue;
                     }
                 }
-                Some(record(cx, ctx, &label, &blind, &sends, &interaction, late).await?)
-            } else {
-                None
-            };
+            }
             let row = VerdictRow {
                 interaction: interaction.id.clone(),
                 label: label.label.clone(),
                 verdict: v.as_str().to_owned(),
-                finding,
+                finding: None,
                 late,
                 at: nanos(ctx.clock.now_utc()),
             };
-            // bn-bpe4: a callback merged into a finding is counted and,
-            // among its first `KEPT_INTERACTIONS`, kept in its detail,
-            // scrubbed as the detail is, once: in the verdict's own write.
-            let kept = finding.map(|id| {
-                (
-                    id,
-                    ctx.findings
-                        .clean_detail(&interaction_detail(&interaction, &|t| {
-                            ctx.findings.scrub_text(t)
-                        })),
-                )
-            });
-            let written = write_in(cx, ctx, move |tx| {
-                let written = store::insert_verdict(tx, &row).map_err(|e| store_error(&e))?;
-                if written && let Some((id, entry)) = &kept {
-                    store::keep_interaction(tx, *id, entry, KEPT_INTERACTIONS)
-                        .map_err(|e| store_error(&e))?;
-                }
-                Ok(written)
-            })
-            .await?;
-            if !written {
-                // Judged by another poll in the meantime.
+            let judged = if v == Verdict::Finding {
+                record(cx, ctx, &label, &blind, &sends, &interaction, row)
+                    .await?
+                    .map(|(id, doubted)| (Some(id), doubted))
+            } else {
+                write_in(cx, ctx, move |tx| {
+                    store::judge(tx, &row).map_err(|e| store_error(&e))
+                })
+                .await?
+                .map(|doubted| (None, doubted))
+            };
+            let Some((finding, doubted)) = judged else {
+                // Judged by another settle in the meantime.
                 continue;
-            }
+            };
             tally.verdict(v);
             if let Some(id) = finding {
                 tally.finding(id, late);
@@ -1324,12 +1322,7 @@ pub async fn settle(
             if v.inconclusive() {
                 tally.inconclusive(&label.label, &blind, v);
             }
-            if v == Verdict::Control {
-                controls.note(&label, &interaction);
-            }
-        }
-        for (control, doubt) in controls.0 {
-            for id in doubt_late(cx, ctx, control, doubt).await? {
+            for id in doubted {
                 tally.doubted(id);
             }
         }
@@ -1337,72 +1330,34 @@ pub async fn settle(
     Ok(tally.out)
 }
 
-/// Review th-2581tl: the controls one batch of `settle` judged called, for
-/// their late check: per control, the doubt its first interaction gives
-/// (the label, the interaction's id, time and source, whether the source
-/// is verified), never the interaction's head, body or raw bytes.
+/// bn-25qzi: marks the findings of at most [`BATCH`] called controls of
+/// `jobs` on `server` with `pin` that were never searched
+/// ([`store::unclaimed_controls`]) doubtful, in one write, and returns the
+/// ones it marked.
 ///
-/// Every field is bounded: the labels and the id are 26 ASCII bytes (their
-/// store columns), the time and the source at most 256 bytes each (the
-/// poll refuses a longer one, `wire::MAX_SHORT_TEXT`; the store takes at
-/// most 64 characters): 603 bytes of text an entry. `settle` runs the
-/// checks at the end of each batch and starts a new set, so a pass holds
-/// at most [`BATCH`] entries, at most 120,600 bytes of text, whatever the
-/// number of controls or the size of their callbacks.
-#[derive(Debug, Default)]
-struct LateControls(BTreeMap<String, Doubt>);
-
-/// The most text bytes one [`LateControls`] entry holds: the control label
-/// (the key and the doubt's `label`), the reason, the time, the
-/// interaction id and the source.
-#[cfg(test)]
-const MAX_LATE_CONTROL_BYTES: usize = 26
-    + 26
-    + DOUBT_CONTROL_LATE.len()
-    + teapot_oob::wire::MAX_SHORT_TEXT
-    + 26
-    + teapot_oob::wire::MAX_SHORT_TEXT;
-
-impl LateControls {
-    /// Notes that `i` called `control`; the first call in the batch stays.
-    fn note(&mut self, control: &LabelRow, i: &InteractionRow) {
-        self.0
-            .entry(control.label.clone())
-            .or_insert_with(|| Doubt {
-                reason: DOUBT_CONTROL_LATE.to_owned(),
-                at: i.received_at.clone(),
-                interaction: i.id.clone(),
-                label: control.label.clone(),
-                source: i.source.clone(),
-                source_verified: i.source_verified,
-            });
-    }
-}
-
-/// bn-9ys7f: `control` was judged called, first by the interaction
-/// `doubt` names in this batch: marks every finding already recorded for
-/// the control's points doubtful (`control-late`, module docs "Deciding"),
-/// and returns the ones it marked. A point's finding is recorded only once
-/// a collection that listed every interaction found its control uncalled,
-/// so a control judged after it was called after that collection. The
-/// finding is not withdrawn and its verdict, state and severity stay: doubt
-/// is information, and a doubtful finding still fails `--fail-on`. A
-/// finding already doubtful keeps its first doubt.
-///
-/// Review th-1u58og: the work is bounded. `settle` calls this once per
-/// control a batch judged called, not once per callback, and the store
-/// searches a control's points once in the project's life
-/// ([`store::doubt_controlled`]: a later call finds the control claimed
-/// and does no search), through an index on the control.
-async fn doubt_late(
+/// A control's verdict and its search are one write ([`store::judge`]), so
+/// this finds controls only in a store an older build left (one that
+/// stopped between the two writes). Review th-3ap2ir: it reads first and
+/// asks for the writer only when there is one, so a settle with nothing to
+/// recover needs no writer, as before. Review th-1omtp1: one settle
+/// searches at most [`BATCH`] controls; the rest stay unclaimed in the
+/// store and the next settle goes on with them.
+async fn doubt_unclaimed(
     cx: &Cx,
     ctx: &EngineCtx,
-    control: String,
-    doubt: Doubt,
+    server: &str,
+    pin: &str,
+    jobs: Jobs,
 ) -> Result<Vec<i64>, CommandError> {
+    let any = store::unclaimed_controls(&reader(ctx)?, server, pin, jobs, 1)
+        .map_err(|e| store_error(&e))?;
+    if any.is_empty() {
+        return Ok(Vec::new());
+    }
     let at = nanos(ctx.clock.now_utc());
+    let (server, pin) = (server.to_owned(), pin.to_owned());
     write_in(cx, ctx, move |tx| {
-        store::doubt_controlled(tx, &control, &doubt, at).map_err(|e| store_error(&e))
+        store::doubt_unclaimed(tx, &server, &pin, jobs, at, BATCH).map_err(|e| store_error(&e))
     })
     .await
 }
@@ -1563,8 +1518,9 @@ async fn record(
     blind: &Blind,
     sends: &[SendRow],
     i: &InteractionRow,
-    late: bool,
-) -> Result<i64, CommandError> {
+    row: VerdictRow,
+) -> Result<Option<(i64, Vec<i64>)>, CommandError> {
+    let late = row.late;
     let info = blind.info()?;
     // A finding's label has its times and (bn-bpe4) every send its write
     // time (`verdict`).
@@ -1615,12 +1571,43 @@ async fn record(
         "window_secs": blind.window_ns.map(|w| w / 1_000_000_000),
         "matched_by": "an interaction with the label, from a verified address outside the excluded set (teapot's own egress and oob.excluded-sources) or from an unverified one, after the first send that carried it and within the window, the point's control label (sent with every payload, in the same carrier) uncalled when the window had closed",
     });
-    let outcome = ctx
+    // bn-bpe4: a callback merged into a finding is counted and, among its
+    // first `KEPT_INTERACTIONS`, kept in its detail, scrubbed as the detail
+    // is, once: in the verdict's own write.
+    let kept = ctx
         .findings
-        .record(cx, &info, report)
+        .clean_detail(&interaction_detail(i, &|t| ctx.findings.scrub_text(t)));
+    // bn-25qzi: the finding, its verdict and the doubt the verdict implies
+    // are one write ([`store::judge`]): a crash or another settle cannot
+    // come between them. A verdict another settle wrote first undoes the
+    // finding's write.
+    let then: Then<Vec<i64>> = Arc::new(move |tx, recorded| {
+        let row = VerdictRow {
+            finding: Some(recorded.id),
+            ..row.clone()
+        };
+        let Some(doubted) = store::judge(tx, &row).map_err(finding_error)? else {
+            return Ok(None);
+        };
+        store::keep_interaction(tx, recorded.id, &kept, KEPT_INTERACTIONS)
+            .map_err(finding_error)?;
+        Ok(Some(doubted))
+    });
+    let linked = ctx
+        .findings
+        .record_linked(cx, &info, report, then)
         .await
         .map_err(|e| CommandError::system(e.reason(), format!("a blind finding: {e}")))?;
-    Ok(outcome.recorded.id)
+    Ok(linked.map(|(outcome, doubted)| (outcome.recorded.id, doubted)))
+}
+
+/// bn-25qzi: an out-of-band store error inside a finding's write.
+fn finding_error(e: store::OobStoreError) -> FindingError {
+    match e {
+        store::OobStoreError::Sqlite(e) => FindingError::Sql(e),
+        store::OobStoreError::Doubt(e) => e,
+        other => FindingError::Invalid(other.to_string()),
+    }
 }
 
 /// bn-76hd: what a scan's or a poll's verdicts tell the operator.
@@ -1658,7 +1645,7 @@ pub fn advice(blind: &OobBlind) -> Vec<Advice> {
                 AdviceLevel::Warn,
                 CONTROL_LATE,
                 format!(
-                    "{} finding(s) were marked doubtful (doubt: control-late): the point's control label, sent with every payload where no application reads it, was called after the finding was recorded, so something on the path may fetch the URLs it sees. The findings stay as they were and still fail --fail-on; see `teapot findings show ID`",
+                    "{} finding(s) were marked doubtful (doubt: control-late): the point's control label, sent with every payload where no application reads it, was called after the finding was decided, so something on the path may fetch the URLs it sees. The findings stay as they were and still fail --fail-on; see `teapot findings show ID`",
                     blind.doubted
                 ),
             )
@@ -2205,53 +2192,6 @@ mod tests {
             "a listed network is not teapot's egress"
         );
         assert!(advice(&t.out).iter().any(|a| a.kind == EXCLUDED_SOURCE));
-    }
-
-    /// Review th-2581tl, the reviewer's case at a smaller scale: 300
-    /// controls, each called twice with a 32 KiB head, a 64 KiB body and
-    /// their raw bytes. A batch keeps one small record per control (the
-    /// first call's time, id and source), never a callback's bytes.
-    #[test]
-    fn a_batch_keeps_a_small_record_per_called_control() {
-        const CONTROLS: usize = 300;
-        let mut kept = LateControls::default();
-        for call in ["2026-12-15T10:01:00.000001Z", "2026-12-15T10:02:00.000001Z"] {
-            for n in 0..CONTROLS {
-                let mut control = mint5();
-                control.label = format!("{n:a>26}");
-                let mut i = hit("[2001:db8::1234:5678:9abc]:40000", 206 * SECOND);
-                i.id = format!("{n:0>26}");
-                call.clone_into(&mut i.received_at);
-                i.head = vec![b'h'; 32 * 1024];
-                i.body = vec![b'b'; 64 * 1024];
-                i.raw = [i.head.as_slice(), i.body.as_slice()].concat();
-                kept.note(&control, &i);
-            }
-        }
-        assert_eq!(kept.0.len(), CONTROLS);
-        assert!(
-            kept.0
-                .values()
-                .all(|d| d.at == "2026-12-15T10:01:00.000001Z"),
-            "the first call stays"
-        );
-        let bytes: usize = kept
-            .0
-            .iter()
-            .map(|(control, d)| {
-                control.len()
-                    + d.reason.len()
-                    + d.at.len()
-                    + d.interaction.len()
-                    + d.label.len()
-                    + d.source.len()
-            })
-            .sum();
-        assert!(
-            bytes <= CONTROLS * MAX_LATE_CONTROL_BYTES,
-            "{bytes} bytes kept for {CONTROLS} controls"
-        );
-        assert!(bytes < 64 * 1024, "{bytes} bytes: no callback's bytes");
     }
 
     /// Review th-lhkt6i: one callback from teapot's egress and one from a

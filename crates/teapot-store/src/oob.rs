@@ -647,43 +647,185 @@ const CONTROLLED_FINDINGS: &str = "SELECT DISTINCT v.finding FROM oob_labels p J
      WHERE json_extract(p.blind, '$.control') = ?1 AND v.finding IS NOT NULL \
      ORDER BY v.finding";
 
-/// bn-9ys7f: marks `doubt` on every finding of the points `control`
-/// controls, once per control, and returns the findings it marked.
+/// bn-25qzi (review th-2qfx3s): the point label's control, by its key.
+const POINT_CONTROL: &str =
+    "SELECT json_extract(blind, '$.control') FROM oob_labels WHERE label = ?1";
+
+/// bn-25qzi: the control's doubt source, by its key.
+const CONTROL_SOURCE: &str = "SELECT doubt_source FROM oob_labels WHERE label = ?1";
+
+/// bn-25qzi: the doubt source's interaction, by its key.
+const SOURCE_DOUBT: &str =
+    "SELECT received_at, id, source, source_verified FROM oob_interactions WHERE id = ?1";
+
+/// bn-25qzi: decides a control's doubt source, once: the interaction of
+/// its first `control` verdict.
+const DECIDE_SOURCE: &str =
+    "UPDATE oob_labels SET doubt_source = ?2 WHERE label = ?1 AND doubt_source IS NULL";
+
+/// bn-25qzi: claims a decided control for its search, once.
+const CLAIM: &str = "UPDATE oob_labels SET late_checked_ns = ?2 \
+     WHERE label = ?1 AND late_checked_ns IS NULL AND doubt_source IS NOT NULL";
+
+/// The statements a verdict's doubt runs besides the one search per
+/// control: each reads or writes one row by its key, so their work does
+/// not grow with the control's callbacks (the cost test reads them).
+#[cfg(test)]
+const KEYED: [&str; 5] = [
+    POINT_CONTROL,
+    CONTROL_SOURCE,
+    SOURCE_DOUBT,
+    DECIDE_SOURCE,
+    CLAIM,
+];
+
+/// bn-25qzi: the doubt `control` gives its points' findings: the one its
+/// doubt source makes (`oob_labels.doubt_source`, set at the control's
+/// first `control` verdict); `None` while it has none. Two reads by key,
+/// however many callbacks the control had (review th-2qfx3s).
+fn control_doubt(conn: &Connection, control: &str) -> Result<Option<crate::findings::Doubt>> {
+    let source: Option<String> = conn
+        .prepare_cached(CONTROL_SOURCE)?
+        .query_row([control], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let Some(source) = source else {
+        return Ok(None);
+    };
+    Ok(conn
+        .prepare_cached(SOURCE_DOUBT)?
+        .query_row([&source], |r| {
+            Ok(crate::findings::Doubt {
+                reason: crate::findings::DOUBT_CONTROL_LATE.to_owned(),
+                at: r.get(0)?,
+                interaction: r.get(1)?,
+                label: control.to_owned(),
+                source: r.get(2)?,
+                source_verified: r.get(3)?,
+            })
+        })
+        .optional()?)
+}
+
+/// bn-9ys7f: marks every finding of the points `control` controls
+/// doubtful, once per control, and returns the findings it marked.
 ///
-/// The first call claims the control (`late_checked_ns` = `at_ns`) and
-/// searches; every later call finds the claim and does neither the search
-/// nor a write. Once a control is called, a point it controls makes no new
-/// finding (its verdict is path-fetch), so one search finds every finding
-/// there will be. A finding already doubtful keeps its first doubt. Run it
-/// in one transaction, so the claim and the marks are written together.
+/// bn-25qzi: only a control with a doubt source (it has a `control`
+/// verdict) is searched, and the doubt is the source's. The first call
+/// claims the control (`late_checked_ns` = `at_ns`) and searches; every
+/// later call finds the claim and does one keyed write that changes
+/// nothing. Once a control is called, a point it controls makes no new
+/// finding in this process (its verdict is path-fetch), and one written by
+/// another settle checks the control itself ([`judge`]), so one search
+/// finds every finding there will be. A finding already doubtful keeps its
+/// first doubt. Run it in one transaction, so the claim and the marks are
+/// written together.
 ///
 /// # Errors
 ///
 /// SQLite errors, and a doubt that does not fit its column.
-pub fn doubt_controlled(
-    conn: &Connection,
-    control: &str,
-    doubt: &crate::findings::Doubt,
-    at_ns: i64,
-) -> Result<Vec<i64>> {
+pub fn doubt_controlled(conn: &Connection, control: &str, at_ns: i64) -> Result<Vec<i64>> {
     let claimed = conn
-        .prepare_cached(
-            "UPDATE oob_labels SET late_checked_ns = ?2 \
-             WHERE label = ?1 AND late_checked_ns IS NULL",
-        )?
+        .prepare_cached(CLAIM)?
         .execute(params![control, at_ns])?;
     if claimed == 0 {
         return Ok(Vec::new());
     }
+    let Some(doubt) = control_doubt(conn, control)? else {
+        return Ok(Vec::new());
+    };
     let found: Vec<i64> = conn
         .prepare_cached(CONTROLLED_FINDINGS)?
         .query_map([control], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let mut marked = Vec::new();
     for id in found {
-        if crate::findings::mark_doubt(conn, id, doubt)? {
+        if crate::findings::mark_doubt(conn, id, &doubt)? {
             marked.push(id);
         }
+    }
+    Ok(marked)
+}
+
+/// bn-25qzi: marks finding `finding`, of the point label `point`, doubtful
+/// when the point's control has a doubt source; whether it marked it. A
+/// finding already doubtful keeps its first doubt. Reads by key only.
+fn doubt_finding(conn: &Connection, finding: i64, point: &str) -> Result<bool> {
+    let control: Option<String> = conn
+        .prepare_cached(POINT_CONTROL)?
+        .query_row([point], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let Some(control) = control else {
+        return Ok(false);
+    };
+    let Some(doubt) = control_doubt(conn, &control)? else {
+        return Ok(false);
+    };
+    Ok(crate::findings::mark_doubt(conn, finding, &doubt)?)
+}
+
+/// The query of [`unclaimed_controls`] for the labels `job_clause` keeps.
+fn unclaimed_sql(job_clause: &str) -> String {
+    format!(
+        "SELECT l.label FROM oob_labels l \
+         WHERE l.doubt_source IS NOT NULL AND l.late_checked_ns IS NULL \
+         AND l.server = ?1 AND l.pin = ?2 AND {job_clause} ORDER BY l.label LIMIT ?4"
+    )
+}
+
+/// bn-25qzi: at most `limit` called controls whose points' findings were
+/// never searched.
+///
+/// They are the control labels of this project's check labels on
+/// `server` with `pin` (of `jobs`) with a doubt source and no claim. Store
+/// v21 gives a control its source from its earliest `control` verdict and
+/// keeps its claim, so these are the controls an older build judged and
+/// then stopped before it searched. Read through the partial index
+/// `oob_labels_unpropagated`, which holds only them.
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn unclaimed_controls(
+    conn: &Connection,
+    server: &str,
+    pin: &str,
+    jobs: Jobs,
+    limit: usize,
+) -> Result<Vec<String>> {
+    let (job_clause, job) = jobs_clause(jobs);
+    let rows = conn
+        .prepare_cached(&unclaimed_sql(job_clause))?
+        .query_map(
+            params![server, pin, job, i64::try_from(limit).unwrap_or(i64::MAX)],
+            |r| r.get(0),
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// bn-25qzi (review th-1omtp1): searches at most `limit` unsearched
+/// controls.
+///
+/// It runs [`doubt_controlled`] on the first `limit` of the
+/// [`unclaimed_controls`] and returns the findings it marked. The rest stay
+/// unclaimed in the store, so a later call goes on with them.
+///
+/// # Errors
+///
+/// SQLite errors, and a doubt that does not fit its column.
+pub fn doubt_unclaimed(
+    conn: &Connection,
+    server: &str,
+    pin: &str,
+    jobs: Jobs,
+    at_ns: i64,
+    limit: usize,
+) -> Result<Vec<i64>> {
+    let mut marked = Vec::new();
+    for control in unclaimed_controls(conn, server, pin, jobs, limit)? {
+        marked.extend(doubt_controlled(conn, &control, at_ns)?);
     }
     Ok(marked)
 }
@@ -720,6 +862,18 @@ pub enum Jobs {
     Ended,
 }
 
+/// The SQL that keeps the labels `l` of `jobs`, and its parameter `?3`.
+fn jobs_clause(jobs: Jobs) -> (&'static str, Option<i64>) {
+    match jobs {
+        Jobs::Only(job) => ("l.job = ?3", opt_i64(Some(job))),
+        Jobs::Ended => (
+            "l.job IS NOT NULL AND ?3 IS NULL AND NOT EXISTS \
+             (SELECT 1 FROM jobs j WHERE j.id = l.job AND j.state = 'running')",
+            None,
+        ),
+    }
+}
+
 /// The interactions of this project's check labels on `server` with `pin`
 /// that have no verdict yet, oldest first, at most `limit`, each with its
 /// label.
@@ -739,14 +893,7 @@ pub fn unjudged(
     after: Option<(i64, &str)>,
     limit: usize,
 ) -> Result<Vec<(LabelRow, InteractionRow)>> {
-    let (job_clause, job) = match jobs {
-        Jobs::Only(job) => ("l.job = ?3", opt_i64(Some(job))),
-        Jobs::Ended => (
-            "l.job IS NOT NULL AND NOT EXISTS \
-             (SELECT 1 FROM jobs j WHERE j.id = l.job AND j.state = 'running')",
-            None,
-        ),
-    };
+    let (job_clause, job) = jobs_clause(jobs);
     let label_columns: String = LABEL_COLUMNS
         .split(',')
         .map(|c| format!("l.{}", c.trim()))
@@ -816,25 +963,78 @@ pub struct VerdictRow {
 /// Writes a verdict once. `Ok(false)`: the interaction had one already
 /// (another poll judged it first), and nothing changed.
 ///
+/// [`judge`], without the findings it marked.
+///
+/// # Errors
+///
+/// As [`judge`].
+pub fn insert_verdict(conn: &Connection, row: &VerdictRow) -> Result<bool> {
+    Ok(judge(conn, row)?.is_some())
+}
+
+/// bn-25qzi: writes a verdict once, with the doubt it implies.
+///
+/// It returns the findings it marked doubtful; `None` when the interaction
+/// had a verdict already (another settle judged it first) and nothing
+/// changed.
+///
+/// The one place a late control's doubt is written (module docs of
+/// `teapot_engine::oob_blind`, "Deciding"): a finding whose point's control
+/// has an interaction judged `control` is doubtful, whichever was written
+/// first and in whichever process. Both writes take this path, in the
+/// caller's transaction, so the later of the two sees the earlier:
+///
+/// - a `control` verdict decides the control's doubt source when it has
+///   none (`oob_labels.doubt_source`: this, the first, interaction) and
+///   marks the findings of the control's points ([`doubt_controlled`],
+///   once per control);
+/// - a verdict that names a finding (`finding`) marks it when the point's
+///   control has a doubt source.
+///
+/// Review th-2qfx3s: besides the one search per control, every statement
+/// reads or writes one row by its key, so a control called 100,000 times
+/// costs each later verdict the same as the second.
+///
 /// # Errors
 ///
 /// SQLite errors (an interaction or label the project does not hold is
-/// refused by the foreign keys).
-pub fn insert_verdict(conn: &Connection, row: &VerdictRow) -> Result<bool> {
-    let written = conn.execute(
-        "INSERT INTO oob_verdicts (interaction, label, verdict, finding, late, at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (interaction) DO NOTHING",
-        params![
+/// refused by the foreign keys), and a doubt that does not fit its column.
+pub fn judge(conn: &Connection, row: &VerdictRow) -> Result<Option<Vec<i64>>> {
+    let written = conn
+        .prepare_cached(
+            "INSERT INTO oob_verdicts (interaction, label, verdict, finding, late, at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (interaction) DO NOTHING",
+        )?
+        .execute(params![
             row.interaction,
             row.label,
             row.verdict,
             row.finding,
             row.late,
             row.at
-        ],
-    )?;
-    Ok(written == 1)
+        ])?;
+    if written != 1 {
+        return Ok(None);
+    }
+    let mut marked = Vec::new();
+    if let Some(finding) = row.finding
+        && doubt_finding(conn, finding, &row.label)?
+    {
+        marked.push(finding);
+    }
+    if row.verdict == VERDICT_CONTROL {
+        // The first `control` verdict decides the control's doubt; a later
+        // one finds it decided and claimed: two keyed writes that change
+        // nothing.
+        conn.prepare_cached(DECIDE_SOURCE)?
+            .execute(params![row.label, row.interaction])?;
+        marked.extend(doubt_controlled(conn, &row.label, row.at)?);
+    }
+    Ok(Some(marked))
 }
+
+/// The verdict word of an interaction of a control label.
+pub const VERDICT_CONTROL: &str = "control";
 
 /// bn-bpe4: adds interaction `entry` (an object with its `id`) to the
 /// detail of blind finding `finding`.
@@ -1280,6 +1480,203 @@ mod tests {
         assert!(insert_verdict(conn, &verdict).expect("verdict"));
     }
 
+    fn plan(conn: &Connection, sql: &str, params: impl rusqlite::Params) -> Vec<String> {
+        conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("plan")
+            .query_map(params, |r| r.get(3))
+            .expect("plan rows")
+            .collect::<rusqlite::Result<_>>()
+            .expect("plan rows")
+    }
+
+    /// bn-25qzi: the settle's list of called controls never searched reads
+    /// the partial index that holds only them (`oob_labels_unpropagated`),
+    /// and every other statement of a verdict's doubt reads or writes one
+    /// row by its key: no scan, no sort (review th-2qfx3s).
+    #[test]
+    fn the_doubts_statements_read_by_key_and_the_unsearched_by_their_index() {
+        let conn = db();
+        for jobs in [Jobs::Ended, Jobs::Only(3)] {
+            let (clause, job) = jobs_clause(jobs);
+            let plan = plan(&conn, &unclaimed_sql(clause), params!["s", "p", job, 10]);
+            assert!(
+                plan.iter().any(|d| d.contains("oob_labels_unpropagated")),
+                "{jobs:?}: {plan:?}"
+            );
+            assert!(
+                plan.iter()
+                    .filter(|d| d.starts_with("SCAN"))
+                    .all(|d| d.contains("oob_labels_unpropagated")),
+                "{jobs:?}: {plan:?}"
+            );
+        }
+        for sql in KEYED {
+            let bound = if sql.contains("?2") { 2 } else { 1 };
+            let plan = plan(
+                &conn,
+                sql,
+                rusqlite::params_from_iter(["a", "b"].into_iter().take(bound)),
+            );
+            assert!(
+                plan.iter().all(|d| d.starts_with("SEARCH")
+                    && (d.contains("PRIMARY KEY") || d.contains("sqlite_autoindex"))),
+                "{sql}: {plan:?}"
+            );
+        }
+    }
+
+    /// bn-25qzi (review th-2qfx3s): the VM steps of the keyed statements
+    /// ([`KEYED`]) since the last call.
+    fn keyed_steps(conn: &Connection) -> i32 {
+        use rusqlite::StatementStatus;
+        KEYED
+            .iter()
+            .map(|sql| {
+                conn.prepare_cached(sql)
+                    .expect("cached")
+                    .reset_status(StatementStatus::VmStep)
+            })
+            .sum()
+    }
+
+    /// A finding row with fingerprint number `n`.
+    fn a_finding(conn: &Connection, n: u32) -> i64 {
+        conn.execute(
+            "INSERT INTO findings (fingerprint, fingerprint_version, check_id, severity, \
+             confidence, title, source, shape_key, scheme, host, port, method, template, \
+             first_seen_at, last_seen_at) VALUES (?1, 1, 'ssrf.blind', 'high', 'firm', 't', \
+             'active', 's', 'http', 'h', 80, 'GET', '/', 1, 1)",
+            [format!("f1-{n:0>32x}")],
+        )
+        .expect("a finding");
+        conn.last_insert_rowid()
+    }
+
+    /// The finding verdict of point label `n`'s callback (id `n`), with
+    /// `control`: the findings it marked.
+    fn finding_verdict(conn: &Connection, n: u128, control: &str, finding: i64) -> Vec<i64> {
+        let mut point = label_row(&label_name(n));
+        point.blind = Some(serde_json::json!({ "control": control }).to_string());
+        insert_label(conn, &point).expect("point");
+        let id = interaction_id(n);
+        insert_interaction(conn, &interaction_row(&id, &point.label, b"GET", 10))
+            .expect("interaction");
+        let verdict = VerdictRow {
+            interaction: id,
+            label: point.label,
+            verdict: "finding".to_owned(),
+            finding: Some(finding),
+            late: false,
+            at: 20,
+        };
+        judge(conn, &verdict).expect("verdict").expect("written")
+    }
+
+    /// Review th-2qfx3s, the reviewer's case: one control called many
+    /// times. A later control verdict and a finding verdict do the same
+    /// work after 10,000 callbacks as after one: the doubt is decided at
+    /// the first `control` verdict and read by key.
+    #[test]
+    fn a_controls_later_verdicts_cost_the_same_however_many_callbacks_came() {
+        const CALLBACKS: u128 = 10_000;
+        let conn = db();
+        let control = label_name(1);
+        insert_label(&conn, &label_row(&control)).expect("control");
+        assert_eq!(called_control(&conn, &control, 1, 30), Vec::<i64>::new());
+        keyed_steps(&conn);
+        called_control(&conn, &control, 2, 31);
+        let second = keyed_steps(&conn);
+        let early = a_finding(&conn, 1);
+        assert_eq!(finding_verdict(&conn, 50_000, &control, early), [early]);
+        let finding_early = keyed_steps(&conn);
+        conn.execute_batch("BEGIN").expect("begin");
+        for n in 3..CALLBACKS {
+            called_control(&conn, &control, n, 31 + i64::try_from(n).expect("small"));
+        }
+        conn.execute_batch("COMMIT").expect("commit");
+        keyed_steps(&conn);
+        called_control(&conn, &control, CALLBACKS, 1_000_000);
+        assert_eq!(keyed_steps(&conn), second, "a later control verdict");
+        let late = a_finding(&conn, 2);
+        assert_eq!(finding_verdict(&conn, 200_000, &control, late), [late]);
+        assert_eq!(keyed_steps(&conn), finding_early, "a finding verdict");
+        // Both carry the first callback's doubt.
+        let source: String = conn
+            .query_row(
+                "SELECT json_extract(doubt, '$.interaction') FROM findings WHERE id = ?1",
+                [late],
+                |r| r.get(0),
+            )
+            .expect("doubt");
+        assert_eq!(source, interaction_id(1));
+    }
+
+    /// Review th-1omtp1: the search of controls never searched takes at most
+    /// its cap per call; the rest stay in the store and a later call goes
+    /// on with them.
+    #[test]
+    fn the_search_of_unsearched_controls_goes_on_past_its_cap() {
+        const CONTROLS: u128 = 5;
+        let conn = db();
+        let label = label_row("x");
+        let (server, pin) = (label.server, label.pin);
+        let mut findings = Vec::new();
+        for n in 0..CONTROLS {
+            let control = label_name(10 + n);
+            insert_label(&conn, &label_row(&control)).expect("control");
+            let finding = a_finding(&conn, u32::try_from(n).expect("small"));
+            finding_verdict(&conn, 100 + n, &control, finding);
+            findings.push(finding);
+            // A control an older build judged and then stopped before its
+            // search: a source (store v21 gives it), no claim.
+            let id = interaction_id(10 + n);
+            insert_interaction(&conn, &interaction_row(&id, &control, b"GET", 30))
+                .expect("control interaction");
+            conn.execute(
+                "INSERT INTO oob_verdicts (interaction, label, verdict, late, at) \
+                 VALUES (?1, ?2, 'control', 1, 30)",
+                params![id, control],
+            )
+            .expect("a v20 control verdict");
+            conn.execute(
+                "UPDATE oob_labels SET doubt_source = ?2 WHERE label = ?1",
+                params![control, id],
+            )
+            .expect("its source");
+        }
+        let marked =
+            |at| doubt_unclaimed(&conn, &server, &pin, Jobs::Only(3), at, 2).expect("doubt");
+        let mut all = Vec::new();
+        for (call, want) in [2, 2, 1, 0].into_iter().enumerate() {
+            let got = marked(40 + i64::try_from(call).expect("small"));
+            assert_eq!(got.len(), want, "call {call}: {got:?}");
+            all.extend(got);
+        }
+        all.sort_unstable();
+        assert_eq!(all, findings);
+        assert_eq!(
+            unclaimed_controls(&conn, &server, &pin, Jobs::Only(3), 10).expect("left"),
+            Vec::<String>::new()
+        );
+    }
+
+    /// bn-25qzi: an interaction of `control` (id `n`) judged `control` at
+    /// `at`; the findings its verdict marked.
+    fn called_control(conn: &Connection, control: &str, n: u128, at: i64) -> Vec<i64> {
+        let id = interaction_id(n);
+        insert_interaction(conn, &interaction_row(&id, control, b"GET / HTTP/1.1", at))
+            .expect("control interaction");
+        let verdict = VerdictRow {
+            interaction: id,
+            label: control.to_owned(),
+            verdict: VERDICT_CONTROL.to_owned(),
+            finding: None,
+            late: true,
+            at,
+        };
+        judge(conn, &verdict).expect("verdict").expect("written")
+    }
+
     /// Review th-1u58og: a control's late check does work bounded by the
     /// control's own points, however much history the project holds and
     /// however many callbacks the control gets. The reviewer's case: 10,000
@@ -1356,17 +1753,11 @@ mod tests {
             }),
         )
         .expect("trace");
-        let doubt = crate::findings::Doubt {
-            reason: crate::findings::DOUBT_CONTROL_LATE.to_owned(),
-            at: "2026-12-15T10:01:00Z".to_owned(),
-            interaction: interaction_id(1),
-            label: control.clone(),
-            source: "10.0.0.9:4000".to_owned(),
-            source_verified: Some(true),
-        };
-        let mut marked = Vec::new();
+        // The control's first call: its verdict claims the control and
+        // searches, in the same write.
+        let mut marked = called_control(&conn, &control, 1, 30);
         for call in 0..CALLS {
-            marked.extend(doubt_controlled(&conn, &control, &doubt, 30 + call).expect("doubt"));
+            marked.extend(doubt_controlled(&conn, &control, 31 + call).expect("doubt"));
         }
         assert_eq!(marked, [finding]);
         assert_eq!(searches.load(Ordering::Relaxed), 1, "searched once");
@@ -1377,6 +1768,6 @@ mod tests {
                 |r| r.get(0),
             )
             .expect("claim");
-        assert_eq!(claimed, Some(30), "the first call claims the control");
+        assert_eq!(claimed, Some(30), "the first verdict claims the control");
     }
 }

@@ -467,7 +467,7 @@ expression: pretty(schema)
             "type": "string"
           },
           "reason": {
-            "description": "`control-late`: the blind check's path-fetch control label, sent\nwith every payload where no application reads it, was called after\nthe finding was recorded, so the callback may have been a path's\n(a proxy, scanner or link unfurler) rather than the target's.",
+            "description": "`control-late`: the blind check's path-fetch control label, sent\nwith every payload where no application reads it, was called after\nthe finding was decided, so the callback may have been a path's\n(a proxy, scanner or link unfurler) rather than the target's.",
             "type": "string"
           },
           "source": {

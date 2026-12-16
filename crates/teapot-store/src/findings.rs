@@ -220,14 +220,14 @@ pub struct FindingRow {
 }
 
 /// bn-9ys7f: the reason word of a blind finding whose path-fetch control
-/// label was called after the finding was recorded.
+/// label was called after the finding was decided.
 pub const DOUBT_CONTROL_LATE: &str = "control-late";
 
 /// bn-9ys7f: why a finding is doubtful (`findings.doubt`, a JSON object).
 ///
 /// Only [`DOUBT_CONTROL_LATE`] today: the blind check's control label,
 /// sent with every payload where no application reads it, was called after
-/// the finding was recorded, so something on the path may fetch the URLs
+/// the finding was decided, so something on the path may fetch the URLs
 /// it sees, and the finding's callback may have been that path's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Doubt {
@@ -536,6 +536,36 @@ pub fn record(
     tests: &[EndpointTest],
 ) -> Result<Recorded, FindingError> {
     record_with(conn, report, tests, || {})
+}
+
+/// bn-25qzi: [`record`], then `then` in the same transaction, given the
+/// finding's row. `then` returns `None` to undo the whole write (nothing is
+/// written and this returns `None`), or what to return beside the row.
+///
+/// A blind finding is written this way with its interaction's verdict, so
+/// the finding and the verdict that links it to its label (and from which
+/// its doubt is derived) are one write: a crash or another settle cannot
+/// come between them.
+///
+/// # Errors
+///
+/// As [`record`], and `then`'s. Nothing is written on an error.
+pub fn record_then<T>(
+    conn: &mut Connection,
+    report: &Report<'_>,
+    tests: &[EndpointTest],
+    then: impl FnOnce(&Connection, &Recorded) -> Result<Option<T>, FindingError>,
+) -> Result<Option<(Recorded, T)>, FindingError> {
+    check_finding(report.finding)?;
+    check_tests(tests)?;
+    let tx = conn.transaction()?;
+    let recorded = write_report(&tx, report, tests, || {})?;
+    let Some(out) = then(&tx, &recorded)? else {
+        tx.rollback()?;
+        return Ok(None);
+    };
+    tx.commit()?;
+    Ok(Some((recorded, out)))
 }
 
 /// [`record`], with `between` run after the finding's row is written and

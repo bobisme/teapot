@@ -298,7 +298,7 @@ fn finding_section(out: &mut dyn Write, f: &Exported) -> Result<(), ExportError>
     if let Some(doubt) = &row.doubt {
         writeln!(
             out,
-            "- Doubt: {}: control label {} was called at {} from {}, after the finding was recorded (interaction {})",
+            "- Doubt: {}: control label {} was called at {} from {}, after the finding was decided (interaction {})",
             text(&doubt.reason),
             code(&doubt.label),
             text(&doubt.at),

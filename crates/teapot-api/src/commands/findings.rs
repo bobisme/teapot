@@ -388,7 +388,7 @@ pub struct FindingRepro {
 pub struct FindingDoubt {
     /// `control-late`: the blind check's path-fetch control label, sent
     /// with every payload where no application reads it, was called after
-    /// the finding was recorded, so the callback may have been a path's
+    /// the finding was decided, so the callback may have been a path's
     /// (a proxy, scanner or link unfurler) rather than the target's.
     pub reason: String,
     /// When the control's interaction arrived (RFC 3339, the out-of-band
