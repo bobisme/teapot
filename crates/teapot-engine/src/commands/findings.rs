@@ -66,6 +66,7 @@ use super::projects::{ProjectCtx, existing};
 use super::snapshot;
 use crate::clock::{SharedClock, SystemClock};
 use crate::engine::EngineCtx;
+use crate::findings::clean;
 
 /// Rows a grouped list reads at most to build its groups.
 pub const MAX_SCANNED: usize = 100_000;
@@ -1329,22 +1330,138 @@ enum Moved {
     Done(FindingRow, FindingState),
 }
 
-/// `note` with `line` added; the oldest lines go first when the whole would
-/// not fit the store's bound for a note.
+/// `note` with `line` added, kept by the recorder's one rule
+/// ([`clean::kept`], bn-irhh0): the whole note is masked first, and only
+/// then do its oldest lines go when it would not fit the store's bound for
+/// a note. Dropping first could cut a secret from what the redactor needs
+/// to see it (a PEM block's `BEGIN` line, the start of a URL's user
+/// information). A note that a second mask would change is withheld
+/// ([`clean::WITHHELD`]), and `line`, kept by the same rule, follows it, so
+/// the newest reason is still there.
+///
+/// Review th-3ogavv: masking can make a text longer (`password=x` becomes
+/// `password=[REDACTED]`), so a reason within its input bound can be over
+/// the note's bound once masked. The masked newest line is then cut too
+/// ([`fit_note`]).
+///
+/// Review round 2: every measure is of the exact string the store gets.
+/// Lines are split at `\n` alone and nothing is normalised (a `\r` stays
+/// and counts; the redactor reads `\r\n` header blocks, so the endings are
+/// not rewritten before it), and the result is checked with the store's own
+/// predicate ([`store::note_fits`]) before it is returned: a result it
+/// refuses becomes [`clean::WITHHELD`], which it takes. So the state change
+/// never fails on the note, whatever the reason and the earlier note.
 fn with_line(note: Option<&str>, line: &str) -> String {
-    let mut lines: Vec<&str> = note.map_or_else(Vec::new, |n| n.lines().collect());
-    lines.push(line);
-    let mut skip = 0;
-    let mut total: usize = lines
-        .iter()
-        .map(|l| l.len() + 1)
-        .sum::<usize>()
-        .saturating_sub(1);
-    while total > store::MAX_TITLE && skip + 1 < lines.len() {
-        total = total.saturating_sub(lines[skip].len() + 1);
-        skip += 1;
+    let cleaner = clean::Cleaner::standard();
+    with_line_by(&|t| cleaner.scrub(t), note, line)
+}
+
+const _: () = assert!(clean::WITHHELD.len() < store::MAX_TITLE);
+
+/// [`with_line`] with the redactor given (a test gives one of its own to
+/// reach the withheld mark).
+fn with_line_by(scrub: &dyn Fn(&str) -> String, note: Option<&str>, line: &str) -> String {
+    let out = note_with_line(scrub, note, line);
+    if store::note_fits(&out) {
+        out
+    } else {
+        clean::WITHHELD.to_owned()
     }
-    lines[skip..].join("\n")
+}
+
+fn note_with_line(scrub: &dyn Fn(&str) -> String, note: Option<&str>, line: &str) -> String {
+    let whole = store::MAX_TITLE.saturating_mul(clean::SCAN_FACTOR);
+    let text = match note {
+        Some(n) if !n.is_empty() => format!("{n}\n{line}"),
+        _ => line.to_owned(),
+    };
+    let (kept, _) = clean::kept(scrub, &text, whole, &|t| {
+        fit_note(t, store::MAX_TITLE, scrub)
+    });
+    if kept != clean::WITHHELD || text == clean::WITHHELD {
+        return kept;
+    }
+    // The newest line after the mark, in the room the mark leaves.
+    let room = store::MAX_TITLE - clean::WITHHELD.len() - 1;
+    let (newest, _) = clean::kept(scrub, line, whole, &|t| fit_note(t, room, scrub));
+    let joined = format!("{}\n{newest}", clean::WITHHELD);
+    if newest != clean::WITHHELD && scrub(&joined) == joined {
+        joined
+    } else {
+        kept
+    }
+}
+
+/// `text` (masked) in at most `max` bytes, measured on the exact string
+/// returned: its oldest lines (split at `\n` alone, so no byte is left out
+/// of the count) go first; when the last line alone is still over `max`, it
+/// is cut ([`cut_line`]). The flag is true when anything went.
+/// [`clean::kept`] withholds a result a second mask would change.
+fn fit_note(text: &str, max: usize, scrub: &dyn Fn(&str) -> String) -> (String, bool) {
+    if text.len() <= max {
+        return (text.to_owned(), false);
+    }
+    // Drop whole lines from the front while the rest is over `max`; the
+    // last line always stays.
+    let mut from = 0;
+    while text.len() - from > max {
+        match text[from..].find('\n') {
+            Some(at) => from += at + 1,
+            None => break,
+        }
+    }
+    let kept = &text[from..];
+    let out = if kept.len() <= max {
+        kept.to_owned()
+    } else {
+        cut_line(kept, max, scrub)
+    };
+    if out.len() <= max {
+        (out, true)
+    } else {
+        (clean::cut(clean::WITHHELD, max).0, true)
+    }
+}
+
+/// Most earlier word ends [`cut_line`] tries.
+const CUT_TRIES: usize = 16;
+
+/// A masked `text` cut to at most `max` bytes with [`clean::CUT_MARK`], at
+/// a character boundary and never inside a mask (a cut there moves to the
+/// mask's start). A cut that a second mask would change (the mark read as
+/// the value of a name before it, `X-Api-Key:  [cut]`) moves back to an
+/// earlier word end, at most [`CUT_TRIES`] times; the last try is returned
+/// as it is, and [`clean::kept`] withholds it. A bound under the mark is
+/// the mark cut.
+fn cut_line(text: &str, max: usize, scrub: &dyn Fn(&str) -> String) -> String {
+    let mark = clean::CUT_MARK;
+    let Some(room) = max.checked_sub(mark.len()) else {
+        return mark[..mark.floor_char_boundary(max)].to_owned();
+    };
+    let masked = String::from_utf8_lossy(MASK);
+    let mut keep = text.floor_char_boundary(room);
+    let from = text.floor_char_boundary(keep.saturating_sub(masked.len() - 1));
+    if let Some(at) = text[from..]
+        .match_indices(masked.as_ref())
+        .map(|(i, _)| from + i)
+        .find(|&at| at < keep && keep < at + masked.len())
+    {
+        keep = at;
+    }
+    let mut out = format!("{}{mark}", &text[..keep]);
+    for _ in 0..CUT_TRIES {
+        if scrub(&out) == out {
+            break;
+        }
+        // The end of the word before the last one kept (a mask holds no
+        // white space, so this is never inside one).
+        let Some(at) = text[..keep].trim_end().rfind(char::is_whitespace) else {
+            break;
+        };
+        keep = text[..at].trim_end().len();
+        out = format!("{}{mark}", &text[..keep]);
+    }
+    out
 }
 
 /// The reason of the newest note line labelled `label`.
@@ -1453,10 +1570,15 @@ async fn state_reply<C: FindingsHost>(
         Moved::Done(row, before) => (row, before, true),
     };
     let mask = Mask::new(true);
+    // bn-irhh0: the whole note is masked before one line is taken from it
+    // (a note an older teapot wrote is not masked in the store).
     let kept = if changed {
         Some(given)
     } else {
-        kept_reason(row.note.as_deref(), step.label())
+        kept_reason(
+            row.note.as_deref().map(|n| mask.text(n)).as_deref(),
+            step.label(),
+        )
     };
     let result = match (changed, step) {
         (true, Move::Fix) => "fixed",
@@ -1619,6 +1741,311 @@ mod tests {
             session: None,
             evidence: Vec::new(),
         }
+    }
+
+    /// Notes whose secret the redactor sees only with the note's first line
+    /// (bn-irhh0): the note, and the secret.
+    const SPLIT: &[(&str, &str)] = &[
+        (
+            "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nAKEYBODYLINETWOxxxxxxxxxxxxxxxxx\n-----END PRIVATE KEY-----",
+            "AKEYBODYLINETWO",
+        ),
+        (
+            "seen at https://\nalice:TopSecret123@shop.example/",
+            "TopSecret123",
+        ),
+        (
+            "Authorization: Bearer\n Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5",
+            "Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5",
+        ),
+    ];
+
+    /// bn-irhh0: a note's oldest lines go only after the whole note is
+    /// masked. A new line of every length around the bound, so every line
+    /// of the note is in turn the first one kept: what `findings show`
+    /// prints never holds the secret, the note fits the store, and masking
+    /// it again leaves it as it is.
+    #[test]
+    fn a_secret_split_across_a_notes_lines_is_masked_before_lines_go() {
+        let mask = Mask::new(true);
+        for (note, secret) in SPLIT {
+            assert!(!mask.text(note).contains(secret), "{note:?}");
+            let mut dropped = 0;
+            let least = store::MAX_TITLE - note.len() - 1 - "fixed: ".len();
+            for n in least..=least + note.len() {
+                let line = format!("fixed: {}", "x".repeat(n));
+                let kept = with_line(Some(note), &line);
+                let shown = mask.text(&kept);
+                assert!(!shown.contains(secret), "{n}: {shown:?}");
+                assert!(kept.len() <= store::MAX_TITLE, "{n}: {}", kept.len());
+                assert_eq!(mask.text(&kept), kept, "{n}");
+                assert!(kept.ends_with(&line), "{n}: {kept:?}");
+                dropped += usize::from(!kept.starts_with(&mask.text(note)[..5]));
+            }
+            assert!(dropped > 0, "no line went: {note:?}");
+        }
+    }
+
+    /// Review th-3ogavv: reasons that masking makes longer than the note's
+    /// bound (`password=x` becomes `password=[REDACTED]`). At every count,
+    /// so the cut falls at every place in and between masks, alone and after
+    /// a note: the note fits the store, holds no value, a second mask
+    /// leaves it as it is, and it ends in the reason's line, cut. With
+    /// `X-Api-Key: k` a cut right after a name would make the cut mark its
+    /// value; the cut moves back to an earlier word instead.
+    #[test]
+    fn a_reason_that_grows_when_masked_still_fits_the_note() {
+        let mask = Mask::new(true);
+        let before = "fixed: earlier\nreopened: again";
+        for (unit, masked) in [
+            ("password=x ", "password=[REDACTED]"),
+            ("X-Api-Key: k ", "X-Api-Key: [REDACTED]"),
+        ] {
+            for n in 1..=4_000 / unit.len() {
+                let line = format!("fixed: {}", unit.repeat(n).trim_end());
+                for note in [None, Some(before)] {
+                    let kept = with_line(note, &line);
+                    assert!(kept.len() <= store::MAX_TITLE, "{n}: {}", kept.len());
+                    assert!(!kept.contains(&unit[..unit.len() - 1]), "{n}: {kept}");
+                    assert_eq!(mask.text(&kept), kept, "{n}");
+                    let last = kept.lines().last().unwrap_or_default();
+                    assert!(
+                        last.starts_with(&format!("fixed: {masked}")),
+                        "{n}: {last:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Review round 2: a reason whose pieces are joined by every line
+    /// ending and by multi-byte text (CRLF, a lone CR, LF CR, mixed, U+2028,
+    /// `é`, an emoji), at every count up to the input bound, alone and
+    /// after a note that holds a CR of its own: the store takes the note
+    /// (its own predicate, on the exact string), no value the whole mask
+    /// hides is in it, and a second mask leaves it as it is.
+    #[test]
+    fn a_reason_with_any_line_ending_or_multibyte_text_still_fits_the_note() {
+        let mask = Mask::new(true);
+        let before = "fixed: earlier\r\nreopened: again\r";
+        for unit in ["password=x", "X-Api-Key: k"] {
+            for sep in [
+                " ",
+                "\r\n",
+                "\r",
+                "\n\r",
+                "\r\r\n",
+                "\u{2028}",
+                " \u{e9} ",
+                "\u{1f600}",
+            ] {
+                for n in 1.. {
+                    let reason = vec![unit; n].join(sep);
+                    if reason.len() > MAX_STATE_REASON {
+                        break;
+                    }
+                    let line = format!("fixed: {reason}");
+                    for note in [None, Some(before)] {
+                        let kept = with_line(note, &line);
+                        assert!(store::note_fits(&kept), "{sep:?} {n}: {}", kept.len());
+                        assert_eq!(mask.text(&kept), kept, "{sep:?} {n}");
+                        let whole = mask.text(&format!("{}\n{line}", note.unwrap_or("")));
+                        if !whole.contains(unit) {
+                            assert!(!kept.contains(unit), "{sep:?} {n}: {kept:?}");
+                        }
+                        assert!(kept.contains("[REDACTED]"), "{sep:?} {n}: {kept:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Pieces of the reasons and notes the property test builds: values
+    /// the mask hides and that grow when masked, every line ending, white
+    /// space, NUL and other controls, multi-byte text, the mask itself and
+    /// the marks a note can already hold.
+    const PIECES: &[&str] = &[
+        "password=x",
+        "X-Api-Key: k",
+        "Authorization: Bearer ",
+        "Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5",
+        "https://",
+        "alice:TopSecret123@shop.example/",
+        "AKIAIOSFODNN7EXAMPLE",
+        "-----BEGIN PRIVATE KEY-----",
+        "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC",
+        "-----END PRIVATE KEY-----",
+        "[REDACTED]",
+        "[withheld: too long]",
+        " [cut]",
+        "fixed: ",
+        "\r\n",
+        "\r",
+        "\n",
+        " ",
+        "\t",
+        "\u{0}",
+        "\u{1b}[31m",
+        "\u{e9}",
+        "\u{1f600}",
+        "\u{2028}",
+        "\u{202e}",
+        "a",
+        "xyz",
+    ];
+
+    /// One piece: mostly values that grow when masked and line endings, so
+    /// texts near the bound with many `\r` are common, else any piece.
+    fn piece() -> impl proptest::strategy::Strategy<Value = &'static str> {
+        use proptest::prelude::*;
+        prop_oneof![
+            4 => proptest::sample::select(&["password=x", "X-Api-Key: k", "password=x "][..]),
+            3 => proptest::sample::select(&["\r\n", "\r", "\n", "\r\r\n"][..]),
+            3 => proptest::sample::select(PIECES),
+        ]
+    }
+
+    /// `text` cut to at most `max` bytes at a character boundary.
+    fn at_most(text: &str, max: usize) -> String {
+        text[..text.floor_char_boundary(max)].to_owned()
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
+
+        /// Review round 2: for any reason `findings fix` and `reopen` take
+        /// (trimmed, not empty, at most MAX_STATE_REASON bytes), with or
+        /// without the old dismissal's reason, after any note the store
+        /// holds (any text it took, at most its bound), `set_note` takes
+        /// what `with_line` builds; a second mask leaves it as it is; and
+        /// a secret the mask hides in the whole is not in it.
+        #[test]
+        fn the_store_takes_every_note_with_line_builds(
+            reason in proptest::collection::vec(piece(), 1..700),
+            note in proptest::option::of(
+                proptest::collection::vec(piece(), 0..900)
+            ),
+            dismissed in proptest::option::of(
+                proptest::collection::vec(piece(), 0..400)
+            ),
+            near in proptest::bool::ANY,
+            over in 0_usize..400,
+        ) {
+            let mask = Mask::new(true);
+            let note = note.map(|n| at_most(&n.concat(), store::MAX_TITLE));
+            let old = dismissed.map(|old| {
+                let old = at_most(&old.concat(), MAX_REASON);
+                teapot_core::redact::cut_for_message(&old, 200)
+            });
+            // The line `move_in_store` adds, of the first `k` pieces.
+            let line_of = |k: usize| {
+                let reason = at_most(&reason[..k].concat(), MAX_STATE_REASON);
+                let reason = reason.trim();
+                let mut line = format!("fixed: {reason}");
+                if let Some(old) = &old {
+                    let _ = write!(line, " (was dismissed: {old})");
+                }
+                (!reason.is_empty()).then_some(line)
+            };
+            // Near: the most pieces whose masked note is at most `over`
+            // bytes past the bound, where an uncounted byte decides.
+            let k = if near {
+                let masked = |k: usize| {
+                    line_of(k).map_or(0, |l| {
+                        mask.text(&format!("{}\n{l}", note.as_deref().unwrap_or(""))).len()
+                    })
+                };
+                let (mut lo, mut hi) = (1, reason.len());
+                while lo < hi {
+                    let mid = (lo + hi).div_ceil(2);
+                    if masked(mid) <= store::MAX_TITLE + over {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                lo
+            } else {
+                reason.len()
+            };
+            let Some(line) = line_of(k) else {
+                return Ok(());
+            };
+            let kept = with_line(note.as_deref(), &line);
+            proptest::prop_assert!(store::note_fits(&kept), "{}", kept.len());
+            proptest::prop_assert_eq!(&mask.text(&kept), &kept);
+            let whole = mask.text(&format!("{}\n{line}", note.as_deref().unwrap_or("")));
+            for secret in ["AKIAIOSFODNN7EXAMPLE", "TopSecret123", "Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5"] {
+                if !whole.contains(secret) {
+                    proptest::prop_assert!(!kept.contains(secret), "{kept:?}");
+                }
+            }
+        }
+    }
+
+    /// bn-irhh0: a note a second mask would change is withheld, and the
+    /// newest line, kept by the same rule in the room the mark leaves,
+    /// follows the mark; a newest line that is withheld too leaves the
+    /// mark alone. The redactor here never settles on `AAA`, so any text
+    /// that holds it is withheld.
+    #[test]
+    fn a_note_a_second_mask_would_change_is_withheld_and_the_reason_follows() {
+        let unsettled = |t: &str| t.replace("AAA", "AAAA");
+        let kept = with_line_by(&unsettled, Some("old AAA note"), "fixed: why");
+        assert_eq!(kept, format!("{}\nfixed: why", clean::WITHHELD));
+        // Note and line fit the store together (nothing goes, so the
+        // whole is withheld), but the line alone is over the room after the
+        // mark: it is cut.
+        let long = format!("fixed: {}", "y".repeat(store::MAX_TITLE - 16 - 7));
+        let kept = with_line_by(&unsettled, Some("old AAA note"), &long);
+        assert!(kept.len() <= store::MAX_TITLE, "{}", kept.len());
+        assert!(
+            kept.starts_with(clean::WITHHELD) && kept.ends_with(clean::CUT_MARK),
+            "{kept}"
+        );
+        let kept = with_line_by(&unsettled, Some("old note"), "fixed: AAA");
+        assert_eq!(kept, clean::WITHHELD);
+    }
+
+    /// bn-irhh0: through the command's writer job. `findings fix` with a
+    /// reason long enough that the note's first line would go: the note the
+    /// store holds has no secret in it, and the reason is still read back.
+    #[test]
+    fn a_fixed_findings_note_holds_no_piece_of_a_split_secret() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ProjectDir::new(tmp.path());
+        let acquired = dir.acquire("test").expect("acquire");
+        let mut conn = open_write(&dir, &acquired.lock).expect("writer");
+        let at = datetime!(2026-12-15 10:00:00 UTC);
+        let id = record(
+            &mut conn,
+            &Report {
+                finding: &finding("xss.reflected", "a"),
+                job: None,
+                at,
+            },
+            &[],
+        )
+        .expect("record")
+        .id;
+        let (note, secret) = SPLIT[0];
+        // The reason fills the note so that the BEGIN line, and only it, goes.
+        let reason = "r".repeat(store::MAX_TITLE - note.len() - 1 - "fixed: ".len() + 1);
+        store::set_note(&conn, id, Some(note)).expect("note");
+        let wanted = target(&id.to_string()).expect("target");
+        let Moved::Done(row, _) =
+            move_in_store(&mut conn, &wanted, Move::Fix, &reason).expect("fix")
+        else {
+            panic!("not fixed");
+        };
+        let stored = row.note.expect("a note");
+        assert!(!stored.contains(secret), "{stored:?}");
+        assert!(
+            !Mask::new(true).text(&stored).contains(secret),
+            "{stored:?}"
+        );
+        assert!(stored.ends_with(&format!("fixed: {reason}")), "{stored:?}");
+        assert_eq!(kept_reason(Some(&stored), "fixed"), Some(reason));
     }
 
     /// bn-2ydc8: `findings list` counts the findings, then lists them. A

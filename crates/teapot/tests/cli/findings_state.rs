@@ -424,6 +424,59 @@ fn a_hostile_reason_is_escaped_in_text_and_bounded() {
     assert!(!text.contains('\u{1b}'), "{text:?}");
 }
 
+/// Review th-3ogavv (bn-irhh0): a reason within its input bound that
+/// masking makes longer than the note's bound (`password=x` 230 times is
+/// 2,529 bytes typed and about 4,600 masked). `fix`, `reopen` of a fixed
+/// finding, `fix` again over the note, and `reopen` of a dismissed finding
+/// all change the state; the stored note fits its bound, holds no value
+/// and still ends in the reason's line.
+///
+/// Review round 2: the same with 200 `password=x` lines joined by CRLF
+/// (2,398 bytes typed, about 4,200 masked, of which 200 are `\r`): every
+/// byte counts, so the note still fits and the state changes.
+#[test]
+fn a_reason_that_grows_when_masked_still_changes_the_state() {
+    let w = World::new();
+    seed_five(&w);
+    let line = "password=x ".repeat(230);
+    let crlf = vec!["password=x"; 200].join("\r\n");
+    for (reason, fixed, dismissed, one_line) in [(&line, "1", "2", true), (&crlf, "3", "4", false)]
+    {
+        let stored = |id: &str, label: &str| {
+            let (exit, v) = w.json(&["findings", "show", id, "--values", "--yes"]);
+            assert_eq!(exit, 0, "{v:#}");
+            let note = v["finding"]["note"].as_str().expect("a note").to_owned();
+            assert!(note.len() <= 4 * 1024, "{}", note.len());
+            assert!(!note.contains("password=x"), "{note:?}");
+            assert!(note.contains("password=[REDACTED]"), "{note:?}");
+            if one_line {
+                let last = note.lines().last().unwrap_or_default();
+                assert!(
+                    last.starts_with(&format!("{label}: password=[REDACTED]")),
+                    "{last}"
+                );
+            }
+            v["finding"]["state"].clone()
+        };
+        for (verb, label, state) in [
+            ("fix", "fixed", "fixed"),
+            ("reopen", "reopened", "open"),
+            ("fix", "fixed", "fixed"),
+        ] {
+            let (exit, v) = w.json(&["findings", verb, fixed, "--reason", reason]);
+            assert_eq!(exit, 0, "{verb}: {v:#}");
+            assert_eq!(v["finding"]["changed"], true, "{v:#}");
+            assert!(!v.to_string().contains("password=x"), "{v:#}");
+            assert_eq!(stored(fixed, label), state, "{verb}");
+        }
+        let (exit, v) = w.json(&["findings", "dismiss", dismissed, "--reason", reason]);
+        assert_eq!(exit, 0, "{v:#}");
+        let (exit, v) = w.json(&["findings", "reopen", dismissed, "--reason", reason]);
+        assert_eq!(exit, 0, "{v:#}");
+        assert_eq!(stored(dismissed, "reopened"), "open");
+    }
+}
+
 #[test]
 fn a_held_project_lock_stops_the_write_and_changes_nothing() {
     let w = World::new();

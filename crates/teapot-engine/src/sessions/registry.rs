@@ -388,10 +388,24 @@ pub struct ListenerHeaders {
     pub rejected: Option<HeaderRejected>,
 }
 
+/// Longest URL a listener's evidence keeps, in bytes.
+const MAX_LISTENER_URL: usize = 512;
+
+/// bn-irhh0: `url` recorded whole (its user information and secret values
+/// masked), and only then cut to [`MAX_LISTENER_URL`] bytes. A cut first
+/// could leave `user:secret` without the `@` that marks it, and the later
+/// recording would not see it.
+fn recorded_cut(url: &str) -> String {
+    teapot_core::redact::RecordedUrl::record_cut(url, MAX_LISTENER_URL)
+        .as_str()
+        .to_owned()
+}
+
 /// bn-3pp4: the answer that rejected the session's headers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeaderRejected {
-    /// The URL asked for, cut at 512 bytes.
+    /// The URL asked for, recorded whole and then cut at 512 bytes
+    /// ([`recorded_cut`]).
     pub url: String,
     /// Its status (`401`).
     pub status: u16,
@@ -422,7 +436,8 @@ pub enum HeaderEdit {
 /// one's evidence and the count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListenerLoggedOut {
-    /// The page's URL, cut at 512 bytes.
+    /// The page's URL, recorded whole and then cut at 512 bytes
+    /// ([`recorded_cut`]).
     pub url: String,
     /// Its status.
     pub status: Option<u16>,
@@ -1224,7 +1239,7 @@ impl Sessions {
             && seen.rejected.is_none()
         {
             seen.rejected = Some(HeaderRejected {
-                url: url[..url.floor_char_boundary(512)].to_owned(),
+                url: recorded_cut(url),
                 status,
             });
         }
@@ -1249,7 +1264,7 @@ impl Sessions {
             .entry(listener)
             .and_modify(|seen| seen.count = seen.count.saturating_add(1))
             .or_insert_with(|| ListenerLoggedOut {
-                url: url[..url.floor_char_boundary(512)].to_owned(),
+                url: recorded_cut(url),
                 status,
                 rule: rule.to_owned(),
                 count: 1,

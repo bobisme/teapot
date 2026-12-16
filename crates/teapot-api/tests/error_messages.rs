@@ -1110,15 +1110,11 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
         "same_status_and_body",
         CAP,
     ),
+    // bn-irhh0: cuts a finding note's newest line after the redactor masked it.
     (
-        "teapot-engine/src/sessions/registry.rs",
-        "listener_header_rejected",
-        CAP,
-    ),
-    (
-        "teapot-engine/src/sessions/registry.rs",
-        "listener_saw_logged_out",
-        CAP,
+        "teapot-engine/src/commands/findings.rs",
+        "cut_line",
+        RECORDED,
     ),
     ("teapot-engine/src/sessions/registry.rs", "target_path", CAP),
     ("teapot-engine/src/sessions/capture.rs", "secret_name", NAME),

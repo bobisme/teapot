@@ -938,15 +938,30 @@ pub fn raise_confidence(conn: &Connection, id: i64, to: Confidence) -> Result<bo
     Ok(n > 0)
 }
 
+/// Whether [`set_note`] takes `note`.
+///
+/// It is the one check `set_note` makes on a note's text: at most
+/// [`MAX_TITLE`] bytes, measured on the exact string; no character is
+/// refused or changed. A writer that builds a note checks it with this, not
+/// with a bound of its own (bn-irhh0).
+#[must_use]
+pub fn note_fits(note: &str) -> bool {
+    note_check(note).is_ok()
+}
+
+fn note_check(note: &str) -> Result<(), FindingError> {
+    bounded("note", note, MAX_TITLE)
+}
+
 /// Sets (or with `None` clears) finding `id`'s note. Returns false when
 /// there is no such finding.
 ///
 /// # Errors
 ///
-/// [`FindingError::Invalid`] for a note over [`MAX_TITLE`]; SQLite errors.
+/// [`FindingError::Invalid`] for a note [`note_fits`] refuses; SQLite errors.
 pub fn set_note(conn: &Connection, id: i64, note: Option<&str>) -> Result<bool, FindingError> {
     if let Some(n) = note {
-        bounded("note", n, MAX_TITLE)?;
+        note_check(n)?;
     }
     let n = conn.execute(
         "UPDATE findings SET note = ?2 WHERE id = ?1",

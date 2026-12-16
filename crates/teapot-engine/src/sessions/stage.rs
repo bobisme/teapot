@@ -457,6 +457,36 @@ mod generation_tests {
             .expect("alice")
     }
 
+    /// bn-irhh0: a listener's evidence URL is recorded whole and then cut.
+    /// A password longer than the cut, with its `@` past it, is masked, not
+    /// kept as the start of a URL the later recording cannot read.
+    #[test]
+    fn a_listener_url_is_recorded_before_it_is_cut() {
+        let sessions = Sessions::new(SystemClock::shared());
+        sessions.load([alice()]);
+        let listener = LISTENER.parse().expect("addr");
+        sessions.bind_listener(
+            listener,
+            SessionRef::Named(SessionName::new("alice").expect("name")),
+            ListenerUse::Headers,
+        );
+        let secret = "S3cr".repeat(200);
+        let url = format!("http://alice:{secret}@app.example.test/app");
+        sessions.listener_header_rejected(listener, &url, 401);
+        sessions.listener_saw_logged_out(listener, &url, Some(200), "r");
+        let rejected = sessions
+            .listener_headers(listener)
+            .and_then(|h| h.rejected)
+            .expect("rejected")
+            .url;
+        let logged_out = sessions.listener_logged_out(listener).expect("seen").url;
+        for kept in [rejected, logged_out] {
+            let shown = teapot_api::registry::url_for_record(&kept);
+            assert!(!shown.contains("S3crS3cr"), "{shown}");
+            assert!(kept.len() <= 512, "{}", kept.len());
+        }
+    }
+
     #[test]
     fn an_answer_is_learned_when_nothing_moved() {
         let (stage, sessions, name) = setup();
