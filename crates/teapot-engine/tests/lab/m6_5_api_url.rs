@@ -770,11 +770,14 @@ fn a_size_cap_a_gzip_bomb_and_any_failure_keep_the_previous_version() {
     }
     // Each failure was one request. The endless body was read to the limit
     // and no further: the reader closed, and the listener could write only
-    // what the limit and the sockets' buffers took.
+    // what the limit and the sockets' buffers took. The listener counts
+    // whole chunks only: a reader that stops inside the chunk after the
+    // limit fails that chunk's write, so exactly the limit is a pass
+    // (bn-1r73r).
     assert_eq!(doc.count(), 6);
     let streamed = doc.streamed(1);
     assert!(
-        streamed > MAX_BYTES as u64 && streamed < 2 * MAX_BYTES as u64,
+        streamed >= MAX_BYTES as u64 && streamed < 2 * MAX_BYTES as u64,
         "{streamed} bytes written"
     );
 
