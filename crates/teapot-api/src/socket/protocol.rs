@@ -454,6 +454,78 @@ pub fn decode<'a, T: Deserialize<'a>>(frame: &'a [u8], max: usize) -> Result<T, 
         .map_err(|e| FrameError::Malformed(short(&e.to_string())))
 }
 
+/// bn-w1ky2: the welcome field with which `teapot engine pipe` says that
+/// it checks its project before each request.
+///
+/// The pipe sends it only when `--project` was given as an absolute path.
+/// Before it forwards each request, the pipe then checks that the path
+/// still names the engine it reached, as it checked at its start. A client keeps
+/// a connection for a later call only when its welcome says so. The engine
+/// never sends it; an older pipe passes the welcome on without it, and a
+/// client of any build reads past it (a welcome's unknown fields are
+/// ignored).
+pub const PIPE_CHECKS_EACH_REQUEST: &str = "pipe-checks-each-request";
+
+/// bn-w1ky2: the pipe's welcome field for the project directory it reached.
+///
+/// `teapot engine pipe` names the canonical directory. The TUI names it, absolutely,
+/// for every later session of its attach. The engine never sends it.
+pub const PIPE_PROJECT_ROOT: &str = "project-root";
+
+/// bn-w1ky2: `welcome` (a welcome frame, without its line end) as the pipe
+/// passes it on: with [`PIPE_PROJECT_ROOT`] set to `root` when given, and
+/// [`PIPE_CHECKS_EACH_REQUEST`] set when `checks`; without its line end.
+///
+/// # Errors
+///
+/// [`FrameError::Malformed`] when it is not a welcome frame.
+pub fn pass_welcome_on(
+    welcome: &[u8],
+    root: Option<&str>,
+    checks: bool,
+) -> Result<Vec<u8>, FrameError> {
+    if !matches!(
+        decode::<ServerFrame>(welcome, MAX_SERVER_FRAME)?,
+        ServerFrame::Welcome(_)
+    ) {
+        return Err(FrameError::Malformed("not a welcome".to_owned()));
+    }
+    let mut value: Value = serde_json::from_slice(welcome)
+        .map_err(|e| FrameError::Malformed(short(&e.to_string())))?;
+    let Some(object) = value.as_object_mut() else {
+        return Err(FrameError::Malformed("not a welcome".to_owned()));
+    };
+    if let Some(root) = root {
+        object.insert(PIPE_PROJECT_ROOT.to_owned(), Value::String(root.to_owned()));
+    }
+    if checks {
+        object.insert(PIPE_CHECKS_EACH_REQUEST.to_owned(), Value::Bool(true));
+    }
+    serde_json::to_vec(&value).map_err(|e| FrameError::Malformed(e.to_string()))
+}
+
+/// bn-w1ky2: the [`PIPE_PROJECT_ROOT`] of `welcome` (a welcome frame, with
+/// or without its line end), if it names one.
+#[must_use]
+pub fn pipe_project_root(welcome: &[u8]) -> Option<String> {
+    serde_json::from_slice::<Value>(welcome)
+        .ok()?
+        .get(PIPE_PROJECT_ROOT)?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// bn-w1ky2: whether `welcome` (a welcome frame, with or without its line
+/// end) carries [`PIPE_CHECKS_EACH_REQUEST`] set to `true`.
+#[must_use]
+pub fn pipe_checks_each_request(welcome: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(welcome).is_ok_and(|v| {
+        v.get(PIPE_CHECKS_EACH_REQUEST)
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    })
+}
+
 /// A parse error message cut to a sensible length (it may quote input).
 fn short(message: &str) -> String {
     // bn-13yf: never cut before the record: a long text that could hide a
@@ -802,5 +874,48 @@ mod tests {
             let _ = decode::<ClientFrame>(&bytes, MAX_CLIENT_FRAME);
             let _ = decode::<ServerFrame>(&bytes, MAX_SERVER_FRAME);
         }
+    }
+
+    /// bn-w1ky2: a pipe adds its announcement to the engine's welcome, and
+    /// this build, which an older client shares the decoding of, reads the
+    /// welcome as before: the field is ignored.
+    #[test]
+    fn a_welcome_with_the_pipes_announcement_still_decodes() {
+        let welcome = Welcome {
+            protocol: PROTOCOL_VERSION,
+            build: "b".to_owned(),
+            project: "p".to_owned(),
+            instance: "i".to_owned(),
+            pid: 7,
+        };
+        let frame =
+            encode(&ServerFrame::Welcome(welcome.clone()), MAX_SERVER_FRAME).expect("encoded");
+        let frame = &frame[..frame.len() - 1];
+        assert!(!pipe_checks_each_request(frame));
+        assert_eq!(pipe_project_root(frame), None);
+        let announced = pass_welcome_on(frame, Some("/srv/p"), true).expect("a welcome");
+        assert!(pipe_checks_each_request(&announced));
+        assert_eq!(pipe_project_root(&announced).as_deref(), Some("/srv/p"));
+        assert_eq!(
+            decode::<ServerFrame>(&announced, MAX_SERVER_FRAME).expect("decodes"),
+            ServerFrame::Welcome(welcome.clone())
+        );
+        let unchecked = pass_welcome_on(frame, Some("/srv/p"), false).expect("a welcome");
+        assert!(!pipe_checks_each_request(&unchecked));
+        assert_eq!(pipe_project_root(&unchecked).as_deref(), Some("/srv/p"));
+        assert_eq!(
+            decode::<ServerFrame>(&unchecked, MAX_SERVER_FRAME).expect("decodes"),
+            ServerFrame::Welcome(welcome)
+        );
+        let done = encode(
+            &ServerFrame::Done {
+                id: 1,
+                exit: Exit::Success,
+                body: serde_json::json!({"result": {}, "advice": []}),
+            },
+            MAX_SERVER_FRAME,
+        )
+        .expect("encoded");
+        assert!(pass_welcome_on(&done[..done.len() - 1], None, true).is_err());
     }
 }

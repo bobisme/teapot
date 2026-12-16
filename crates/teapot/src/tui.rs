@@ -611,6 +611,21 @@ impl Dial for RemoteDial {
         self.0
             .open(teapot_api::registry::ClientKind::Tui, Some(config), opened)
     }
+
+    /// bn-w1ky2: an idle connection the attach kept, else a new one
+    /// (`crate::remote::Remote::short`).
+    fn short(
+        &self,
+        config: &teapot_api::socket::client::ClientConfig,
+        opened: &mut dyn FnMut(teapot_api::socket::client::StreamHandle),
+    ) -> Result<teapot_api::socket::client::Connection, CommandError> {
+        self.0
+            .short(teapot_api::registry::ClientKind::Tui, config, opened)
+    }
+
+    fn keep(&self, conn: teapot_api::socket::client::Connection) {
+        self.0.keep(conn);
+    }
 }
 
 /// bn-1n7m: the TUI on the engine at `dest` (the module docs).

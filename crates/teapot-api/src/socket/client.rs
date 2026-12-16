@@ -297,6 +297,16 @@ impl Stream {
         }
     }
 
+    /// bn-w1ky2: whether the peer has sent nothing and closed nothing:
+    /// nothing waits to be read (no frame, no end of stream, no error) and,
+    /// for a child, it was not hung up and still runs. It does not block.
+    fn quiet(&self) -> bool {
+        match self {
+            Self::Unix(s) => nothing_to_read(s),
+            Self::Child(s) => s.quiet(),
+        }
+    }
+
     fn shutdown(&mut self, how: Shutdown) -> io::Result<()> {
         match self {
             Self::Unix(s) => s.shutdown(how),
@@ -578,6 +588,27 @@ impl ChildStream {
         self.process.clone()
     }
 
+    /// bn-w1ky2: [`Stream::quiet`] for a child: both pipes open, not hung
+    /// up, the process still running, and nothing to read on its output.
+    fn quiet(&self) -> bool {
+        let (Some(_), Some(reader)) = (self.writer.as_ref(), self.reader.as_ref()) else {
+            return false;
+        };
+        if self.process.0.hang_up.as_ref().is_some_and(HangUp::hung) {
+            return false;
+        }
+        let running = matches!(
+            self.process
+                .0
+                .child
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .try_wait(),
+            Ok(None)
+        );
+        running && nothing_to_read(reader)
+    }
+
     fn shutdown(&mut self, how: Shutdown) {
         if matches!(how, Shutdown::Write | Shutdown::Both) {
             self.writer = None;
@@ -667,6 +698,23 @@ impl Drop for ChildStream {
                 Some(held) => std::mem::forget(held),
                 None => self.process.end(),
             }
+        }
+    }
+}
+
+/// bn-w1ky2: whether `fd` has nothing to read now: no data, no end of
+/// stream, no error. A poll that fails counts as something to read.
+fn nothing_to_read(fd: impl std::os::fd::AsFd) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let now = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    loop {
+        match poll(&mut [PollFd::new(&fd, PollFlags::IN)], Some(&now)) {
+            Ok(0) => return true,
+            Err(rustix::io::Errno::INTR) => {}
+            Ok(_) | Err(_) => return false,
         }
     }
 }
@@ -1045,6 +1093,54 @@ impl Connection {
         self.stream.handle()
     }
 
+    /// bn-w1ky2: whether the welcome came through a `teapot engine pipe`
+    /// that checks, before each request it forwards, that its project still
+    /// names this engine ([`protocol::PIPE_CHECKS_EACH_REQUEST`]). Only
+    /// such a connection may be kept for a later call.
+    ///
+    /// [`protocol::PIPE_CHECKS_EACH_REQUEST`]: crate::socket::protocol::PIPE_CHECKS_EACH_REQUEST
+    #[must_use]
+    pub fn pipe_checks_each_request(&self) -> bool {
+        crate::socket::protocol::pipe_checks_each_request(&self.welcome_frame)
+    }
+
+    /// bn-w1ky2: the canonical project directory the `teapot engine pipe`
+    /// of this connection reached, as its welcome names it
+    /// ([`protocol::PIPE_PROJECT_ROOT`]); `None` for a welcome that names
+    /// none.
+    ///
+    /// [`protocol::PIPE_PROJECT_ROOT`]: crate::socket::protocol::PIPE_PROJECT_ROOT
+    #[must_use]
+    pub fn pipe_project_root(&self) -> Option<String> {
+        crate::socket::protocol::pipe_project_root(&self.welcome_frame)
+    }
+
+    /// bn-w1ky2: `config`'s request and write timeouts for the calls from
+    /// now on, as a new connection made with `config` has them.
+    ///
+    /// # Errors
+    /// The socket's own error.
+    pub fn set_timeouts(&mut self, config: &ClientConfig) -> io::Result<()> {
+        self.stream
+            .set_write_timeout(Some(nonzero(config.write_timeout)))?;
+        self.stream
+            .set_read_timeout(config.request_timeout.map(nonzero))
+    }
+
+    /// bn-w1ky2: whether this connection can carry another request now. No
+    /// call on it failed, its last reply was read whole and nothing after
+    /// it is held, and the engine has sent nothing since and not closed it:
+    /// a frame waiting to be read between requests is the engine's close
+    /// (`idle-timeout`, `engine-stopping`). A child's process still runs
+    /// and was not hung up. It reads nothing and does not block.
+    #[must_use]
+    pub fn reusable(&self) -> bool {
+        !self.broken
+            && self.deadline.is_none()
+            && self.decoder.buffered() == 0
+            && self.stream.quiet()
+    }
+
     /// Runs one command on the engine. Items of a streaming command go to
     /// `items` as they arrive. When the engine reported a gap (this client
     /// fell behind), the result carries a `stream-gap` warning.
@@ -1331,10 +1427,18 @@ impl Connection {
         }
     }
 
-    /// Largest decoded server-frame payload read on this connection.
+    /// Largest decoded server-frame payload read on this connection, since
+    /// it was made or since [`Connection::reset_max_frame_bytes`].
     #[must_use]
     pub const fn max_frame_bytes(&self) -> usize {
         self.max_frame_bytes
+    }
+
+    /// bn-w1ky2 (th-1cc7q2): starts [`Connection::max_frame_bytes`] over,
+    /// so a connection kept for another call reports only that call's
+    /// frames.
+    pub const fn reset_max_frame_bytes(&mut self) {
+        self.max_frame_bytes = 0;
     }
 }
 

@@ -1347,6 +1347,9 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ("teapot/src/engine_pipe.rs", "first_frame", SLICE),
     ("teapot/src/engine_pipe.rs", "copy_in", SLICE),
     ("teapot/src/engine_pipe.rs", "copy_out", SLICE),
+    // bn-w1ky2: splits what the engine sent at the welcome's line end, to
+    // add the pipe's field to the welcome and pass the rest on unchanged.
+    ("teapot/src/engine_pipe.rs", "announce", SLICE),
     // bn-1n7m: keeps the last 16 KiB of ssh's standard error, another
     // program's output; the message quotes it only through `clipped_for_record`.
     // bn-1kh7c: `Drain::start` reads ssh's own log the same way.

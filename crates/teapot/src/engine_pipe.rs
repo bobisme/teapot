@@ -20,13 +20,36 @@
 //!    socket checks, and the welcome checked against the project and the
 //!    instance in the lock (`check_welcome`). Any failure: one error on
 //!    stderr, nothing on stdout, exit 2.
-//! 4. Pass the welcome on as the engine sent it, then copy both ways byte
-//!    for byte: standard input to the socket on a thread of its own, the
-//!    socket to standard output on this one. Each direction holds one
-//!    buffer of [`CHUNK`] bytes and blocks while its writer cannot take
-//!    more, so a slow reader slows the engine's writes (the engine drops
-//!    stream items with a `gap` frame, as for a slow local client) and
-//!    nothing queues without bound.
+//! 4. Pass the welcome on with fields added (bn-w1ky2):
+//!    `"project-root"`, the canonical project directory the pipe reached
+//!    (when it is UTF-8), and, only when `--project` was given as an
+//!    absolute path, `"pipe-checks-each-request": true`. Then copy both
+//!    ways: standard input to the socket on a thread of its own, the
+//!    socket to standard output on this one. The engine's bytes go out as
+//!    it sent them. The client's are read as frames (at most
+//!    `MAX_CLIENT_FRAME` each). With an absolute `--project`, before each
+//!    frame goes to the engine the pipe makes steps 1 and 3 again from
+//!    that path's words, as a new pipe would, with the client's hello: the
+//!    project found again, and the engine discovered for it (its own
+//!    connection, closed after). All it finds must be what this pipe
+//!    reached: the project directory, the project ID, the socket, the
+//!    engine instance and pid. If anything differs, or the discovery
+//!    fails, the frame is not sent: the pipe answers it with the error
+//!    (`wrong-engine` for a difference; the discovery's own, such as
+//!    `engine-not-running`) as an `error` frame for its id, and ends with
+//!    exit 2. A relative or absent `--project` names a project only from
+//!    where the pipe started, so such a pipe makes no such check and does
+//!    not announce one. A client
+//!    may send a connection more than one request only because of this
+//!    check (`teapot --remote` keeps a connection for later calls only
+//!    when the welcome says so). The TUI binds its attach to one project:
+//!    an attach is bound to the canonical project root its first session
+//!    found; every later session names it absolutely. Each direction blocks while its writer
+//!    cannot take more, so a slow reader slows the engine's writes (the
+//!    engine drops stream items with a `gap` frame, as for a slow local
+//!    client) and nothing queues without bound: the output side holds one
+//!    buffer of [`CHUNK`] bytes, the input side one such buffer and one
+//!    frame.
 //!
 //! Ends:
 //!
@@ -52,9 +75,13 @@ use clap::{Arg, ArgAction, Command};
 use teapot_api::registry::{CommandError, Exit, argv};
 use teapot_api::socket::client::RelayedHello;
 use teapot_api::socket::discovery::DiscoveryConfig;
-use teapot_api::socket::protocol::{FrameDecoder, MAX_CLIENT_FRAME, reason};
+use teapot_api::socket::protocol::{
+    ClientFrame, FrameDecoder, MAX_CLIENT_FRAME, MAX_SERVER_FRAME, ServerFrame, decode, encode,
+    pass_welcome_on, reason,
+};
 use teapot_engine::commands::proxy;
 use teapot_store::lock::EngineLock;
+use teapot_store::project::ProjectDir;
 
 use crate::errors;
 use crate::globals::{self, Env};
@@ -85,14 +112,23 @@ directory (mode 0700, yours) and the socket (yours). The client's first \
 frame must be its hello. It goes to the engine unchanged, and the engine's \
 welcome is checked against the project and the engine instance in the lock \
 before the pipe writes anything to standard output or reads past the hello. \
-It never starts an engine and never opens a network port.
+The welcome it passes on names the canonical project directory it reached \
+(project-root). With --project given as an absolute path, the welcome also \
+says that the pipe checks each request: before it sends each later frame to \
+the engine, it finds the project from that path and discovers its engine \
+again, as a new pipe would. All it finds (project directory, project ID, \
+socket, engine instance) must be what it reached at the start. If not, it \
+answers the request with an error frame (wrong-engine, or the discovery's \
+error, such as engine-not-running) and ends. It never starts an engine and \
+never opens a network port.
 
 End of input closes the socket's write side; the pipe ends when the engine \
 closes the connection or the reader of its output goes away.
 
-Exit codes: 0 the engine or the reader closed the stream, 1 usage error or a \
-bad first frame, 2 no engine runs, the socket is not safe, the engine is not \
-the one the lock names, or an I/O error.";
+Exit codes: 0 the engine or the reader closed the stream, 1 usage error, a \
+bad first frame, or a frame over the size limit, 2 no engine runs, the \
+socket is not safe, the engine is not the one the lock names (at the start \
+or before a request), or an I/O error.";
 
 /// The `engine` noun with its `pipe` verb, for help.
 #[must_use]
@@ -213,6 +249,150 @@ fn reason_of(e: &clap::Error) -> &'static str {
     }
 }
 
+/// bn-w1ky2: what this pipe was given: `--project` as given, the
+/// directory it started in, and the environment.
+#[derive(Debug, Clone)]
+struct Target {
+    project: Option<PathBuf>,
+    /// The working directory this pipe started in (getcwd), the base of
+    /// a relative or absent `--project`, as for every command.
+    start: PathBuf,
+    vars: teapot_core::dirs::Env,
+}
+
+/// bn-w1ky2 (th-18itch): everything a discovery found: the project
+/// directory (canonical), the project ID and the socket discovery derived
+/// and checked, and the engine that answered there (checked against the
+/// lock).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Reached {
+    root: PathBuf,
+    project: String,
+    socket: PathBuf,
+    instance: String,
+    pid: u32,
+}
+
+impl Target {
+    /// The pipe's start: `--project` and the working directory now.
+    fn new(project: Option<&Path>, vars: &teapot_core::dirs::Env) -> Result<Self, CommandError> {
+        let start = std::env::current_dir().map_err(|e| {
+            CommandError::system(
+                "no-working-directory",
+                format!("cannot read the working directory: {e}"),
+            )
+        })?;
+        Ok(Self {
+            project: project.map(Path::to_owned),
+            start,
+            vars: vars.clone(),
+        })
+    }
+
+    /// bn-w1ky2: whether `--project` was given as an absolute path, the
+    /// only project this pipe checks again before each request: it names
+    /// the project by its own words, from any directory.
+    fn absolute(&self) -> bool {
+        self.project.as_deref().is_some_and(Path::is_absolute)
+    }
+
+    /// Step 1: the project directory, found as every command finds it,
+    /// from `--project` and the start directory, and an engine that holds
+    /// its lock.
+    fn running(&self) -> Result<ProjectDir, CommandError> {
+        let dir = teapot_store::project::locate(self.project.as_deref(), &self.start, &self.vars)
+            .map_err(crate::route::locate_error)?
+            .dir;
+        EngineLock::holder(&dir.lock_path())
+            .map_err(|e| proxy::lock_unreadable(&e))?
+            .ok_or_else(not_running)?;
+        Ok(dir)
+    }
+
+    /// Step 3, as a new pipe makes it, with the client's `hello`, for the
+    /// project `dir` that step 1 ([`Target::running`]) found: the engine
+    /// discovered for it ([`proxy::find_engine_relayed`]: lock, project ID,
+    /// socket directory and socket, and the welcome checked against the
+    /// project and the lock). What it found, and the connection it made.
+    ///
+    /// # Errors
+    ///
+    /// As a new pipe's: no engine holds its lock (`engine-not-running`), or
+    /// discovery fails (`wrong-engine` for an engine that is not the one the
+    /// lock names, ...).
+    fn discover(
+        &self,
+        dir: &ProjectDir,
+        hello: &RelayedHello,
+    ) -> Result<(Reached, proxy::FoundEngine), CommandError> {
+        let found =
+            proxy::find_engine_relayed(dir, &self.vars, &DiscoveryConfig::default(), hello)?
+                .ok_or_else(not_running)?;
+        let root = std::fs::canonicalize(dir.root()).map_err(|_| not_running())?;
+        let welcome = found.connection.welcome();
+        let reached = Reached {
+            root,
+            project: welcome.project.clone(),
+            socket: found.socket.clone(),
+            instance: welcome.instance.clone(),
+            pid: welcome.pid,
+        };
+        Ok((reached, found))
+    }
+
+    /// bn-w1ky2 (th-18itch): the check before each request, for an
+    /// absolute `--project`: steps 1 and 3 again from its words, as a new
+    /// pipe would, and all it finds the same as what this pipe reached at
+    /// its start. The connection it made is closed.
+    ///
+    /// # Errors
+    ///
+    /// Step 1's or [`discover`]'s error; `wrong-engine` when anything it
+    /// found differs.
+    ///
+    /// [`discover`]: Target::discover
+    fn check(&self, hello: &RelayedHello, reached: &Reached) -> Result<(), CommandError> {
+        let dir = self.running()?;
+        let (now, found) = self.discover(&dir, hello)?;
+        drop(found);
+        if now == *reached {
+            Ok(())
+        } else {
+            Err(differs(&now, reached))
+        }
+    }
+}
+
+/// bn-w1ky2: `wrong-engine` for a discovery that found `now`, not what the
+/// pipe reached.
+fn differs(now: &Reached, reached: &Reached) -> CommandError {
+    let differs: Vec<&str> = [
+        (now.root != reached.root, "project directory"),
+        (now.project != reached.project, "project ID"),
+        (now.socket != reached.socket, "control socket"),
+        (now.instance != reached.instance, "engine instance"),
+        (now.pid != reached.pid, "engine pid"),
+    ]
+    .into_iter()
+    .filter_map(|(differs, what)| differs.then_some(what))
+    .collect();
+    let cut = |text: &str| teapot_core::redact::cut_for_message(text, 64);
+    CommandError::system(
+        reason::WRONG_ENGINE,
+        format!(
+            "the project now resolves to another engine than the one this connection reached, so the request was not sent; what differs: {}; now project {}, engine instance {} (pid {}); reached project {}, engine instance {} (pid {})",
+            differs.join(", "),
+            cut(&now.project),
+            cut(&now.instance),
+            now.pid,
+            cut(&reached.project),
+            cut(&reached.instance),
+            reached.pid,
+        ),
+    )
+    .with_fix("teapot proxy status")
+}
+
 /// Steps 1 to 4 of the module docs. `Ok` for every clean end.
 fn pipe(
     project: Option<&Path>,
@@ -220,31 +400,58 @@ fn pipe(
     mut stdin: impl Read + Send + 'static,
     stdout: &mut dyn Write,
 ) -> Result<(), CommandError> {
-    let cwd = std::env::current_dir().map_err(|e| {
-        CommandError::system(
-            "no-working-directory",
-            format!("cannot read the working directory: {e}"),
-        )
-    })?;
-    let dir = teapot_store::project::locate(project, &cwd, &env.vars)
-        .map_err(crate::route::locate_error)?
-        .dir;
+    let target = Target::new(project, &env.vars)?;
     // Before standard input is read: no engine, no pipe.
-    if EngineLock::holder(&dir.lock_path())
-        .map_err(|e| proxy::lock_unreadable(&e))?
-        .is_none()
-    {
-        return Err(not_running());
-    }
+    let dir = target.running()?;
     let Some((hello, more)) = first_frame(&mut stdin)? else {
         // The client closed before it said anything: nothing to carry.
         return Ok(());
     };
-    let found = proxy::find_engine_relayed(&dir, &env.vars, &DiscoveryConfig::default(), &hello)?
-        .ok_or_else(not_running)?;
+    let (reached, found) = target.discover(&dir, &hello)?;
     let start = found.connection.into_relay().map_err(CommandError::from)?;
-    bridge(&start.stream, &start.sent, more, stdin, stdout)
+    let checks = target.absolute();
+    let sent = announce(&start.sent, reached.root.to_str(), checks)?;
+    let guard = checks.then_some(Guard {
+        target,
+        hello,
+        reached,
+    });
+    bridge(&start.stream, &sent, more, stdin, stdout, guard)
 }
+
+/// bn-w1ky2: `sent` (the welcome, then what the engine sent after it) with
+/// the welcome naming the canonical project `root` this pipe reached
+/// ([`PIPE_PROJECT_ROOT`]), when it is UTF-8, and, when `checks`, saying
+/// that this pipe checks its project before each request
+/// ([`PIPE_CHECKS_EACH_REQUEST`]).
+///
+/// [`PIPE_PROJECT_ROOT`]: teapot_api::socket::protocol::PIPE_PROJECT_ROOT
+/// [`PIPE_CHECKS_EACH_REQUEST`]: teapot_api::socket::protocol::PIPE_CHECKS_EACH_REQUEST
+fn announce(sent: &[u8], root: Option<&str>, checks: bool) -> Result<Vec<u8>, CommandError> {
+    let end = sent.iter().position(|b| *b == b'\n').unwrap_or(sent.len());
+    let (welcome, rest) = sent.split_at(end);
+    let mut out = pass_welcome_on(welcome, root, checks).map_err(|e| e.to_command_error())?;
+    if rest.is_empty() {
+        out.push(b'\n');
+    } else {
+        out.extend_from_slice(rest);
+    }
+    Ok(out)
+}
+
+/// bn-w1ky2: what each request is checked against before it is forwarded:
+/// what a new pipe would be given, the client's hello, and what this pipe
+/// reached at its start.
+#[derive(Debug, Clone)]
+struct Guard {
+    target: Target,
+    hello: RelayedHello,
+    reached: Reached,
+}
+
+/// bn-w1ky2: a request the pipe would not forward: its id, when it had one,
+/// and why.
+type Refusal = Arc<Mutex<Option<(Option<u64>, CommandError)>>>;
 
 fn not_running() -> CommandError {
     CommandError::system(
@@ -296,23 +503,38 @@ fn connection_lost(e: &io::Error) -> CommandError {
 
 /// Step 4: `sent` (the welcome and what followed it) to `stdout`, `more`
 /// (the client's bytes after its hello) to the engine, then both ways
-/// until one side ends.
+/// until one side ends. bn-w1ky2: with a `guard` (an absolute
+/// `--project`), a request it refuses is answered
+/// here with an `error` frame for it, after all the engine sent, and the
+/// pipe ends with that error.
 fn bridge(
     socket: &UnixStream,
     sent: &[u8],
     more: Vec<u8>,
     stdin: impl Read + Send + 'static,
     stdout: &mut dyn Write,
+    guard: Option<Guard>,
 ) -> Result<(), CommandError> {
     let upstream = socket.try_clone().map_err(|e| connection_lost(&e))?;
     // What ended the input side, when it was an error.
     let failed: Arc<Mutex<Option<CommandError>>> = Arc::new(Mutex::new(None));
+    let refused: Refusal = Arc::new(Mutex::new(None));
     let result = match write_out(stdout, sent) {
         Out::Written => {
             let failed_up = Arc::clone(&failed);
+            let refused_up = Arc::clone(&refused);
             std::thread::Builder::new()
                 .name("engine-pipe-input".to_owned())
-                .spawn(move || copy_in(stdin, upstream, &more, &failed_up))
+                .spawn(move || {
+                    copy_in(
+                        stdin,
+                        upstream,
+                        &more,
+                        &failed_up,
+                        &refused_up,
+                        guard.as_ref(),
+                    );
+                })
                 .map_err(|e| pipe_io("cannot start the input thread", &e))?;
             copy_out(socket, stdout)
         }
@@ -321,6 +543,18 @@ fn bridge(
     };
     // Ends the input thread's next write; the process exit ends a read.
     let _ = socket.shutdown(Shutdown::Both);
+    let refusal = refused
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    if let Some((id, error)) = refusal {
+        // As the engine answers a frame it will not run: an error frame for
+        // it, then the end.
+        if let Ok(frame) = encode(&ServerFrame::error(id, &error), MAX_SERVER_FRAME) {
+            let _ = write_out(stdout, &frame);
+        }
+        return Err(error);
+    }
     let input = failed.lock().unwrap_or_else(PoisonError::into_inner).take();
     match (result, input) {
         (Err(e), _) | (Ok(()), Some(e)) => Err(e),
@@ -328,29 +562,69 @@ fn bridge(
     }
 }
 
-/// The client's bytes to the engine until end of input, then the socket's
-/// write side shut down. An input error is left in `failed` and the whole
-/// socket is shut down, which ends the output side. A write the engine no
-/// longer takes ends this side only: the output side sees the engine
-/// close.
+/// The client's frames to the engine until end of input, then the socket's
+/// write side shut down. bn-w1ky2 (th-18itch): the input is read as frames
+/// (at most [`MAX_CLIENT_FRAME`] each), and with a `guard` (an absolute
+/// `--project`), before each one is forwarded the pipe makes its start's
+/// discovery again ([`Target::check`]): the project must still name the
+/// engine this pipe reached. A frame that fails it, or
+/// input that is not frames, is not forwarded: it is left in `refused` and
+/// the whole socket is shut down, which ends the output side. An input
+/// error is left in `failed` and the whole socket is shut down. A write the
+/// engine no longer takes ends this side only: the output side sees the
+/// engine close.
 fn copy_in(
     mut stdin: impl Read,
     mut socket: UnixStream,
     more: &[u8],
     failed: &Mutex<Option<CommandError>>,
+    refused: &Mutex<Option<(Option<u64>, CommandError)>>,
+    guard: Option<&Guard>,
 ) {
-    if socket.write_all(more).is_err() {
-        return;
-    }
+    let refuse = |id: Option<u64>, error: CommandError, socket: &UnixStream| {
+        *refused.lock().unwrap_or_else(PoisonError::into_inner) = Some((id, error));
+        let _ = socket.shutdown(Shutdown::Both);
+    };
+    let mut decoder = FrameDecoder::new(MAX_CLIENT_FRAME);
     let mut buf = vec![0u8; CHUNK];
+    let mut read = more.len();
+    buf.resize(CHUNK.max(more.len()), 0);
+    buf[..more.len()].copy_from_slice(more);
     loop {
-        let n = match stdin.read(&mut buf) {
+        if let Err(e) = decoder.push(&buf[..read]) {
+            refuse(None, e.to_command_error(), &socket);
+            return;
+        }
+        loop {
+            let frame = match decoder.next_frame() {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break,
+                Err(e) => {
+                    refuse(None, e.to_command_error(), &socket);
+                    return;
+                }
+            };
+            if let Some(Err(error)) =
+                guard.map(|guard| guard.target.check(&guard.hello, &guard.reached))
+            {
+                refuse(request_id(&frame), error, &socket);
+                return;
+            }
+            if socket
+                .write_all(&frame)
+                .and_then(|()| socket.write_all(b"\n"))
+                .is_err()
+            {
+                return;
+            }
+        }
+        read = match stdin.read(&mut buf) {
             Ok(0) => {
                 let _ = socket.shutdown(Shutdown::Write);
                 return;
             }
             Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => 0,
             Err(e) => {
                 *failed.lock().unwrap_or_else(PoisonError::into_inner) =
                     Some(pipe_io("standard input", &e));
@@ -358,9 +632,14 @@ fn copy_in(
                 return;
             }
         };
-        if socket.write_all(&buf[..n]).is_err() {
-            return;
-        }
+    }
+}
+
+/// bn-w1ky2: the id of a request frame, for the error that answers it.
+fn request_id(frame: &[u8]) -> Option<u64> {
+    match decode::<ClientFrame>(frame, MAX_CLIENT_FRAME) {
+        Ok(ClientFrame::Request(request)) => Some(request.id),
+        _ => None,
     }
 }
 

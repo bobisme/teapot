@@ -38,6 +38,23 @@
 //!   ssh ends when the remote pipe has. A session sshd still refuses is
 //!   said once ([`reason::SESSION_REFUSED`]), and no later one is asked for;
 //!   the refusal is read from ssh's own log, never from standard error.
+//! - **Kept sessions for short calls** (bn-w1ky2). A short request/reply
+//!   call (the status poll, a view's read, a `:` call) runs on an idle
+//!   session the attach kept ([`Remote::short`]), else on a new one, and
+//!   the session is kept again only after a call that succeeded, its reply
+//!   read whole ([`Remote::keep`]). The engine serves one request after
+//!   another on a connection, so the protocol is unchanged. Kept sessions
+//!   hold their places in the same budget, at most [`POOL`] of them; a new
+//!   session that finds every place taken closes one. A kept session is
+//!   reused only while it is healthy (nothing arrived since its reply, its
+//!   ssh runs), and is closed after [`POOL_IDLE`], at a refusal and when
+//!   the TUI detaches. Every new session opens by the one path below, with
+//!   its own log and the `/proc` check. An attach is bound to the canonical
+//!   project root its first session found (the pipe names it in its
+//!   welcome); every later session names it absolutely (`--project ROOT`),
+//!   so a new session and a kept one name the same project. A session is
+//!   kept only when its pipe says it checks that project before each
+//!   request, which a pipe says only for an absolute `--project`.
 //! - **The master's socket** is `m` in a directory made for the attach,
 //!   `<runtime>/ssh-<8 hex>` (`$XDG_RUNTIME_DIR/teapot`; with no
 //!   `XDG_RUNTIME_DIR` the TUI refuses, and uses no other place). Every
@@ -119,7 +136,7 @@ use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use teapot_api::registry::{
@@ -192,6 +209,21 @@ pub const SSHD_MAX_SESSIONS: usize = 10;
 /// sshd has not freed yet.
 pub const SESSIONS: usize = SSHD_MAX_SESSIONS - 2;
 
+/// bn-w1ky2: the most idle connections one TUI attach keeps for short
+/// calls (a status poll, a view's read, a `:` call), within its
+/// [`SESSIONS`]: all but the places of the two streams that always run (the
+/// registration and the flow stream). The status tick asks about six things
+/// at once, and a pool smaller than that closes and opens sessions on every
+/// tick. A stream that finds every place taken closes a kept one, so the
+/// pool never keeps a stream waiting.
+pub const POOL: usize = SESSIONS - 2;
+
+/// bn-w1ky2: how long a kept connection may stay idle before it is closed:
+/// well within the engine's own idle close of a control connection (300 s),
+/// and long enough to carry the status poll (every 2 s) from one call to the
+/// next.
+pub const POOL_IDLE: Duration = Duration::from_secs(20);
+
 /// bn-1kh7c (th-2dw9ja): the line OpenSSH's mux client logs when the
 /// server refused to open a session (its master answers it with this fixed
 /// text). It is looked for only in ssh's own log ([`SshLog`]), as a whole
@@ -218,6 +250,9 @@ pub struct Remote {
     /// bn-1kh7c: the attach's places for sessions, for a connection that
     /// shares its master; `None` for one of its own.
     sessions: Option<Budget>,
+    /// bn-w1ky2: the ssh program: `ssh` on `PATH`; a unit test gives a
+    /// stand-in.
+    ssh: PathBuf,
 }
 
 /// bn-1kh7c: the sessions of one TUI attach's shared ssh connection. Every
@@ -229,8 +264,25 @@ pub struct Remote {
 /// to be given back, at most [`BATCH_WAIT`]. Once sshd has refused a
 /// session, every later connection fails with that refusal, and no ssh
 /// starts.
-#[derive(Debug, Clone, Default)]
+///
+/// bn-w1ky2: it is also the pool of the attach's idle connections for
+/// short calls ([`Remote::short`], [`Remote::keep`]), so one mechanism
+/// counts both. A kept connection keeps its place: streams and kept
+/// connections share the [`SESSIONS`] places, and at most [`POOL`] are
+/// kept. A short call takes a kept connection before a place. A new
+/// session that finds every place taken closes the longest idle kept
+/// connection and waits for its place like any other (its ssh exits on its
+/// own once the remote pipe has ended); it never goes past the budget.
+/// Kept connections close after their idle time (on the pool's thread),
+/// and all of them close at [`Budget::close`] and at a refusal.
+#[derive(Debug, Clone)]
 struct Budget(Arc<Places>);
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self::new(POOL_IDLE)
+    }
+}
 
 impl PartialEq for Budget {
     fn eq(&self, other: &Self) -> bool {
@@ -240,10 +292,12 @@ impl PartialEq for Budget {
 
 impl Eq for Budget {}
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Places {
     state: Mutex<PlaceState>,
     freed: Condvar,
+    /// bn-w1ky2: how long a kept connection may stay idle.
+    idle_for: Duration,
 }
 
 #[derive(Debug, Default)]
@@ -251,6 +305,26 @@ struct PlaceState {
     open: usize,
     refused: Option<CommandError>,
     closing: bool,
+    /// bn-w1ky2: idle connections kept for short calls, the longest idle
+    /// first. Each holds its place.
+    idle: Vec<Kept>,
+    /// bn-w1ky2: whether the pool's thread runs.
+    pruning: bool,
+}
+
+/// bn-w1ky2: one idle connection in the pool, and since when it is idle.
+#[derive(Debug)]
+struct Kept {
+    conn: Connection,
+    since: Instant,
+}
+
+/// bn-w1ky2: what [`Budget::lease`] gives: a kept connection, or a place
+/// for a new session.
+#[derive(Debug)]
+enum Lease {
+    Kept(Box<Connection>),
+    Place(Place),
 }
 
 /// One session's place in a [`Budget`], given back when dropped.
@@ -270,29 +344,89 @@ impl Places {
     fn lock(&self) -> std::sync::MutexGuard<'_, PlaceState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// bn-w1ky2: takes every kept connection out, to close them once the
+    /// lock is let go.
+    fn take_idle(state: &mut PlaceState) -> Vec<Kept> {
+        std::mem::take(&mut state.idle)
+    }
+}
+
+impl PlaceState {
+    /// A refusal or a detach, which fails every take and reuse.
+    fn ended(&self, remote: &Remote) -> Result<(), CommandError> {
+        if let Some(refused) = &self.refused {
+            return Err(refused.clone());
+        }
+        if self.closing {
+            return Err(CommandError::system(
+                wire::CONNECTION_LOST,
+                format!("the TUI is detaching from {}", remote.dest),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Budget {
+    /// bn-w1ky2: a budget whose kept connections close after `idle_for`.
+    fn new(idle_for: Duration) -> Self {
+        Self(Arc::new(Places {
+            state: Mutex::default(),
+            freed: Condvar::new(),
+            idle_for,
+        }))
+    }
+
     /// A place for one more session of `remote`, waiting at most `wait`
     /// for one to be given back.
     fn take(&self, remote: &Remote, wait: Duration) -> Result<Place, CommandError> {
-        let deadline = std::time::Instant::now() + wait;
+        match self.lease(remote, wait, false)? {
+            Lease::Place(place) => Ok(place),
+            Lease::Kept(conn) => {
+                // Not given without `reuse`; kept again if it comes.
+                self.keep(*conn);
+                Err(CommandError::system(
+                    teapot_api::registry::reason::INTERNAL,
+                    "the session budget gave a kept connection for a new session",
+                ))
+            }
+        }
+    }
+
+    /// bn-w1ky2: with `reuse`, a kept connection known healthy
+    /// ([`Connection::reusable`]) when the pool has one, the most recently
+    /// kept first; a kept one that is not healthy, or idle too long, is
+    /// closed. Else a place for a new session, waiting at most `wait`:
+    /// with every place taken, the longest idle kept connection is closed
+    /// to give its place back.
+    fn lease(&self, remote: &Remote, wait: Duration, reuse: bool) -> Result<Lease, CommandError> {
+        let deadline = Instant::now() + wait;
         let mut state = self.0.lock();
         loop {
-            if let Some(refused) = &state.refused {
-                return Err(refused.clone());
-            }
-            if state.closing {
-                return Err(CommandError::system(
-                    wire::CONNECTION_LOST,
-                    format!("the TUI is detaching from {}", remote.dest),
-                ));
+            state.ended(remote)?;
+            if reuse && let Some(kept) = state.idle.pop() {
+                drop(state);
+                if kept.since.elapsed() < self.0.idle_for && kept.conn.reusable() {
+                    return Ok(Lease::Kept(Box::new(kept.conn)));
+                }
+                drop(kept);
+                state = self.0.lock();
+                continue;
             }
             if state.open < SESSIONS {
                 state.open += 1;
-                return Ok(Place(Arc::clone(&self.0)));
+                return Ok(Lease::Place(Place(Arc::clone(&self.0))));
             }
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if !state.idle.is_empty() {
+                // Its place comes back when its ssh has exited.
+                let kept = state.idle.remove(0);
+                drop(state);
+                drop(kept);
+                state = self.0.lock();
+                continue;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(CommandError::system(
                     reason::SSH_FAILED,
@@ -312,25 +446,122 @@ impl Budget {
         }
     }
 
+    /// bn-w1ky2: keeps `conn` idle for a later short call when it is
+    /// healthy, the attach goes on, and the remote pipe said that it checks
+    /// its project before each request (th-18itch,
+    /// [`Connection::pipe_checks_each_request`]): a pipe that does not say
+    /// so gets one call a session, as before. Else it is closed. With
+    /// [`POOL`] kept already, the longest idle one is closed.
+    fn keep(&self, conn: Connection) {
+        let mut state = self.0.lock();
+        if state.refused.is_some()
+            || state.closing
+            || !conn.pipe_checks_each_request()
+            || !conn.reusable()
+        {
+            drop(state);
+            drop(conn);
+            return;
+        }
+        let over = (state.idle.len() >= POOL).then(|| state.idle.remove(0));
+        state.idle.push(Kept {
+            conn,
+            since: Instant::now(),
+        });
+        let start = !std::mem::replace(&mut state.pruning, true);
+        drop(state);
+        drop(over);
+        self.0.freed.notify_all();
+        if !start {
+            return;
+        }
+        let places = Arc::clone(&self.0);
+        let spawned = std::thread::Builder::new()
+            .name("teapot-ssh-pool".to_owned())
+            .spawn(move || prune(&places));
+        if spawned.is_err() {
+            // No thread to close them after their idle time: keep none.
+            let mut state = self.0.lock();
+            state.pruning = false;
+            let idle = Places::take_idle(&mut state);
+            drop(state);
+            drop(idle);
+        }
+    }
+
     /// How many places are taken now.
     fn open(&self) -> usize {
         self.0.lock().open
     }
 
+    /// bn-w1ky2: how many connections are kept idle now.
+    #[cfg(test)]
+    fn kept(&self) -> usize {
+        self.0.lock().idle.len()
+    }
+
     /// Records sshd's refusal: every later [`Budget::take`] fails with it.
-    /// The first refusal is the one kept, and returned.
+    /// The first refusal is the one kept, and returned. bn-w1ky2: the kept
+    /// connections close.
     fn refuse(&self, error: CommandError) -> CommandError {
         let mut state = self.0.lock();
         let kept = state.refused.get_or_insert(error).clone();
+        let idle = Places::take_idle(&mut state);
         drop(state);
+        drop(idle);
         self.0.freed.notify_all();
         kept
     }
 
     /// No place from now on: a waiting or later [`Budget::take`] fails.
+    /// bn-w1ky2: the kept connections close now.
     fn close(&self) {
-        self.0.lock().closing = true;
+        let mut state = self.0.lock();
+        state.closing = true;
+        let idle = Places::take_idle(&mut state);
+        drop(state);
+        drop(idle);
         self.0.freed.notify_all();
+    }
+}
+
+/// bn-w1ky2: the pool's thread. It closes each kept connection once it has
+/// been idle for the budget's idle time, and ends when the attach ends or
+/// sshd refused a session, closing every kept connection.
+fn prune(places: &Places) {
+    let mut state = places.lock();
+    loop {
+        if state.closing || state.refused.is_some() {
+            state.pruning = false;
+            let idle = Places::take_idle(&mut state);
+            drop(state);
+            drop(idle);
+            return;
+        }
+        let (old, young): (Vec<Kept>, Vec<Kept>) = Places::take_idle(&mut state)
+            .into_iter()
+            .partition(|k| k.since.elapsed() >= places.idle_for);
+        state.idle = young;
+        if !old.is_empty() {
+            drop(state);
+            drop(old);
+            state = places.lock();
+            continue;
+        }
+        state = match state.idle.first() {
+            Some(first) => {
+                let left = places.idle_for.saturating_sub(first.since.elapsed());
+                places
+                    .freed
+                    .wait_timeout(state, left.max(Duration::from_millis(1)))
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0
+            }
+            None => places
+                .freed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner),
+        };
     }
 }
 
@@ -421,6 +652,7 @@ impl Remote {
             dir,
             share: Share::Alone,
             sessions: None,
+            ssh: PathBuf::from("ssh"),
         })
     }
 
@@ -562,7 +794,7 @@ impl Remote {
         let (dir, socket) = control_dir(runtime)?;
         let path = socket.to_str().unwrap_or_default().to_owned();
         let sessions = Budget::default();
-        let shared = Shared {
+        let mut shared = Shared {
             remote: Self {
                 share: Share::Join(path.clone()),
                 sessions: Some(sessions.clone()),
@@ -578,6 +810,15 @@ impl Remote {
             ..self.clone()
         };
         let conn = first.connect(kind)?;
+        // bn-w1ky2: the attach is bound to the canonical project root its
+        // first session found; every later session names it absolutely, so
+        // a new session and a kept one name the same project.
+        if let Some(root) = conn
+            .pipe_project_root()
+            .and_then(|root| remote_dir(Path::new(&root)).ok())
+        {
+            shared.remote.dir = Some(root);
+        }
         check_attach_dir(&shared.dir).map_err(|e| e.command())?;
         match socket_file(&shared.socket) {
             Ok(SocketFile::Socket { .. }) if master_answers(&shared.socket) => Ok((shared, conn)),
@@ -616,17 +857,78 @@ impl Remote {
             (Share::Start(_) | Share::Join(_), Some(sessions)) => {
                 Some(sessions.take(self, BATCH_WAIT)?)
             }
-            (Share::Start(_) | Share::Join(_), None) => {
-                return Err(CommandError::system(
-                    teapot_api::registry::reason::INTERNAL,
-                    "a connection through the shared ssh connection has no session budget",
-                ));
-            }
+            (Share::Start(_) | Share::Join(_), None) => return Err(no_budget()),
         };
+        self.open_session(kind, config, opened, place)
+    }
+
+    /// bn-w1ky2: a connection for one short request/reply call of a TUI
+    /// attach: an idle one the attach kept ([`Remote::keep`]) when one is
+    /// known healthy, with `config`'s request and write timeouts, else a
+    /// new one as [`Remote::open`] makes it. `opened` gets a handle on it
+    /// either way. Either way the master is
+    /// checked first, a refused session or a detach fails it, and it is
+    /// one of the attach's [`SESSIONS`]. A new one is opened by the same
+    /// path as every other: its ssh runs with its own log, a refusal is
+    /// read from that log, and with no `/proc` it fails before ssh starts.
+    ///
+    /// # Errors
+    ///
+    /// As [`Remote::open`].
+    pub fn short(
+        &self,
+        kind: ClientKind,
+        config: &ClientConfig,
+        opened: &mut dyn FnMut(StreamHandle),
+    ) -> Result<Connection, CommandError> {
+        let (Share::Join(socket), Some(sessions)) = (&self.share, &self.sessions) else {
+            return self.open(kind, Some(config), opened);
+        };
+        self.check_master(Path::new(socket))?;
+        proc_fds()?;
+        match sessions.lease(self, BATCH_WAIT, true)? {
+            Lease::Kept(mut conn) => {
+                let handle = conn.set_timeouts(config).and_then(|()| conn.handle());
+                match handle {
+                    Ok(handle) => {
+                        opened(handle);
+                        Ok(*conn)
+                    }
+                    Err(e) => Err(CommandError::system(
+                        reason::SSH_FAILED,
+                        format!("ssh's pipes: {e}"),
+                    )),
+                }
+            }
+            Lease::Place(place) => self.open_session(kind, Some(config), opened, Some(place)),
+        }
+    }
+
+    /// bn-w1ky2: gives back a connection of [`Remote::short`] whose call's
+    /// reply was read whole and was a success, for a later short call. It
+    /// is kept only if it is still healthy ([`Connection::reusable`]) and
+    /// the attach goes on; else, and for a connection of its own, it is
+    /// closed. Never give back one whose call failed in any way.
+    pub fn keep(&self, conn: Connection) {
+        match (&self.share, &self.sessions) {
+            (Share::Join(_), Some(sessions)) => sessions.keep(conn),
+            _ => drop(conn),
+        }
+    }
+
+    /// Starts ssh for one session, holding `place` (none for a connection
+    /// of its own), and does the handshake.
+    fn open_session(
+        &self,
+        kind: ClientKind,
+        config: Option<&ClientConfig>,
+        opened: &mut dyn FnMut(StreamHandle),
+        place: Option<Place>,
+    ) -> Result<Connection, CommandError> {
         // bn-1kh7c (th-2dw9ja, th-1l8imt): ssh's own words go to a pipe of
         // this connection, apart from the remote side's.
         let log = SshLog::create()?;
-        let mut command = Command::new("ssh");
+        let mut command = Command::new(&self.ssh);
         // bn-3mc2: no marker of a local engine goes to the far side.
         teapot_core::child::without_engine_markers(&mut command);
         command
@@ -796,7 +1098,7 @@ impl Remote {
         let Ok(log) = SshLog::create() else {
             return;
         };
-        let mut command = Command::new("ssh");
+        let mut command = Command::new(&self.ssh);
         // bn-3mc2: no marker of a local engine goes to the far side.
         teapot_core::child::plain_child(&mut command);
         command
@@ -810,9 +1112,9 @@ impl Remote {
         let Ok(mut child) = command.spawn() else {
             return;
         };
-        let deadline = std::time::Instant::now() + EXIT_WAIT;
+        let deadline = Instant::now() + EXIT_WAIT;
         while matches!(child.try_wait(), Ok(None)) {
-            if std::time::Instant::now() >= deadline {
+            if Instant::now() >= deadline {
                 let _ = child.kill();
                 break;
             }
@@ -1126,6 +1428,14 @@ impl Drop for Shared {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+/// A connection through the shared ssh connection with no session budget.
+fn no_budget() -> CommandError {
+    CommandError::system(
+        teapot_api::registry::reason::INTERNAL,
+        "a connection through the shared ssh connection has no session budget",
+    )
 }
 
 /// `SSH_ASKPASS=false`, `SSH_ASKPASS_REQUIRE=force`: any prompt fails.
@@ -3000,7 +3310,7 @@ mod tests {
             ssh.write_all(b"\nthe end\n").expect("written");
         });
         wrote.join().expect("ssh wrote 1 MiB and was never stopped");
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let text = log.text(Duration::from_secs(30));
         assert!(
             started.elapsed() < Duration::from_secs(10),
@@ -3034,5 +3344,501 @@ mod tests {
             "{}",
             error.message()
         );
+    }
+
+    /// bn-w1ky2: a stand-in for ssh and the remote engine pipe behind it,
+    /// for the pool's tests: a script the [`Remote`] runs as its ssh
+    /// (`Remote::ssh`), with a listening socket as the master. Each run is
+    /// one session: it writes `start PID` to `events` when it starts and
+    /// `end PID` when it exits, answers the hello with a welcome, then each
+    /// request in order with a success, except:
+    ///
+    /// - `test.fail`: the command's own error (a whole `done` frame);
+    /// - `test.garble`: a line that is not a frame;
+    /// - `test.partial`: the start of a frame, no end;
+    /// - `test.close`: a success, then the session ends once the file
+    ///   `close` exists;
+    /// - `test.stream`: no answer (a stream that runs);
+    /// - `test.wrong`: what the engine pipe answers when its project names
+    ///   another engine (th-18itch): a `wrong-engine` error frame for the
+    ///   request, then the session ends.
+    ///
+    /// Its welcome says, as the engine pipe's does for an absolute
+    /// `--project`, that the pipe checks each request
+    /// ([`pass_welcome_on`](teapot_api::socket::protocol::pass_welcome_on));
+    /// [`Stand::old`] is a pipe whose welcome does not (one from before,
+    /// or one given a relative or no `--project`).
+    ///
+    /// Its command line names its directory, so [`procs::mentioning`]
+    /// counts the sessions running.
+    ///
+    /// [`procs::mentioning`]: teapot_test_support::procs::mentioning
+    struct Stand {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+        remote: Remote,
+        sessions: Budget,
+        master: Option<(
+            std::thread::JoinHandle<()>,
+            Arc<std::sync::atomic::AtomicBool>,
+        )>,
+        socket: PathBuf,
+    }
+
+    impl Drop for Stand {
+        fn drop(&mut self) {
+            self.sessions.close();
+            if let Some((acceptor, stop)) = self.master.take() {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                let _ = std::os::unix::net::UnixStream::connect(&self.socket);
+                let _ = acceptor.join();
+            }
+            teapot_test_support::procs::kill_mentioning(&self.root);
+        }
+    }
+
+    /// The `done` frame for request `id`, as `encode` writes it, cut
+    /// around the id.
+    fn frame_around(
+        result: &Result<teapot_api::registry::Envelope, CommandError>,
+    ) -> (String, String) {
+        cut_around(&teapot_api::socket::protocol::ServerFrame::done(
+            424_242, result,
+        ))
+    }
+
+    /// `frame`, made for the id 424242, as `encode` writes it, cut around
+    /// the id.
+    fn cut_around(frame: &teapot_api::socket::protocol::ServerFrame) -> (String, String) {
+        use teapot_api::socket::protocol::{MAX_SERVER_FRAME, encode};
+        let bytes = encode(frame, MAX_SERVER_FRAME).expect("encoded");
+        let text = String::from_utf8(bytes).expect("utf-8");
+        let text = text.trim_end_matches('\n');
+        assert!(!text.contains('\''), "{text}");
+        let (pre, post) = text.split_once("424242").expect("the id");
+        (pre.to_owned(), post.to_owned())
+    }
+
+    impl Stand {
+        fn new(idle_for: Duration) -> Self {
+            Self::with(idle_for, true)
+        }
+
+        /// A pipe whose welcome does not say that it checks each request:
+        /// one from before th-18itch, or one given no absolute `--project`.
+        fn old() -> Self {
+            Self::with(POOL_IDLE, false)
+        }
+
+        fn with(idle_for: Duration, announces: bool) -> Self {
+            use teapot_api::socket::protocol::{MAX_SERVER_FRAME, ServerFrame, encode};
+            let (tmp, root) = real_tempdir();
+            let runtime = root.join("teapot");
+            let (_dir, socket) = control_dir(&runtime).expect("made");
+            let listener = std::os::unix::net::UnixListener::bind(&socket).expect("a master");
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let acceptor = {
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    for conn in listener.incoming() {
+                        if stop.load(std::sync::atomic::Ordering::Acquire) {
+                            return;
+                        }
+                        drop(conn);
+                    }
+                })
+            };
+            let welcome = encode(
+                &ServerFrame::Welcome(Welcome {
+                    protocol: PROTOCOL_VERSION,
+                    build: "stand-in".to_owned(),
+                    project: "p".to_owned(),
+                    instance: "i".to_owned(),
+                    pid: 1,
+                }),
+                MAX_SERVER_FRAME,
+            )
+            .expect("encoded");
+            let welcome = if announces {
+                teapot_api::socket::protocol::pass_welcome_on(&welcome, None, true)
+                    .expect("a welcome")
+            } else {
+                welcome
+            };
+            let welcome = String::from_utf8(welcome).expect("utf-8");
+            let ok = teapot_api::registry::Envelope::from_value(serde_json::json!({
+                "result": {"ok": true},
+                "advice": [],
+            }))
+            .expect("an envelope");
+            let (done_pre, done_post) = frame_around(&Ok(ok));
+            let (fail_pre, fail_post) = frame_around(&Err(CommandError::usage(
+                "test-failed",
+                "the stand-in failed it",
+            )));
+            let (wrong_pre, wrong_post) = cut_around(&ServerFrame::error(
+                Some(424_242),
+                &CommandError::system(
+                    wire::WRONG_ENGINE,
+                    "the project directory now names another engine instance",
+                )
+                .with_fix("teapot proxy status"),
+            ));
+            let script = format!(
+                r#"#!/bin/sh
+root='{root}'
+echo "start $$" >> "$root/events"
+trap 'echo "end $$" >> "$root/events"' EXIT
+IFS= read -r hello || exit 0
+printf '%s\n' '{welcome}'
+n=1
+while IFS= read -r line; do
+    case "$line" in
+        *test.fail*) printf '%s%s%s\n' '{fail_pre}' "$n" '{fail_post}' ;;
+        *test.garble*) echo 'not a frame' ;;
+        *test.partial*) printf '%s' '{done_pre}' ;;
+        *test.close*) printf '%s%s%s\n' '{done_pre}' "$n" '{done_post}'
+            while [ ! -e "$root/close" ]; do sleep 0.02; done
+            exit 0 ;;
+        *test.stream*) ;;
+        *test.wrong*) printf '%s%s%s\n' '{wrong_pre}' "$n" '{wrong_post}'
+            exit 0 ;;
+        *) printf '%s%s%s\n' '{done_pre}' "$n" '{done_post}' ;;
+    esac
+    n=$((n + 1))
+done
+"#,
+                root = root.display(),
+                welcome = welcome.trim_end_matches('\n'),
+            );
+            let ssh = root.join("ssh");
+            fs::write(&ssh, script).expect("the stand-in");
+            chmod(&ssh, 0o755);
+            let sessions = Budget::new(idle_for);
+            let remote = Remote {
+                sessions: Some(sessions.clone()),
+                ssh,
+                ..shared(&remote(None), Share::Join, &socket)
+            };
+            Self {
+                _tmp: tmp,
+                root,
+                remote,
+                sessions,
+                master: Some((acceptor, stop)),
+                socket,
+            }
+        }
+
+        /// The `events` lines so far.
+        fn events(&self) -> Vec<String> {
+            fs::read_to_string(self.root.join("events"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+
+        /// How many sessions have started.
+        fn started(&self) -> usize {
+            self.events()
+                .iter()
+                .filter(|e| e.starts_with("start "))
+                .count()
+        }
+
+        /// The most sessions that ran at once, from the events.
+        fn most_at_once(&self) -> usize {
+            let (mut now, mut most) = (0_usize, 0_usize);
+            for event in self.events() {
+                if event.starts_with("start ") {
+                    now += 1;
+                    most = most.max(now);
+                } else {
+                    now = now.saturating_sub(1);
+                }
+            }
+            most
+        }
+
+        /// How many sessions run now, counted as processes.
+        fn running(&self) -> usize {
+            teapot_test_support::procs::mentioning(&self.root).len()
+        }
+
+        /// Until no session runs.
+        fn none_left(&self) {
+            teapot_test_support::procs::wait_none_left(&self.root, Duration::from_secs(30))
+                .expect("every session ended");
+        }
+
+        /// One short call as the TUI makes it (`Endpoint::short_call` in
+        /// teapot-tui): a kept or new connection, given back only after a
+        /// success.
+        fn call_with(&self, command: &str, config: &ClientConfig) -> Result<(), CommandError> {
+            use teapot_api::registry::{Confirmation, NoItems};
+            let mut conn = self.remote.short(ClientKind::Tui, config, &mut |_| {})?;
+            match conn.invoke(
+                command,
+                &serde_json::json!({}),
+                Confirmation::None,
+                &mut NoItems,
+            ) {
+                Ok(Ok(_)) => {
+                    self.remote.keep(conn);
+                    Ok(())
+                }
+                Ok(Err(error)) => Err(error),
+                Err(error) => Err(error.into()),
+            }
+        }
+
+        fn call(&self, command: &str) -> Result<(), CommandError> {
+            self.call_with(command, &ClientConfig::default())
+        }
+
+        /// A stream: its own session, held open by the caller.
+        fn stream(&self) -> Connection {
+            self.remote
+                .open(ClientKind::Tui, Some(&ClientConfig::default()), &mut |_| {})
+                .expect("a stream")
+        }
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(Instant::now() < deadline, "no {what} within 30 s");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// bn-w1ky2: short calls run on a kept connection, so a burst of them
+    /// starts far fewer ssh sessions than it makes calls. Twenty calls in a
+    /// row run on one session; three callers at once, sixty calls in all,
+    /// start at most one session each. Before bn-w1ky2 each call started
+    /// its own session.
+    #[test]
+    fn a_burst_of_short_calls_reuses_kept_connections() {
+        let stand = Stand::new(POOL_IDLE);
+        for _ in 0..20 {
+            stand.call("proxy.status").expect("a call");
+        }
+        assert_eq!(stand.started(), 1, "{:?}", stand.events());
+        assert_eq!(stand.sessions.kept(), 1);
+
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    for _ in 0..20 {
+                        stand.call("proxy.status").expect("a call");
+                    }
+                });
+            }
+        });
+        let started = stand.started();
+        assert!(
+            (1..=3).contains(&started),
+            "{started} sessions for 80 calls: {:?}",
+            stand.events()
+        );
+        assert!(stand.sessions.open() <= 3);
+        stand.sessions.close();
+        stand.none_left();
+    }
+
+    /// bn-w1ky2: a connection is kept only after a success whose reply was
+    /// read whole. After the command's own error, a line that is not a
+    /// frame, or a partial frame and a timeout, it is closed, and the next
+    /// call starts a session of its own. A kept connection the engine
+    /// closed while it was idle is found closed before it is used: the
+    /// next call runs on a new session and does not fail.
+    #[test]
+    fn a_connection_that_failed_is_not_kept() {
+        let stand = Stand::new(POOL_IDLE);
+        let quick = ClientConfig {
+            request_timeout: Some(Duration::from_secs(1)),
+            ..ClientConfig::default()
+        };
+        stand.call("proxy.status").expect("a call");
+        assert_eq!((stand.started(), stand.sessions.kept()), (1, 1));
+        let mut sessions = 1;
+        for (failing, reason) in [
+            ("test.fail", "test-failed"),
+            ("test.garble", wire::MALFORMED_FRAME),
+            ("test.partial", wire::CONNECTION_LOST),
+        ] {
+            let error = stand.call_with(failing, &quick).expect_err(failing);
+            assert_eq!(error.reason(), reason, "{failing}: {}", error.message());
+            assert_eq!(stand.started(), sessions, "{failing} ran on the kept one");
+            assert_eq!(stand.sessions.kept(), 0, "{failing}");
+            stand.call("proxy.status").expect("a call");
+            sessions += 1;
+            assert_eq!(
+                stand.started(),
+                sessions,
+                "after {failing}: {:?}",
+                stand.events()
+            );
+        }
+
+        // Answered and kept, then the session ends: a kept connection the
+        // far side has closed.
+        stand.call("test.close").expect("answered");
+        assert_eq!(stand.sessions.kept(), 1);
+        fs::write(stand.root.join("close"), "").expect("the session may end");
+        let pid: u32 = stand
+            .events()
+            .iter()
+            .rev()
+            .find_map(|e| e.strip_prefix("start "))
+            .and_then(|pid| pid.parse().ok())
+            .expect("the kept session's pid");
+        // Its exit, not its last line: by then its output is closed.
+        teapot_test_support::procs::wait_gone(pid, Duration::from_secs(30))
+            .expect("the session ended");
+        stand.call("proxy.status").expect("not the closed one");
+        assert_eq!(stand.started(), sessions + 1, "{:?}", stand.events());
+        stand.sessions.close();
+        stand.none_left();
+    }
+
+    /// bn-w1ky2 (th-18itch): a connection is kept only if its pipe said in
+    /// its welcome that it checks each request against the project. A pipe
+    /// that does not say so (one from before, or one given a relative or no
+    /// `--project`) gets one call a session, as before: every call starts
+    /// its own session and none is kept.
+    #[test]
+    fn a_pipe_that_does_not_check_each_request_is_never_kept() {
+        let stand = Stand::old();
+        for n in 1..=5 {
+            stand.call("proxy.status").expect("a call");
+            assert_eq!(stand.sessions.kept(), 0);
+            assert_eq!(stand.started(), n, "{:?}", stand.events());
+        }
+        stand.none_left();
+        wait_until("every place given back", || stand.sessions.open() == 0);
+    }
+
+    /// bn-w1ky2 (th-18itch): when the pipe of a kept connection finds that
+    /// the project names another engine, it answers the request with a
+    /// `wrong-engine` error frame and ends. The call fails `wrong-engine`,
+    /// not `connection-lost`, and the connection is not kept; the next call
+    /// starts a session of its own.
+    #[test]
+    fn a_kept_connection_refused_as_the_wrong_engine_says_so_and_is_closed() {
+        let stand = Stand::new(POOL_IDLE);
+        stand.call("proxy.status").expect("a call");
+        assert_eq!((stand.started(), stand.sessions.kept()), (1, 1));
+        let error = stand.call("test.wrong").expect_err("refused");
+        assert_eq!(error.reason(), wire::WRONG_ENGINE, "{}", error.message());
+        assert_eq!(stand.started(), 1, "it ran on the kept one");
+        assert_eq!(stand.sessions.kept(), 0);
+        stand.call("proxy.status").expect("a call");
+        assert_eq!(stand.started(), 2, "{:?}", stand.events());
+        stand.sessions.close();
+        stand.none_left();
+    }
+
+    /// bn-w1ky2: streams and kept connections share the attach's
+    /// [`SESSIONS`] places, and nothing goes past them. With five streams
+    /// open, four callers at once wait for places and share the three left;
+    /// every call succeeds. With every place taken, some by kept
+    /// connections, a new stream closes a kept one and waits for its place.
+    /// No more than [`SESSIONS`] sessions ever run at once.
+    #[test]
+    fn streams_and_kept_connections_share_the_budget() {
+        let stand = Stand::new(POOL_IDLE);
+        let mut streams: Vec<Connection> = (0..5).map(|_| stand.stream()).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..15 {
+                        stand.call("proxy.status").expect("a call");
+                    }
+                });
+            }
+        });
+        assert_eq!(stand.sessions.open(), 5 + stand.sessions.kept());
+        assert!(stand.sessions.kept() >= 1);
+
+        // Every place taken: streams, and calls running.
+        let held: Vec<Connection> = (0..SESSIONS - 5)
+            .map(|_| {
+                stand
+                    .remote
+                    .short(ClientKind::Tui, &ClientConfig::default(), &mut |_| {})
+                    .expect("a place")
+            })
+            .collect();
+        assert_eq!(stand.sessions.open(), SESSIONS);
+        for conn in held {
+            stand.remote.keep(conn);
+        }
+        assert_eq!(stand.sessions.kept(), SESSIONS - 5);
+        streams.extend((0..SESSIONS - 5).map(|_| stand.stream()));
+        assert_eq!(stand.sessions.kept(), 0);
+        assert_eq!(stand.sessions.open(), SESSIONS);
+        let most = stand.most_at_once();
+        assert!(
+            most <= SESSIONS,
+            "{most} sessions at once: {:?}",
+            stand.events()
+        );
+        drop(streams);
+        stand.sessions.close();
+        stand.none_left();
+        assert!(stand.most_at_once() <= SESSIONS);
+    }
+
+    /// bn-w1ky2: kept connections are bounded three ways, each shown by
+    /// the ssh processes left running: at most [`POOL`] are kept (a fourth
+    /// and fifth close), the kept ones close after their idle time, and
+    /// all of them close when the attach ends. No ssh is left.
+    #[test]
+    fn kept_connections_close_when_idle_and_when_the_attach_ends() {
+        let stand = Stand::new(Duration::from_secs(600));
+        let conns: Vec<Connection> = (0..POOL + 2)
+            .map(|_| {
+                stand
+                    .remote
+                    .short(ClientKind::Tui, &ClientConfig::default(), &mut |_| {})
+                    .expect("a session")
+            })
+            .collect();
+        assert_eq!(stand.running(), POOL + 2);
+        for conn in conns {
+            stand.remote.keep(conn);
+        }
+        assert_eq!(stand.sessions.kept(), POOL);
+        wait_until("two closed", || stand.running() == POOL);
+        stand.sessions.close();
+        stand.none_left();
+        assert_eq!(stand.running(), 0);
+        wait_until("every place back", || stand.sessions.open() == 0);
+        stand
+            .call("proxy.status")
+            .expect_err("no call once the attach ends");
+        assert_eq!(stand.started(), POOL + 2);
+
+        let stand = Stand::new(Duration::from_millis(200));
+        let conns: Vec<Connection> = (0..2)
+            .map(|_| {
+                stand
+                    .remote
+                    .short(ClientKind::Tui, &ClientConfig::default(), &mut |_| {})
+                    .expect("a session")
+            })
+            .collect();
+        assert_eq!(stand.running(), 2);
+        for conn in conns {
+            stand.remote.keep(conn);
+        }
+        stand.none_left();
+        assert_eq!(stand.running(), 0);
+        wait_until("every place back", || stand.sessions.open() == 0);
+        assert_eq!(stand.sessions.kept(), 0);
+        stand.call("proxy.status").expect("a new session");
+        assert_eq!(stand.started(), 3);
     }
 }

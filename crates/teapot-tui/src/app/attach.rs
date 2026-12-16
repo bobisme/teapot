@@ -20,8 +20,9 @@
 //! - **the selection**: [`Selection`], a latest-wins slot a thread publishes
 //!   with `clients select`, so `@sel` names what this TUI has selected.
 //! - **commands**: [`AttachedClient`], a [`CommandClient`] that opens one
-//!   connection per call (an idle connection would be closed by the engine)
-//!   and binds every bare `@sel` to this TUI (`@sel:tui-1`), so a key that
+//!   connection per call (an idle connection would be closed by the engine;
+//!   bn-w1ky2: over `--remote` a short call may run on an idle connection
+//!   the [`Dial`] kept, [`Dial::short`]) and binds every bare `@sel` to this TUI (`@sel:tui-1`), so a key that
 //!   acts on `@sel` acts on this TUI's selection even with several attached;
 //!   such a call first waits for the selection to reach the engine (bn-1mdh).
 //!
@@ -102,6 +103,30 @@ pub trait Dial: Send + Sync + std::fmt::Debug {
         config: &ClientConfig,
         opened: &mut dyn FnMut(StreamHandle),
     ) -> Result<Connection, CommandError>;
+
+    /// bn-w1ky2: a connection for one short request/reply call: one this
+    /// dial kept ([`Dial::keep`]) when it has one known healthy, with
+    /// `config`'s request and write timeouts, else a new one. `opened` gets
+    /// a handle on it either way (for a new one before the handshake). The
+    /// default makes a new one. The welcome is checked by the caller.
+    ///
+    /// # Errors
+    ///
+    /// As [`Dial::dial`].
+    fn short(
+        &self,
+        config: &ClientConfig,
+        opened: &mut dyn FnMut(StreamHandle),
+    ) -> Result<Connection, CommandError> {
+        self.dial(config, opened)
+    }
+
+    /// bn-w1ky2: a connection of [`Dial::short`] whose call succeeded and
+    /// whose reply was read whole, given back for a later short call. The
+    /// default closes it.
+    fn keep(&self, conn: Connection) {
+        drop(conn);
+    }
 }
 
 /// The engine to attach to: its socket and who must answer there.
@@ -149,6 +174,34 @@ impl Endpoint {
         Ok(conn)
     }
 
+    /// bn-w1ky2: a connection for one short call, its stream registered on
+    /// `plug` as [`Endpoint::dial_registered`] registers it, so detach or a
+    /// restart can still end the call. Through a [`Dial`] it may be one the
+    /// dial kept, and [`Short::call`] gives it back after a success.
+    fn short_registered<'a>(
+        &'a self,
+        plug: &'a Plug,
+        restart: &AtomicBool,
+    ) -> Result<Short<'a>, CommandError> {
+        let mut register = |handle: StreamHandle| {
+            plug.set(handle);
+            if restart.load(Ordering::Relaxed) {
+                plug.kick();
+            }
+        };
+        let Some(via) = &self.via else {
+            let conn = self.open(&ClientConfig::default(), &mut register)?;
+            return Ok(Short::new(conn, None, plug));
+        };
+        let conn = via.short(&ClientConfig::default(), &mut register)?;
+        let checked = check_welcome(conn.welcome(), &self.project, Some(&self.instance));
+        if let Err(e) = checked {
+            plug.clear();
+            return Err(CommandError::from(ClientError::Handshake(e)));
+        }
+        Ok(Short::new(conn, Some(via.as_ref()), plug))
+    }
+
     /// Register the stream before the handshake so detach can interrupt it.
     fn dial_registered(
         &self,
@@ -182,7 +235,8 @@ impl Endpoint {
         Ok((conn, handle))
     }
 
-    /// Runs one call on a new connection.
+    /// Runs one call: on a new connection, or through [`Endpoint::via`]
+    /// on one it kept (bn-w1ky2, [`Dial::short`]).
     ///
     /// # Errors
     ///
@@ -194,8 +248,7 @@ impl Endpoint {
         confirmation: Confirmation,
         items: &mut dyn ItemSink,
     ) -> Result<Envelope, CommandError> {
-        let (mut conn, _handle) = self.dial()?;
-        conn.call(command, args, confirmation, items)
+        self.short_call(&ClientConfig::default(), command, args, confirmation, items)
     }
 
     fn call_with_timeout(
@@ -209,8 +262,105 @@ impl Endpoint {
             request_timeout: Some(timeout),
             write_timeout: timeout,
         };
-        let mut conn = self.open(&config, &mut |_| {})?;
-        conn.call(command, args, Confirmation::None, &mut NoItems)
+        self.short_call(&config, command, args, Confirmation::None, &mut NoItems)
+    }
+
+    /// bn-w1ky2: one request/reply call. Through a [`Dial`], the connection
+    /// may be one it kept, and it is given back only when the call
+    /// succeeded: its reply was read whole. After any error (the command's,
+    /// a timeout, a broken or partial frame, a closed connection) it is
+    /// closed, never given back.
+    fn short_call(
+        &self,
+        config: &ClientConfig,
+        command: &str,
+        args: &Value,
+        confirmation: Confirmation,
+        items: &mut dyn ItemSink,
+    ) -> Result<Envelope, CommandError> {
+        let Some(via) = &self.via else {
+            let mut conn = self.open(config, &mut |_| {})?;
+            return conn.call(command, args, confirmation, items);
+        };
+        let mut conn = via.short(config, &mut |_| {})?;
+        check_welcome(conn.welcome(), &self.project, Some(&self.instance))
+            .map_err(|e| CommandError::from(ClientError::Handshake(e)))?;
+        match conn.invoke(command, args, confirmation, items) {
+            Ok(Ok(envelope)) => {
+                via.keep(conn);
+                Ok(envelope)
+            }
+            Ok(Err(error)) => Err(error),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+/// bn-w1ky2: a connection for one short call, registered on a [`Plug`]
+/// ([`Endpoint::short_registered`]). [`Short::call`] runs the call, takes
+/// the stream off the plug, and gives the connection back to its [`Dial`]
+/// only after a success (the reply read whole); after any error, or when
+/// dropped unused, it is closed.
+struct Short<'a> {
+    conn: Option<Connection>,
+    via: Option<&'a dyn Dial>,
+    plug: &'a Plug,
+    max_frame_bytes: usize,
+}
+
+impl<'a> Short<'a> {
+    const fn new(conn: Connection, via: Option<&'a dyn Dial>, plug: &'a Plug) -> Self {
+        Self {
+            conn: Some(conn),
+            via,
+            plug,
+            max_frame_bytes: 0,
+        }
+    }
+
+    /// Runs the one call ([`Connection::call`]). A second call fails.
+    fn call(
+        &mut self,
+        command: &str,
+        args: &Value,
+        confirmation: Confirmation,
+        items: &mut dyn ItemSink,
+    ) -> Result<Envelope, CommandError> {
+        let mut conn = self.conn.take().ok_or_else(|| {
+            CommandError::system("internal", "a short connection carries one call")
+        })?;
+        // th-1cc7q2: a kept connection carried other calls before; only
+        // this call's frames are its own.
+        conn.reset_max_frame_bytes();
+        let result = conn.invoke(command, args, confirmation, items);
+        self.max_frame_bytes = conn.max_frame_bytes();
+        // Off the plug first: a kick from now on cannot reach a connection
+        // given back for another call. One that came before hung it up, and
+        // it is not kept.
+        self.plug.clear();
+        match result {
+            Ok(Ok(envelope)) => {
+                if let Some(via) = self.via {
+                    via.keep(conn);
+                }
+                Ok(envelope)
+            }
+            Ok(Err(error)) => Err(error),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// The largest frame its call read ([`Connection::max_frame_bytes`]).
+    const fn max_frame_bytes(&self) -> usize {
+        self.max_frame_bytes
+    }
+}
+
+impl Drop for Short<'_> {
+    fn drop(&mut self) {
+        if self.conn.is_some() {
+            self.plug.clear();
+        }
     }
 }
 
@@ -499,7 +649,7 @@ impl Selection {
                 }
                 (slot.flow, slot.version)
             };
-            let sent = endpoint.dial_registered(plug, stop).and_then(|mut conn| {
+            let sent = endpoint.short_registered(plug, stop).and_then(|mut conn| {
                 conn.call(
                     clients_api::SELECT,
                     &json!({"id": client, "flow": flow}),
@@ -532,6 +682,12 @@ impl Plug {
         } else {
             plug.0 = Some(stream);
         }
+    }
+
+    /// bn-w1ky2: forgets the current stream without shutting it down: its
+    /// call is over, and the connection may be given back for another.
+    fn clear(&self) {
+        lock(&self.0).0 = None;
     }
 
     fn pull(&self) {
@@ -1291,7 +1447,7 @@ fn watch_scope(
     let mut last: Option<Value> = None;
     while !stop.load(Ordering::Relaxed) && !feed.is_closed() {
         let now = endpoint
-            .dial_registered(plug, stop)
+            .short_registered(plug, stop)
             .and_then(|mut conn| {
                 conn.call("scope.list", &json!({}), Confirmation::None, &mut NoItems)
             })
@@ -1401,7 +1557,7 @@ fn load_pages(
         {
             return Ok(());
         }
-        let mut conn = endpoint.dial_registered(&filter.page_plug, &filter.restart)?;
+        let mut conn = endpoint.short_registered(&filter.page_plug, &filter.restart)?;
         if filter.restart.load(Ordering::Relaxed) || lock(&shared.pending).invalid {
             filter.page_plug.kick();
             return Ok(());
@@ -1499,7 +1655,7 @@ fn load_pages(
     state.fence = Some(fence.clone());
     drop(state);
     let fence_started = trace.map(|_| Instant::now());
-    let mut conn = endpoint.dial_registered(&filter.page_plug, &filter.restart)?;
+    let mut conn = endpoint.short_registered(&filter.page_plug, &filter.restart)?;
     conn.call(
         "flows.list",
         &json!({"fence": fence}),
@@ -1547,7 +1703,7 @@ fn load_pages(
             .collect();
         drop(state);
         let dial_started = trace.map(|_| Instant::now());
-        let mut conn = endpoint.dial_registered(&filter.page_plug, &filter.restart)?;
+        let mut conn = endpoint.short_registered(&filter.page_plug, &filter.restart)?;
         let dial_us = trace::elapsed_us(dial_started);
         if lock(&shared.pending).invalid || filter.restart.load(Ordering::Relaxed) {
             filter.page_plug.kick();

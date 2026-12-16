@@ -714,6 +714,37 @@ impl Sshd {
         self.log().matches("Starting session: ").count()
     }
 
+    /// bn-w1ky2: from now on each session's requests are counted
+    /// ([`Sshd::requests`]).
+    fn count_requests(&self) {
+        fs::create_dir_all(self.dir.join("requests")).expect("made");
+        fs::create_dir_all(self.dir.join("fifos")).expect("made");
+        fs::write(self.dir.join("count-requests"), "").expect("written");
+    }
+
+    /// bn-w1ky2: the requests each counted session carried, one entry a
+    /// session, and how many of them were `command`.
+    fn requests(&self, command: &str) -> Vec<(usize, usize)> {
+        let Ok(entries) = fs::read_dir(self.dir.join("requests")) else {
+            return Vec::new();
+        };
+        let name = format!("\"command\":\"{command}\"");
+        entries
+            .flatten()
+            .map(|e| {
+                let text = fs::read_to_string(e.path()).unwrap_or_default();
+                let requests: Vec<&str> = text
+                    .lines()
+                    .filter(|l| l.contains("\"type\":\"request\""))
+                    .collect();
+                (
+                    requests.len(),
+                    requests.iter().filter(|l| l.contains(&name)).count(),
+                )
+            })
+            .collect()
+    }
+
     /// `/usr/bin/ssh` with the fixture's config.
     /// bn-1kh7c: `lines` added to the client's `Host fixture` entry.
     fn client_config(&self, lines: &str) {
@@ -744,13 +775,24 @@ fn write_fixture(world: &World, dir: &Path, port: u16, passphrase: Option<&str>,
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_teapot"), dir.join("remote-bin/teapot"))
         .expect("link teapot");
     let quote = |p: &Path| shell::word(&p.to_string_lossy());
+    // bn-w1ky2: with the file `count-requests` there, each session's
+    // standard input is also copied to `requests/<pid>` (the hello, then a
+    // line per request), and on through a FIFO to the command. The copy and
+    // the command are separate jobs, and this shell waits for the command
+    // alone: the copy ends only when the client closes the session's input,
+    // which a client waiting for a failed command's ssh to exit never does.
+    // The copy holds no session output, and this shell lets go of it, so
+    // the session's output ends when the command's does.
     let session = format!(
-        "#!/bin/sh\nexport PATH={}:/usr/bin:/bin\nexport HOME={}\nexport XDG_RUNTIME_DIR={}\nexport XDG_DATA_HOME={}\nexport XDG_STATE_HOME={}\nunset XDG_CACHE_HOME TEAPOT_FORMAT\nexec /bin/sh -c \"$SSH_ORIGINAL_COMMAND\"\n",
+        "#!/bin/sh\nexport PATH={}:/usr/bin:/bin\nexport HOME={}\nexport XDG_RUNTIME_DIR={}\nexport XDG_DATA_HOME={}\nexport XDG_STATE_HOME={}\nunset XDG_CACHE_HOME TEAPOT_FORMAT\nif [ -e {count} ]; then\n    fifo={fifos}/$$\n    mkfifo \"$fifo\" || exit 1\n    exec 3<&0\n    tee -a {requests}/$$ <&3 >\"$fifo\" 2>/dev/null 3<&- &\n    /bin/sh -c \"$SSH_ORIGINAL_COMMAND\" <\"$fifo\" 3<&- &\n    command=$!\n    exec 0<&- 1>&- 2>&- 3<&-\n    wait \"$command\"\n    status=$?\n    rm -f \"$fifo\"\n    exit $status\nfi\nexec /bin/sh -c \"$SSH_ORIGINAL_COMMAND\"\n",
         quote(&dir.join("remote-bin")),
         quote(world.root()),
         quote(&world.root().join("run")),
         quote(&world.root().join("data")),
         quote(&world.root().join("state")),
+        count = quote(&dir.join("count-requests")),
+        requests = quote(&dir.join("requests")),
+        fifos = quote(&dir.join("fifos")),
     );
     write_script(&dir.join("session.sh"), &session);
     fs::write(
@@ -1174,11 +1216,12 @@ fn a_tui_attach_logs_in_once_for_all_its_connections() {
 const TUI_SESSIONS: usize = 8;
 
 /// bn-1kh7c: a TUI attach works within sshd's default `MaxSessions` (10).
-/// Its event stream, flow streams, pollers and calls each run a session of
-/// their own through the master, and more of them want one at once than
-/// sshd allows, most of all at start and under load. The TUI keeps at most
-/// eight open: the counting ssh wrapper never sees more running at once,
-/// and sshd refuses none. Before bn-1kh7c the TUI opened one whenever it
+/// Its event stream and flow streams each run a session of their own
+/// through the master, its pollers and calls run on sessions it keeps
+/// between calls (bn-w1ky2), and more of them want one at once than sshd
+/// allows, most of all at start and under load. The TUI keeps at most
+/// eight open, kept ones included: the counting ssh wrapper never sees
+/// more running at once, and sshd refuses none. Before bn-1kh7c the TUI opened one whenever it
 /// wanted, and sshd refused sessions in every run of
 /// `a_real_ssh_session_attaches_the_cli_and_the_tui` under load.
 #[test]
@@ -1195,12 +1238,16 @@ fn a_tui_attach_keeps_within_sshds_default_max_sessions() {
         println!("SKIPPED a_tui_attach_keeps_within_sshds_default_max_sessions: no /usr/bin/flock");
         return;
     }
+    sshd.count_requests();
     world.start();
     let counting = PathBuf::from(sshd.counting_path());
     let mut tui = Tui::open_with(&world, &sshd, &[("PATH", Some(&counting))]);
     tui.wait_for("fixture:my proj");
-    // The start's burst, then the pollers: twenty sessions in all.
-    wait_for("twenty sessions", || sshd.sessions() >= 20);
+    // The start's burst, then the pollers beside the streams: sixty
+    // requests in all.
+    wait_for("sixty requests", || {
+        sshd.requests("").iter().map(|r| r.0).sum::<usize>() >= 60
+    });
     assert_eq!(tui.quit(), Some(0), "{}", tui.seen());
     let most = sshd.most_at_once();
     assert!(
@@ -1245,6 +1292,187 @@ fn a_session_sshd_refuses_is_said_once_and_no_more_are_opened() {
     std::thread::sleep(Duration::from_millis(4500));
     assert_eq!(sshd.sessions() + sshd.refused(), asked, "{}", sshd.log());
     assert_eq!(sshd.logins(), 1, "{}", sshd.log());
+    assert_eq!(tui.quit(), Some(0), "{}", tui.seen());
+    world.stop();
+}
+
+/// bn-w1ky2: short calls (the status poll every 2 s, the other pollers, a
+/// view's reads, each tick a burst of about six at once) run on sessions
+/// the attach keeps idle between calls, so sshd starts fewer sessions than
+/// the TUI makes requests, and a session carries more than one status
+/// poll. Before bn-w1ky2 each call was a session of
+/// its own: no session carried more than one request, and the sessions
+/// outnumbered the requests (the first connection carries none). The ssh
+/// processes of the attach are counted while it runs, and after quit none
+/// is left: the kept sessions and the master end with the attach.
+#[test]
+fn short_calls_reuse_kept_sessions_and_no_ssh_is_left_after_quit() {
+    let world = World::new();
+    let sshd = match Sshd::start(&world) {
+        Ok(sshd) => sshd,
+        Err(why) => {
+            println!(
+                "SKIPPED short_calls_reuse_kept_sessions_and_no_ssh_is_left_after_quit: {why}"
+            );
+            return;
+        }
+    };
+    sshd.count_requests();
+    world.start();
+    let mut tui = Tui::open(&world, &sshd);
+    tui.wait_for("fixture:my proj");
+    let status = || -> usize { sshd.requests("proxy.status").iter().map(|r| r.1).sum() };
+    wait_for("six status polls", || status() >= 6);
+    let sessions = sshd.sessions();
+    let counted = sshd.requests("proxy.status");
+    let requests: usize = counted.iter().map(|r| r.0).sum();
+    let busiest = counted.iter().map(|r| r.1).max().unwrap_or(0);
+    assert!(
+        sessions < requests,
+        "{sessions} sessions for {requests} requests: {counted:?}"
+    );
+    assert!(
+        busiest >= 2,
+        "no session carried two status polls: {counted:?}"
+    );
+    let running = teapot_test_support::procs::mentioning(world.tui_tmp.path());
+    assert!(
+        (2..=TUI_SESSIONS + 1).contains(&running.len()),
+        "the master and the sessions: {running:?}"
+    );
+
+    assert_eq!(tui.quit(), Some(0), "{}", tui.seen());
+    teapot_test_support::procs::wait_none_left(world.tui_tmp.path(), GUARD)
+        .expect("no ssh of the attach is left");
+    assert_eq!(
+        teapot_test_support::procs::mentioning(world.tui_tmp.path()),
+        Vec::<(u32, String)>::new()
+    );
+    assert_eq!(sshd.logins(), 1, "{}", sshd.log());
+    world.stop();
+}
+
+/// bn-w1ky2: an attach is bound to the canonical project root its first
+/// session found; every later session names it absolutely. The TUI
+/// attaches with `--project` naming a link to the project. Its first ssh
+/// names the link; every later one names the project's canonical
+/// directory. After the attach the link is repointed to a directory with
+/// no engine: the status polls go on, on the project attached to, and the
+/// TUI shows no error.
+#[test]
+fn an_attach_names_its_first_sessions_project_root_in_every_later_session() {
+    let world = World::new();
+    let sshd = match Sshd::start(&world) {
+        Ok(sshd) => sshd,
+        Err(why) => {
+            println!(
+                "SKIPPED an_attach_names_its_first_sessions_project_root_in_every_later_session: {why}"
+            );
+            return;
+        }
+    };
+    // Every ssh the TUI runs, its arguments on a line.
+    let runs = sshd.dir.join("runs");
+    let bin = sshd.dir.join("args-bin");
+    fs::create_dir_all(&bin).expect("made");
+    write_script(
+        &bin.join("ssh"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexec /usr/bin/ssh -F {} \"$@\"\n",
+            shell::word(&runs.to_string_lossy()),
+            shell::word(&sshd.dir.join("ssh_config").to_string_lossy()),
+        ),
+    );
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    world.start();
+    sshd.count_requests();
+    let status = || -> usize { sshd.requests("proxy.status").iter().map(|r| r.1).sum() };
+    let links = world.root().join("links");
+    fs::create_dir_all(&links).expect("made");
+    // Named as the project is: the TUI shows the name it was given.
+    let link = links.join("my proj");
+    std::os::unix::fs::symlink(world.project(), &link).expect("a link");
+    let mut tui = Tui::open_with(
+        &world,
+        &sshd,
+        &[
+            ("PATH", Some(Path::new(&path))),
+            ("TEAPOT_TEST_TUI_PROJECT", Some(&link)),
+        ],
+    );
+    tui.wait_for("fixture:my proj");
+    wait_for("two status polls", || status() >= 2);
+
+    let elsewhere = world.root().join("elsewhere");
+    fs::create_dir_all(&elsewhere).expect("made");
+    let new = links.join("my proj.new");
+    std::os::unix::fs::symlink(&elsewhere, &new).expect("a link");
+    fs::rename(&new, &link).expect("swapped at once");
+    let polled = status();
+    wait_for("four more status polls", || status() >= polled + 4);
+
+    let root = fs::canonicalize(world.project()).expect("the project");
+    let root_word = shell::word(root.to_str().expect("utf-8"));
+    let link_word = shell::word(&link.to_string_lossy());
+    let ran = fs::read_to_string(&runs).expect("the TUI ran ssh");
+    let pipes: Vec<&str> = ran.lines().filter(|r| r.contains("engine pipe")).collect();
+    assert!(pipes.len() >= 2, "{ran}");
+    assert!(
+        pipes[0].ends_with(&format!("--project {link_word}")),
+        "{ran}"
+    );
+    for run in &pipes[1..] {
+        assert!(run.ends_with(&format!("--project {root_word}")), "{ran}");
+    }
+    let seen = plain(&tui.seen());
+    assert!(
+        !seen.contains("wrong-engine") && !seen.contains("engine has stopped"),
+        "{seen}"
+    );
+    assert_eq!(tui.quit(), Some(0), "{}", tui.seen());
+    world.stop();
+}
+
+/// bn-w1ky2: the engine at the attach's project root changes: it stops
+/// and a new one starts there. The kept sessions end with the old engine;
+/// each new session names the same root and reaches the new engine, whose
+/// instance is not the one attached to, so the call is refused
+/// (`wrong-engine`) before any request is sent: sshd starts sessions, but
+/// none carries a request, and the TUI shows the proxy offline, never the
+/// new engine's listener.
+#[test]
+fn a_new_engine_at_the_attached_root_is_refused() {
+    let world = World::new();
+    let sshd = match Sshd::start(&world) {
+        Ok(sshd) => sshd,
+        Err(why) => {
+            println!("SKIPPED a_new_engine_at_the_attached_root_is_refused: {why}");
+            return;
+        }
+    };
+    world.start();
+    sshd.count_requests();
+    let status = || -> usize { sshd.requests("proxy.status").iter().map(|r| r.1).sum() };
+    let mut tui = Tui::open(&world, &sshd);
+    tui.wait_for("fixture:my proj");
+    wait_for("two status polls", || status() >= 2);
+    let first = world.holder().expect("an engine");
+    world.stop();
+    teapot_test_support::procs::wait_gone(first.pid, GUARD).expect("the engine ended");
+    let listener = world.start();
+    assert_ne!(world.holder().expect("an engine").instance, first.instance);
+    let requests = || -> usize { sshd.requests("").iter().map(|r| r.0).sum() };
+    let (sessions, sent) = (sshd.sessions(), requests());
+    // The polls go on, each on a new session the new engine answers.
+    wait_for("three more sessions", || sshd.sessions() >= sessions + 3);
+    tui.wait_for("proxy offline");
+    assert_eq!(requests(), sent, "a request reached the new engine");
+    let port = listener.rsplit(':').next().expect("a port");
+    assert!(
+        !plain(&tui.seen()).contains(&format!("proxy:{port}")),
+        "{}",
+        plain(&tui.seen())
+    );
     assert_eq!(tui.quit(), Some(0), "{}", tui.seen());
     world.stop();
 }
@@ -1419,6 +1647,10 @@ fn a_tui_attach_under_debug3_logs_to_pipes_only() {
     );
     let path = format!("{}:/usr/bin:/bin", bin.display());
     let listener = world.start();
+    // bn-w1ky2: status polls run on kept sessions, so they are counted as
+    // requests, not as sessions.
+    sshd.count_requests();
+    let status = || -> usize { sshd.requests("proxy.status").iter().map(|r| r.1).sum() };
     let mut tui = Tui::open_with(&world, &sshd, &[("PATH", Some(Path::new(&path)))]);
     let dir = attached(&world, &sshd, &tui, 3);
     let origin = origin();
@@ -1434,10 +1666,10 @@ fn a_tui_attach_under_debug3_logs_to_pipes_only() {
         assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
     }
     tui.wait_for("/debug3-149");
-    let sessions = sshd.sessions();
-    wait_for("two more status polls", || sshd.sessions() >= sessions + 2);
+    let polled = status();
+    wait_for("two more status polls", || status() >= polled + 2);
     let ran = fs::read_to_string(&runs).expect("the TUI ran ssh");
-    assert!(ran.lines().count() >= 4, "{ran}");
+    assert!(ran.lines().count() >= 3, "{ran}");
     assert!(
         ran.lines()
             .next()
@@ -1534,8 +1766,10 @@ fn processes_with(arg: &str) -> Vec<u32> {
 /// bn-1kh7c (th-2dw9ja): the remote side writes the mux client's refusal
 /// line on standard error and exits 255, while the master is alive. It is
 /// the remote command's own failure, not a refusal: nothing is recorded,
-/// and once the remote command works again later sessions open (the status
-/// poll's, every 2 s). sshd refused nothing.
+/// and once the remote command works again the status polls (every 2 s)
+/// go on. A refusal would close the attach's sessions, kept ones
+/// included, and stop them. bn-w1ky2: the polls are counted as requests,
+/// since they run on kept sessions. sshd refused nothing.
 #[test]
 fn a_refusal_the_remote_side_writes_is_not_one() {
     let world = World::new();
@@ -1547,6 +1781,8 @@ fn a_refusal_the_remote_side_writes_is_not_one() {
         }
     };
     world.start();
+    sshd.count_requests();
+    let status = || -> usize { sshd.requests("proxy.status").iter().map(|r| r.1).sum() };
     let mut tui = Tui::open(&world, &sshd);
     attached(&world, &sshd, &tui, 6);
     let teapot = sshd.dir.join("remote-bin/teapot");
@@ -1563,8 +1799,8 @@ fn a_refusal_the_remote_side_writes_is_not_one() {
     wait_for("three sessions of the stand-in", || spoofed() >= 3);
     fs::remove_file(&teapot).expect("the stand-in");
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_teapot"), &teapot).expect("link teapot");
-    let after = sshd.sessions();
-    wait_for("three more sessions", || sshd.sessions() >= after + 3);
+    let polled = status();
+    wait_for("three more status polls", || status() >= polled + 3);
     assert!(
         !plain(&tui.seen()).contains("MaxSessions"),
         "{}",

@@ -83,8 +83,12 @@ impl World {
     /// `teapot ARGS --project p --json`: the exit code and the last JSON
     /// line of stdout (success) or stderr.
     fn json(&self, args: &[&str]) -> (i32, Value) {
+        self.json_at(&self.project(), args)
+    }
+
+    /// [`World::json`] for the project at `project`.
+    fn json_at(&self, project: &Path, args: &[&str]) -> (i32, Value) {
         let mut all = args.to_vec();
-        let project = self.project();
         all.extend(["--project", project.to_str().expect("utf-8"), "--json"]);
         let out = self.command(&all).output().expect("teapot runs");
         let text = if code(&out) == 0 {
@@ -222,6 +226,14 @@ impl Pipe {
             args,
             confirmation: Confirmation::None,
         }));
+    }
+
+    /// The next line on stdout, as it came.
+    fn line(&self) -> String {
+        let Line::Text(line) = self.lines.recv_until(Instant::now() + GUARD) else {
+            panic!("no line from the pipe within {GUARD:?}");
+        };
+        line
     }
 
     /// The next frame on stdout.
@@ -810,4 +822,323 @@ fn help() {
     assert_eq!(code(&out), 1);
     assert_eq!(stdout(&out), "");
     insta::assert_snapshot!("engine_pipe_unknown_flag", stderr(&out));
+}
+
+/// bn-w1ky2 (th-18itch): the pipe makes its start's check again before
+/// each request. `--project` names a link to project A, whose engine the
+/// pipe reaches; it says in the welcome that it checks each request. A
+/// first request runs on A. Then the link is swapped to project B (its own
+/// engine runs): the next request, a `scope add`, is not forwarded. The
+/// pipe answers it with a `wrong-engine` error frame for its id, as a new
+/// pipe's client would be refused, and exits 2. Neither engine ran it.
+/// With the link swapped to a directory no engine holds, the answer is
+/// `engine-not-running`, as a new pipe's.
+#[test]
+fn a_request_after_the_project_names_another_engine_is_refused_and_not_run() {
+    let world = World::new();
+    let (a, b) = (world.root().join("a"), world.root().join("b"));
+    for project in [&a, &b] {
+        let (exit, value) = world.json_at(
+            project,
+            &["proxy", "start", "--detach", "--listen", "127.0.0.1:0"],
+        );
+        assert_eq!(exit, 0, "{value:#}");
+    }
+    let holder = |dir: &Path| {
+        EngineLock::holder(&ProjectDir::new(dir.to_owned()).lock_path())
+            .expect("lock readable")
+            .expect("an engine holds it")
+    };
+    let current = world.root().join("current");
+    let point = |to: &Path| {
+        let new = world.root().join("current.new");
+        std::os::unix::fs::symlink(to, &new).expect("a link");
+        fs::rename(&new, &current).expect("swapped at once");
+    };
+    let pipe_to_current = || {
+        Pipe::spawn(world.command(&[
+            "engine",
+            "pipe",
+            "--project",
+            current.to_str().expect("utf-8"),
+            "--json",
+        ]))
+    };
+
+    point(&a);
+    let mut pipe = pipe_to_current();
+    pipe.hello();
+    let line = pipe.line();
+    assert!(
+        teapot_api::socket::protocol::pipe_checks_each_request(line.as_bytes()),
+        "{line}"
+    );
+    let ServerFrame::Welcome(welcome) = decode(line.as_bytes(), MAX_SERVER_FRAME).expect("a frame")
+    else {
+        panic!("not a welcome: {line}");
+    };
+    assert_eq!(welcome.instance, holder(&a).instance);
+    pipe.request(1, "proxy.status", json!({}));
+    assert_eq!(done(pipe.frame(), 1).0, 0);
+
+    point(&b);
+    pipe.request(2, "scope.add", json!({"target": "never-run.test"}));
+    let ServerFrame::Error { id, body, .. } = pipe.frame() else {
+        panic!("the request was answered by an engine");
+    };
+    assert_eq!(id, Some(2));
+    assert_eq!(body["error"]["reason"], "wrong-engine", "{body:#}");
+    let message = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains(&holder(&b).instance) && message.contains(&welcome.instance),
+        "{message}"
+    );
+    let (exit, rest, err) = pipe.finish();
+    assert_eq!(exit, 2, "{err}");
+    assert!(rest.is_empty(), "{rest:?}");
+    for project in [&a, &b] {
+        let (exit, value) = world.json_at(project, &["scope", "list"]);
+        assert_eq!(exit, 0, "{value:#}");
+        assert!(!value.to_string().contains("never-run.test"), "{value:#}");
+    }
+
+    // A directory no engine holds.
+    point(&a);
+    let mut pipe = pipe_to_current();
+    pipe.hello();
+    let _ = pipe.frame();
+    pipe.request(1, "proxy.status", json!({}));
+    assert_eq!(done(pipe.frame(), 1).0, 0);
+    point(&world.root().join("none"));
+    pipe.request(2, "proxy.status", json!({}));
+    let ServerFrame::Error { id, body, .. } = pipe.frame() else {
+        panic!("the request was answered by an engine");
+    };
+    assert_eq!(id, Some(2));
+    assert_eq!(body["error"]["reason"], "engine-not-running", "{body:#}");
+    let (exit, _, err) = pipe.finish();
+    assert_eq!(exit, 2, "{err}");
+
+    for project in [&a, &b] {
+        let (exit, value) = world.json_at(project, &["proxy", "stop", "--timeout", "10"]);
+        assert_eq!(exit, 0, "{value:#}");
+    }
+    teapot_test_support::procs::wait_none_left(world.root(), GUARD)
+        .expect("no process of the test is left");
+}
+
+/// bn-w1ky2 (th-18itch): projects `a` and `b` under the world's root, each
+/// with its engine running, and a link `current` that names one of them.
+struct Two {
+    world: World,
+    a: PathBuf,
+    b: PathBuf,
+    current: PathBuf,
+}
+
+impl Two {
+    fn new() -> Self {
+        let world = World::new();
+        let (a, b) = (world.root().join("a"), world.root().join("b"));
+        for project in [&a, &b] {
+            let (exit, value) = world.json_at(
+                project,
+                &["proxy", "start", "--detach", "--listen", "127.0.0.1:0"],
+            );
+            assert_eq!(exit, 0, "{value:#}");
+        }
+        let current = world.root().join("current");
+        let two = Self {
+            world,
+            a,
+            b,
+            current,
+        };
+        two.point(&two.a.clone());
+        two
+    }
+
+    /// The engine lock's holder of `dir`.
+    fn holder(dir: &Path) -> teapot_store::lock::Holder {
+        EngineLock::holder(&ProjectDir::new(dir.to_owned()).lock_path())
+            .expect("lock readable")
+            .expect("an engine holds it")
+    }
+
+    /// `current` names `to`, swapped in one rename.
+    fn point(&self, to: &Path) {
+        let new = self.world.root().join("current.new");
+        std::os::unix::fs::symlink(to, &new).expect("a link");
+        fs::rename(&new, &self.current).expect("swapped at once");
+    }
+
+    /// The pipe's welcome: it names `a`'s engine and `a`'s canonical
+    /// directory, and says that it checks each request when `checks`.
+    fn welcome_from_a(pipe: &mut Pipe, a: &Path, checks: bool) {
+        pipe.hello();
+        let line = pipe.line();
+        assert_eq!(
+            teapot_api::socket::protocol::pipe_checks_each_request(line.as_bytes()),
+            checks,
+            "{line}"
+        );
+        let root = fs::canonicalize(a).expect("a's directory");
+        assert_eq!(
+            teapot_api::socket::protocol::pipe_project_root(line.as_bytes()).as_deref(),
+            root.to_str(),
+            "{line}"
+        );
+        let ServerFrame::Welcome(welcome) =
+            decode(line.as_bytes(), MAX_SERVER_FRAME).expect("a frame")
+        else {
+            panic!("not a welcome: {line}");
+        };
+        assert_eq!(welcome.instance, Self::holder(a).instance);
+    }
+
+    /// A request the pipe refused: its error frame for `id`, with `reason`,
+    /// and the pipe's exit 2.
+    fn refused(pipe: Pipe, id: u64, reason: &str) {
+        let ServerFrame::Error { id: got, body, .. } = pipe.frame() else {
+            panic!("the request was answered by an engine");
+        };
+        assert_eq!(got, Some(id));
+        assert_eq!(body["error"]["reason"], reason, "{body:#}");
+        let (exit, rest, err) = pipe.finish();
+        assert_eq!(exit, 2, "{err}");
+        assert!(rest.is_empty(), "{rest:?}");
+    }
+
+    /// `scope list` of `project` does not have `target`.
+    fn not_added(&self, project: &Path, target: &str) {
+        let (exit, value) = self.world.json_at(project, &["scope", "list"]);
+        assert_eq!(exit, 0, "{value:#}");
+        assert!(!value.to_string().contains(target), "{value:#}");
+    }
+
+    /// Stops `a`'s engine, and `b`'s if it still names its own.
+    fn stop(&self, b_too: bool) {
+        let mut projects = vec![&self.a];
+        if b_too {
+            projects.push(&self.b);
+        }
+        for project in projects {
+            let (exit, value) = self
+                .world
+                .json_at(project, &["proxy", "stop", "--timeout", "10"]);
+            assert_eq!(exit, 0, "{value:#}");
+        }
+    }
+}
+
+/// bn-w1ky2 (th-18itch): before each request the pipe makes the whole
+/// discovery a new pipe makes, not a check of the lock alone. `current`
+/// names `a`; a request runs on `a`. Then `b`'s lock is replaced by a hard
+/// link to `a`'s held lock, and `current` names `b`. The lock that
+/// `current` leads to still names `a`'s engine, but a new pipe finds `b`'s
+/// project ID and socket, where `b`'s engine answers, not the one the lock
+/// names: the request is refused (`wrong-engine`) and `a` never runs it.
+#[test]
+fn a_request_after_the_project_names_a_hard_link_of_the_held_lock_is_refused() {
+    let two = Two::new();
+    let b_pid = Two::holder(&two.b).pid;
+    let mut pipe = Pipe::spawn(two.world.command(&[
+        "engine",
+        "pipe",
+        "--project",
+        two.current.to_str().expect("utf-8"),
+        "--json",
+    ]));
+    Two::welcome_from_a(&mut pipe, &two.a, true);
+    pipe.request(1, "proxy.status", json!({}));
+    assert_eq!(done(pipe.frame(), 1).0, 0);
+
+    let a_lock = ProjectDir::new(two.a.clone()).lock_path();
+    let b_lock = ProjectDir::new(two.b.clone()).lock_path();
+    let linked = b_lock.with_file_name("lock.linked");
+    fs::hard_link(&a_lock, &linked).expect("a hard link");
+    fs::rename(&linked, &b_lock).expect("swapped at once");
+    assert_eq!(Two::holder(&two.b).instance, Two::holder(&two.a).instance);
+    two.point(&two.b);
+    pipe.request(2, "scope.add", json!({"target": "never-run.test"}));
+    Two::refused(pipe, 2, "wrong-engine");
+    two.not_added(&two.a, "never-run.test");
+
+    // `b`'s lock no longer leads to its engine: it is ended by its pid.
+    two.stop(false);
+    let killed = Command::new("kill")
+        .arg(b_pid.to_string())
+        .status()
+        .expect("kill runs");
+    assert!(killed.success());
+    teapot_test_support::procs::wait_gone(b_pid, GUARD).expect("b's engine ended");
+    teapot_test_support::procs::wait_none_left(two.world.root(), GUARD)
+        .expect("no process of the test is left");
+}
+
+/// bn-w1ky2 (th-18itch): with nothing changed, the check before each
+/// request finds what the pipe reached, and every request runs on the one
+/// pipe: with `--project` naming the link, and naming `a` itself.
+#[test]
+fn with_nothing_changed_every_request_runs_on_one_pipe() {
+    let two = Two::new();
+    let current = two.current.to_str().expect("utf-8").to_owned();
+    let a = two.a.to_str().expect("utf-8").to_owned();
+    for args in [
+        vec!["engine", "pipe", "--project", current.as_str(), "--json"],
+        vec!["engine", "pipe", "--project", a.as_str(), "--json"],
+    ] {
+        let mut pipe = Pipe::spawn(two.world.command(&args));
+        Two::welcome_from_a(&mut pipe, &two.a, true);
+        for id in 1..=10 {
+            pipe.request(id, "proxy.status", json!({}));
+            assert_eq!(done(pipe.frame(), id).0, 0, "request {id} of {args:?}");
+        }
+        let (exit, rest, err) = pipe.finish();
+        assert_eq!(exit, 0, "{err}");
+        assert!(rest.is_empty(), "{rest:?}");
+    }
+    two.stop(true);
+    teapot_test_support::procs::wait_none_left(two.world.root(), GUARD)
+        .expect("no process of the test is left");
+}
+
+/// bn-w1ky2 (th-2v473d): a relative or absent `--project` is found from the
+/// directory the pipe starts in, as for every command, whatever `$HOME`
+/// is. With `$HOME` in project `b` and the pipe started in `a`, both
+/// `--project .` and no `--project` reach `a`'s engine, and requests run
+/// there. Such a pipe names `a`'s root in its welcome but does not say
+/// that it checks each request, so a client never keeps it.
+#[test]
+fn a_relative_or_absent_project_is_found_from_the_start_directory_and_never_announced() {
+    let two = Two::new();
+    for (n, args) in [
+        vec!["engine", "pipe", "--project", ".", "--json"],
+        vec!["engine", "pipe", "--json"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut pipe = Pipe::spawn({
+            let mut command = two.world.command(&args);
+            command.env("HOME", &two.b).current_dir(&two.a);
+            command
+        });
+        Two::welcome_from_a(&mut pipe, &two.a, false);
+        let target = format!("ran-on-a-{n}.test");
+        for id in 1..=2 {
+            pipe.request(id, "scope.add", json!({"target": target}));
+            assert_eq!(done(pipe.frame(), id).0, 0, "request {id} of {args:?}");
+        }
+        let (exit, rest, err) = pipe.finish();
+        assert_eq!(exit, 0, "{err}");
+        assert!(rest.is_empty(), "{rest:?}");
+        let (exit, value) = two.world.json_at(&two.a, &["scope", "list"]);
+        assert_eq!(exit, 0, "{value:#}");
+        assert!(value.to_string().contains(&target), "{value:#}");
+        two.not_added(&two.b, &target);
+    }
+    two.stop(true);
+    teapot_test_support::procs::wait_none_left(two.world.root(), GUARD)
+        .expect("no process of the test is left");
 }
