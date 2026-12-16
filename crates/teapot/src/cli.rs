@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use teapot_api::registry::{ArgClass, CommandLine};
 
 use clap::builder::{PossibleValuesParser, TypedValueParser as _};
@@ -43,6 +44,12 @@ pub const EXIT_CODES: &str =
 #[derive(Debug, Clone)]
 pub struct Catalog {
     grammar: argv::Catalog,
+    /// bn-3383k: the clap tree, built by the first [`Catalog::parse`] and
+    /// reused by every later one. Building it (every command's help text,
+    /// then clap's own build and its debug asserts) cost ~170 ms in a debug
+    /// build, and a test that parses a thousand lines paid it a thousand
+    /// times. clap documents `try_get_matches_from_mut` for reuse.
+    tree: Arc<OnceLock<Mutex<Command>>>,
 }
 
 #[derive(Debug, Default)]
@@ -69,6 +76,7 @@ impl Catalog {
     pub fn new(public: Vec<CommandInfo>, hidden: Vec<CommandInfo>) -> Result<Self, BuildError> {
         Ok(Self {
             grammar: argv::Catalog::new(public, hidden)?,
+            tree: Arc::default(),
         })
     }
 
@@ -175,10 +183,18 @@ impl Catalog {
     ///
     /// clap's error for anything it rejects (help and version included).
     pub fn parse(&self, args: &[OsString]) -> Result<Parsed<'_>, Box<clap::Error>> {
-        let matches = self
-            .command()
-            .try_get_matches_from(args)
-            .map_err(Box::new)?;
+        let tree = self.tree.get_or_init(|| Mutex::new(self.command()));
+        // A panic in an earlier parse already failed that caller.
+        let mut command = tree.lock().unwrap_or_else(PoisonError::into_inner);
+        self.parse_in(&mut command, args)
+    }
+
+    fn parse_in(
+        &self,
+        command: &mut Command,
+        args: &[OsString],
+    ) -> Result<Parsed<'_>, Box<clap::Error>> {
+        let matches = command.try_get_matches_from_mut(args).map_err(Box::new)?;
         let words: Vec<String> = args
             .iter()
             .skip(1)
@@ -188,12 +204,10 @@ impl Catalog {
         let line_len = words.last().map_or(0, |w| w.span.end);
         // clap and the grammar read the same declarations; a line one takes
         // and the other refuses is a bug the example tests look for.
-        let parsed = self.grammar.parse(&words, line_len).map_err(|e| {
-            Box::new(
-                self.command()
-                    .error(ErrorKind::ValueValidation, e.to_string()),
-            )
-        })?;
+        let parsed = self
+            .grammar
+            .parse(&words, line_len)
+            .map_err(|e| Box::new(command.error(ErrorKind::ValueValidation, e.to_string())))?;
         // A path need not be UTF-8: `--project` is taken as clap read it.
         let project = matches.get_one::<PathBuf>("project").cloned();
         Ok(Parsed {
@@ -1058,8 +1072,9 @@ mod tests {
         let c = catalog();
         let names: Vec<&str> = c.grammar.entries().map(|(i, _)| i.name()).collect();
         assert_ne!(names.len(), 0);
+        // One tree for every name: building it is the cost (bn-3383k).
+        let mut cmd = c.command();
         for name in names {
-            let mut cmd = c.command();
             let mut node = &mut cmd;
             for segment in name.split('.') {
                 node = node
@@ -1087,6 +1102,32 @@ mod tests {
             p.args,
             json!({"text": ["a", "b"], "fail": "gate", "level": 2, "one": true})
         );
+    }
+
+    /// bn-3383k: `parse` reuses one clap tree. A line parses, and fails, the
+    /// same way after other lines (a success, a refusal, `--help`) as in a
+    /// catalog that never parsed anything, with the same error text.
+    #[test]
+    fn a_reused_clap_tree_parses_like_a_fresh_one() {
+        let lines: [&[&str]; 7] = [
+            &["teapot", "debug", "echo", "x", "--level", "2"],
+            &["teapot", "debug", "echo", "--level", "two"],
+            &["teapot", "debug", "echo", "--help"],
+            &["teapot", "debug", "ecko"],
+            &["teapot", "debug", "echo", "--levle", "2"],
+            &["teapot", "debug", "echo", "x", "--level", "2"],
+            &["teapot", "debug", "echo"],
+        ];
+        let reused = catalog();
+        for line in lines {
+            let args = os(line);
+            let fresh = catalog();
+            let show = |c: &Catalog| match c.parse(&args) {
+                Ok(p) => Ok((p.info.name(), p.args)),
+                Err(e) => Err((e.kind(), e.to_string())),
+            };
+            assert_eq!(show(&reused), show(&fresh), "{line:?}");
+        }
     }
 
     #[test]

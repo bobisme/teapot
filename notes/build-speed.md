@@ -1642,3 +1642,36 @@ Not mine to fix here, seen in the same run: `audit_redaction::a_legacy_crawl_row
 (31.6 s), `lab_scripts allocator::handed_never_exceeds_the_ledger_across_engines_and_kills`
 (52.8 s), and `teapot-store budget::tests::a_collection_does_not_delay_commits_beyond_the_bound`
 (41.3 s) were the slowest tests of that run (under load).
+
+## bn-3383k: one clap tree for every parse
+
+`cli::tests::the_cli_and_the_command_line_agree_on_every_help_example` took
+150 s in a loaded `just check`, alone 161 s. It ran in one process, with no
+sleep and no fixture. `Catalog::parse` built the whole clap tree on every call
+(each command's help text, then clap's own build and its debug asserts): 170 ms
+in a debug build, times the 1001 help lines. The `:` line side of the test
+took 47 ms in all.
+
+`Catalog` now builds the tree on the first `parse` and reuses it
+(`try_get_matches_from_mut`, which clap documents for reuse; a unit test
+checks that a reused tree answers like a fresh one, errors included). The same
+cost was in ten tests of the `teapot` bin, all now under 0.5 s:
+
+| test | before (loaded check) | after |
+| --- | --- | --- |
+| `cli::tests::the_cli_and_the_command_line_agree_on_every_help_example` | 148 s | 0.3 s |
+| `guide::tests::every_example_and_workflow_step_parses_with_the_real_parser` | 148 s | 0.3 s |
+| `tests::a_clap_error_reads_every_key_spelling_decoded` | 136 s | 0.3 s |
+| `tests::a_clap_error_withholds_every_sensitive_value_in_every_form` | 126 s | 0.3 s |
+| `tests::a_clap_error_reads_every_wrapped_key` | 118 s | 0.3 s |
+| `tests::a_clap_error_masks_every_field_by_its_kind` | 116 s | 0.3 s |
+| `tests::a_clap_error_withholds_every_container_value` | 99 s | 0.3 s |
+| `guide::tests::every_guide_step_parses_and_names_a_command` | 66 s | 0.3 s |
+| `tests::a_clap_error_never_repeats_a_userinfo_secret` | 61 s | 0.3 s |
+| `tests::a_clap_error_withholds_every_part_of_a_value` | 55 s | 0.2 s |
+| `cli::tests::every_command_help_has_an_example_a_workflow_and_json` | 48 s | 0.4 s |
+
+The whole `teapot` bin suite went from 236 s to 1.1 s (`cargo nextest run -p
+teapot --bin teapot`). A test that parses many lines with `Catalog::parse`
+needs nothing special; one that renders help for many commands builds
+`Catalog::command()` once, not once per command.
