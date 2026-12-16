@@ -310,16 +310,27 @@ pub struct Send {
     /// Job sends leave this unset because their login runs nested in the
     /// existing job member.
     pub run: Option<RunAttribution>,
-    /// bn-bpe4: where the sender reports when it finished writing the
-    /// request ([`WriteClock`]); `None`: nobody asks. Only the request
+    /// bn-bpe4: where the sender reports when it wrote the request
+    /// ([`WriteClock`]); `None`: nobody asks. Only the request
     /// itself reports, never a redirect hop. A clone (a retry after a
     /// login, a challenge or an unknown outcome) shares it, so every write
     /// of the request reports to the same clock.
     pub written: Option<WriteClock>,
 }
 
-/// bn-bpe4: when a send's request was first written whole, on the engine's
-/// clock, as the sender reports it ([`Send::written`]).
+/// bn-bpe4: when the write of a send's request that first went out whole
+/// ran, on the engine's clock, as the sender reports it
+/// ([`Send::written`]).
+///
+/// bn-2xo4j: two times, [`WriteSpan`]. `began` is read just before the
+/// write's first byte (HTTP/1) or the frame that opened its stream
+/// (HTTP/2): a peer can read the request, act on it and call back before
+/// the writing task runs again, so only a time read before the write is a
+/// lower bound of what the peer did with it (a loaded machine judged such
+/// callbacks `before-send`). `finished` is read after the last byte (and on
+/// HTTP/1 the flush) or the frame that ended the stream: the request was
+/// whole at the peer by then, so a blind check's window opens there and a
+/// slow write does not use it up. One time cannot serve both.
 ///
 /// Each attempt to write the request reports once, in order: written whole
 /// (the last byte left, and on HTTP/1 the flush returned), nothing written,
@@ -346,12 +357,24 @@ pub enum Written {
     /// No attempt wrote anything yet.
     #[default]
     Nothing,
-    /// The first attempt that wrote anything wrote the whole request; it
-    /// finished then (engine clock).
-    Whole(time::OffsetDateTime),
+    /// The first attempt that wrote anything wrote the whole request,
+    /// over this interval (engine clock).
+    Whole(WriteSpan),
     /// The first attempt that wrote anything wrote only part of it, or an
     /// unknown count: when the request was whole at the target is unknown.
     Part,
+}
+
+/// bn-2xo4j: when a write of a request ran, on the engine's clock
+/// ([`WriteClock`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteSpan {
+    /// Read just before its first byte (HTTP/2: the frame that opened the
+    /// stream) was written.
+    pub began: time::OffsetDateTime,
+    /// Read just after its last byte (HTTP/1: and the flush; HTTP/2: the
+    /// frame that ended the stream) was written.
+    pub finished: time::OffsetDateTime,
 }
 
 impl WriteClock {
@@ -364,12 +387,12 @@ impl WriteClock {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The time the request was first written whole; `None` when it was not
-    /// or that is not known.
+    /// When the write that first sent the request whole ran; `None` when
+    /// none did or that is not known.
     #[must_use]
-    pub fn whole_at(&self) -> Option<time::OffsetDateTime> {
+    pub fn whole(&self) -> Option<WriteSpan> {
         match self.get() {
-            Written::Whole(at) => Some(at),
+            Written::Whole(span) => Some(span),
             Written::Nothing | Written::Part => None,
         }
     }

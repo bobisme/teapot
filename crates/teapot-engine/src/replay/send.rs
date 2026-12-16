@@ -723,19 +723,20 @@ struct Outbound {
     /// The transport may have emitted more than the recorded wire prefix.
     wire_unknown: bool,
     recorded_at: OffsetDateTime,
-    /// bn-bpe4: when the whole request was written (HTTP/1: the last byte
-    /// written and flushed; HTTP/2: the frame that ended the stream
-    /// written), on the engine's clock. `None` when it was not written
-    /// whole or the transport cannot tell when (the alternate transport,
-    /// which counts no bytes).
-    whole_at: Option<OffsetDateTime>,
+    /// bn-bpe4: set when the whole request was written (HTTP/1: the last
+    /// byte written and flushed; HTTP/2: the frame that ended the stream
+    /// written). bn-2xo4j: when that write began and finished, on the
+    /// engine's clock ([`super::WriteSpan`]). `None` when it was not
+    /// written whole or the transport cannot tell either time (the
+    /// alternate transport, which counts no bytes).
+    whole: Option<super::WriteSpan>,
 }
 
 impl Outbound {
     /// bn-bpe4: this attempt's report to the send's [`super::WriteClock`].
     const fn write_report(&self) -> super::Written {
-        match self.whole_at {
-            Some(at) => super::Written::Whole(at),
+        match self.whole {
+            Some(span) => super::Written::Whole(span),
             None if self.written > 0 || self.wire_unknown => super::Written::Part,
             None => super::Written::Nothing,
         }
@@ -1662,6 +1663,10 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             })?;
         }
         // Write, in pieces, each checked and counted.
+        // bn-2xo4j: the write's begin time is read before the first byte
+        // goes: a peer can act on what it has read (and call back) before
+        // this task runs again after its write.
+        let began_at = self.clock.now_utc();
         let mut stream = connected.stream;
         #[cfg(feature = "impersonate")]
         stream.bind_transaction_controls(Some(ticket), &pass_lease);
@@ -1852,8 +1857,12 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         let sent_at = self.clock.now_utc();
         // bn-bpe4: whole only when every byte was written and flushed with
         // nothing failing, on a transport that counts what it wrote.
-        let whole_at = (failed.is_none() && !wire_unknown && written == prepared.bytes.len())
-            .then_some(sent_at);
+        // bn-2xo4j: from before its first byte to after its flush.
+        let whole = (failed.is_none() && !wire_unknown && written == prepared.bytes.len())
+            .then_some(super::WriteSpan {
+                began: began_at,
+                finished: sent_at,
+            });
         let mut sent = prepared.sent.clone();
         let head_len = prepared.head_len.min(prepared.bytes.len());
         sent.raw_head = WireBytes(prepared.bytes[..written.min(head_len)].to_vec());
@@ -1872,7 +1881,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             sent_complete: written == prepared.bytes.len(),
             wire_unknown,
             recorded_at: sent_at,
-            whole_at,
+            whole,
         };
         // Every request byte (including a held race's release byte) has
         // crossed or the bounded write failed. Response reading is outside
@@ -1956,9 +1965,12 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 sent_complete: wire.body_done,
                 wire_unknown: wire.open_evidence == h2::OpenEvidence::PossibleEmission,
                 recorded_at: self.clock.now_utc(),
-                whole_at: wire
-                    .body_done_at
-                    .filter(|_| wire.body_done && wire.open_evidence == h2::OpenEvidence::Counted),
+                // bn-2xo4j: both times or neither.
+                whole: wire
+                    .began_at
+                    .zip(wire.body_done_at)
+                    .filter(|_| wire.body_done && wire.open_evidence == h2::OpenEvidence::Counted)
+                    .map(|(began, finished)| super::WriteSpan { began, finished }),
             },
             answer,
             read,

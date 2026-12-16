@@ -66,8 +66,10 @@ fn a_populated_v19_database_upgrades_once() {
     );
     assert_eq!(
         oob::sends(&conn, LABEL).expect("sends"),
+        // bn-2xo4j (v23): a send recorded before begins at its finish.
         [SendRow {
             flow: 7,
+            began_ns: Some(40),
             written_ns: Some(40)
         }]
     );
@@ -84,10 +86,12 @@ fn a_send_with_no_write_time_is_unknown_and_its_verdict_word_is_taken() {
     label(&conn);
     let unknown = SendRow {
         flow: 3,
+        began_ns: None,
         written_ns: None,
     };
     let known = SendRow {
         flow: 4,
+        began_ns: Some(10),
         written_ns: Some(10),
     };
     oob::insert_send(&conn, LABEL, unknown, 99).expect("unknown");

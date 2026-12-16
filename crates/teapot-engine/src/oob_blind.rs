@@ -23,8 +23,17 @@
 //! # Sends
 //!
 //! `ctx:send` of a payload that holds the label (in any case) is recorded
-//! with its flow and the engine's time right after the send was admitted,
-//! before anything was written to the target ([`record_send`]).
+//! with its flow and its write times ([`record_send`], [`WriteSpan`]):
+//! bn-bpe4, when the write that sent the request whole ran, not when the
+//! send was admitted (before the connection was made). bn-2xo4j: two times.
+//! `began` is read just before the first byte is written: the target can
+//! read the request and call back before the engine's task runs again
+//! after its write, so only a time read before it bounds `before-send` (a
+//! time read after judged genuine callbacks `before-send` on a loaded
+//! machine). `finished` is read after the last byte: the window opens there,
+//! so a slow write does not use it up (review th-fgv1yb). A send that lacks
+//! either is `write-unknown`; one is never taken for the other
+//! ([`crate::replay::WriteClock`], [`first_write`]).
 //!
 //! bn-76hd (review th-366m2l): the control goes in the same carrier as the
 //! payload. Every request that carries the point's label also carries the
@@ -87,13 +96,14 @@
 //!    excluded address, which: `excluded_claim`), so a forged datagram
 //!    that claims teapot's egress cannot hide a callback.
 //! 7. `before-send`: it certainly arrived before the first send that
-//!    carried the label. The server's clock is read against the engine's
-//!    with the mint's three times ("Clock" below): the interaction is
-//!    before the send only when even the least the server's clock can run
-//!    ahead puts it there (`received + 1 µs <= first send + least`).
+//!    carried the label began to be written. The server's clock is read
+//!    against the engine's with the mint's three times ("Clock" below): the
+//!    interaction is before the send only when even the least the server's
+//!    clock can run ahead puts it there (`received + 1 µs <= first began +
+//!    least`).
 //! 8. `after-window`: it arrived later than the window after the first
-//!    send, read with the most the server's clock can run ahead
-//!    (`received > first send + most + window`).
+//!    send finished being written, read with the most the server's clock
+//!    can run ahead (`received > first finished + most + window`).
 //! 9. Else the check's finding at the endpoint and point, once the point
 //!    is decided ("Deciding" below), its evidence the label's sends, its
 //!    detail the interaction (protocol, source, time, raw digest and
@@ -111,9 +121,9 @@
 //! next collection judges it again. It is decided by the first collection
 //! that listed every interaction the server holds (no `--label`, `--since`
 //! or `--until`, not cut) and asked for its first page, on the engine's
-//! clock, after `first send + (most - least) + window + delay`
+//! clock, after `first finished + (most - least) + window + delay`
 //! ([`decide_after`]). The server's clock was then past the window's end
-//! (`first send + most + window` on it) by at least the delay, the most
+//! (`first finished + most + window` on it) by at least the delay, the most
 //! the server takes to store an interaction after its time
 //! ([`storage_delay`]: a request's time is its first byte and it is stored
 //! within the read timeout; an HTTPS connection that sends no request is
@@ -466,24 +476,52 @@ fn controlled(sends: &[SendRow], control: &[SendRow]) -> bool {
 pub enum FirstWrite {
     /// No send carried the label.
     NoSend,
-    /// A send that carried it has no write time: the window has no lower
-    /// bound.
+    /// A send that carried it has no write interval, or half of one: the
+    /// window has no bound.
     Unknown,
-    /// The earliest write time of its sends (engine clock, Unix nanos).
-    At(i64),
+    /// The earliest write of its sends (engine clock, Unix nanos).
+    At(WriteSpan),
 }
 
-/// bn-bpe4: the lower bound of a label's send window from its `sends`
-/// (module docs, "Sends"): the earliest write time, when every send has
-/// one.
+/// bn-2xo4j: the two bounds of a label's send window (module docs,
+/// "Sends").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteSpan {
+    /// The earliest time a send's write began (before its first byte): a
+    /// callback certainly before it is `before-send`.
+    pub began: i64,
+    /// The earliest time a send's write finished (after its last byte):
+    /// the window opens there, so a callback certainly later than it and
+    /// the window is `after-window`.
+    pub finished: i64,
+}
+
+impl WriteSpan {
+    /// A send's write interval as the sender reported it
+    /// ([`crate::replay::WriteClock`]), in Unix nanos: what a send records.
+    #[must_use]
+    pub fn of(written: &crate::replay::WriteSpan) -> Self {
+        Self {
+            began: nanos(written.began),
+            finished: nanos(written.finished),
+        }
+    }
+}
+
+/// bn-bpe4: the bounds of a label's send window from its `sends` (module
+/// docs, "Sends"): the earliest began and finished times, when every send
+/// has both. bn-2xo4j: one is never taken for the other.
 #[must_use]
 pub fn first_write(sends: &[SendRow]) -> FirstWrite {
-    let mut first = None;
+    let mut first: Option<WriteSpan> = None;
     for s in sends {
-        match s.written_ns {
-            None => return FirstWrite::Unknown,
-            Some(at) => first = Some(first.map_or(at, |f: i64| f.min(at))),
-        }
+        let (Some(began), Some(finished)) = (s.began_ns, s.written_ns) else {
+            return FirstWrite::Unknown;
+        };
+        first = Some(first.map_or(WriteSpan { began, finished }, |f| WriteSpan {
+            began: f.began.min(began),
+            finished: f.finished.min(finished),
+        }));
     }
     first.map_or(FirstWrite::NoSend, FirstWrite::At)
 }
@@ -510,7 +548,7 @@ pub const fn decided(listed_ns: i64, at: i64) -> bool {
 ///
 /// The point's label is `label`, with recorded sends `sends` and window
 /// `window_ns`, on a server whose storage delay is `delay_ns`:
-/// `first send + (most - least) + window + delay` (module docs,
+/// `first finished + (most - least) + window + delay` (module docs,
 /// "Deciding"). `None` when the label lacks its times, its window, its
 /// sends or (bn-bpe4) a send's write time (none of its interactions is
 /// then a finding).
@@ -521,7 +559,11 @@ pub fn decide_after(
     window_ns: Option<i64>,
     delay_ns: i64,
 ) -> Option<i64> {
-    let FirstWrite::At(first) = first_write(sends) else {
+    // bn-2xo4j: the window opens when the first write finished.
+    let FirstWrite::At(WriteSpan {
+        finished: first, ..
+    }) = first_write(sends)
+    else {
         return None;
     };
     let spread = most_ahead(label)?.saturating_sub(least_ahead(label)?);
@@ -633,7 +675,7 @@ pub fn verdict(
     let first = match first_write(sends) {
         FirstWrite::NoSend => return Verdict::NoSend,
         FirstWrite::Unknown => return Verdict::WriteUnknown,
-        FirstWrite::At(first) => first,
+        FirstWrite::At(span) => span,
     };
     match control {
         ControlState::IsControl | ControlState::Quiet => {}
@@ -648,10 +690,12 @@ pub fn verdict(
     let (Some(least), Some(most)) = (least_ahead(label), most_ahead(label)) else {
         return Verdict::BeforeSend;
     };
-    if !may_precede(first, least, i.received_ns) {
+    // bn-2xo4j: before the send means before its write began; the window
+    // runs from when it finished, so a slow write does not eat it.
+    if !may_precede(first.began, least, i.received_ns) {
         return Verdict::BeforeSend;
     }
-    let last_counted = first.saturating_add(most);
+    let last_counted = first.finished.saturating_add(most);
     match window_ns {
         Some(window) if i.received_ns <= last_counted.saturating_add(window) => Verdict::Finding,
         _ => Verdict::AfterWindow,
@@ -1020,8 +1064,9 @@ pub fn carries(payload: &[u8], label: &str) -> bool {
 
 /// Records that `flow` of job `job` carried `labels`, in one write.
 ///
-/// bn-bpe4: the sender finished writing the request at `written_ns`
-/// (engine clock), `None` when that is not known (module docs, "Sends").
+/// bn-bpe4, bn-2xo4j: the write that sent the request whole began and
+/// finished as `written` says (engine clock), `None` when either is not
+/// known (module docs, "Sends").
 /// A payload's carries the point's label and its control's; `control`
 /// marks the control's own request.
 ///
@@ -1042,16 +1087,20 @@ pub async fn record_send(
     job: u64,
     labels: &[String],
     flow: u64,
-    written_ns: Option<i64>,
+    written: Option<WriteSpan>,
     control: bool,
     bracket: Option<store::Bracket>,
 ) -> Result<(), CommandError> {
+    let send = move |flow| SendRow {
+        flow,
+        began_ns: written.map(|w| w.began),
+        written_ns: written.map(|w| w.finished),
+    };
     let labels = labels.to_vec();
     let recorded_ns = nanos(engine.clock.now_utc());
     write_in(cx, engine, move |tx| {
         for label in &labels {
-            store::insert_send(tx, label, SendRow { flow, written_ns }, recorded_ns)
-                .map_err(|e| store_error(&e))?;
+            store::insert_send(tx, label, send(flow), recorded_ns).map_err(|e| store_error(&e))?;
             if let Some(bracket) = &bracket {
                 store::bracket_send(tx, label, flow, bracket).map_err(|e| store_error(&e))?;
             }
@@ -1566,14 +1615,15 @@ async fn record(
     let late = row.late;
     let info = blind.info()?;
     // A finding's label has its times and (bn-bpe4) every send its write
-    // time (`verdict`).
+    // times (`verdict`). bn-2xo4j: a send is evidence when its write began
+    // before the callback may have come; its time is when it finished.
     let least = least_ahead(label).unwrap_or(i64::MAX);
-    let mut before: Vec<(u64, i64)> = sends
+    let mut before: Vec<(u64, i64, i64)> = sends
         .iter()
-        .filter_map(|s| s.written_ns.map(|w| (s.flow, w)))
-        .filter(|&(_, w)| may_precede(w, least, i.received_ns))
+        .filter_map(|s| Some((s.flow, s.began_ns?, s.written_ns?)))
+        .filter(|&(_, began, _)| may_precede(began, least, i.received_ns))
         .collect();
-    before.sort_by_key(|&(flow, w)| (w, flow));
+    before.sort_by_key(|&(flow, began, written)| (written, began, flow));
     let first = before.first().copied();
     let at = |ns: i64| {
         time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ns))
@@ -1590,7 +1640,7 @@ async fn record(
     report.evidence = before
         .iter()
         .take(MAX_EVIDENCE)
-        .map(|&(flow, written)| Evidence {
+        .map(|&(flow, _, written)| Evidence {
             flow: Some(teapot_core::flow::FlowId(flow)),
             role: EvidenceRole::Evidence,
             note: json!({"carried": "label", "sent_at": at(written)}),
@@ -1599,7 +1649,9 @@ async fn record(
     report.detail = json!({
         "label": label.label,
         "point": blind.point.id,
-        "sent": first.map(|(flow, written)| json!({"flow": flow, "at": at(written)})),
+        "sent": first.map(|(flow, began, written)| {
+            json!({"flow": flow, "at": at(written), "began": at(began)})
+        }),
         "sends": sends.len(),
         "interactions": [interaction_detail(i, &|t| ctx.findings.scrub_text(t))],
         "interaction_count": 1,
@@ -2055,10 +2107,12 @@ mod tests {
         let sends = [
             SendRow {
                 flow: 7,
+                began_ns: Some(200 * SECOND),
                 written_ns: Some(200 * SECOND),
             },
             SendRow {
                 flow: 8,
+                began_ns: Some(300 * SECOND),
                 written_ns: Some(300 * SECOND),
             },
         ];
@@ -2133,6 +2187,7 @@ mod tests {
         let l = mint5();
         let sends = [SendRow {
             flow: 7,
+            began_ns: Some(200 * SECOND),
             written_ns: Some(200 * SECOND),
         }];
         // No send recorded: nothing the scan did can have caused it.
@@ -2198,6 +2253,7 @@ mod tests {
         );
         let sends = [SendRow {
             flow: 7,
+            began_ns: Some(200 * SECOND),
             written_ns: Some(200 * SECOND),
         }];
         let v = |at| {
@@ -2223,6 +2279,7 @@ mod tests {
         let l = mint5();
         let sends = [SendRow {
             flow: 7,
+            began_ns: Some(200 * SECOND),
             written_ns: Some(200 * SECOND),
         }];
         let listed: Vec<SourceNet> = ["10.9.0.0/16", "2001:db8::/32"]
@@ -2302,6 +2359,7 @@ mod tests {
         let l = mint5();
         let sends = [SendRow {
             flow: 7,
+            began_ns: Some(200 * SECOND),
             written_ns: Some(200 * SECOND),
         }];
         let listed: Vec<SourceNet> = vec!["10.9.0.0/16".parse().expect("net")];
@@ -2350,6 +2408,7 @@ mod tests {
         two.replied_ns = Some(105 * SECOND + MS / 4 + 3 * MS / 2);
         let sends = [SendRow {
             flow: 7,
+            began_ns: Some(200 * SECOND),
             written_ns: Some(200 * SECOND),
         }];
         let spread = |l: &LabelRow| most_ahead(l).expect("most") - least_ahead(l).expect("least");
@@ -2436,6 +2495,7 @@ mod tests {
         let l = mint5();
         let sends = [SendRow {
             flow: 7,
+            began_ns: Some(200 * SECOND),
             written_ns: Some(200 * SECOND),
         }];
         let good = hit("10.0.0.9:4000", 206 * SECOND);
@@ -2637,10 +2697,12 @@ mod tests {
         let sends = [
             SendRow {
                 flow: 8,
+                began_ns: Some(300 * SECOND),
                 written_ns: Some(300 * SECOND),
             },
             SendRow {
                 flow: 7,
+                began_ns: Some(200 * SECOND),
                 written_ns: Some(200 * SECOND),
             },
         ];
@@ -2687,6 +2749,7 @@ mod tests {
     fn every_send_of_a_label_carries_its_control() {
         let send = |flow| SendRow {
             flow,
+            began_ns: Some(1),
             written_ns: Some(1),
         };
         assert!(controlled(
@@ -2792,10 +2855,12 @@ mod tests {
         let l = mint5();
         let known = SendRow {
             flow: 3,
+            began_ns: Some(200 * SECOND),
             written_ns: Some(200 * SECOND),
         };
         let unknown = SendRow {
             flow: 4,
+            began_ns: None,
             written_ns: None,
         };
         let after = hit("10.0.0.9:4000", 205 * SECOND + 500 * MS);
@@ -2818,9 +2883,16 @@ mod tests {
         assert_eq!(first_write(&[]), FirstWrite::NoSend);
         let later = SendRow {
             flow: 5,
+            began_ns: Some(150 * SECOND),
             written_ns: Some(150 * SECOND),
         };
-        assert_eq!(first_write(&[known, later]), FirstWrite::At(150 * SECOND));
+        assert_eq!(
+            first_write(&[known, later]),
+            FirstWrite::At(WriteSpan {
+                began: 150 * SECOND,
+                finished: 150 * SECOND
+            })
+        );
         let mut t = Tally::default();
         t.verdict(Verdict::WriteUnknown);
         assert_eq!(t.out.write_unknown, 1);
@@ -2837,12 +2909,167 @@ mod tests {
         let between = hit("10.0.0.9:4000", 205 * SECOND + 100 * MS);
         let sends = [SendRow {
             flow: 3,
+            began_ns: Some(written),
             written_ns: Some(written),
         }];
         assert_eq!(
             verdict(&l, &sends, ControlState::Quiet, WINDOW, &[], &between),
             Verdict::BeforeSend
         );
+    }
+
+    /// bn-2xo4j (review th-fgv1yb): a send's write runs from 200 s to
+    /// 202 s (a slow peer took its body for 2 s), with a 1 s window. Before
+    /// the send means before the write began: a callback during the write is
+    /// after it. The window opens when the write finished: a callback right
+    /// after the whole body is a finding, where one time for both (the
+    /// write's start) judged it `after-window` and closed the point early.
+    #[test]
+    fn the_write_began_bounds_before_send_and_the_window_runs_from_its_end() {
+        let l = mint5();
+        let window = Some(SECOND);
+        let sends = [SendRow {
+            flow: 3,
+            began_ns: Some(200 * SECOND),
+            written_ns: Some(202 * SECOND),
+        }];
+        let v = |at| {
+            verdict(
+                &l,
+                &sends,
+                ControlState::Quiet,
+                window,
+                &[],
+                &hit("10.0.0.9:4000", at),
+            )
+        };
+        // Server times: the engine's plus 4.999 s at least, 5.001001 s at
+        // most. Right after the whole body (202 s + 50 ms on the engine).
+        assert_eq!(v(207 * SECOND + 50 * MS), Verdict::Finding);
+        // During the write, after its first byte.
+        assert_eq!(v(206 * SECOND), Verdict::Finding);
+        // Certainly before the write began.
+        assert_eq!(v(204 * SECOND + 999 * MS - US), Verdict::BeforeSend);
+        // The window's last counted nanosecond, from the write's end: 202 s
+        // + 5.001001 s + 1 s.
+        let last = 208 * SECOND + MS + US;
+        assert_eq!(v(last), Verdict::Finding);
+        assert_eq!(v(last + 1), Verdict::AfterWindow);
+        // The point is decided after the end, the spread, the window and the
+        // delay.
+        let spread = 5 * SECOND + MS + US - (5 * SECOND - MS);
+        assert_eq!(
+            decide_after(&l, &sends, window, 3 * SECOND),
+            Some(202 * SECOND + spread + SECOND + 3 * SECOND)
+        );
+        // One time for both, the write's start: the same callback was lost.
+        let one = [SendRow {
+            flow: 3,
+            began_ns: Some(200 * SECOND),
+            written_ns: Some(200 * SECOND),
+        }];
+        assert_eq!(
+            verdict(
+                &l,
+                &one,
+                ControlState::Quiet,
+                window,
+                &[],
+                &hit("10.0.0.9:4000", 207 * SECOND + 50 * MS)
+            ),
+            Verdict::AfterWindow
+        );
+    }
+
+    /// bn-2xo4j (review cr-2z6m5q th-2armh4): a label pending in a v22
+    /// project is judged after the v23 upgrade as v22 judged it. Its send
+    /// was written at 200 s (engine; v22 kept only the finish), the server
+    /// runs about 5 s ahead (`mint5`), and a verified callback from another
+    /// address came at 206 s (server) inside the 60 s window. The upgrade
+    /// takes the finish as the send's begin time too, so the first poll
+    /// after the decide time records the finding, as on main. With no begin
+    /// time the label was `write-unknown` and the finding was lost.
+    #[test]
+    fn a_v22_send_pending_at_the_upgrade_is_judged_as_before_it() {
+        use teapot_store::annotate::Connection;
+        use teapot_store::schema::{self, MIGRATIONS};
+        const POINT: &str = "pppdefghijklmnopqrstuvwxyz";
+        const CONTROL: &str = "cccdefghijklmnopqrstuvwxyz";
+        const HIT: &str = "01JFZ0000000000000000000P1";
+        let mut conn = Connection::open_in_memory().expect("open");
+        conn.pragma_update(None, "foreign_keys", true).expect("fk");
+        schema::apply(&mut conn, &MIGRATIONS[..22]).expect("v22");
+        let pin = format!("sha256:{}", "0".repeat(64));
+        let blind = format!(r#"{{"control":"{CONTROL}"}}"#);
+        let (asked, server, answered) = (100 * SECOND, 105 * SECOND + MS, 100 * SECOND + 2 * MS);
+        conn.execute_batch(&format!(
+            "INSERT INTO oob_labels (label, server, pin, callback_http, minted_at, created_at, \
+             blind, egress, asked_ns, server_ns, arrived_ns, replied_ns, answered_ns) VALUES \
+             ('{POINT}', 'https://h:1', '{pin}', 'http://h/p/', 't', 1, '{blind}', '10.0.0.1', \
+              {asked}, {server}, {server}, {server}, {answered}), \
+             ('{CONTROL}', 'https://h:1', '{pin}', 'http://h/c/', 't', 1, \
+              '{{\"is_control\":true}}', '10.0.0.1', \
+              {asked}, {server}, {server}, {server}, {answered});
+             INSERT INTO oob_sends (label, flow, sent_ns, written_ns) VALUES \
+             ('{POINT}', 7, {w}, {w}), ('{CONTROL}', 6, {c}, {c}), ('{CONTROL}', 7, {w}, {w});
+             INSERT INTO oob_interactions (id, label, received_at, received_ns, protocol, \
+             source, local, method, target, head, head_truncated, body, body_truncated, raw, \
+             raw_sha256, polled_at, source_verified) VALUES ('{HIT}', '{POINT}', 't', {hit}, \
+             'http', '10.0.0.9:4000', '127.0.0.1:2', 'GET', '/', x'', 0, x'', 0, x'', '{sha}', \
+             1, 1);",
+            w = 200 * SECOND,
+            c = 199 * SECOND,
+            hit = 206 * SECOND,
+            sha = "0".repeat(64),
+        ))
+        .expect("a v22 project with a pending point");
+        schema::migrate(&mut conn).expect("v23");
+
+        let label = store::label(&conn, POINT)
+            .expect("read")
+            .expect("the label");
+        let sends = store::sends(&conn, POINT).expect("sends");
+        let control = store::sends(&conn, CONTROL).expect("control sends");
+        assert!(controlled(&sends, &control), "{sends:?} {control:?}");
+        assert_eq!(
+            first_write(&sends),
+            FirstWrite::At(WriteSpan {
+                began: 200 * SECOND,
+                finished: 200 * SECOND
+            })
+        );
+        let window = Some(60 * SECOND);
+        let hit = store::interaction(&conn, HIT)
+            .expect("read")
+            .expect("the callback");
+        assert_eq!(
+            verdict(&label, &sends, ControlState::Quiet, window, &[], &hit),
+            Verdict::Finding
+        );
+        assert!(decide_after(&label, &sends, window, 3 * SECOND).is_some());
+    }
+
+    /// bn-2xo4j: a send with only one of its two write times is
+    /// `write-unknown`, with no decide time: the verdict never takes one for
+    /// the other. The store holds no such row (v23's CHECK); this is the
+    /// rule if one were read.
+    #[test]
+    fn a_send_with_half_a_write_interval_makes_no_finding() {
+        let l = mint5();
+        let after = hit("10.0.0.9:4000", 205 * SECOND + 500 * MS);
+        for (began_ns, written_ns) in [(None, Some(200 * SECOND)), (Some(200 * SECOND), None)] {
+            let sends = [SendRow {
+                flow: 3,
+                began_ns,
+                written_ns,
+            }];
+            assert_eq!(first_write(&sends), FirstWrite::Unknown);
+            assert_eq!(
+                verdict(&l, &sends, ControlState::Quiet, WINDOW, &[], &after),
+                Verdict::WriteUnknown
+            );
+            assert_eq!(decide_after(&l, &sends, WINDOW, SECOND), None);
+        }
     }
 
     const JOB_DONE: u64 = u64::MAX - 1;

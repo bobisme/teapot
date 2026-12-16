@@ -68,11 +68,18 @@ fn a_populated_v21_database_upgrades_once_and_keeps_every_doubt() {
     let doubted = finding(&conn, 1);
     let plain = finding(&conn, 2);
     label(&conn);
+    // A v21 send, as v21 wrote it (no begin time before v23); bn-2xo4j:
+    // the v23 upgrade gives it its finish as its begin.
     let send = SendRow {
         flow: 3,
+        began_ns: Some(10),
         written_ns: Some(10),
     };
-    oob::insert_send(&conn, LABEL, send, 11).expect("a v21 send");
+    conn.execute(
+        "INSERT INTO oob_sends (label, flow, sent_ns, written_ns) VALUES (?1, 3, 10, 10)",
+        [LABEL],
+    )
+    .expect("a v21 send");
     assert!(findings::mark_doubt(&conn, doubted, &control_late()).expect("mark"));
     conn.execute_batch(&format!(
         "INSERT INTO finding_evidence (finding, role, note, at) VALUES ({doubted}, 'evidence', '{{}}', 1);"
@@ -195,6 +202,7 @@ fn a_send_keeps_one_bracket_and_a_label_takes_the_first_doubt_of_its_sends() {
     for (flow, written) in [(1, 10), (2, 20), (3, 30)] {
         let send = SendRow {
             flow,
+            began_ns: Some(written),
             written_ns: Some(written),
         };
         oob::insert_send(&conn, LABEL, send, written).expect("send");
@@ -286,6 +294,7 @@ fn judge_writes_a_findings_identity_doubt_with_its_verdict() {
     .expect("an interaction");
     let send = SendRow {
         flow: 4,
+        began_ns: Some(1),
         written_ns: Some(1),
     };
     oob::insert_send(&conn, LABEL, send, 1).expect("send");

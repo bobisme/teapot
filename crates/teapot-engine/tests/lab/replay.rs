@@ -42,25 +42,28 @@ use teapot_engine::gate::window::{RequestTime, Window};
 use teapot_engine::gate::{Gate, GateSettings, RelayPolicy};
 use teapot_engine::lua::ops::check;
 use teapot_engine::obs::counters::Counters;
+use teapot_engine::oob_blind;
 use teapot_engine::relay::http1::RelayParts;
 use teapot_engine::relay::loop_guard::OwnListeners;
 use teapot_engine::replay::raw::record_of;
 use teapot_engine::replay::{
     HOST_NONCANONICAL_TAG, Message, OUTCOME_UNKNOWN_TAG, Outcome, ReplayClient, ReplayParts,
-    ReplaySettings, Send as Replay, SendError,
+    ReplaySettings, Send as Replay, SendError, WriteClock,
 };
 use teapot_engine::scan::timing::GRACE;
 use teapot_engine::sessions::{SessionRequest, SessionSend, Sessions};
 use teapot_engine::stop::{DEADLINE_TAG, StopController, StopReason};
-use teapot_lab::clock::LabClock;
+use teapot_lab::clock::{DEFAULT_BASE, LabClock};
 use teapot_lab::driver::Lab;
+use teapot_lab::fault::{DirPlan, FaultPlan};
 use teapot_lab::peer::{HttpPeer, Peer};
 use teapot_lab::resolver::{ScriptedResolver, Step};
-use teapot_lab::vnet::VirtualNet;
+use teapot_lab::vnet::{ConnSel, End, VirtualNet};
 use teapot_store::backup::GcGate;
 use teapot_store::blob::BlobConfig;
 use teapot_store::budget::{CaptureHandle, CaptureSupervisor, SupervisorParts, SystemProbes};
 use teapot_store::config::budget::BudgetConfig;
+use teapot_store::oob::{InteractionRow, LabelRow, SendRow};
 use teapot_store::open::open_read;
 use teapot_store::project::{Acquired, ProjectDir};
 use teapot_store::query::{BodyRead, FlowReader};
@@ -874,6 +877,210 @@ fn an_absolute_deadline_cuts_a_dripping_peer_the_response_timeout_lets_run() {
     }
     assert_eq!(ran.net.dials_to(sock(DRIP_IP, 80)).len(), 2);
     assert_eq!(ran.stored.len(), 2);
+}
+
+/// bn-2xo4j: a send's write interval ([`WriteClock`]) begins before its
+/// first byte is written and finishes after its last. The engine's end
+/// stalls a second in the middle of the request: the peer holds its first
+/// bytes (the method and target, where a blind label goes) that long before
+/// the write ends, and a target can act on what it has read before the
+/// writing task runs again. The begin time is no later than the peer's
+/// first byte, so a callback the target makes then is never before the
+/// send; the finish time is no earlier than the request was whole at the
+/// peer, so the window that opens there is not used up by the write.
+/// bn-bpe4 had only the finish time, so on a loaded machine the CLI's blind
+/// tests judged genuine callbacks `before-send`.
+#[test]
+fn a_sends_write_time_is_read_before_its_first_byte_not_after_its_last() {
+    const STALL: Duration = Duration::from_secs(1);
+    let heads = Heads::default();
+    let ran = run(
+        29,
+        &heads,
+        Setup::bound(scope(&[APP])),
+        |cx, ctl| async move {
+            ctl.net.fault(
+                sock(APP_IP, 80),
+                End::Near,
+                ConnSel::All,
+                FaultPlan::new().write(DirPlan::new().stall_at(10, STALL)),
+            );
+            let clock = WriteClock::default();
+            let mut replay = get(APP);
+            replay.written = Some(clock.clone());
+            let sent = ctl.client.send(&cx, &replay).await.expect("sent");
+            (sent, clock.whole())
+        },
+    );
+    let (sent, whole) = ran.out;
+    assert_eq!(sent.hops[0].outcome, Outcome::Complete);
+    let conns = ran.net.handle(sock(APP_IP, 80)).connections();
+    assert_eq!(conns.len(), 1, "{conns:?}");
+    let first_byte = conns[0]
+        .far
+        .first_byte_at
+        .expect("the peer read the request");
+    let head_done = conns[0].requests[0].at;
+    // The stall is between the two: the peer had bytes a second before the
+    // request was whole.
+    assert!(
+        head_done.as_nanos() >= first_byte.as_nanos() + nanos(STALL),
+        "first byte {first_byte:?}, head {head_done:?}"
+    );
+    let whole = whole.expect("written whole");
+    let began = lab_nanos(whole.began);
+    assert!(
+        began <= first_byte.as_nanos(),
+        "the write began at {began} ns, after the peer's first byte at {} ns",
+        first_byte.as_nanos()
+    );
+    let finished = lab_nanos(whole.finished);
+    assert!(
+        finished >= head_done.as_nanos(),
+        "the write finished at {finished} ns, before the peer had the request at {} ns",
+        head_done.as_nanos()
+    );
+}
+
+/// bn-2xo4j, review th-fgv1yb: a slow write does not use up a blind
+/// check's window. The engine's end stalls 2 s in the middle of the
+/// request, and the target calls back 50 ms after it has the whole
+/// request, from another address, on the same clock (a mint with no clock
+/// spread). With `--oob-window 1` that callback is the finding: the
+/// window opens when the write finished. A callback before the first byte
+/// is still before the send. With the write's start for both (the first
+/// round of this bone) the window closed 1 s after the first byte, and the
+/// callback was `after-window`.
+#[test]
+fn a_callback_right_after_a_slow_write_is_within_a_one_second_window() {
+    const STALL: Duration = Duration::from_secs(2);
+    const SECOND: i64 = 1_000_000_000;
+    const MS: i64 = 1_000_000;
+    let heads = Heads::default();
+    let ran = run(
+        31,
+        &heads,
+        Setup::bound(scope(&[APP])),
+        |cx, ctl| async move {
+            ctl.net.fault(
+                sock(APP_IP, 80),
+                End::Near,
+                ConnSel::All,
+                FaultPlan::new().write(DirPlan::new().stall_at(10, STALL)),
+            );
+            let clock = WriteClock::default();
+            let mut replay = get(APP);
+            replay.written = Some(clock.clone());
+            let sent = ctl.client.send(&cx, &replay).await.expect("sent");
+            (sent, clock.whole())
+        },
+    );
+    let (sent, whole) = ran.out;
+    assert_eq!(sent.hops[0].outcome, Outcome::Complete);
+    let conn = &ran.net.handle(sock(APP_IP, 80)).connections()[0];
+    let first_byte = conn.far.first_byte_at.expect("the peer read the request");
+    let whole_at_peer = conn.requests[0].at;
+    // What the send records, as a blind check records it.
+    let span = oob_blind::WriteSpan::of(&whole.expect("written whole"));
+    let sends = [SendRow {
+        flow: 1,
+        began_ns: Some(span.began),
+        written_ns: Some(span.finished),
+    }];
+    // Engine nanos of a virtual time.
+    let base = i64::try_from(DEFAULT_BASE.unix_timestamp_nanos()).expect("ns");
+    let at = |t: asupersync::types::Time| base + i64::try_from(t.as_nanos()).expect("ns");
+    let label = no_spread_label(base);
+    let judge = |received_ns| {
+        oob_blind::verdict(
+            &label,
+            &sends,
+            oob_blind::ControlState::Quiet,
+            Some(SECOND),
+            &[],
+            &callback(received_ns),
+        )
+    };
+    let after_body = at(whole_at_peer) + 50 * MS;
+    assert!(
+        after_body > at(first_byte) + 2 * SECOND,
+        "the write took its 2 s"
+    );
+    assert_eq!(judge(after_body), oob_blind::Verdict::Finding, "{span:?}");
+    assert_eq!(
+        judge(at(first_byte) - 10 * MS),
+        oob_blind::Verdict::BeforeSend,
+        "{span:?}"
+    );
+}
+
+/// A label minted at `at` (engine nanos) by a server on the engine's
+/// clock: no spread between the least and the most it runs ahead.
+fn no_spread_label(at: i64) -> LabelRow {
+    LabelRow {
+        label: "a".repeat(26),
+        server: "https://oob.test:8443".to_owned(),
+        pin: "sha256:00".to_owned(),
+        purpose: None,
+        job: Some(1),
+        check: Some("ssrf.oob".to_owned()),
+        flow: Some(1),
+        point: Some("q:url".to_owned()),
+        callback_http: "http://oob.test/a/".to_owned(),
+        minted_at: String::new(),
+        created_at: 0,
+        egress: Some("10.0.0.1".to_owned()),
+        asked_ns: Some(at),
+        server_ns: Some(at),
+        arrived_ns: Some(at),
+        replied_ns: Some(at),
+        answered_ns: Some(at),
+        blind: None,
+        callback_host: None,
+        callback_https: None,
+        callback_dns: None,
+    }
+}
+
+/// A verified HTTP callback from another address, received at
+/// `received_ns` (server nanos).
+fn callback(received_ns: i64) -> InteractionRow {
+    InteractionRow {
+        id: "01".to_owned(),
+        label: "a".repeat(26),
+        received_at: String::new(),
+        received_ns,
+        protocol: "http".to_owned(),
+        source: "10.0.0.9:4000".to_owned(),
+        local: String::new(),
+        method: "GET".to_owned(),
+        target: "/".to_owned(),
+        host: None,
+        head: Vec::new(),
+        head_truncated: false,
+        body: Vec::new(),
+        body_truncated: false,
+        raw: Vec::new(),
+        raw_len: 0,
+        raw_sha256: String::new(),
+        polled_at: 0,
+        sni: None,
+        dns: None,
+        note: None,
+        no_request: false,
+        request_unmatched: false,
+        source_verified: Some(true),
+        cut: Vec::new(),
+    }
+}
+
+/// A time on the lab clock, as virtual nanoseconds.
+fn lab_nanos(at: OffsetDateTime) -> u64 {
+    u64::try_from((at - DEFAULT_BASE).whole_nanoseconds()).expect("after the base")
+}
+
+fn nanos(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).expect("small")
 }
 
 /// A charge log whose durable record never completes: a stalled write of

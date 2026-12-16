@@ -1553,3 +1553,94 @@ verdict another settle wrote after the search was never found.
   the upgrade (a source, no claim, no doubt); the next poll marks the
   finding with the first doubt, judging nothing. On main the store and
   CLI tests fail.
+
+## 20. As built (bn-2xo4j)
+
+Three blind CLI tests failed only under a loaded `just check`: a DNS
+callback not a finding, a finding that counted one of its two callbacks,
+and a gated rescan that found nothing. All three were `before-send`
+verdicts on genuine callbacks, not callbacks outside the window.
+
+- **Cause.** bn-bpe4 read a send's write time after the write: HTTP/1.1
+  after the last piece was written and the flush returned
+  (`replay::send`, `sent_at`), HTTP/2 after the frame that ended the
+  stream was written (`WireRecorder`). The fixtures call back while they
+  handle the request, before they answer, so a callback can reach the
+  server before the engine's task runs again after its write. On a loaded
+  machine that gap passed the least clock bound (`replied - answered` of
+  the mint, a few ms), and the callback was certainly "before" the send.
+  The cut-bound failure kept the second (`%40`) callback: the first was
+  the `before-send` one. A stress run (`--stress-count 20 -j 32`, 48 CPU
+  hogs) failed 3 of 520 test runs before, all `before-send`.
+- **Fix (round 2, review cr-2z6m5q th-fgv1yb).** A send has a write
+  interval on the engine's clock (`replay::WriteSpan`, reported through
+  `WriteClock` as `Written::Whole(span)`): `began`, read before the
+  write (HTTP/1.1 just before the first piece, `began_at`; HTTP/2 at the
+  attempt of the frame that opens the stream, `h2::upstream::Sent::began_at`),
+  and `finished`, read after it, what bn-bpe4 had (HTTP/1.1 after the last
+  piece and the flush, `sent_at`; HTTP/2 when the frame that ended the
+  stream was written, `Sent::body_done_at`). Both are set only when the
+  request went out whole, and HTTP/2 gives both or neither. `began` is the
+  `before-send` bound: no peer held a byte of the request before it, so no
+  callback the request caused is before it. `finished` opens the window
+  (`after-window`, `decide_after`): the request was whole at the peer by
+  then, so a slow write does not use the window up. One time cannot
+  serve both (round 1 used `began` for both, and a 2 s write with
+  `--oob-window 1` judged a callback right after the body `after-window`).
+  `oob_blind::first_write` gives `WriteSpan { began, finished }`, the
+  earliest of each over the label's sends, or `Unknown` when any send
+  lacks either: one is never taken for the other. A finding's evidence is
+  the sends whose write began before the callback may have come; its
+  `sent` gives `at` (the finish, as before) and `began`.
+- **Store v23** (`sql/v23_oob_write_began.sql`): `oob_sends.began_ns`
+  beside `written_ns` (v20, the finish), read by `oob::sends` into
+  `SendRow::began_ns`. **Decision** (lead, review cr-2z6m5q round 2,
+  th-2armh4, superseding round 2's "a send recorded before is
+  `write-unknown`", which lost a pending finding at the upgrade): the
+  migration copies `written_ns` into `began_ns` for every send that has
+  one. That is the bound v22 judged by (before-send against the finish),
+  so a label pending at the upgrade is judged as before it. A send with
+  no `written_ns` stays NULL in both. There is no runtime fallback: every
+  row has both times or neither, a table CHECK `((began_ns IS NULL) =
+  (written_ns IS NULL))` says so, and the verdict keeps one rule (a row
+  missing either time is `write-unknown`). SQLite cannot add a table
+  CHECK with `ALTER TABLE`, so v23 rebuilds `oob_sends` (same columns,
+  order and constraints as v22, `began_ns` last) and copies the rows.
+- **Not bn-25qzi's undo.** `store::judge` undoes a finding's write only
+  when the same interaction already has a verdict (`ON CONFLICT
+  (interaction)`), which the other settle wrote with its own count in
+  the same transaction. No count is lost there; every failing run showed
+  the missing callback as `before-send`.
+- **Tests.** Lab `replay::a_sends_write_time_is_read_before_its_first_byte_not_after_its_last`:
+  the engine's end stalls 1 s mid-request; the write began no later than
+  the peer's first byte (on main it is 1 s after) and finished no earlier
+  than the peer had the request. Lab
+  `replay::a_callback_right_after_a_slow_write_is_within_a_one_second_window`
+  (the reviewer's reproducer): a 2 s stall mid-request, a callback 50 ms
+  after the peer had the whole request, `--oob-window 1`: through the
+  real sender, `WriteSpan::of` and `verdict`, a finding (round 1:
+  `after-window`); a callback before the first byte is `before-send`.
+  Unit `oob_blind`: `the_write_began_bounds_before_send_and_the_window_runs_from_its_end`
+  (both bounds, the window's last nanosecond, `decide_after` from the
+  finish) and `a_send_with_half_a_write_interval_makes_no_finding`. Unit
+  `h2::upstream::write_time_tests`: the begin is the clock's reading at
+  the opening frame's attempt, the finish at the end frame's write.
+  `m4_outcomes` bn-bpe4 test: the dropped send began after its start and
+  finished when its flow says it was written. Store `tests/schema_v23.rs`:
+  a v22 project upgrades once, a send with a finish begins at it and one
+  without has neither; a send with only one time is refused (raw SQL and
+  `insert_send`); a new send keeps both. Unit
+  `oob_blind::a_v22_send_pending_at_the_upgrade_is_judged_as_before_it`
+  (the reviewer's round-2 reproducer): a v22 project with a send at 200 s
+  and a callback at 206 s, window 60 s, upgraded and read back through
+  the store: one finding (round 2's migration: `write-unknown`).
+- **The CLI tests, as a class.** Each test that decides at the scan's end
+  uses `DECIDE_AT_END` (`--oob-window 3 --oob-wait 30`): the fixtures call
+  back within milliseconds, so the window is never what they judge, and
+  the wait only bounds the end, which stops once the points can be
+  decided. `a_callback_after_the_window_is_no_finding` (the window under
+  test) waits until the window has closed by the label's own times
+  (first send + the mint's most-ahead + window) instead of a fixed 2 s.
+  `a_scan_that_ends_before_its_window_closes_...` flushes its queued
+  callback right after the scan, not after four more commands. After: 20
+  stress runs under the same load, 0 of 520 failed.

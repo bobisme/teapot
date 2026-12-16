@@ -59,6 +59,17 @@ use crate::authz_compare::teapot_command;
 use crate::exit_codes::{code, stderr, stdout};
 use crate::json_schema::check;
 
+/// bn-2xo4j: the points, window and wait of a scan that decides its points
+/// at its own end. A fixture calls back while it handles the request, so a
+/// callback comes within milliseconds of its send: a 3 s window is never
+/// what such a test judges, however loaded the machine. The wait only
+/// bounds the end, which stops as soon as every point can be decided (the
+/// window, the 3 s storage delay and the mint's clock spread after the
+/// first send), so 30 s costs nothing unless the machine is slow, and then
+/// it keeps the outcome fixed. A test of the window or the wait themselves
+/// gives its own.
+const DECIDE_AT_END: [&str; 6] = ["--points", "query", "--oob-window", "3", "--oob-wait", "30"];
+
 /// Where the target "lives": the source of every callback but one test's.
 const TARGET: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
 /// The engine's own address toward the server.
@@ -1071,8 +1082,16 @@ fn a_callback_after_the_window_is_no_finding() {
     let (labels, _, findings) = oob_of(&scan);
     assert_eq!((labels, findings), (1, 0), "{scan:#}");
     assert_eq!(scan["oob"]["window_secs"], 1, "{scan:#}");
-    // The target calls back two seconds after the scan's sends.
-    std::thread::sleep(std::time::Duration::from_secs(2));
+    // bn-2xo4j: the target calls back once the window has closed on the
+    // server's clock (this machine's, as the engine's): past the first
+    // send, the most that clock can run ahead (the mint's) and the window.
+    // A fixed two-second sleep raced the scan's own time under load.
+    let t = w.point_times();
+    let closed = t.first_send + (t.arrived - t.asked + 1_000) + 1_000_000_000;
+    let wait = i128::from(closed) - OffsetDateTime::now_utc().unix_timestamp_nanos() + 100_000_000;
+    if let Ok(wait) = u64::try_from(wait) {
+        std::thread::sleep(std::time::Duration::from_nanos(wait));
+    }
     assert!(blind::flush() >= 1);
     let (exit, polled) = w.json(&["oob", "poll"]);
     assert_eq!(exit, 0, "{polled:#}");
@@ -1275,13 +1294,8 @@ fn a_genuine_callback_is_the_finding_at_the_first_poll_after_its_window() {
     assert_eq!(status["scan"]["incomplete"], "oob-pending", "{status:#}");
     assert_eq!(status["scan"]["oob"]["matched"]["pending"], 1, "{status:#}");
 
-    // A wait longer than the window and the delay (1 s + 3 s): the scan's
-    // end decides.
-    let scan = w.scan(
-        &flow,
-        "ssrf.oob",
-        &["--points", "query", "--oob-window", "1", "--oob-wait", "6"],
-    );
+    // A wait longer than the window and the delay: the scan's end decides.
+    let scan = w.scan(&flow, "ssrf.oob", &DECIDE_AT_END);
     let matched = &scan["oob"]["matched"];
     assert_eq!(matched["findings"], 1, "{scan:#}");
     assert_eq!(matched["late"], 0, "{scan:#}");
@@ -1328,6 +1342,10 @@ fn a_scan_that_ends_before_its_window_closes_is_incomplete_and_its_gate_fails() 
     assert_eq!(oob_part["undecided"], 1, "{scan:#}");
     assert_eq!(oob_part["matched"]["pending"], 0, "{scan:#}");
     assert_eq!(oob_part["matched"]["findings"], 0, "{scan:#}");
+    // The callback comes now, within the window (bn-2xo4j: at once, not
+    // after the checks below, whose commands a loaded machine can make
+    // outlast the 5 s window).
+    assert!(blind::flush() >= 1);
     // The advice says when to poll, and the command.
     let at = oob_part["decide_after"].as_str().expect("decide_after");
     let advice = reply["advice"].as_array().expect("advice");
@@ -1365,9 +1383,7 @@ fn a_scan_that_ends_before_its_window_closes_is_incomplete_and_its_gate_fails() 
         saved["baseline"]["baseline"]["incomplete"], "oob-pending",
         "{saved:#}"
     );
-    // The callback comes within the window; the poll after the decide
-    // time records the finding.
-    assert!(blind::flush() >= 1);
+    // The poll after the decide time records the finding.
     let tally = w.poll_after_time(at);
     assert_eq!(tally["findings"], 1, "{tally:#}");
     assert_eq!(tally["late"], 1, "{tally:#}");
@@ -1713,8 +1729,8 @@ fn a_callback_from_an_excluded_source_is_judged_as_teapots_own_egress() {
         "/app/blind/fetch?url=https%3A%2F%2Fexample.test%2F",
         None,
     );
-    // A wait past the 1 s window and the 3 s delay: decided at the end.
-    let window = ["--points", "query", "--oob-window", "1", "--oob-wait", "6"];
+    // A wait past the window and the delay: decided at the end.
+    let window = DECIDE_AT_END;
     let reply = w.scan_reply(&flow, "ssrf.oob", &window);
     let scan = &reply["scan"];
     let (labels, _, findings) = oob_of(scan);
@@ -1769,11 +1785,7 @@ fn a_udp_query_that_claims_teapots_egress_cannot_hide_a_callback() {
     oob.callbacks_from(ENGINE, false);
     let w = World::new(Some(&oob), "");
     let flow = w.import("GET", "/app/blind/lookup?host=example.test", None);
-    let reply = w.scan_reply(
-        &flow,
-        "cmdi.oob",
-        &["--points", "query", "--oob-window", "1", "--oob-wait", "6"],
-    );
+    let reply = w.scan_reply(&flow, "cmdi.oob", &DECIDE_AT_END);
     let scan = &reply["scan"];
     let matched = &scan["oob"]["matched"];
     assert_eq!(matched["findings"], 1, "{scan:#}");
@@ -1794,7 +1806,10 @@ fn a_udp_query_that_claims_teapots_egress_cannot_hide_a_callback() {
             .all(|v| v.2 == "source-excluded"),
         "{verdicts:?}"
     );
-    assert!(verdicts.iter().all(|v| v.1 != "dns" || v.2 == "finding"));
+    assert!(
+        verdicts.iter().all(|v| v.1 != "dns" || v.2 == "finding"),
+        "{verdicts:?}"
+    );
     let found = w.findings("cmdi.oob");
     assert_eq!(found.len(), 1, "{found:#?}");
     let (detail, _) = &found[0];
@@ -1837,7 +1852,7 @@ fn a_control_called_after_the_finding_marks_it_doubtful_and_it_still_fails_the_g
         "/app/blind/unfurlfirst?url=https%3A%2F%2Fexample.test%2F",
         None,
     );
-    let window = ["--points", "query", "--oob-window", "1", "--oob-wait", "6"];
+    let window = DECIDE_AT_END;
     let scan = w.scan(&flow, "ssrf.oob", &window);
     let matched = &scan["oob"]["matched"];
     assert_eq!(matched["findings"], 1, "{scan:#}");
@@ -1937,7 +1952,7 @@ fn a_control_called_after_the_finding_marks_it_doubtful_and_it_still_fails_the_g
     let mut gated = window.to_vec();
     gated.extend_from_slice(&["--fail-on", "high"]);
     let (exit, reply) = w.scan_exit(&flow, "ssrf.oob", &gated);
-    assert_eq!(exit, 3, "{reply:#}");
+    assert_eq!(exit, 3, "{:?}\n{reply:#}", w.verdicts());
     assert_eq!(gates(&reply), ["findings"], "{reply:#}");
     assert_eq!(
         reply["scan"]["findings"]["ids"],
@@ -1967,7 +1982,7 @@ fn a_control_judged_before_a_crash_still_marks_the_finding_at_the_next_poll() {
         "/app/blind/unfurlfirst?url=https%3A%2F%2Fexample.test%2F",
         None,
     );
-    let window = ["--points", "query", "--oob-window", "1", "--oob-wait", "6"];
+    let window = DECIDE_AT_END;
     let scan = w.scan(&flow, "ssrf.oob", &window);
     let matched = &scan["oob"]["matched"];
     assert_eq!(matched["findings"], 1, "{scan:#}");
@@ -2145,11 +2160,7 @@ fn many_callbacks_for_one_label_are_one_finding_that_counts_them_and_keeps_the_f
     oob.callbacks_from(TARGET, false);
     let w = World::new(Some(&oob), "");
     let flow = w.import("GET", "/app/blind/lookup?host=example.test", None);
-    let scan = w.scan(
-        &flow,
-        "cmdi.oob",
-        &["--points", "query", "--oob-window", "1", "--oob-wait", "6"],
-    );
+    let scan = w.scan(&flow, "cmdi.oob", &DECIDE_AT_END);
     let matched = &scan["oob"]["matched"];
     assert_eq!(matched["findings"], 1, "{scan:#}");
     let judged = w
@@ -2269,11 +2280,7 @@ fn a_resolvers_query_for_the_labels_name_is_the_finding_and_its_source_is_a_clai
         "/app/blind/resolve?url=https%3A%2F%2Fexample.test%2F",
         None,
     );
-    let scan = w.scan(
-        &flow,
-        "ssrf.oob",
-        &["--points", "query", "--oob-window", "1", "--oob-wait", "6"],
-    );
+    let scan = w.scan(&flow, "ssrf.oob", &DECIDE_AT_END);
     let matched = &scan["oob"]["matched"];
     assert_eq!(matched["findings"], 1, "{scan:#}");
     let verdicts = w.verdicts();
@@ -2364,11 +2371,7 @@ fn a_callback_credential_at_the_cut_bound_is_in_no_view_of_the_finding() {
         "/app/blind/fetchcred?url=https%3A%2F%2Fexample.test%2F",
         None,
     );
-    let scan = w.scan(
-        &flow,
-        "ssrf.oob",
-        &["--points", "query", "--oob-window", "1", "--oob-wait", "6"],
-    );
+    let scan = w.scan(&flow, "ssrf.oob", &DECIDE_AT_END);
     let matched = &scan["oob"]["matched"];
     assert_eq!(matched["findings"], 1, "{scan:#}");
     let secret = blind::LEAKED_PASSWORD;
@@ -2398,7 +2401,8 @@ fn a_callback_credential_at_the_cut_bound_is_in_no_view_of_the_finding() {
     let found = w.findings("ssrf.oob");
     assert_eq!(found.len(), 1, "{found:#?}");
     let (detail, _) = &found[0];
-    assert_eq!(detail["interaction_count"], 2, "{detail:#}");
+    let verdicts = w.verdicts();
+    assert_eq!(detail["interaction_count"], 2, "{verdicts:?}\n{detail:#}");
     let kept = detail["interactions"].as_array().expect("kept");
     assert_eq!(kept.len(), 2, "{detail:#}");
     for i in kept {
@@ -2433,15 +2437,17 @@ fn a_callback_credential_at_the_cut_bound_is_in_no_view_of_the_finding() {
 /// (`null` when none), the finding's id and the reply.
 fn identity_scan(w: &World, path: &str, extra: &[&str]) -> (Value, Value, i64, Value) {
     let flow = w.import("GET", path, None);
+    // The window and wait of `DECIDE_AT_END` (bn-2xo4j): a loaded machine
+    // cannot race them.
     let mut args = vec![
         "--session",
         "alice",
         "--points",
         "query",
         "--oob-window",
-        "1",
+        "3",
         "--oob-wait",
-        "6",
+        "30",
     ];
     args.extend_from_slice(extra);
     let (exit, reply) = w.scan_exit(&flow, "ssrf.oob", &args);

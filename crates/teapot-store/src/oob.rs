@@ -567,15 +567,22 @@ pub fn interactions(
 pub struct SendRow {
     /// Its flow.
     pub flow: u64,
-    /// bn-bpe4: when the sender finished writing its request, on the
-    /// engine's clock (Unix nanos): the lower bound of the label's send
-    /// window. `None` when that is not known (store v20; a send recorded
-    /// before keeps its admission time).
+    /// bn-2xo4j: when the sender began the write that sent its request
+    /// whole, on the engine's clock (Unix nanos), read before its first
+    /// byte: the lower bound a callback is `before-send` against. `None`
+    /// exactly when `written_ns` is (store v23, a CHECK: both or neither);
+    /// a send recorded before v23 takes its `written_ns`, the bound it was
+    /// judged with then.
+    pub began_ns: Option<i64>,
+    /// bn-bpe4: when that write finished, on the engine's clock (Unix
+    /// nanos), read after its last byte: where the callback window opens.
+    /// `None` when that is not known (store v20; a send recorded before
+    /// keeps its admission time).
     pub written_ns: Option<i64>,
 }
 
-/// Records that `flow` carried `label`, written at `send.written_ns`. A
-/// second record of the same flow changes nothing.
+/// Records that `flow` carried `label`, written from `send.began_ns` to
+/// `send.written_ns`. A second record of the same flow changes nothing.
 ///
 /// bn-bpe4: `sent_ns` (store v16), the admission time, is kept as the
 /// write time when there is one and as the time of the record otherwise;
@@ -593,13 +600,14 @@ pub fn insert_send(conn: &Connection, label: &str, send: SendRow, recorded_ns: i
         return Err(OobStoreError::UnknownLabel);
     }
     conn.execute(
-        "INSERT INTO oob_sends (label, flow, sent_ns, written_ns) \
-         VALUES (?1, ?2, coalesce(?3, ?4), ?3) ON CONFLICT (label, flow) DO NOTHING",
+        "INSERT INTO oob_sends (label, flow, sent_ns, written_ns, began_ns) \
+         VALUES (?1, ?2, coalesce(?3, ?4), ?3, ?5) ON CONFLICT (label, flow) DO NOTHING",
         params![
             label,
             opt_i64(Some(send.flow)),
             send.written_ns,
-            recorded_ns
+            recorded_ns,
+            send.began_ns
         ],
     )?;
     Ok(())
@@ -614,13 +622,14 @@ pub fn insert_send(conn: &Connection, label: &str, send: SendRow, recorded_ns: i
 pub fn sends(conn: &Connection, label: &str) -> Result<Vec<SendRow>> {
     let rows = conn
         .prepare_cached(
-            "SELECT flow, written_ns FROM oob_sends WHERE label = ?1 \
+            "SELECT flow, written_ns, began_ns FROM oob_sends WHERE label = ?1 \
              ORDER BY written_ns IS NULL, written_ns, flow",
         )?
         .query_map([label], |r| {
             Ok(SendRow {
                 flow: opt_u64(r.get(0)?).unwrap_or(0),
                 written_ns: r.get(1)?,
+                began_ns: r.get(2)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -1499,6 +1508,7 @@ mod tests {
             L1,
             SendRow {
                 flow: 9,
+                began_ns: Some(20),
                 written_ns: Some(20),
             },
             0,
@@ -1509,6 +1519,7 @@ mod tests {
             L1,
             SendRow {
                 flow: 8,
+                began_ns: Some(10),
                 written_ns: Some(10),
             },
             0,
@@ -1519,6 +1530,7 @@ mod tests {
             L1,
             SendRow {
                 flow: 8,
+                began_ns: Some(10),
                 written_ns: Some(10),
             },
             0,
@@ -1530,6 +1542,7 @@ mod tests {
                 "a".repeat(26).as_str(),
                 SendRow {
                     flow: 1,
+                    began_ns: Some(1),
                     written_ns: Some(1)
                 },
                 0
@@ -1541,10 +1554,12 @@ mod tests {
             [
                 SendRow {
                     flow: 8,
+                    began_ns: Some(10),
                     written_ns: Some(10)
                 },
                 SendRow {
                     flow: 9,
+                    began_ns: Some(20),
                     written_ns: Some(20)
                 }
             ]

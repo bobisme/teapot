@@ -70,6 +70,11 @@
 //! carried a label) and a finding's doubt reasons `session-drift`,
 //! `identity-probe-failed` and `identity-unread`; `findings.doubt` is made
 //! again with its values.
+//! Version 23 is `sql/v23_oob_write_began.sql` (bn-2xo4j, plan 9.12): a
+//! blind send's write began time (`oob_sends.began_ns`), beside
+//! `written_ns`, its end. A CHECK makes a send have both or neither; the
+//! upgrade gives every send that has a `written_ns` that time as its
+//! `began_ns`, the bound v22 judged before-send by (review cr-2z6m5q).
 //!
 //! Migrations run only under the engine lock (plan 5.1): see
 //! [`crate::project::ProjectDir::acquire`]. Every connection checks the result
@@ -227,6 +232,12 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 22,
         sql: &[include_str!("../sql/v22_oob_identity.sql")],
+    },
+    // bn-2xo4j (plan 9.12): when a blind send's write began
+    // (tests/schema_v23.rs).
+    Migration {
+        version: 23,
+        sql: &[include_str!("../sql/v23_oob_write_began.sql")],
     },
 ];
 

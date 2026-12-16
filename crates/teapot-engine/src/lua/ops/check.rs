@@ -2023,11 +2023,13 @@ async fn identity_after(
 /// did. A send that carried it and is not recorded (no flow, the store
 /// refused) leaves the run unevaluated.
 ///
-/// bn-bpe4: `written` tells when the sender finished writing the request
-/// (engine clock, [`crate::replay::WriteClock`]): the lower bound of the
-/// label's send window. `None` (the write failed midway, or the transport
-/// does not tell) is recorded as unknown, and the label then makes no
-/// finding (`oob_blind`, rule `write-unknown`).
+/// bn-bpe4: `written` tells when the sender wrote the request whole
+/// (engine clock, [`crate::replay::WriteClock`]). bn-2xo4j: both when that
+/// write began (read before its first byte: the bound a callback is
+/// `before-send` against) and when it finished (read after its last: where
+/// the window opens). Neither known (the write failed midway, or the
+/// transport does not tell) is recorded as unknown, and the label then
+/// makes no finding (`oob_blind`, rule `write-unknown`).
 ///
 /// bn-3gsw1: with a reading `before` the send, the reading right after it
 /// is taken first (the probe after the send, `crate::oob_identity`), and
@@ -2040,7 +2042,10 @@ async fn record_carried(
     written: &crate::replay::WriteClock,
     before: Option<teapot_store::oob::IdentityProbe>,
 ) {
-    let written_ns = written.whole_at().map(crate::commands::oob::nanos);
+    let written = written
+        .whole()
+        .as_ref()
+        .map(crate::oob_blind::WriteSpan::of);
     let bracket = Box::pin(identity_after(cx, engine, &call.run.job, before)).await;
     let Some(carried) = state(call).carrying.clone() else {
         return;
@@ -2053,7 +2058,7 @@ async fn record_carried(
             job,
             &carried.labels,
             flow.0,
-            written_ns,
+            written,
             carried.control,
             bracket,
         )

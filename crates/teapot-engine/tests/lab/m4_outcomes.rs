@@ -1412,11 +1412,12 @@ fn an_expired_session_gets_one_login_and_one_retry() {
 }
 
 /// bn-bpe4: the sender reports when it wrote the request whole
-/// (`Send::written`), the lower bound a blind check's send window needs: a
-/// send answered logged out, then retried after a login, reports its first
-/// write (before the retry began), which the retry never moves; a send
-/// written whole and then dropped by the peer reports its write, the time
-/// its flow says the request was written.
+/// (`Send::written`; bn-2xo4j: when that write began and finished), the
+/// bounds a blind check's send window needs: a send answered logged out,
+/// then retried after a login, reports its first write (before the retry
+/// began), which the retry never moves; a send written whole and then
+/// dropped by the peer reports its write, begun after the start its flow
+/// records and finished when its flow says the request was written.
 #[test]
 fn a_send_reports_when_it_wrote_its_request_whole_whatever_ran_first() {
     seeds(|seed| {
@@ -1444,7 +1445,7 @@ fn a_send_reports_when_it_wrote_its_request_whole_whatever_ran_first() {
             let asked = ctl.clock.now_utc();
             let (replay, first_clock) = written(send(APP, "GET", "/app/api/me", None, &[]));
             let first = as_alice(&cx, &ctl.sender, replay).await.expect("sent");
-            let first_at = first_clock.whole_at();
+            let first_at = first_clock.whole().map(|w| w.finished);
             let first_ok = first.relogin.as_ref().is_some_and(|r| r.retried)
                 && first_at.is_some()
                 && first_at >= Some(asked)
@@ -1459,16 +1460,20 @@ fn a_send_reports_when_it_wrote_its_request_whole_whatever_ran_first() {
             // Logged out, a login, one retry: the first write stands.
             let (replay, retry_clock) = written(send(APP, "GET", "/app/api/me", None, &[]));
             let retried = as_alice(&cx, &ctl.sender, replay).await.expect("sent");
-            let retry_at = retry_clock.whole_at();
+            let retry_at = retry_clock.whole().map(|w| w.finished);
             let retry_ok = retried.relogin.as_ref().is_some_and(|r| r.retried)
                 && retry_at.is_some()
                 && retry_at <= started(&retried);
             // Written whole, then the peer dropped the connection.
             let (replay, dropped_clock) = written(send(APP, "GET", "/app/api/act-drop", None, &[]));
             let dropped = as_alice(&cx, &ctl.sender, replay).await;
+            // bn-2xo4j: it began after the request's start and finished
+            // when its flow says the request was written.
+            let dropped_at = dropped_clock.whole();
             let dropped_ok = word(&dropped) == "unknown"
-                && dropped_clock.whole_at().is_some()
-                && dropped_clock.whole_at() == dropped.as_ref().ok().and_then(sent_at);
+                && dropped_at.is_some_and(|w| w.began <= w.finished)
+                && dropped_at.map(|w| w.began) >= dropped.as_ref().ok().and_then(started)
+                && dropped_at.map(|w| w.finished) == dropped.as_ref().ok().and_then(sent_at);
             (first_ok, retry_ok, dropped_ok)
         });
         assert_eq!(run.output.out, (true, true, true));

@@ -242,18 +242,31 @@ Each check mints one label per insertion point, check and scan
 mint`. The label is recorded with the job, the check, the endpoint's flow,
 the point, the address the server saw the mint come from (teapot's own
 egress) and the mint's three times. A send whose payload holds the label is
-recorded with its flow and its write time: when the sender finished writing
-the request that carried the label (the last byte of its body over
-HTTP/1.1, the end of its stream's body over HTTP/2, on the engine's clock).
-That time is the lower bound of the send window: "the first send" below is
-the first such write. A retry of the same send (after a login, a challenge
-or an unknown outcome) does not move it: the first write that went out
-whole counts. Every send that carries a blind label sets it the same way:
-a payload, a payload sent through a macro's link, the control's own
-request, and the control sent through a link. A send whose write time is
-not known (its write failed midway, or its transport does not say when it
-ended, as the impersonating transport does not) is recorded without one,
-and its label gives no finding (`write-unknown`). If a label cannot be minted (the server is unreachable, the
+recorded with its flow and its write times, on the engine's clock: when
+the sender began the write that sent the request whole (just before its
+first byte over HTTP/1.1, or the frame that opened its stream over HTTP/2)
+and when that write finished (after its last byte and the flush, or the
+frame that ended the stream). The begin time is read before the write: a
+target can read the request and call back before teapot's own task runs
+again, so only a time read before the write is a lower bound of what the
+target did with it. A callback is before the send only when it is before
+the begin time. The window opens at the finish time: by then the target
+had the whole request, so a slow write (a slow target, back-pressure)
+does not use up the window. One time cannot serve both. "The first send"
+below is the earliest such write. A retry of the same send (after a
+login, a challenge or an unknown outcome) does not move it: the first
+write that went out whole counts. Every send that carries a blind label
+sets them the same way: a payload, a payload sent through a macro's link,
+the control's own request, and the control sent through a link. A send
+whose write times are not both known (its write failed midway, its
+transport does not say when it began or ended, as the impersonating
+transport does not) is recorded without them, and its label gives no
+finding (`write-unknown`); one time is never taken for the other. A send
+recorded by a teapot before store v23 kept only the finish: the upgrade
+gives it that time as its begin too, the bound it was judged by before
+(store v22 judged before-send against the finish), so a label pending at
+the upgrade is judged as it would have been without it; a send that had
+no finish has neither time. If a label cannot be minted (the server is unreachable, the
 pin or the secret is refused, the pass does not allow it), the run sends
 nothing and is unevaluated; every later run of that scan refuses at once
 with the same reason, and the result's `oob` is `state: unavailable` with
@@ -336,9 +349,9 @@ decides:
 1. `control`: an interaction of a control label. It makes the point's
    interactions `path-fetch`.
 2. `no-send`: no send that carried the label was recorded.
-3. `write-unknown`: a send that carried the label has no write time, so
-   the window has no lower bound. Inconclusive: it fails closed, never a
-   finding.
+3. `write-unknown`: a send that carried the label lacks a write time
+   (either one), so the window has no bound. Inconclusive: it fails
+   closed, never a finding.
 4. `no-control`: a send of the label did not carry its control, or the
    control's own request was not recorded (a label minted by an older
    teapot). Inconclusive.
@@ -374,16 +387,18 @@ decides:
    (`source_claim`) and which excluded address it claims (`excluded_claim`:
    `egress` or `excluded-sources`).
 8. `before-send`: it came certainly before the first send that carried the
-   label (see [The clock](#the-clock)).
+   label began to be written (see [The clock](#the-clock)).
 9. `after-window`: it came more than `--oob-window` seconds after the
-   first send that carried the label (see [The window](#the-window)). The
+   first send that carried the label finished being written (see
+   [The window](#the-window)). The
    window is kept with the label, so a later `teapot oob poll` applies the
    same bound.
 10. Otherwise it is the check's finding at the endpoint and point, once the
     point is decided (see [Deciding](#deciding)); until then it is
     `pending`. Its evidence is the sends that carried the label and can
     have come before the interaction. Its detail names the label, its
-    control, the window, the first send's flow and write time, the
+    control, the window, the first send's flow and write times (`at`, the
+    finish, and `began`), the
     callbacks (below), the egress and the excluded networks kept with the
     label. The client secret is never in it.
 
@@ -538,7 +553,7 @@ oob poll`, that
 
 - lists every interaction the server holds: no `--label`, `--since` or
   `--until`, and not cut (`oob-poll-cut`), and
-- starts after `decide_after`: the first send, plus the spread of the
+- starts after `decide_after`: the first send's write finish, plus the spread of the
   clock bounds (the mint's round trip), plus the window, plus the server's
   storage delay.
 
@@ -656,12 +671,13 @@ answer, or more time on the server than the round trip took) is refused
 (`oob-api-error`), and a server that does not give both times runs no
 blind check (`oob-no-egress`).
 
-- An interaction is `before-send` only when it is before the first send
-  even with the least the server's clock can run ahead. A callback the
-  target made after the send is never judged before it, however close the
-  target is to the server.
-- The window ends at the first send plus the window, read with the most the
-  server's clock can run ahead.
+- An interaction is `before-send` only when it is before the first send's
+  write began, even with the least the server's clock can run ahead. A
+  callback the target made after the send is never judged before it,
+  however close the target is to the server and however late teapot's
+  own task runs after its write.
+- The window ends at the first send's write finish plus the window, read
+  with the most the server's clock can run ahead.
 
 The cost: an interaction less than the network part of one mint round
 trip before the first recorded send counts as after it. Only a party that saw the label before

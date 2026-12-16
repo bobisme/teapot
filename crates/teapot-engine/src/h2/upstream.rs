@@ -404,8 +404,16 @@ pub(crate) struct Sent {
     pub wire_bytes: u64,
     pub body_bytes: usize,
     pub body_done: bool,
+    /// bn-bpe4, bn-2xo4j: when the request began to be written (the
+    /// engine's clock, just before the frame that opened its stream was
+    /// written): no byte of it was at the peer's side before then. Read
+    /// before the write, never after it, so a peer that acts on the request
+    /// at once cannot come before it.
+    pub began_at: Option<time::OffsetDateTime>,
     /// bn-bpe4: when the frame that ended the request was written (the
     /// engine's clock): the request is whole at the peer's side then.
+    /// bn-2xo4j: a blind check's window opens here; `began_at` is its
+    /// lower bound.
     pub body_done_at: Option<time::OffsetDateTime>,
     pub head_done: bool,
     pub open_evidence: OpenEvidence,
@@ -433,7 +441,8 @@ struct WireRequest {
 struct WireRecorder {
     opening: Option<WireRequest>,
     by_id: BTreeMap<u32, WireRequest>,
-    /// bn-bpe4: the engine's clock, for [`Sent::body_done_at`].
+    /// bn-bpe4: the engine's clock, for [`Sent::began_at`] and
+    /// [`Sent::body_done_at`].
     clock: Option<SharedClock>,
 }
 
@@ -442,7 +451,11 @@ impl Recorder for WireRecorder {
         match evidence {
             Evidence::FrameAttempt(frame) if frame.frame_type() == 1 => {
                 if let Some(sent) = self.opening.take() {
-                    locked(&sent.sent).id = frame.stream_id();
+                    {
+                        let mut opened = locked(&sent.sent);
+                        opened.id = frame.stream_id();
+                        opened.began_at = self.clock.as_ref().map(|c| c.now_utc());
+                    }
                     self.by_id.insert(frame.stream_id(), sent);
                 }
             }
@@ -2272,5 +2285,83 @@ mod race_result_tests {
             assert!(socket_dropped.load(Ordering::SeqCst));
         });
         assert!(report.quiescent, "{report:?}");
+    }
+}
+
+#[cfg(test)]
+mod write_time_tests {
+    use std::sync::atomic::AtomicU64;
+
+    use time::OffsetDateTime;
+
+    use super::*;
+    use crate::clock::Clock;
+
+    /// A clock that reads one second later at each reading.
+    #[derive(Debug, Default)]
+    struct Ticking(AtomicU64);
+
+    impl Clock for Ticking {
+        fn now_utc(&self) -> OffsetDateTime {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            OffsetDateTime::from_unix_timestamp(i64::try_from(n).expect("small")).expect("time")
+        }
+
+        fn monotonic(&self) -> Duration {
+            Duration::from_secs(self.0.load(Ordering::SeqCst))
+        }
+    }
+
+    fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> RawFrame {
+        let len = u32::try_from(payload.len()).expect("small");
+        let mut bytes = len.to_be_bytes()[1..].to_vec();
+        bytes.extend_from_slice(&[kind, flags]);
+        bytes.extend_from_slice(&stream.to_be_bytes());
+        bytes.extend_from_slice(payload);
+        RawFrame::from_bytes(Direction::Sent, Bytes::from(bytes))
+    }
+
+    /// bn-2xo4j: an HTTP/2 request's write interval. It began when the
+    /// frame that opens its stream was about to be written, before any byte
+    /// of it went (a peer can act on the request before the writer reads
+    /// its clock again), and it finished when the frame that ends the
+    /// stream had been written (the window opens there). The clock here
+    /// moves a second at each reading: the first reading and the last.
+    #[test]
+    fn a_streams_write_time_is_read_before_its_opening_frame_is_written() {
+        let clock = Arc::new(Ticking::default());
+        let mut recorder = WireRecorder {
+            clock: Some(clock.clone()),
+            ..WireRecorder::default()
+        };
+        let sent = SentState::default();
+        recorder.opening = Some(WireRequest {
+            sent: sent.clone(),
+            ticket: None,
+        });
+        // HEADERS (END_HEADERS), then DATA (END_STREAM).
+        let headers = frame(1, 4, 1, b"h");
+        let data = frame(0, 1, 1, b"body");
+        recorder
+            .record(Evidence::FrameAttempt(&headers))
+            .expect("attempt");
+        recorder.record(Evidence::Frame(&headers)).expect("headers");
+        assert!(!locked(&sent).body_done);
+        recorder
+            .record(Evidence::FrameAttempt(&data))
+            .expect("attempt");
+        recorder.record(Evidence::Frame(&data)).expect("data");
+        let sent = locked(&sent);
+        assert!(sent.body_done && sent.head_done);
+        assert_eq!(sent.began_at, OffsetDateTime::from_unix_timestamp(0).ok());
+        assert_eq!(
+            sent.body_done_at,
+            OffsetDateTime::from_unix_timestamp(1).ok()
+        );
+        assert_eq!(
+            clock.0.load(Ordering::SeqCst),
+            2,
+            "read at the opening and at the end"
+        );
     }
 }
