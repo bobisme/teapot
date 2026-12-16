@@ -1972,6 +1972,9 @@ fn detach(
     // engine-child: this starts the background engine itself: `log.apply`
     // gives it the markers and the lock on purpose (bn-3mc2).
     let mut process = std::process::Command::new(&command[0]);
+    // bn-rjsa0: the engine gets its lock and capture, as standard input
+    // and error, and no descriptor this process inherited.
+    teapot_core::child::no_inherited_fds(&mut process);
     let tui = env.get(TUI_STARTED_ENV).is_some();
     if tui {
         process.env(TUI_STARTED_ENV, "1");

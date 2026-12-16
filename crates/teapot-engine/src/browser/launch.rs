@@ -417,6 +417,9 @@ impl LiveBrowser {
             // bn-3mc2: the browser's own standard input is its pipe; it, and
             // anything it runs, gets none of the engine's markers.
             teapot_core::child::without_engine_markers(&mut command);
+            // bn-rjsa0: the shell moves the DevTools pipes to 3 and 4 after
+            // this; nothing else above 2 reaches the browser.
+            teapot_core::child::no_inherited_fds(&mut command);
             for (name, value) in profile.env() {
                 command.env(name, value);
             }

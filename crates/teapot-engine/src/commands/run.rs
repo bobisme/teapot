@@ -422,6 +422,8 @@ fn run_child(outcome: &RunOutcome) -> Result<ExitStatus, CommandError> {
         platform_reactor: true,
     })
     .map_err(|e| CommandError::system(reason::INTERNAL, format!("runtime: {e}")))?;
+    // inherited-fds: the user's own program, which may need a descriptor
+    // the user gave teapot (`teapot run -- prog 3<file`); bn-rjsa0.
     let mut command = Command::new(program);
     command.args(rest);
     // bn-3mc2: the command may be a teapot, started from an engine's child.

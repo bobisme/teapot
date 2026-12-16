@@ -931,6 +931,9 @@ impl Remote {
         let mut command = Command::new(&self.ssh);
         // bn-3mc2: no marker of a local engine goes to the far side.
         teapot_core::child::without_engine_markers(&mut command);
+        // bn-rjsa0: nor a descriptor teapot inherited, to this ssh or to
+        // the ControlMaster it forks.
+        teapot_core::child::no_inherited_fds(&mut command);
         command
             .arg("-E")
             .arg(&log.path)
@@ -1101,6 +1104,7 @@ impl Remote {
         let mut command = Command::new(&self.ssh);
         // bn-3mc2: no marker of a local engine goes to the far side.
         teapot_core::child::plain_child(&mut command);
+        teapot_core::child::no_inherited_fds(&mut command);
         command
             .arg("-E")
             .arg(&log.path)

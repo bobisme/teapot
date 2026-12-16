@@ -1748,6 +1748,119 @@ fn a_tui_attach_under_debug3_logs_to_pipes_only() {
     world.stop();
 }
 
+/// bn-rjsa0: the processes that hold `path` open, from `/proc/*/fd`.
+fn holders(path: &Path) -> Vec<u32> {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut pids: Vec<u32> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| {
+            fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|fds| {
+                fds.flatten()
+                    .any(|fd| fs::read_link(fd.path()).is_ok_and(|to| to == path))
+            })
+        })
+        .collect();
+    pids.sort_unstable();
+    pids
+}
+
+/// bn-rjsa0: teapot started with a descriptor its shell left open (fd 7, to
+/// a file, without `FD_CLOEXEC`), as `flock FILE teapot ...` does. The
+/// detached engine `proxy start --detach` starts does not hold the file,
+/// nor, in a TUI attach over a real ssh, any ssh the attach runs (the first
+/// connection, the `ControlMaster` it forks, each later connection); teapot
+/// itself does. The `ssh` on `PATH` is a wrapper that runs OpenSSH and
+/// stays, as a user's wrapper may: OpenSSH closes what it inherits on its
+/// own (`closefrom(3)`), the wrapper does not. Before bn-rjsa0 the engine
+/// and every wrapper held the file for as long as they ran.
+#[test]
+fn no_ssh_master_or_engine_keeps_a_descriptor_teapot_inherited() {
+    let world = World::new();
+    let sshd = match Sshd::start(&world) {
+        Ok(sshd) => sshd,
+        Err(why) => {
+            println!("SKIPPED no_ssh_master_or_engine_keeps_a_descriptor_teapot_inherited: {why}");
+            return;
+        }
+    };
+    let marker = world.root().join("inherited.marker");
+    fs::write(&marker, "").expect("made");
+    let marker = marker.canonicalize().expect("real path");
+    let teapot = Path::new(env!("CARGO_BIN_EXE_teapot"))
+        .canonicalize()
+        .expect("teapot");
+    let wrapper = world.root().join("fd7-teapot");
+    write_script(
+        &wrapper,
+        &format!(
+            "#!/bin/sh\nexec 7>>{}\nexec {} \"$@\"\n",
+            shell::word(&marker.to_string_lossy()),
+            shell::word(&teapot.to_string_lossy()),
+        ),
+    );
+
+    let project = world.project_text();
+    let mut start = Command::new(&wrapper);
+    world.environment(&mut start);
+    world.fake.apply(&mut start);
+    let out = start
+        .args(["proxy", "start", "--detach", "--listen", "127.0.0.1:0"])
+        .args(["--project", &project, "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("teapot runs");
+    let (exit, value) = World::json_of(&out);
+    assert_eq!(exit, 0, "{value:#}");
+    let engine = value["proxy"]["engine"]["pid"].as_u64().expect("pid");
+    assert!(
+        Path::new(&format!("/proc/{engine}")).exists(),
+        "the engine runs"
+    );
+    assert_eq!(holders(&marker), Vec::<u32>::new(), "engine {engine}");
+
+    let stay = world.root().join("stay-bin");
+    fs::create_dir(&stay).expect("made");
+    write_script(
+        &stay.join("ssh"),
+        &format!(
+            "#!/bin/sh\n/usr/bin/ssh -F {} \"$@\"\n",
+            shell::word(&sshd.dir.join("ssh_config").to_string_lossy()),
+        ),
+    );
+    let path = PathBuf::from(format!("{}:/usr/bin:/bin", stay.display()));
+    let mut tui = Tui::open_with(
+        &world,
+        &sshd,
+        &[
+            ("TEAPOT_TEST_TUI_BIN", Some(&wrapper)),
+            ("PATH", Some(&path)),
+        ],
+    );
+    let dir = attached(&world, &sshd, &tui, 3);
+    let socket = dir.join("m");
+    let master = master_pid(&sshd, &socket).expect("the master");
+    let connections = processes_with(&format!("ControlPath={}", socket.display()));
+    assert!(!connections.is_empty(), "no connection through the master");
+    let wrappers = processes_with(&stay.join("ssh").to_string_lossy());
+    assert!(!wrappers.is_empty(), "no ssh wrapper runs");
+    let held = holders(&marker);
+    // The TUI holds it: the descriptor was there to inherit.
+    assert!(!held.is_empty(), "the TUI does not hold the file");
+    for pid in &held {
+        let exe = fs::read_link(format!("/proc/{pid}/exe")).unwrap_or_default();
+        assert_eq!(
+            exe, teapot,
+            "{pid} holds the file teapot inherited (master {master}, connections {connections:?}, wrappers {wrappers:?}, engine {engine})"
+        );
+    }
+    assert!(!held.contains(&master), "the master {master} holds it");
+    assert_eq!(tui.quit(), Some(0), "{}", tui.seen());
+    world.stop();
+}
+
 /// The processes whose command line holds `arg`.
 fn processes_with(arg: &str) -> Vec<u32> {
     let Ok(entries) = fs::read_dir("/proc") else {

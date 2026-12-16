@@ -260,10 +260,12 @@ impl System for RealSystem {
         // Its own process group, so a timeout or a cancel kills the program
         // and anything it started (bn-9lrq).
         let mut child = crate::spawn_retry::spawn(crate::plain_text::colour_off(
-            teapot_core::child::plain_child(Command::new(exe).arg("--version"))
-                .stderr(Stdio::null())
-                .stdout(Stdio::piped())
-                .process_group(0),
+            teapot_core::child::no_inherited_fds(teapot_core::child::plain_child(
+                Command::new(exe).arg("--version"),
+            ))
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .process_group(0),
         ))
         .map_err(|e| e.to_string())?;
         // Read in this loop, never on a thread of its own: EOF, the size cap,

@@ -231,6 +231,8 @@ fn detach(
     // `detach_log.apply` gives it the marker and the lock on purpose
     // (bn-3mc2).
     let mut process = std::process::Command::new(&command[0]);
+    // bn-rjsa0: no descriptor this process inherited.
+    teapot_core::child::no_inherited_fds(&mut process);
     // bn-1zne: under the tests, the background demo ends with the test.
     teapot_engine::test_owner::bind(&mut process, &env.vars);
     // The background demo logs like any detached engine: its own log file,

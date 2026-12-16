@@ -55,11 +55,13 @@ SSL_CERT_FILE), Python (REQUESTS_CA_BUNDLE, SSL_CERT_FILE), Node
 later ignore the proxy variables) and Go (SSL_CERT_FILE). Only the command's
 environment changes.
 
-The command gets the terminal; teapot exits with its status (128 + N when signal
-N ended it) and passes SIGTERM on to it. With --json, teapot's own result goes
-to standard error. With no engine running, one is started for the command and
-stopped afterwards.
+The command gets the terminal, and every descriptor teapot was given (`3<file`):
+unlike the other programs teapot starts, which get only standard input, output
+and error. Teapot exits with its status (128 + N when signal N ended it) and
+passes SIGTERM on to it. With --json, teapot's own result goes to standard
+error.
 
+With no engine running, one is started for the command and stopped afterwards.
 Under enforcement it is refused from outside the sandbox: start it from a shell
 inside.
 

@@ -13,13 +13,18 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+# bn-rjsa0: denied everywhere; `teapot-core::child` is the one exemption (it
+# marks inherited descriptors close-on-exec in a child, which needs
+# `pre_exec`). `deny`, not `forbid`, so that one module can allow it.
+unsafe_code = "deny"
 
 [workspace.lints.clippy]
 pedantic = { level = "deny", priority = -1 }
 nursery = { level = "deny", priority = -1 }
 unwrap_used = "deny"
 unnecessary_wraps = "allow"
+# bn-rjsa0: every unsafe block says why it is sound.
+undocumented_unsafe_blocks = "deny"
 
 # Crates use these with `name.workspace = true` (adding `features = [...]` if
 # they need more). The table that maps each entry to the bones that need it is

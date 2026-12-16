@@ -1,3 +1,7 @@
+#![allow(
+    unsafe_code,
+    reason = "bn-rjsa0: the one exemption; see the module docs, \"Inherited descriptors\""
+)]
 //! What a child process must not inherit from an engine (bn-3mc2).
 //!
 //! A detached engine (bn-mnt4) is started with three things that belong to
@@ -28,7 +32,31 @@
 //! and `demo --detach`), and the launcher's start of playpen, whose inner
 //! engine is the engine the markers are for (it inherits them and, as the
 //! lock holder is the launcher's wrapper, its standard input as well).
+//!
+//! # Inherited descriptors (bn-rjsa0)
+//!
+//! A descriptor the user's shell or a wrapper left open without
+//! `FD_CLOEXEC` (a lock, a log, a socket) is inherited by teapot and, with
+//! no more, by every program teapot starts. In a long-lived child (an ssh
+//! and the `ControlMaster` it forks, a detached engine, playpen, a browser)
+//! it then outlives teapot: a lock stays held, and whatever the descriptor
+//! grants leaks. [`no_inherited_fds`] marks every descriptor above standard
+//! error close-on-exec in the child, just before it runs its program.
+//! Nothing teapot passes on purpose is above 2: a detached engine's lock is
+//! its standard input, ssh opens its log pipe as `/proc/<teapot pid>/fd/<n>`,
+//! and the browser's shell moves its `DevTools` pipes to 3 and 4 itself.
+//!
+//! Every place teapot starts a program calls it, or says with an
+//! `inherited-fds:` comment why it does not (`teapot run --` and `teapot
+//! debug sibling --` run the user's own program, which may need the user's
+//! descriptors). `crates/teapot/tests/cli/child_spawns.rs` checks the count.
+//!
+//! **This module is the only place teapot may use `unsafe`**: the workspace
+//! denies it, and this file alone allows it, for the one `pre_exec` and the
+//! one system call below. Do not add other unsafe code here.
 
+use std::io;
+use std::os::unix::process::CommandExt as _;
 use std::process::{Command, Stdio};
 
 /// The name of a detached engine's own log; see the module docs.
@@ -58,6 +86,41 @@ pub fn plain_child(command: &mut Command) -> &mut Command {
     without_engine_markers(command).stdin(Stdio::null())
 }
 
+/// Marks every descriptor above standard error close-on-exec in the child
+/// that runs `command` (module docs, "Inherited descriptors").
+///
+/// The program gets standard input, output and error, and nothing else of
+/// teapot's or of what started teapot.
+///
+/// It marks rather than closes, so a descriptor the standard library still
+/// uses in the child (its exec error pipe) works until the exec. It fails
+/// closed: when the kernel cannot mark them (`close_range` is Linux 5.11 and
+/// later; an older one says `ENOSYS`), the spawn fails with that error.
+pub fn no_inherited_fds(command: &mut Command) -> &mut Command {
+    // SAFETY: `pre_exec` runs the closure in the child, after fork and
+    // before exec, where only async-signal-safe work is sound. The closure
+    // makes one system call and reads errno: it allocates nothing, takes no
+    // lock and touches no memory another thread of the parent could hold.
+    unsafe { command.pre_exec(mark_inherited_close_on_exec) }
+}
+
+/// `close_range(3, ~0, CLOSE_RANGE_CLOEXEC)`.
+fn mark_inherited_close_on_exec() -> io::Result<()> {
+    let first = libc::c_long::from(3_u32);
+    let last = libc::c_long::from(libc::c_uint::MAX);
+    let flags = libc::c_long::from(libc::CLOSE_RANGE_CLOEXEC);
+    // SAFETY: a raw system call with three integer arguments, no pointer.
+    // With `CLOSE_RANGE_CLOEXEC` it closes nothing; it sets `FD_CLOEXEC` on
+    // the descriptors in the range. It is async-signal-safe.
+    let done = unsafe { libc::syscall(libc::SYS_close_range, first, last, flags) };
+    if done == 0 {
+        Ok(())
+    } else {
+        // `last_os_error` reads errno into a value; it does not allocate.
+        Err(io::Error::last_os_error())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,6 +147,75 @@ echo "stdin=$(readlink /proc/$$/fd/0)""#;
             .env(ENGINE_LOG_ENV, "engine-1-0000000000000000.log")
             .env(DETACHED_ENV, "1")
             .env(TUI_STARTED_ENV, "1")
+    }
+
+    /// A file of the test's, open without `FD_CLOEXEC`, as a descriptor a
+    /// shell leaves open; and its path.
+    fn inheritable_file() -> (tempfile::TempDir, std::fs::File, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("inherited.marker");
+        let file = std::fs::File::create(&path).expect("created");
+        rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::empty()).expect("cloexec cleared");
+        // The real path, as `/proc` shows it: `TMPDIR` may be a link.
+        let path = path.canonicalize().expect("real path");
+        let path = path.to_str().expect("utf-8").to_owned();
+        (dir, file, path)
+    }
+
+    /// The child's descriptors above 2, from `ls -l /proc/self/fd/`: each
+    /// number and what it points to, but for the directory `ls` reads.
+    fn descriptors_above_2(command: &mut Command) -> Vec<(u32, String)> {
+        let out = command
+            .args(["-l", "/proc/self/fd/"])
+            .stdin(Stdio::null())
+            .output()
+            .expect("ls runs");
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout)
+            .expect("utf-8")
+            .lines()
+            .filter_map(|line| {
+                let (left, to) = line.split_once(" -> ")?;
+                let fd: u32 = left.rsplit(' ').next()?.parse().ok()?;
+                Some((fd, to.to_owned()))
+            })
+            .filter(|(fd, to)| *fd > 2 && !to.starts_with("/proc/"))
+            .collect()
+    }
+
+    #[test]
+    fn a_descriptor_left_open_reaches_a_child_without_the_function() {
+        let (_dir, _file, path) = inheritable_file();
+        let seen = descriptors_above_2(&mut Command::new("ls"));
+        assert!(seen.iter().any(|(_, to)| *to == path), "{seen:?}");
+    }
+
+    #[test]
+    fn a_child_has_no_descriptor_above_2_that_the_parent_left_open() {
+        let (_dir, _file, path) = inheritable_file();
+        let mut command = Command::new("ls");
+        let seen = descriptors_above_2(no_inherited_fds(&mut command));
+        assert_eq!(seen, Vec::<(u32, String)>::new(), "{path}");
+    }
+
+    #[test]
+    fn a_child_keeps_its_standard_streams() {
+        let (_dir, _file, _path) = inheritable_file();
+        let mut command = Command::new("sh");
+        let out = no_inherited_fds(&mut command)
+            .args(["-c", "read line; echo \"got $line\"; echo err >&2"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write as _;
+                child.stdin.take().expect("stdin").write_all(b"in\n")?;
+                child.wait_with_output()
+            })
+            .expect("sh runs");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "got in\n");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "err\n");
     }
 
     #[test]

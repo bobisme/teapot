@@ -321,7 +321,9 @@ fn output_of(program: &Path, args: &[&str]) -> Result<String, String> {
     // Colour off in the child (bn-3huj): `CLICOLOR_FORCE=1` makes playpen
     // colour its help even into a pipe, and teapot reads that text.
     let out = crate::spawn_retry::output(crate::plain_text::colour_off(
-        teapot_core::child::plain_child(Command::new(program).args(args)),
+        teapot_core::child::no_inherited_fds(teapot_core::child::plain_child(
+            Command::new(program).args(args),
+        )),
     ))
     .map_err(|e| format!("cannot run {} {}: {e}", program.display(), args.join(" ")))?;
     Ok(crate::plain_text::strip_escapes(&String::from_utf8_lossy(
@@ -1099,9 +1101,11 @@ impl Launch {
         // engine-child: playpen runs the inner engine, which is the engine
         // the markers (TEAPOT_ENGINE_LOG, TEAPOT_DETACHED) and the lock on
         // standard input are for: this one start keeps them, on purpose
-        // (bn-3mc2), and so does not go through `teapot_core::child`.
+        // (bn-3mc2), and so does not go through `teapot_core::child` for
+        // them. bn-rjsa0: it gets no other descriptor this process
+        // inherited.
         let mut child = crate::spawn_retry::spawn(
-            Command::new(&self.program)
+            teapot_core::child::no_inherited_fds(&mut Command::new(&self.program))
                 .args(&self.args)
                 .env(ENFORCED_ENV, self.paths.dir())
                 .env(PASS_DIGEST_ENV, self.pass_digest.to_string())

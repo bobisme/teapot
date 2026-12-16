@@ -254,6 +254,10 @@ pub struct SiblingResult {
 ///
 /// Read-only in the registry's sense: it changes no teapot state. It runs what
 /// the caller names, which the caller could run directly.
+///
+/// bn-rjsa0: like `teapot run --`, the program gets every descriptor teapot
+/// was given; other programs teapot starts get only standard input, output
+/// and error (`teapot_core::child::no_inherited_fds`).
 #[derive(Debug)]
 pub struct Sibling;
 
@@ -295,6 +299,8 @@ fn sibling(args: &SiblingArgs) -> Result<Reply<SiblingResult>, CommandError> {
         );
     };
     // bn-3mc2: a stand-in may be a teapot; it is no engine's child.
+    // inherited-fds: the user's own program, which may need a descriptor
+    // the user gave teapot; bn-rjsa0.
     let status = teapot_core::child::plain_child(std::process::Command::new(program).args(rest))
         .status()
         .map_err(|e| {
