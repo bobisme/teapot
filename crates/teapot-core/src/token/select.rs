@@ -36,9 +36,13 @@
 //! alphabet, JSON escapes wherever they stand, composed, to
 //! [`MAX_DECODE_DEPTH`] steps; bn-1d8ix): a part still decoding after that
 //! is [`Gap::TooDeep`]. Decoded bytes count against [`MAX_DECODED`] per
-//! message, for each of the two readings ([`Gap::DecodeBudget`]). A token
-//! met in two views of one field is one occurrence; the same token in two
-//! cookies, two query fields or two JSON values is two occurrences. A
+//! message, for each of the two readings ([`Gap::DecodeBudget`]). An
+//! occurrence is a copy: the bytes of the field that hold it (each codec
+//! maps what it makes back to the bytes it read, [`Map`]) and its text. A
+//! copy met in two views, or reached by two paths of decoding, is one
+//! occurrence; two copies are two, in two cookies, two query fields, twice
+//! under one name or two JSON values, written as they are or encoded
+//! (review cr-1ys756). A
 //! token's own text is not decoded further: a token nested in another's
 //! claims is that token's content, not an occurrence.
 //!
@@ -46,7 +50,7 @@
 //! `--occurrence N` names the same token every time for a stored flow. The
 //! tokens only the deeper views show (behind base64, a JSON escape, or
 //! percent past [`MAX_DECODE_ROUNDS`]) are numbered after every other, at
-//! `<place>, encoded`, once a field (bn-1d8ix): the numbers a version that
+//! `<place>, encoded` (bn-1d8ix), one per copy: the numbers a version that
 //! read the percent views alone gave still name the same tokens, and a flow
 //! where they add a token is refused without `--occurrence` (two different
 //! tokens) or past the cap, never resolved to another token. Its
@@ -67,7 +71,9 @@
 //! request ([`left_in`]), whether a field shown holds one
 //! ([`withhold_text`], given the chosen token too, [`withhold_tokens`],
 //! [`withheld`]), which tokens a flow holds ([`find`], and `flows show`'s
-//! header listing) and where the record redactor masks one
+//! header listing), which tokens a text holds (`t.util.jwt.find`, which
+//! the `jwt.*` passive checks and `lead.jwt` use: `jwt::find`, bn-h6veh)
+//! and where the record redactor masks one
 //! (`crate::redact`, [`record_spans`]). Where a field shown or a text
 //! written out holds one, one map back ([`token_spans`]) says which bytes
 //! go.
@@ -103,7 +109,6 @@
 //!   [`SelectError::None`]. Candidates are listed by number and location,
 //!   never by their text.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::ops::ControlFlow;
 
@@ -114,7 +119,6 @@ use super::MAX_TOKEN_TEXT;
 use super::decode;
 use super::sign::json::JsonError;
 use crate::codec_text::jwt::{self, Jwt, Seen, in_token, is_b64url};
-use crate::codec_text::percent;
 use crate::flow::Headers;
 use crate::redact::message_for_record;
 
@@ -497,35 +501,122 @@ pub fn alg_label(token: &Jwt) -> Option<&'static str> {
     )
 }
 
+/// Where each byte of a decoded text comes from in its root: byte `k` from
+/// the root's bytes `map[k].0..map[k].1` ([`views`], [`Walk`]). Every codec
+/// of the set says it exactly: a percent escape is its three bytes, a JSON
+/// escape its `\` sequence (each byte of a character it writes as several
+/// comes from all of it), a byte of base64 the four characters of its
+/// quantum. A root has none: its bytes are themselves (review cr-1ys756).
+type Map = Vec<(u32, u32)>;
+
+/// A view of a place and its [`Map`] (none: the place as it is).
+type View = (Vec<u8>, Option<Map>);
+
+/// An offset as a [`Map`] holds it (a text searched is far below 4 GiB).
+fn offset(i: usize) -> u32 {
+    u32::try_from(i).unwrap_or(u32::MAX)
+}
+
+/// An offset a [`Map`] holds.
+fn back(i: u32) -> usize {
+    usize::try_from(i).unwrap_or(usize::MAX)
+}
+
+/// `range` of a text whose bytes come from `map`, as the range of its root
+/// that holds those bytes: from the first byte the decoders read for its
+/// first byte to the last they read for its last.
+fn source(map: Option<&Map>, range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    match map {
+        Some(map) if !range.is_empty() => back(map[range.start].0)..back(map[range.end - 1].1),
+        _ => range,
+    }
+}
+
+/// `local` (each byte's range in the text it was decoded from) through that
+/// text's own map: each byte's range in the root.
+fn compose(parent: Option<&Map>, local: Map) -> Map {
+    let Some(parent) = parent else {
+        return local;
+    };
+    local
+        .into_iter()
+        .map(|(a, b)| (parent[back(a)].0, parent[back(b) - 1].1))
+        .collect()
+}
+
+/// The value of a hex digit.
+fn hex(b: u8) -> Option<u8> {
+    char::from(b)
+        .to_digit(16)
+        .and_then(|d| u8::try_from(d).ok())
+}
+
+/// Whether `bytes` holds a percent escape (`%` and two hex digits).
+fn has_escape(bytes: &[u8]) -> bool {
+    memchr::memchr_iter(b'%', bytes).any(|i| {
+        bytes.get(i + 1).copied().and_then(hex).is_some()
+            && bytes.get(i + 2).copied().and_then(hex).is_some()
+    })
+}
+
+/// One round of percent-decoding of `bytes`: each `%` and two hex digits is
+/// one byte, every other byte stays as it is. With `map`, where each output
+/// byte comes from in `bytes`, `at` added.
+fn percent_round(bytes: &[u8], at: usize, mut map: Option<&mut Map>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escaped = (bytes[i] == b'%')
+            .then(|| Some(hex(*bytes.get(i + 1)?)? << 4 | hex(*bytes.get(i + 2)?)?))
+            .flatten();
+        let width = if let Some(byte) = escaped {
+            out.push(byte);
+            3
+        } else {
+            out.push(bytes[i]);
+            1
+        };
+        if let Some(map) = map.as_deref_mut() {
+            map.push((offset(at + i), offset(at + i + width)));
+        }
+        i += width;
+    }
+    out
+}
+
 /// The views of a place: percent-decoded once per round while a round
 /// changes it (at most [`MAX_DECODE_ROUNDS`] rounds, the most decoded
-/// first), then the bytes as they are. Each decoded view is charged to
+/// first), then the bytes as they are; each with its [`Map`] to the place
+/// (none for the bytes as they are). Each decoded view is charged to
 /// `spent` ([`MAX_DECODED`]). The gap, if any: a view still changing after
 /// the last round ([`Gap::TooDeep`]), or the budget spent
 /// ([`Gap::DecodeBudget`]); the views made so far are still returned.
-fn views(bytes: &[u8], spent: &mut usize) -> (Vec<Vec<u8>>, Option<Gap>) {
-    let mut decoded: Vec<Vec<u8>> = Vec::new();
+fn views(bytes: &[u8], spent: &mut usize) -> (Vec<View>, Option<Gap>) {
+    let mut decoded: Vec<View> = Vec::new();
     let mut gap = None;
     loop {
-        let last = decoded.last().map_or(bytes, Vec::as_slice);
-        let text = String::from_utf8_lossy(last);
-        if !last.contains(&b'%') || percent::escapes(&text) == 0 {
+        let (last, last_map) = decoded
+            .last()
+            .map_or((bytes, None), |(b, m)| (b.as_slice(), m.as_ref()));
+        if !has_escape(last) {
             break;
         }
         if decoded.len() == MAX_DECODE_ROUNDS {
             gap = Some(Gap::TooDeep);
             break;
         }
-        let left = MAX_DECODED.saturating_sub(*spent);
-        let Ok(next) = percent::decode(&text, left) else {
+        if last.len() > MAX_DECODED.saturating_sub(*spent) {
             gap = Some(Gap::DecodeBudget);
             break;
-        };
+        }
+        let mut local = Map::new();
+        let next = percent_round(last, 0, Some(&mut local));
+        let map = compose(last_map, local);
         *spent += next.len();
-        decoded.push(next);
+        decoded.push((next, Some(map)));
     }
     decoded.reverse();
-    decoded.push(bytes.to_vec());
+    decoded.push((bytes.to_vec(), None));
     (decoded, gap)
 }
 
@@ -540,36 +631,49 @@ enum Names {
     Body,
 }
 
+/// A location: `base`, and the name read back before a token, if any.
+fn label(base: &str, name: Option<(Option<&str>, &[u8])>) -> String {
+    match name {
+        None => base.to_owned(),
+        Some((None, n)) => format!("{base} {}", wire_label(n)),
+        Some((Some(kind), n)) => format!("{base} {kind} {}", wire_label(n)),
+    }
+}
+
 /// Searches one logical field (a header's name or value, the path, the
 /// query, a body that is not JSON, one JSON string or key) in its views
 /// and adds its tokens to `found`. `base` is the location; a name read back
-/// before a token is added to it. A token met in two views of the field is
-/// one occurrence; met twice in one view, it is two (review cr-2k9x6g).
+/// before a token is added to it.
+///
+/// An occurrence is a copy: the bytes of the field that hold it (the
+/// [`Map`] of the view that shows it says which) and its text. A copy met
+/// in two views, or reached by two paths of decoding, is one occurrence;
+/// two copies are two, in one view or behind an encoding, whatever names
+/// they are under (review cr-2k9x6g; cr-13ougk th-24dane; cr-1ys756).
 ///
 /// First its percent views (`views`), whose tokens are numbered in place;
 /// then every view of the one search ([`each_token`]: base64, JSON
-/// escapes, composed), whose tokens the percent views did not show are kept
+/// escapes, composed), whose copies the percent views did not show are kept
 /// for later ([`Found::later`]) and numbered after every other
-/// (bn-1d8ix), at `<place>, encoded`.
+/// (bn-1d8ix), at `<place>, encoded`, named by the JSON key before the
+/// copy's bytes or the `name=value` pair they are in.
 fn field(found: &mut Found, base: &str, bytes: &[u8], names: Names) {
     if found.stopped() {
         return;
     }
-    // Per token text of this field: occurrences added so far. A view adds
-    // a token only past that count, so a token seen in two views is one
-    // occurrence. O(1) per token; at most 32 entries live (review
-    // cr-2k9x6g round 3).
-    let mut added: HashMap<String, usize> = HashMap::new();
+    // Every copy listed in this field. At most 33 entries: each new one is
+    // pushed, and the 33rd push stops the search.
+    let mut listed: std::collections::HashSet<(std::ops::Range<usize>, String)> =
+        std::collections::HashSet::new();
     let (views, gap) = views(bytes, &mut found.spent);
     // A field still percent-encoded after the rounds of `views` is read on
     // by the deeper search below, which says its own gap.
     if let Some(gap) = gap.filter(|g| *g != Gap::TooDeep) {
         found.gap(gap);
     }
-    for view in views {
-        let mut seen: HashMap<String, usize> = HashMap::new();
+    for (view, map) in &views {
         // The one recognizer, shared with `jwt::find` (bn-1u5ys).
-        let flow = jwt::scan(&view, MAX_TOKEN_TEXT, |start, text, hit| {
+        let flow = jwt::scan(view, MAX_TOKEN_TEXT, |start, text, hit| {
             let token = match hit {
                 Seen::Token(token) => token,
                 Seen::Refused(refusal) => return found.refuse(refusal.error, text),
@@ -578,81 +682,66 @@ fn field(found: &mut Found, base: &str, bytes: &[u8], names: Names) {
             };
             #[cfg(test)]
             tests::DECODED.with(|n| n.set(n.get() + 1));
-            let nth = seen.entry(text.to_owned()).or_default();
-            *nth += 1;
-            let have = added.entry(text.to_owned()).or_default();
-            if *have >= *nth {
+            let copy = source(map.as_ref(), start..start + text.len());
+            if !listed.insert((copy, text.to_owned())) {
                 return ControlFlow::Continue(());
             }
-            *have += 1;
             let name = match names {
                 Names::None => None,
-                Names::Pairs => form_name(&view, start).map(|n| (None, n)),
-                Names::Body => json_key(&view, start)
+                Names::Pairs => form_name(view, start).map(|n| (None, n)),
+                Names::Body => json_key(view, start)
                     .map(|k| (Some("json"), k))
-                    .or_else(|| form_name(&view, start).map(|n| (Some("field"), n))),
+                    .or_else(|| form_name(view, start).map(|n| (Some("field"), n))),
             };
-            let at = match name {
-                None => base.to_owned(),
-                Some((None, n)) => format!("{base} {}", wire_label(n)),
-                Some((Some(kind), n)) => format!("{base} {kind} {}", wire_label(n)),
-            };
-            found.push(at, text, token)
+            found.push(label(base, name), text, token)
         });
         if flow.is_break() {
             return;
         }
     }
-    // The deeper views: a token none of the percent views showed in this
-    // field is listed once, after every other.
+    // The deeper views: a copy none of the percent views showed is listed
+    // once, after every other.
     let mut spent = found.deep_spent;
-    let gap = each_token(
-        roots(base, bytes, names),
-        &mut spent,
-        |place, text, hit, depth| {
-            let token = match hit {
-                Ok(token) => token,
-                Err(refusal) => return found.refuse(refusal.error, text),
-            };
-            let have = added.entry(text.to_owned()).or_default();
-            if *have > 0 {
-                return ControlFlow::Continue(());
-            }
-            *have = 1;
-            let at = if depth > 0 {
-                format!("{place}, encoded")
-            } else {
-                place.to_owned()
-            };
-            found.later(at, text, token)
-        },
-    );
+    let gap = each_token(bytes, &mut spent, MAX_TOKEN_TEXT, |hit| {
+        let token = match hit.seen {
+            Seen::Token(token) => token,
+            Seen::Refused(refusal) => return found.refuse(refusal.error, hit.text),
+            Seen::Long | Seen::Neither => return ControlFlow::Continue(()),
+        };
+        if !listed.insert((hit.span.clone(), hit.text.to_owned())) {
+            return ControlFlow::Continue(());
+        }
+        let at = hit.span.start;
+        let name = match names {
+            Names::None => None,
+            Names::Pairs => pair_name(bytes, at).map(|n| (None, n)),
+            Names::Body => json_key(bytes, at)
+                .map(|k| (Some("json"), k))
+                .or_else(|| pair_name(bytes, at).map(|n| (Some("field"), n))),
+        };
+        let mut at = label(base, name);
+        if hit.depth > 0 {
+            at.push_str(", encoded");
+        }
+        found.later(at, hit.text, token)
+    });
     found.deep_spent = spent;
     if let Some(gap) = gap {
         found.gap(gap);
     }
 }
 
-/// The roots the deeper search of a field starts from: for `name=value`
-/// pairs (a query, a cookie), each value under its name (`<base> <name>`,
-/// through [`wire_label`]), then the whole field (`base`).
-fn roots(base: &str, bytes: &[u8], names: Names) -> Vec<(String, Vec<u8>)> {
-    let mut out = Vec::new();
-    if matches!(names, Names::Pairs) {
-        for pair in bytes.split(|&b| matches!(b, b'&' | b';')) {
-            if let Some(eq) = pair.iter().position(|&b| b == b'=') {
-                let name = pair[..eq].trim_ascii();
-                if !name.is_empty() {
-                    out.push((
-                        format!("{base} {}", wire_label(name)),
-                        pair[eq + 1..].to_vec(),
-                    ));
-                }
-            }
-        }
-    }
-    out.push((base.to_owned(), bytes.to_vec()));
-    out
+/// The name of the `name=value` pair (query, form or cookie text) whose
+/// value holds byte `at`: the text from the `&` or `;` before it to its
+/// first `=`, trimmed.
+fn pair_name(bytes: &[u8], at: usize) -> Option<&[u8]> {
+    let begin = (0..at)
+        .rev()
+        .find(|&j| matches!(bytes[j], b'&' | b';'))
+        .map_or(0, |j| j + 1);
+    let eq = (begin..at).find(|&j| bytes[j] == b'=')?;
+    let name = bytes[begin..eq].trim_ascii();
+    (!name.is_empty()).then_some(name)
 }
 
 /// A body that is JSON, as its unescaped strings and keys, each its own
@@ -856,8 +945,9 @@ pub const MAX_DECODE_DEPTH: usize = 8;
 /// The one search of a text's views, for every decision of whether a text
 /// holds a token: [`left_in`] (is a known token left in a request), the
 /// display ([`withhold_text`], [`withhold_tokens`], [`withheld`]: is any
-/// token, or a known token's text, in a field shown), the listing ([`find`]
-/// and `flows show`'s header listing: which tokens a field holds) and the
+/// token, or a known token's text, in a field shown), the listing ([`find`],
+/// `flows show`'s header listing and `t.util.jwt.find`: which tokens a
+/// field or a text holds; [`each_token`]) and the
 /// record redactor (`crate::redact`: where a token is in a text written
 /// out). Each decodes through every codec of the set [`left_in`] names
 /// ([`Walk`]); they differ only in what is looked for in each text reached,
@@ -950,7 +1040,7 @@ impl<'a> Deep<'a> {
     fn search(&mut self, roots: Vec<(String, Vec<u8>)>) {
         let look = &self.look;
         let mut copy = None;
-        self.walk.run(roots, |place, bytes, depth| {
+        self.walk.run(roots, |place, bytes, depth, _| {
             copy = look.met(bytes, place, depth);
             if copy.is_some() {
                 Visit::Stop
@@ -1006,12 +1096,26 @@ struct Walk {
     cap: usize,
     /// Decoded bytes made so far.
     spent: usize,
-    /// Every text visited already: one met again (another path to the same
-    /// bytes) is not visited or charged again. The walk goes one depth at a
-    /// time, so a text is first met at the least depth any path gives it.
-    seen: std::collections::HashSet<Vec<u8>>,
+    /// Whether each text carries its [`Map`] to its root ([`each_token`]
+    /// says where each token is; [`Deep`] only whether one is).
+    maps: bool,
+    /// Every text visited already, with the range of its root it comes
+    /// from when the walk keeps maps: one met again (another path to the
+    /// same bytes from the same part of the root) is not visited or charged
+    /// again, while the same bytes decoded from another part of the root
+    /// are another copy, visited on their own (review cr-1ys756). The walk
+    /// goes one depth at a time, so a text is first met at the least depth
+    /// any path gives it.
+    seen: std::collections::HashSet<(Vec<u8>, u32, u32)>,
     /// The first gap met.
     gap: Option<Gap>,
+}
+
+/// One text a decoding step made: its bytes and, when the walk keeps maps,
+/// where each comes from in the text it was decoded from.
+struct Decoded {
+    bytes: Vec<u8>,
+    map: Map,
 }
 
 impl Walk {
@@ -1020,6 +1124,7 @@ impl Walk {
             min_run: (shortest * 4).div_ceil(3).max(1),
             cap: MAX_DECODED,
             spent: 0,
+            maps: false,
             seen: std::collections::HashSet::new(),
             gap: None,
         }
@@ -1041,42 +1146,54 @@ impl Walk {
         true
     }
 
-    /// `visit(place, text, depth)` for every root (its place, its bytes),
-    /// then for what one decoding step makes of each, and so on, until the
-    /// visit stops, nothing decodes any more, or a text still decodes at
-    /// [`MAX_DECODE_DEPTH`] steps ([`Gap::TooDeep`]: what it makes is not
-    /// visited). A visit may keep ranges of the text from being decoded
-    /// ([`Visit::Without`]).
+    /// `visit(place, text, depth, map)` for every root (its place, its
+    /// bytes), then for what one decoding step makes of each, and so on,
+    /// until the visit stops, nothing decodes any more, or a text still
+    /// decodes at [`MAX_DECODE_DEPTH`] steps ([`Gap::TooDeep`]: what it
+    /// makes is not visited). A visit may keep ranges of the text from being
+    /// decoded ([`Visit::Without`]). `map` is the text's [`Map`] to its root
+    /// when the walk keeps maps and the text is not a root.
     fn run(
         &mut self,
         roots: Vec<(String, Vec<u8>)>,
-        mut visit: impl FnMut(&str, &[u8], usize) -> Visit,
+        mut visit: impl FnMut(&str, &[u8], usize, Option<&Map>) -> Visit,
     ) {
         let bases: Vec<String> = roots.iter().map(|(base, _)| base.clone()).collect();
-        let mut level: Vec<(usize, Vec<u8>)> = roots
+        let mut level: Vec<(usize, Option<Map>, Vec<u8>)> = roots
             .into_iter()
             .enumerate()
-            .map(|(place, (_, bytes))| (place, bytes))
+            .map(|(place, (_, bytes))| (place, None, bytes))
             .collect();
         for depth in 0..=MAX_DECODE_DEPTH {
             let mut next = Vec::new();
-            for (place, bytes) in level {
-                if self.seen.contains(&bytes) {
+            for (place, map, bytes) in level {
+                let (from, to) = match (&map, self.maps) {
+                    (_, false) => (0, 0),
+                    (None, true) => (0, offset(bytes.len())),
+                    (Some(m), true) => (m.first().map_or(0, |r| r.0), m.last().map_or(0, |r| r.1)),
+                };
+                let key = (bytes, from, to);
+                if self.seen.contains(&key) {
                     continue;
                 }
-                let outputs = match visit(&bases[place], &bytes, depth) {
+                let (bytes, ..) = &key;
+                let outputs = match visit(&bases[place], bytes, depth, map.as_ref()) {
                     Visit::Stop => return,
-                    Visit::Go => self.step(&bytes, depth),
-                    Visit::Without(spans) => self.step(&blanked(&bytes, &spans), depth),
+                    Visit::Go => self.step(bytes, depth),
+                    Visit::Without(spans) => self.step(&blanked(bytes, &spans), depth),
                 };
                 if !outputs.is_empty() {
                     if depth == MAX_DECODE_DEPTH {
                         self.note(Gap::TooDeep);
                     } else {
-                        next.extend(outputs.into_iter().map(|output| (place, output)));
+                        let maps = self.maps;
+                        next.extend(outputs.into_iter().map(|out| {
+                            let map = maps.then(|| compose(map.as_ref(), out.map));
+                            (place, map, out.bytes)
+                        }));
                     }
                 }
-                self.seen.insert(bytes);
+                self.seen.insert(key);
             }
             if next.is_empty() {
                 return;
@@ -1086,10 +1203,11 @@ impl Walk {
     }
 
     /// One decoding step of `bytes` by every codec of the set: what each
-    /// one makes that differs from `bytes`, each output charged. The JSON
-    /// strings of a place as it is (`depth` 0) are not: [`find`] reads a
-    /// body that is JSON the same way, and they are at most the place.
-    fn step(&mut self, bytes: &[u8], depth: usize) -> Vec<Vec<u8>> {
+    /// one makes that differs from `bytes`, each output charged, with its
+    /// [`Map`] into `bytes` when the walk keeps maps. The JSON strings of a
+    /// place as it is (`depth` 0) are not charged: [`find`] reads a body
+    /// that is JSON the same way, and they are at most the place.
+    fn step(&mut self, bytes: &[u8], depth: usize) -> Vec<Decoded> {
         let mut out = Vec::new();
         // Percent-decoding, one round, of each run between bytes that
         // `splits_percent` (control bytes no codec reads past) that holds
@@ -1098,23 +1216,26 @@ impl Walk {
         // whole field decodes to that the search can use is within one
         // run's output; and decoded binary, with an escape by chance, costs
         // its short runs, not its length.
+        let mut from = 0;
         for run in bytes.split(|&b| splits_percent(b)) {
-            if !run.contains(&b'%') {
+            let at = from;
+            from += run.len() + 1;
+            if !has_escape(run) {
                 continue;
             }
-            let text = String::from_utf8_lossy(run);
-            if percent::escapes(&text) == 0 {
-                continue;
+            if run.len() > self.cap.saturating_sub(self.spent) {
+                self.note(Gap::DecodeBudget);
+                return out;
             }
-            let left = self.cap.saturating_sub(self.spent);
-            match percent::decode(&text, left) {
-                Ok(decoded) if self.charge(decoded.len()) => out.push(decoded),
-                Ok(_) => return out,
-                Err(_) => {
-                    self.note(Gap::DecodeBudget);
-                    return out;
-                }
+            let mut map = Map::new();
+            let decoded = percent_round(run, at, self.maps.then_some(&mut map));
+            if !self.charge(decoded.len()) {
+                return out;
             }
+            out.push(Decoded {
+                bytes: decoded,
+                map,
+            });
         }
         // JSON strings, wherever they are in the text.
         self.json_strings(bytes, depth > 0, &mut out);
@@ -1146,15 +1267,20 @@ impl Walk {
     ///    quote).
     ///
     /// Each reading is one pass whose candidates do not overlap, so the
-    /// outputs are at most three times `text` in all.
-    fn json_strings(&mut self, text: &[u8], charged: bool, out: &mut Vec<Vec<u8>>) {
-        let mut decoded: Vec<Vec<u8>> = Vec::new();
-        let mut known: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
-        let mut keep = |span: &[u8]| {
-            if span.contains(&b'\\') && !span.iter().any(|&c| c < 0x20) {
-                let one = json_unescape(span);
-                if known.insert(one.clone()) {
-                    decoded.push(one);
+    /// outputs are at most three times `text` in all. The same unescaped
+    /// text from the same span is kept once.
+    fn json_strings(&mut self, text: &[u8], charged: bool, out: &mut Vec<Decoded>) {
+        let maps = self.maps;
+        let mut decoded: Vec<Decoded> = Vec::new();
+        let mut known: std::collections::HashSet<(usize, Vec<u8>)> =
+            std::collections::HashSet::new();
+        let mut keep = |span: std::ops::Range<usize>| {
+            let bytes = &text[span.clone()];
+            if bytes.contains(&b'\\') && !bytes.iter().any(|&c| c < 0x20) {
+                let mut map = Map::new();
+                let one = json_unescape(bytes, span.start, maps.then_some(&mut map));
+                if known.insert((span.start, one.clone())) {
+                    decoded.push(Decoded { bytes: one, map });
                 }
             }
         };
@@ -1171,7 +1297,7 @@ impl Walk {
                     b'\\' if escapes && open.is_some() => i += 1,
                     b'"' => {
                         if let Some(from) = open {
-                            keep(&text[from..i]);
+                            keep(from..i);
                         }
                         // Reading 3 opens the next at every quote; the
                         // lexer only after a close.
@@ -1186,7 +1312,7 @@ impl Walk {
                 i += 1;
             }
         }
-        let total: usize = decoded.iter().map(Vec::len).sum();
+        let total: usize = decoded.iter().map(|d| d.bytes.len()).sum();
         if total > 0 && (!charged || self.charge(total)) {
             out.extend(decoded);
         }
@@ -1197,57 +1323,96 @@ impl Walk {
     /// characters. A base64 text that starts at character `p` of the run is
     /// a part of the output from `p % 4`, so a run that starts after a word
     /// (`Basic <base64>`) is read too.
-    fn base64(&mut self, view: &[u8], out: &mut Vec<Vec<u8>>) {
-        for chars in base64_runs(view) {
+    fn base64(&mut self, view: &[u8], out: &mut Vec<Decoded>) {
+        for (start, chars) in base64_runs(view) {
             if chars.len() < self.min_run {
                 continue;
             }
-            for offset in 0..chars.len().min(4) {
-                let decoded = b64_lenient(&chars[offset..]);
+            let places = if self.maps {
+                base64_places(view, start, chars.len())
+            } else {
+                Vec::new()
+            };
+            for first in 0..chars.len().min(4) {
+                let decoded = b64_lenient(&chars[first..]);
                 if !self.charge(decoded.len()) {
                     return;
                 }
-                out.push(decoded);
+                let map = if self.maps {
+                    b64_map(&places[first..], decoded.len())
+                } else {
+                    Map::new()
+                };
+                out.push(Decoded {
+                    bytes: decoded,
+                    map,
+                });
             }
         }
     }
 }
 
-/// Every token in any view of `roots` the search reads ([`Walk`]):
-/// `visit(place, text, token, depth)` for each window the decoder accepts
-/// (`Ok`) or refuses for its JSON (`Err`), in the order the walk meets
-/// them, `depth` the decoding steps that reached it (0: as written). The
-/// one listing of tokens behind an encoding: [`find`] and `flows show`'s
-/// header listing (`jwt::find_in_headers`). A token's own text is not
-/// decoded further: a token nested in another's claims is that token's
-/// content, shown with it, not a token of the flow. `spent` is the decoded
-/// bytes charged so far against [`MAX_DECODED`] (one budget per message);
-/// the gap, if a part could not be read whole.
+/// One window [`each_token`] met.
+pub(crate) struct Hit<'a> {
+    /// The window's text: a token's, when [`Hit::seen`] is a token or a
+    /// refusal.
+    pub text: &'a str,
+    /// What the shared reader made of it ([`jwt::scan`]).
+    pub seen: Seen,
+    /// The decoding steps that reached it: 0, as written.
+    pub depth: usize,
+    /// The bytes of `text` that hold it: the window as written, or
+    /// behind an encoding every byte the decoders read for its characters
+    /// (a percent escape whole, a JSON escape whole, base64 by whole
+    /// groups of four characters).
+    pub span: std::ops::Range<usize>,
+}
+
+/// Every window of every view of `text` the search reads ([`Walk`]), in
+/// the order the walk meets them: [`jwt::scan`]'s windows (each token the
+/// decoder accepts or refuses for its JSON, and the ones longer than
+/// `max_text` or that are no token), as a [`Hit`] with the exact bytes of
+/// `text` that hold it. The one listing of tokens behind an encoding:
+/// [`find`], `flows show`'s header listing (`jwt::find_in_headers`) and
+/// `t.util.jwt.find` (`jwt::find`). A token's own text is not decoded
+/// further: a token nested in another's claims is that token's content,
+/// shown with it, not a token of the flow. The same copy reached by two
+/// paths of decoding may be met twice, with the same span and text: a
+/// caller that counts copies keeps one per span and text. `spent` is the
+/// decoded bytes charged so far against [`MAX_DECODED`] (one budget per
+/// message); the gap, if a part could not be read whole.
 pub(crate) fn each_token(
-    roots: Vec<(String, Vec<u8>)>,
+    text: &[u8],
     spent: &mut usize,
-    mut visit: impl FnMut(&str, &str, Result<Jwt, jwt::Refusal>, usize) -> ControlFlow<()>,
+    max_text: usize,
+    mut visit: impl FnMut(Hit<'_>) -> ControlFlow<()>,
 ) -> Option<Gap> {
     let mut walk = Walk::new(SHORTEST_TOKEN);
+    walk.maps = true;
     walk.spent = *spent;
-    walk.run(roots, |place, view, depth| {
-        let mut tokens = Vec::new();
-        let flow = jwt::scan(view, MAX_TOKEN_TEXT, |start, text, hit| {
-            let hit = match hit {
-                Seen::Token(token) => Ok(token),
-                Seen::Refused(refusal) => Err(refusal),
-                // Longer than `token decode` reads, or not a token.
-                Seen::Long | Seen::Neither => return ControlFlow::Continue(()),
-            };
-            tokens.push(start..start + text.len());
-            visit(place, text, hit, depth)
-        });
-        match flow {
-            ControlFlow::Break(()) => Visit::Stop,
-            ControlFlow::Continue(()) if tokens.is_empty() => Visit::Go,
-            ControlFlow::Continue(()) => Visit::Without(tokens),
-        }
-    });
+    walk.run(
+        vec![(String::new(), text.to_vec())],
+        |_, view, depth, map| {
+            let mut tokens = Vec::new();
+            let flow = jwt::scan(view, max_text, |start, text, seen| {
+                let window = start..start + text.len();
+                if matches!(seen, Seen::Token(_) | Seen::Refused(_)) {
+                    tokens.push(window.clone());
+                }
+                visit(Hit {
+                    text,
+                    seen,
+                    depth,
+                    span: source(map, window),
+                })
+            });
+            match flow {
+                ControlFlow::Break(()) => Visit::Stop,
+                ControlFlow::Continue(()) if tokens.is_empty() => Visit::Go,
+                ControlFlow::Continue(()) => Visit::Without(tokens),
+            }
+        },
+    );
     *spent = walk.spent;
     walk.gap
 }
@@ -1277,8 +1442,9 @@ const fn base64_char(b: u8) -> bool {
 
 /// The base64 runs of `view`: each maximal stretch of alphabet characters
 /// and the bytes `skipped_inside_run` takes between them, as its alphabet
-/// characters alone. Anything else ends a run (`=` padding too).
-fn base64_runs(view: &[u8]) -> Vec<Vec<u8>> {
+/// characters alone, with the place in `view` of its first one. Anything
+/// else ends a run (`=` padding too).
+fn base64_runs(view: &[u8]) -> Vec<(usize, Vec<u8>)> {
     let mut runs = Vec::new();
     let mut i = 0;
     while i < view.len() {
@@ -1286,6 +1452,7 @@ fn base64_runs(view: &[u8]) -> Vec<Vec<u8>> {
             i += 1;
             continue;
         }
+        let start = i;
         let mut chars: Vec<u8> = Vec::new();
         while i < view.len() {
             let b = view[i];
@@ -1296,9 +1463,33 @@ fn base64_runs(view: &[u8]) -> Vec<Vec<u8>> {
             }
             i += 1;
         }
-        runs.push(chars);
+        runs.push((start, chars));
     }
     runs
+}
+
+/// The place in `view` of each alphabet character of the base64 run that
+/// starts at `start` ([`base64_runs`]), `count` of them.
+fn base64_places(view: &[u8], start: usize, count: usize) -> Vec<u32> {
+    (start..view.len())
+        .filter(|&i| base64_char(view[i]))
+        .take(count)
+        .map(offset)
+        .collect()
+}
+
+/// The [`Map`] of `len` bytes [`b64_lenient`] made from characters at
+/// `places`: byte `k` is in the quantum of characters `4 * (k / 3)` to
+/// `4 * (k / 3) + 3` (the last one may be shorter), and comes from all of
+/// them, from the first one's place to just past the last one's.
+fn b64_map(places: &[u32], len: usize) -> Map {
+    (0..len)
+        .map(|k| {
+            let first = 4 * (k / 3);
+            let last = (first + 3).min(places.len() - 1);
+            (places[first], places[last] + 1)
+        })
+        .collect()
 }
 
 /// `span` (the text between two quotes) as a JSON string reads it: `\n`,
@@ -1307,7 +1498,7 @@ fn base64_runs(view: &[u8]) -> Vec<Vec<u8>> {
 /// character is the character, and a `\u` not followed by four hex digits
 /// stays as it is. Lenient on purpose: the strictest reader of a text is not
 /// the only reader, so what a looser one would read is read too.
-fn json_unescape(span: &[u8]) -> Vec<u8> {
+fn json_unescape(span: &[u8], at: usize, mut map: Option<&mut Map>) -> Vec<u8> {
     fn hex4(bytes: &[u8]) -> Option<u32> {
         let digits = bytes.first_chunk::<4>()?;
         digits
@@ -1317,37 +1508,44 @@ fn json_unescape(span: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(span.len());
     let mut i = 0;
     while i < span.len() {
+        let from = i;
+        let made = out.len();
         let b = span[i];
         if b != b'\\' || i + 1 == span.len() {
             out.push(b);
             i += 1;
-            continue;
-        }
-        let escaped = span[i + 1];
-        i += 2;
-        match escaped {
-            b'b' => out.push(0x08),
-            b'f' => out.push(0x0c),
-            b'n' => out.push(b'\n'),
-            b'r' => out.push(b'\r'),
-            b't' => out.push(b'\t'),
-            b'u' => match hex4(&span[i..]) {
-                Some(mut unit) => {
-                    i += 4;
-                    if (0xD800..0xDC00).contains(&unit)
-                        && span[i..].starts_with(b"\\u")
-                        && let Some(low) = hex4(&span[i + 2..])
-                        && (0xDC00..0xE000).contains(&low)
-                    {
-                        unit = 0x1_0000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
-                        i += 6;
+        } else {
+            let escaped = span[i + 1];
+            i += 2;
+            match escaped {
+                b'b' => out.push(0x08),
+                b'f' => out.push(0x0c),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                b'u' => match hex4(&span[i..]) {
+                    Some(mut unit) => {
+                        i += 4;
+                        if (0xD800..0xDC00).contains(&unit)
+                            && span[i..].starts_with(b"\\u")
+                            && let Some(low) = hex4(&span[i + 2..])
+                            && (0xDC00..0xE000).contains(&low)
+                        {
+                            unit = 0x1_0000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
+                            i += 6;
+                        }
+                        let c = char::from_u32(unit).unwrap_or('\u{FFFD}');
+                        out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
                     }
-                    let c = char::from_u32(unit).unwrap_or('\u{FFFD}');
-                    out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
-                }
-                None => out.extend_from_slice(b"\\u"),
-            },
-            other => out.push(other),
+                    None => out.extend_from_slice(b"\\u"),
+                },
+                other => out.push(other),
+            }
+        }
+        // Each byte made comes from the whole escape (or byte) read.
+        if let Some(map) = map.as_deref_mut() {
+            let range = (offset(at + from), offset(at + i));
+            map.extend(std::iter::repeat_n(range, out.len() - made));
         }
     }
     out
@@ -2748,6 +2946,14 @@ mod tests {
         Err(Left::Copy(at.to_owned()))
     }
 
+    /// Whether `left` is a copy behind an encoding in the request body,
+    /// under whichever name: the listing names one by the field that holds
+    /// its bytes (`request body field token, encoded`; cr-1ys756), the
+    /// guard's own search by the body.
+    fn encoded_in_body(left: &Result<(), Left>) -> bool {
+        matches!(left, Err(Left::Copy(at)) if at.starts_with("request body") && at.ends_with(", encoded") && !at.contains("signature"))
+    }
+
     /// `bytes` with every byte percent-encoded.
     fn percent_all(bytes: &[u8]) -> String {
         bytes.iter().fold(String::new(), |mut out, b| {
@@ -2776,9 +2982,8 @@ mod tests {
         let every = percent_all(t.as_bytes());
         for rounds in 5..=8 {
             let field = every.replace('%', &format!("%{}", "25".repeat(rounds - 1)));
-            assert_eq!(
-                in_body(&t, &format!("token={field}")),
-                copy("request body, encoded"),
+            assert!(
+                encoded_in_body(&in_body(&t, &format!("token={field}"))),
                 "{rounds} rounds"
             );
         }
@@ -2831,7 +3036,7 @@ mod tests {
             format!("token={}&x=1", URL_SAFE_NO_PAD.encode(&t)),
             format!("token={}", percent_all(once.as_bytes())),
         ] {
-            assert_eq!(in_body(&t, &b), copy("request body, encoded"), "{b}");
+            assert!(encoded_in_body(&in_body(&t, &b)), "{b}");
         }
         // Base64 after a word, in a header.
         let basic = headers(&[
@@ -2875,7 +3080,7 @@ mod tests {
         // alignment of the run.
         for k in 0..8 {
             let b = format!("token={}{once}QUJDRA", &"QUJDRUZH"[..k]);
-            assert_eq!(in_body(&t, &b), copy("request body, encoded"), "{k}");
+            assert!(encoded_in_body(&in_body(&t, &b)), "{k}");
         }
         // After a word in the same MIME run, lines of 8.
         for word in ["a", "ab", "abc", "abcd", "Basic"] {
@@ -2886,7 +3091,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\r\n");
             let b = format!("token={word}\r\n{wrapped}");
-            assert_eq!(in_body(&t, &b), copy("request body, encoded"), "{word}");
+            assert!(encoded_in_body(&in_body(&t, &b)), "{word}");
         }
         // The reviewer's reproducer: no token, under the cap, accepted.
         let started = std::time::Instant::now();
@@ -2946,10 +3151,10 @@ mod tests {
             );
         }
         // The round-4 reproducer by name: chunks joined by form feed.
-        assert_eq!(
-            in_body(&t, &format!("token={}", chunks.join("\x0c"))),
-            copy("request body, encoded")
-        );
+        assert!(encoded_in_body(&in_body(
+            &t,
+            &format!("token={}", chunks.join("\x0c"))
+        )));
     }
 
     /// bn-2r2w review cr-1z5kn3 (th-1yibrv) round 2: the codecs nest in any
@@ -2969,15 +3174,9 @@ mod tests {
         // percent(base64(JSON(T))): three codecs, three steps.
         let json = format!(r#"{{"t":"{escaped}"}}"#);
         let mixed = percent_all(STANDARD.encode(&json).as_bytes());
-        assert_eq!(
-            in_body(&t, &format!("data={mixed}")),
-            copy("request body, encoded")
-        );
+        assert!(encoded_in_body(&in_body(&t, &format!("data={mixed}"))));
         // JSON text in a form value.
-        assert_eq!(
-            in_body(&t, &format!("data={json}")),
-            copy("request body, encoded")
-        );
+        assert!(encoded_in_body(&in_body(&t, &format!("data={json}"))));
         // JSON in JSON: the body is the first level, `find` reads it, and
         // its listing reads each string of it eight steps deeper (bn-1d8ix).
         let mut nested = json;
@@ -2997,12 +3196,12 @@ mod tests {
         let mut layers = t.clone();
         for n in 1..=9 {
             layers = STANDARD.encode(&layers);
-            let want = if n <= MAX_DECODE_DEPTH {
-                copy("request body, encoded")
+            let got = in_body(&t, &format!("token={layers}"));
+            if n <= MAX_DECODE_DEPTH {
+                assert!(encoded_in_body(&got), "{n} layers: {got:?}");
             } else {
-                Err(Left::Unchecked(Gap::TooDeep))
-            };
-            assert_eq!(in_body(&t, &format!("token={layers}")), want, "{n} layers");
+                assert_eq!(got, Err(Left::Unchecked(Gap::TooDeep)), "{n} layers");
+            }
         }
         // Percent nine times over every byte: unchecked too.
         let nine = percent_all(t.as_bytes()).replace('%', &format!("%{}", "25".repeat(8)));
@@ -3112,7 +3311,7 @@ mod tests {
     /// character, and leaves what is not an escape.
     #[test]
     fn a_json_string_unescapes_as_json_does() {
-        let got = json_unescape(br#"a\"b\\c\/d\n\t\u0041\ud83d\ude00\ud800x\q\u12"#);
+        let got = json_unescape(br#"a\"b\\c\/d\n\t\u0041\ud83d\ude00\ud800x\q\u12"#, 0, None);
         assert_eq!(
             String::from_utf8_lossy(&got),
             "a\"b\\c/d\n\tA\u{1f600}\u{fffd}xq\\u12"
@@ -3519,11 +3718,108 @@ mod tests {
         let shown = withhold_tokens(&claims, &others);
         assert_eq!(shown["a"], WITHHELD);
         assert_eq!(shown["b"], "mine");
-        // A token behind an encoding in a field the percent views list a
-        // token of is still listed once more only when its text differs.
+        // A copy behind an encoding in a field that also holds the token as
+        // written is another copy (cr-1ys756): two occurrences, one text,
+        // so the token is still taken without `--occurrence`.
         let h = headers(&[("X-Both", &format!("{plain} {}", STANDARD.encode(&plain)))]);
         let found = find(request(&h, None, None), None);
-        assert_eq!(at(&found), ["request header x-both"]);
+        assert_eq!(
+            at(&found),
+            ["request header x-both", "request header x-both, encoded"]
+        );
+        assert_eq!(pick(&found, None).map(Occurrence::text), Ok(plain.as_str()));
+    }
+
+    /// Review cr-13ougk (th-24dane): one occurrence per place and copy,
+    /// behind an encoding as written. The same token in base64 in two
+    /// query fields or two cookies is two candidates, one at each, so
+    /// `--occurrence 2` names the second; a copy as written in one pair and
+    /// encoded in another is two; and a copy the percent views list under
+    /// no pair's name is still one.
+    #[test]
+    fn the_same_token_behind_an_encoding_in_two_places_is_two_occurrences() {
+        // The reviewer's request: each value is base64 of `e30.e30.c2ln`.
+        let x = "ZTMwLmUzMC5jMmxu";
+        let h = Headers::default();
+        let target = format!("/p?a={x}&b={x}");
+        let found = find(request(&h, Some(target.as_bytes()), None), None);
+        assert!(found.complete(), "{:?}", found.gaps());
+        assert_eq!(
+            at(&found),
+            ["request query a, encoded", "request query b, encoded"]
+        );
+        let second = pick(&found, Some(2)).expect("a second occurrence");
+        assert_eq!(second.text(), "e30.e30.c2ln");
+        assert_eq!(second.at, "request query b, encoded");
+        // Two cookies, and the header listing of `flows show`.
+        let h = headers(&[("Cookie", &format!("a={x}; b={x}"))]);
+        let found = find(request(&h, None, None), None);
+        assert_eq!(
+            at(&found),
+            ["request cookie a, encoded", "request cookie b, encoded"]
+        );
+        let (listed, cut) = jwt::find_in_headers(&h, "request");
+        assert!(!cut);
+        let places: Vec<&str> = listed.iter().map(|j| j.at.as_str()).collect();
+        assert_eq!(
+            places,
+            ["request cookie a, encoded", "request cookie b, encoded"]
+        );
+        // As written in one pair, encoded in the other.
+        let t = "e30.e30.c2ln";
+        let h = Headers::default();
+        let target = format!("/p?a={t}&b={x}");
+        let found = find(request(&h, Some(target.as_bytes()), None), None);
+        assert_eq!(at(&found), ["request query a", "request query b, encoded"]);
+        // One copy the percent views name by no pair (a space before it):
+        // the pair's deeper view meets the same copy, not a second one.
+        let target = format!("/p?a=foo%20{t}");
+        let found = find(request(&h, Some(target.as_bytes()), None), None);
+        assert_eq!(at(&found), ["request query"]);
+        // Twice in one place, once each in its views: one.
+        let target = format!("/p?a={x}");
+        let found = find(request(&h, Some(target.as_bytes()), None), None);
+        assert_eq!(at(&found), ["request query a, encoded"]);
+    }
+
+    /// Review cr-1ys756 (th-3tnvi8): a copy is its bytes, not its name. The
+    /// same encoded token under one name twice and another once, in a
+    /// query, a cookie and a form body, is three occurrences (two for the
+    /// cookie), and `flows show` lists each.
+    #[test]
+    fn repeated_names_keep_every_encoded_copy() {
+        let x = "ZTMwLmUzMC5jMmxu";
+        let h = Headers::default();
+        let target = format!("/p?a={x}&a={x}&b={x}");
+        let found = find(request(&h, Some(target.as_bytes()), None), None);
+        assert!(found.complete(), "{:?}", found.gaps());
+        assert_eq!(
+            at(&found),
+            [
+                "request query a, encoded",
+                "request query a, encoded",
+                "request query b, encoded"
+            ]
+        );
+        assert_eq!(pick(&found, Some(3)).map(|o| o.index), Ok(3));
+        let h = headers(&[("Cookie", &format!("a={x}; a={x}"))]);
+        let found = find(request(&h, None, None), None);
+        assert_eq!(
+            at(&found),
+            ["request cookie a, encoded", "request cookie a, encoded"]
+        );
+        let (listed, _) = jwt::find_in_headers(&h, "request");
+        assert_eq!(listed.len(), 2);
+        let h = Headers::default();
+        let body = format!("t={x}&t={x}");
+        let found = find(request(&h, None, Some(body.as_bytes())), None);
+        assert_eq!(
+            at(&found),
+            [
+                "request body field t, encoded",
+                "request body field t, encoded"
+            ]
+        );
     }
 
     /// A token only a deeper view shows counts against the cap like any

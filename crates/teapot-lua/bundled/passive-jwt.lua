@@ -20,7 +20,10 @@
 -- A token is whatever the token reader accepts or refuses, found by its one
 -- recognizer (t.util.jwt.find), wherever it stands: no `eyJ` prefix is
 -- assumed, so a header with white space before its `{` or padded segments
--- are tokens too (bn-1u5ys).
+-- are tokens too (bn-1u5ys). It is found behind percent, base64 or JSON
+-- escapes too, by the one search the token commands use (bn-h6veh): a body
+-- token behind an encoding is judged at the field whose value holds it
+-- (`"access_token": "<base64 of a jwt>"`).
 -- Where a finding is reported (bn-3v5w):
 --   * a token ISSUED in a response BODY is judged per PATH that issued it
 --     (scope = "path": method and path, no query or form): that is what the
@@ -44,8 +47,9 @@
 --   * "no expiry" and "long lifetime" are tentative: the server may bound
 --     the token another way (a session record, a revocation list);
 --   * bounded: only the first 256 KiB of a body, at most 64 candidate
---     windows read per field, 3 tokens per source, 4096 characters per
---     token; each bound reached is coverage (`candidate-cap`,
+--     windows read per field (in every decoded view), 3 tokens per source,
+--     4096 characters per token, and the token search's own decoding bounds
+--     (8 steps, 4 MiB); each bound reached is coverage (`candidate-cap`,
 --     `<source>-token-cap`, `token-size`, `read-cut`).
 --   * a token the token reader refuses (a key twice, so parsers disagree on
 --     which value wins; or nesting past 32 levels) is not judged: its word
@@ -75,9 +79,13 @@ local REGISTERED = { "iss", "sub", "aud", "exp", "nbf", "iat", "jti" }
 -- The tokens inside `text`, by the one recognizer the Rust side uses
 -- (t.util.jwt.find): whatever the token reader accepts or refuses, wherever
 -- it stands, no `eyJ` prefix assumed (a header with white space before its
--- `{`, padded segments; bn-1u5ys). A bound reached is noted, never silent:
--- `candidate-cap` (more windows or tokens than the bounds), `token-size` (a
--- token longer than MAX_TOKEN, unexamined).
+-- `{`, padded segments; bn-1u5ys), as written and behind percent, base64 or
+-- JSON escapes (bn-h6veh; an encoded entry's `start` is the first byte the
+-- decoders read for it, so field_of names the field whose value holds that
+-- copy, each copy on its own: review cr-1ys756). A bound reached is noted,
+-- never silent: `candidate-cap`
+-- (more windows or tokens than the bounds, or a part past the decoding
+-- bounds), `token-size` (a token longer than MAX_TOKEN, unexamined).
 local function found_in(text, view, max)
   local list, cut, long = t.util.jwt.find(text, { max = max, tries = MAX_TRIES, token = MAX_TOKEN })
   if cut then view:note("candidate-cap") end

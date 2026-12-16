@@ -29,7 +29,10 @@
 //! and [`parse`] then decides between a token, a refused token and none. No
 //! prefix (`eyJ`) is assumed: a header with JSON white space before its
 //! `{`, or padded segments, is a token too. Nothing else may decide where
-//! a JWT is.
+//! a JWT is. Where the views of a text are read (percent, base64, JSON
+//! escapes), one search reads them for every caller,
+//! `crate::token::select::each_token`: [`find`] and [`find_in_headers`]
+//! list what it meets (bn-1d8ix, bn-h6veh).
 
 use std::fmt;
 use std::ops::ControlFlow;
@@ -467,7 +470,7 @@ pub struct FindLimits {
     /// Most tokens listed, accepted and refused together.
     pub max_found: usize,
     /// Most windows offered to [`parse`] (those whose header opens a JSON
-    /// object).
+    /// object), in every view read.
     pub max_tries: usize,
     /// Longest token text read.
     pub max_text: usize,
@@ -481,10 +484,17 @@ pub const MAX_FIND_TEXT: usize = 4 * 1024 * 1024;
 /// shared reader refused it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
-    /// Its first byte in the text.
+    /// Its first byte in the text: the token's own, or for one found only
+    /// behind an encoding ([`Candidate::encoded`]), the first byte the
+    /// decoders read for it (a percent escape whole, a JSON escape whole,
+    /// base64 by whole groups of four characters; review cr-1ys756).
     pub start: usize,
-    /// One past its last byte.
+    /// One past the last byte that holds it, the same way.
     pub end: usize,
+    /// The token's text: `text[start..end]` when it is written as it is.
+    pub text: String,
+    /// Found only behind an encoding (percent, base64, JSON escapes).
+    pub encoded: bool,
     /// The token, or its refusal ([`Refusal::reason`] is the word to say).
     pub token: Result<Jwt, Refusal>,
 }
@@ -492,21 +502,33 @@ pub struct Candidate {
 /// What [`find`] found, and whether a bound left any of the text unread.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Candidates {
-    /// The tokens, accepted and refused, in text order.
+    /// The tokens, accepted and refused: those written as they are, in
+    /// text order, then those found only behind an encoding.
     pub found: Vec<Candidate>,
     /// A bound was reached: more tokens than `max_found`, more windows than
-    /// `max_tries`, or a text past [`MAX_FIND_TEXT`]. What was not read
-    /// may hold a token.
+    /// `max_tries`, a text past [`MAX_FIND_TEXT`], or a part the search
+    /// could not decode whole (past its depth or its decoded bytes). What
+    /// was not read may hold a token.
     pub cut: bool,
     /// A candidate was longer than `max_text`, and not read.
     pub long: bool,
 }
 
-/// Every token in `text`, accepted or refused by the shared reader, in
-/// text order, within `limits` (module doc, "One recognizer").
+/// Every token in `text`, accepted or refused by the shared reader, within
+/// `limits` (module doc, "One recognizer"): as written, then behind an
+/// encoding.
+///
+/// The tokens as written come in text order, then those behind percent,
+/// base64 and JSON escapes, composed, by the one search of the token
+/// commands (`crate::token::select::each_token`, bn-h6veh): at most
+/// [`crate::token::select::MAX_DECODE_DEPTH`] steps and
+/// [`crate::token::select::MAX_DECODED`] decoded bytes, past which the
+/// result is [`Candidates::cut`].
 ///
 /// A token is found wherever it stands, with no prefix assumed. `text` is
-/// bytes (a body need not be UTF-8); a token is ASCII.
+/// bytes (a body need not be UTF-8); a token is ASCII. Each copy is listed
+/// once, at the exact bytes that hold it ([`Candidate::start`]): two copies
+/// are two, the same copy reached by two paths of decoding is one.
 #[must_use]
 pub fn find(text: &[u8], limits: &FindLimits) -> Candidates {
     let mut out = Candidates::default();
@@ -517,8 +539,9 @@ pub fn find(text: &[u8], limits: &FindLimits) -> Candidates {
         text
     };
     let mut tries = 0usize;
-    let _ = scan(bytes, limits.max_text, |start, t, seen| {
-        let token = match seen {
+    let mut spent = 0;
+    let gap = crate::token::select::each_token(bytes, &mut spent, limits.max_text, |hit| {
+        let token = match hit.seen {
             Seen::Long => {
                 out.long = true;
                 return ControlFlow::Continue(());
@@ -535,17 +558,28 @@ pub fn find(text: &[u8], limits: &FindLimits) -> Candidates {
             Seen::Refused(refusal) => Err(refusal),
         };
         tries += 1;
+        // One copy once: its bytes and its text (review cr-1ys756).
+        if out
+            .found
+            .iter()
+            .any(|c| c.start == hit.span.start && c.end == hit.span.end && c.text == hit.text)
+        {
+            return ControlFlow::Continue(());
+        }
         if out.found.len() >= limits.max_found {
             out.cut = true;
             return ControlFlow::Break(());
         }
         out.found.push(Candidate {
-            start,
-            end: start + t.len(),
+            start: hit.span.start,
+            end: hit.span.end,
+            text: hit.text.to_owned(),
+            encoded: hit.depth > 0,
             token,
         });
         ControlFlow::Continue(())
     });
+    out.cut |= gap.is_some();
     out
 }
 
@@ -584,6 +618,18 @@ pub(crate) fn tidy(name: &[u8]) -> String {
         .collect()
 }
 
+/// The name of the cookie pair (`name=value`, pairs split at `;`) whose
+/// value holds byte `at` of `value`.
+fn cookie_name(value: &[u8], at: usize) -> Option<&[u8]> {
+    let begin = (0..at)
+        .rev()
+        .find(|&j| value[j] == b';')
+        .map_or(0, |j| j + 1);
+    let eq = (begin..at).find(|&j| value[j] == b'=')?;
+    let name = value[begin..eq].trim_ascii();
+    (!name.is_empty()).then_some(name)
+}
+
 /// The JWTs in `headers` of the `side` (`request` or `response`), and
 /// whether the search was cut (a bound reached, so one may be missing).
 ///
@@ -594,7 +640,9 @@ pub(crate) fn tidy(name: &[u8]) -> String {
 /// `Cookie` and each pair of `Set-Cookie` (at `<side> cookie <name>`,
 /// `<side> set-cookie <name>`), in `Authorization` (`Bearer <token>`) and
 /// any other header (`<side> header <name>`). One found only behind an
-/// encoding is at `<place>, encoded`. Each token once per header, at most
+/// encoding is at `<place>, encoded`, under the cookie pair whose value
+/// holds its bytes. Each copy once (its bytes and its text: the same token
+/// twice is two, under one name or two; review cr-1ys756), at most
 /// [`MAX_FOUND`] in all, in header order; a value longer than
 /// [`MAX_VALUE`] is not read, and that cuts the search. Decoding only:
 /// nothing is verified, and the signature is never returned, only its
@@ -613,31 +661,28 @@ pub fn find_in_headers(headers: &crate::flow::Headers, side: &str) -> (Vec<Found
             cut = true;
             continue;
         }
-        let mut roots: Vec<(String, Vec<u8>)> = Vec::new();
         let base = match name.as_slice() {
             b"cookie" => format!("{side} cookie"),
             b"set-cookie" => format!("{side} set-cookie"),
             _ => format!("{side} header {}", tidy(&name)),
         };
-        if matches!(name.as_slice(), b"cookie" | b"set-cookie") {
-            for pair in value.split(|&b| b == b';') {
-                if let Some(eq) = pair.iter().position(|&b| b == b'=') {
-                    roots.push((
-                        format!("{base} {}", tidy(pair[..eq].trim_ascii())),
-                        pair[eq + 1..].trim_ascii().to_vec(),
-                    ));
-                }
-            }
-        }
-        roots.push((base.clone(), value.to_vec()));
-        // Each token once per place; the whole value lists only what no
-        // pair of it did.
-        let mut texts: Vec<(String, String)> = Vec::new();
-        let gap =
-            crate::token::select::each_token(roots, &mut spent, |place, text, token, depth| {
-                if texts
+        let pairs = matches!(name.as_slice(), b"cookie" | b"set-cookie");
+        // One copy once: its bytes in the value and its text (review
+        // cr-1ys756). Two copies are two, under one name or two.
+        let mut copies: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+        let gap = crate::token::select::each_token(
+            value,
+            &mut spent,
+            crate::token::MAX_TOKEN_TEXT,
+            |hit| {
+                let token = match hit.seen {
+                    Seen::Token(token) => Ok(token),
+                    Seen::Refused(refusal) => Err(refusal),
+                    Seen::Long | Seen::Neither => return ControlFlow::Continue(()),
+                };
+                if copies
                     .iter()
-                    .any(|(p, t)| t == text && (p == place || place == base))
+                    .any(|(span, text)| *span == hit.span && text == hit.text)
                 {
                     return ControlFlow::Continue(());
                 }
@@ -645,15 +690,17 @@ pub fn find_in_headers(headers: &crate::flow::Headers, side: &str) -> (Vec<Found
                     cut = true;
                     return ControlFlow::Break(());
                 }
-                texts.push((place.to_owned(), text.to_owned()));
-                let at = if depth > 0 {
-                    format!("{place}, encoded")
-                } else {
-                    place.to_owned()
-                };
+                copies.push((hit.span.clone(), hit.text.to_owned()));
+                let mut at = cookie_name(value, hit.span.start)
+                    .filter(|_| pairs)
+                    .map_or_else(|| base.clone(), |name| format!("{base} {}", tidy(name)));
+                if hit.depth > 0 {
+                    at.push_str(", encoded");
+                }
                 found.push(FoundJwt { at, token });
                 ControlFlow::Continue(())
-            });
+            },
+        );
         cut |= gap.is_some();
         if found.len() == MAX_FOUND && cut {
             break;
@@ -1025,6 +1072,156 @@ mod tests {
         assert_eq!((all.found.len(), all.cut, all.long), (0, false, true));
         let all = find("a".repeat(MAX_FIND_TEXT + 1).as_bytes(), &one);
         assert!(all.cut);
+    }
+
+    /// bn-h6veh: `find` reads every view of the one token search, as the
+    /// token commands do: a token behind base64, percent or JSON escapes is
+    /// listed after the ones written as they are, marked encoded, at the
+    /// part of the text that holds it; its windows count against `tries`
+    /// and it against `max`; a part past the decoding bounds cuts.
+    #[test]
+    fn find_reads_a_token_behind_an_encoding() {
+        let all = FindLimits {
+            max_found: 64,
+            max_tries: 1024,
+            max_text: 1 << 16,
+        };
+        let t = token(r#"{"alg":"none"}"#, r#"{"sub":"a"}"#, b"");
+        let plain = token(r#"{"alg":"HS256"}"#, r#"{"sub":"b"}"#, b"s");
+        let b64t = b64::encode(t.as_bytes(), true, 1 << 20).expect("small");
+        let escaped = t.replace('.', "\\u002e");
+        let percent = t.replace('.', "%2E");
+        for (text, part) in [
+            (
+                format!(r#"{{"access_token":"{b64t}","b":"{plain}"}}"#),
+                b64t.clone(),
+            ),
+            (
+                format!(r#"{{"id_token":"{escaped}","b":"{plain}"}}"#),
+                escaped,
+            ),
+            (format!("token={percent}&b={plain}"), percent),
+        ] {
+            let got = find(text.as_bytes(), &all);
+            assert!(!got.cut && !got.long, "{text}");
+            assert_eq!(got.found.len(), 2, "{text}");
+            let (first, second) = (&got.found[0], &got.found[1]);
+            assert!(!first.encoded, "{text}");
+            assert_eq!(&text[first.start..first.end], plain, "{text}");
+            assert_eq!(first.text, plain);
+            assert!(second.encoded, "{text}");
+            assert_eq!(second.text, t, "{text}");
+            assert_eq!(
+                second.token.as_ref().map(|j| j.alg().map(str::to_owned)),
+                Ok(Some("none".to_owned()))
+            );
+            // The exact bytes that hold it.
+            assert_eq!(&text[second.start..second.end], part, "{text}");
+            // The caps hold for a token behind an encoding too.
+            let one = find(
+                text.as_bytes(),
+                &FindLimits {
+                    max_found: 1,
+                    ..all
+                },
+            );
+            assert_eq!((one.found.len(), one.cut), (1, true), "{text}");
+            assert!(!one.found[0].encoded);
+            let tries = find(
+                text.as_bytes(),
+                &FindLimits {
+                    max_tries: 1,
+                    ..all
+                },
+            );
+            assert_eq!((tries.found.len(), tries.cut), (1, true), "{text}");
+        }
+        // Two copies of one encoded text are two entries, each at its own
+        // bytes (cr-1ys756).
+        let text = format!("a={b64t}&b={b64t}");
+        let got = find(text.as_bytes(), &all);
+        let spans: Vec<(usize, usize)> = got.found.iter().map(|c| (c.start, c.end)).collect();
+        let a = 2;
+        let b = a + b64t.len() + 3;
+        assert_eq!(spans, [(a, a + b64t.len()), (b, b + b64t.len())]);
+        // Past the depth bound: cut, never a clean pass.
+        let mut deep = t;
+        for _ in 0..=crate::token::select::MAX_DECODE_DEPTH {
+            deep = b64::encode(deep.as_bytes(), true, 1 << 20).expect("small");
+        }
+        let got = find(deep.as_bytes(), &all);
+        assert!(got.found.is_empty() && got.cut);
+    }
+
+    /// cr-1ys756: a token behind every codec, alone and composed, at every
+    /// place in a text, is found at exactly the bytes that hold it: a
+    /// percent or JSON escape whole, base64 by whole groups of four.
+    #[test]
+    fn an_encoded_token_is_found_at_the_exact_bytes_that_hold_it() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+        let all = FindLimits {
+            max_found: 64,
+            max_tries: 1024,
+            max_text: 1 << 16,
+        };
+        let t = token(r#"{"alg":"none"}"#, r#"{"sub":"a"}"#, b"sig");
+        let percent_all = |b: &[u8]| {
+            b.iter().fold(String::new(), |mut out, c| {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{c:02X}");
+                out
+            })
+        };
+        // The base64 characters that hold decoded bytes `a..b` of a text
+        // of `n` characters: whole groups of four.
+        let quanta = |a: usize, b: usize, n: usize| (4 * (a / 3), (4 * ((b - 1) / 3) + 4).min(n));
+        let escaped = t.replace('.', "\\u002e");
+        let quoted_b64 = URL_SAFE_NO_PAD.encode(format!("\"{escaped}\""));
+        let std = STANDARD.encode(&t);
+        let std_chars = std.trim_end_matches('=').len();
+        let cases: Vec<(&str, String, (usize, usize))> = vec![
+            ("percent dots", t.replace('.', "%2E"), (0, t.len() + 4)),
+            ("percent all", percent_all(t.as_bytes()), (0, 3 * t.len())),
+            ("percent twice", t.replace('.', "%252E"), (0, t.len() + 8)),
+            ("json", format!("\"{escaped}\""), (1, escaped.len() + 1)),
+            (
+                "base64url",
+                URL_SAFE_NO_PAD.encode(&t),
+                (0, URL_SAFE_NO_PAD.encode(&t).len()),
+            ),
+            ("base64 padded", std, (0, std_chars)),
+            (
+                "base64 of json",
+                quoted_b64.clone(),
+                quanta(1, 1 + escaped.len(), quoted_b64.len()),
+            ),
+            (
+                "percent of base64",
+                percent_all(URL_SAFE_NO_PAD.encode(&t).as_bytes()),
+                (0, 3 * URL_SAFE_NO_PAD.encode(&t).len()),
+            ),
+        ];
+        for (case, enc, (lo, hi)) in cases {
+            for before in 0..6 {
+                for after in 0..3 {
+                    let text = format!("{}{enc}{}", "!".repeat(before), "!".repeat(after));
+                    let got = find(text.as_bytes(), &all);
+                    assert!(!got.cut, "{case} {before} {after}");
+                    let spans: Vec<(usize, usize, bool)> = got
+                        .found
+                        .iter()
+                        .filter(|c| c.text == t)
+                        .map(|c| (c.start, c.end, c.encoded))
+                        .collect();
+                    assert_eq!(
+                        spans,
+                        [(before + lo, before + hi, true)],
+                        "{case} {before} {after}: {text}"
+                    );
+                }
+            }
+        }
     }
 
     /// Where a token may stand: a run of token characters starts or ends

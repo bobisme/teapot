@@ -9,11 +9,18 @@
 //! recognizer of `codec_text::jwt` (`jwt::find`), so a script finds what
 //! the reader would accept or refuse wherever it stands, with no prefix
 //! (`eyJ`) assumed: a header with white space before its `{`, padded
-//! segments (bn-1u5ys). Each entry is the parsed token, or the reader's
-//! word for a refused one (`jwt-refused-duplicate-key`,
+//! segments (bn-1u5ys). It reads the text in every view of the one token
+//! search (bn-h6veh: as written, then behind percent, base64 and JSON
+//! escapes, composed, as `token select`, `flows show` and the record
+//! redactor read it), so a token behind an encoding is found too, after
+//! the ones written as they are, with `encoded = true` and `start`/`stop`
+//! the exact bytes of the text that hold it (a percent or JSON escape whole,
+//! base64 by whole groups of four characters; review cr-1ys756). Each entry is the parsed token, or
+//! the reader's word for a refused one (`jwt-refused-duplicate-key`,
 //! `jwt-refused-too-deep`) and its sentence. A script records the word (a
 //! passive check's coverage, a lead), so a refusal is never a clean pass;
-//! and it says when a bound left text unread.
+//! and it says when a bound left text unread (`cut`: the decoding bounds
+//! too).
 
 use mlua::{Lua, LuaSerdeExt, Table};
 use teapot_core::codec_text::{Limits, jwt};
@@ -44,7 +51,8 @@ pub(super) fn install(lua: &Lua, util: &Table) -> mlua::Result<()> {
                 let entry = lua.create_table()?;
                 entry.set("start", c.start + 1)?;
                 entry.set("stop", c.end)?;
-                entry.set("text", lua.create_string(&text.as_bytes()[c.start..c.end])?)?;
+                entry.set("text", c.text)?;
+                entry.set("encoded", c.encoded)?;
                 match c.token {
                     Ok(token) => entry.set("token", parsed_table(lua, &token)?)?,
                     Err(refusal) => {
@@ -219,6 +227,42 @@ mod tests {
                 .expect("runs");
             assert!(!ok && e.contains("t.util.jwt.find"), "{bad}: {e}");
         }
+    }
+
+    /// bn-h6veh: `find` reads every view of the one token search: a token
+    /// behind base64 or a JSON escape is listed after the ones written as
+    /// they are, with `encoded` and the part of the text that holds it.
+    #[test]
+    fn find_lists_a_token_behind_an_encoding_after_the_others() {
+        let blob =
+            teapot_core::codec_text::b64::encode(TOKEN.as_bytes(), true, 1 << 10).expect("small");
+        // Another signature, so each entry's token is told apart.
+        let escaped = format!("{TOKEN}Mg").replace('.', "\\u002e");
+        let text = format!(r#"{{"a":"{blob}","b":"{escaped}","c":"{TOKEN}"}}"#);
+        let lua = test_lua();
+        lua.globals().set("text", text.as_str()).expect("set");
+        let (words, cut): (String, bool) = lua
+            .load(
+                "local list, cut = t.util.jwt.find(text) \
+                 local words = {} \
+                 for _, e in ipairs(list) do \
+                   words[#words + 1] = tostring(e.encoded) .. ':' .. text:sub(e.start, e.stop):sub(1, 6) \
+                     .. ':' .. e.token.payload.sub .. ':' .. tostring(e.text == text:sub(e.start, e.stop)) \
+                 end \
+                 return table.concat(words, ' '), cut",
+            )
+            .eval()
+            .expect("runs");
+        assert!(!cut);
+        assert_eq!(
+            words,
+            format!(
+                "false:{}:1:true true:{}:1:false true:{}:1:false",
+                &TOKEN[..6],
+                &escaped[..6],
+                &blob[..6]
+            )
+        );
     }
 
     /// bn-1yzh: a claim twice raises with `token decode`'s words.

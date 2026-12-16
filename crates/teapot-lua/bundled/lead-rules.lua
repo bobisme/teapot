@@ -887,7 +887,8 @@ end
 
 -- The tokens inside `text`, by the one recognizer the Rust side uses
 -- (t.util.jwt.find): whatever the token reader accepts or refuses, wherever
--- it stands, no `eyJ` prefix assumed (bn-1u5ys). At most `max` tokens; past
+-- it stands, no `eyJ` prefix assumed (bn-1u5ys), as written and behind
+-- percent, base64 or JSON escapes (bn-h6veh). At most `max` tokens; past
 -- that the rest is not read, as before (a lead has no coverage to note).
 local function tokens_in(text, max)
   return (t.util.jwt.find(text, { max = max, tries = 256, token = 65536 }))

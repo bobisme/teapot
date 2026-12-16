@@ -508,11 +508,6 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ("teapot-core/src/codec_text/b64.rs", "decode", SLICE),
     ("teapot-core/src/codec_text/html.rs", "reference", SLICE),
     ("teapot-core/src/codec_text/html.rs", "decode", SLICE),
-    (
-        "teapot-core/src/codec_text/jwt.rs",
-        "find_in_headers",
-        SLICE,
-    ),
     // bn-1u5ys: the one token recognizer reads at most MAX_FIND_TEXT of a
     // text and says so (`Candidates::cut`).
     ("teapot-core/src/codec_text/jwt.rs", "find", CAP),
@@ -521,9 +516,6 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     // bn-2r2w: the one walk of a message's places splits the target at its
     // `?`; the search for a known token reads the first 1 MiB of a body.
     ("teapot-core/src/token/select.rs", "places", SLICE),
-    // bn-1d8ix: the deeper listing reads a `name=value` pair's value on its
-    // own, split at its `=`; the name is shown only through `wire_label`.
-    ("teapot-core/src/token/select.rs", "roots", SLICE),
     ("teapot-core/src/token/select.rs", "left_in", CAP),
     // bn-2znx: the HMAC key-material check reads a DER length and an SSH
     // blob's name length and answers yes or no; nothing is quoted.

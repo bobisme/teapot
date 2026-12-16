@@ -953,6 +953,30 @@ fn an_odd_token_in_a_request_or_an_issued_token_with_authority_is_a_lead() {
     assert!(!d.contains(&issued));
 }
 
+/// bn-h6veh: `lead.jwt` finds a token by the one token search, so an odd
+/// token behind base64 or a JSON escape is a lead in a Bearer header, a
+/// cookie and an issued body, and no part of it is shown.
+#[test]
+fn an_odd_token_behind_an_encoding_is_a_lead() {
+    let none = token(r#"{"alg":"none","typ":"JWT"}"#, r#"{"sub":"1"}"#, "");
+    let blob = b64url(none.as_bytes());
+    let escaped = none.replace('.', "\\u002e");
+    let cases = [
+        Case::get("/api/me").header("Authorization", &format!("Bearer {blob}")),
+        Case::get("/api/me").header("Cookie", &format!("a=1; session={blob}")),
+        Case::get("/x").answer("application/json", &format!(r#"{{"t":"{escaped}"}}"#)),
+        Case::get("/x").answer("application/json", &format!(r#"{{"t":"{blob}"}}"#)),
+    ];
+    for case in cases {
+        let raised = judge(&case);
+        let leads = of(&raised, "lead.jwt");
+        assert_eq!(leads.len(), 1, "{:?}", case.request);
+        let d = &leads[0].detail;
+        assert!(d.contains("alg none"), "{d}");
+        assert!(!d.contains(&none) && !d.contains(&blob[..24]), "{d}");
+    }
+}
+
 #[test]
 fn an_ordinary_token_is_not_a_lead() {
     let good = token(

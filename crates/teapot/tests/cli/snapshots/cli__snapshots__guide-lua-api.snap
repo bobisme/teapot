@@ -473,7 +473,7 @@ t.util.hmac  [both]
 
 t.util.jwt.find  [both]
   t.util.jwt.find(text, limits)
-  list, cut, long: every JWT inside text the token reader accepts or refuses, wherever it stands (no eyJ prefix assumed); each {start, stop, text, token} with token as t.util.jwt.parse gives it, or {refused, said} with the reader's word (jwt-refused-duplicate-key, jwt-refused-too-deep) and sentence; limits {max (16, at most 64), tries (64, at most 1024), token (4096 bytes, at most 65536)}; cut when a bound left text unread, long when a token was too long to read
+  list, cut, long: every JWT inside text the token reader accepts or refuses, wherever it stands (no eyJ prefix assumed), as written and behind percent, base64 and JSON escapes, composed (the one token search: at most 8 decoding steps and 4 MiB decoded); each {start, stop, text, encoded, token} with token as t.util.jwt.parse gives it, or {refused, said} with the reader's word (jwt-refused-duplicate-key, jwt-refused-too-deep) and sentence; the tokens as written come first, in text order, with start and stop their own bytes; a token found only behind an encoding has encoded = true and start and stop the exact bytes of the text that hold it (a percent or JSON escape whole, base64 by whole groups of four characters), each copy once; limits {max (16, at most 64), tries (64, at most 1024, every view counts), token (4096 bytes, at most 65536)}; cut when a bound left text unread (a decoding bound too), long when a token was too long to read
 
 t.util.jwt.parse  [both]
   t.util.jwt.parse(token)

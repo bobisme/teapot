@@ -1163,6 +1163,72 @@ fn a_token_is_found_in_a_cookie_and_in_a_bearer_header() {
     assert_no_secret(&reports, &tok);
 }
 
+/// bn-h6veh: the JWT checks find a token by the one token search
+/// (`t.util.jwt.find`), so a token behind base64 or a JSON escape is found
+/// in a body field, a Set-Cookie and a Bearer header, at the field that
+/// holds it, and no part of it, encoded or not, is shown.
+#[test]
+fn a_token_behind_an_encoding_is_found_where_it_stands() {
+    let tok = token(
+        r#"{"alg":"none","typ":"JWT"}"#,
+        &format!(r#"{{"sub":"{MARKER}","iat":{IAT},"exp":{}}}"#, IAT + 900),
+        b"",
+    );
+    let blob = b64url(tok.as_bytes());
+    let escaped = tok.replace('.', "\\u002e");
+    for body in [
+        format!(r#"{{"access_token": "{blob}", "token_type": "Bearer"}}"#),
+        format!(r#"{{"access_token": "{escaped}", "token_type": "Bearer"}}"#),
+    ] {
+        let reports = judge(json_page(&body));
+        assert_eq!(ids(&reports), ["jwt.alg-none"], "{body}");
+        let r = report(&reports, "jwt.alg-none");
+        assert_eq!(r["point"], "response-body:access_token");
+        assert_eq!(r["detail"]["algorithm"], "none");
+        assert_no_secret(&reports, &tok);
+        let text = serde_json::to_string(&reports).expect("json");
+        assert!(!text.contains(&blob[..24]) && !text.contains(&escaped[..24]));
+    }
+    let mut c = html("<p>ok</p>");
+    c.response
+        .push(("Set-Cookie", format!("Auth={blob}; Path=/")));
+    let reports = judge(c);
+    assert_eq!(
+        report(&reports, "jwt.alg-none")["point"],
+        "response-cookie:auth"
+    );
+    let mut c = html("<p>ok</p>");
+    c.request.push(("Authorization", format!("Bearer {blob}")));
+    let reports = judge(c);
+    assert_eq!(
+        report(&reports, "jwt.alg-none")["point"],
+        "request-header:authorization"
+    );
+    assert_no_secret(&reports, &tok);
+}
+
+/// Review cr-1ys756: a token behind an encoding is judged at the field
+/// whose value holds its exact bytes. th-39cvfw: percent-encoded dots in a
+/// form or JSON body (the percent run is the whole body). th-3jll1i: the
+/// same encoded token earlier in prose does not hide the named copy.
+#[test]
+fn an_encoded_token_is_judged_at_its_own_field() {
+    for body in [
+        "access_token=e30%2Ee30%2Ec2ln".to_owned(),
+        r#"{"access_token":"e30%2Ee30%2Ec2ln"}"#.to_owned(),
+        "sample! ZTMwLmUzMC5jMmxu; access_token=ZTMwLmUzMC5jMmxu".to_owned(),
+    ] {
+        let mut c = json_page(&body);
+        if !body.starts_with('{') {
+            c.response = vec![("Content-Type", "text/plain".to_owned())];
+        }
+        let reports = judge(c);
+        let r = report(&reports, "jwt.alg-none");
+        assert_eq!(r["point"], "response-body:access_token", "{body}");
+        assert_eq!(r["detail"]["problem"], "the header has no alg", "{body}");
+    }
+}
+
 /// bn-3v5w: a session cookie re-set by every page (a sliding session) is one
 /// thing to fix. Two pages that set the same JWT cookie report the same
 /// identity: host scope (the engine reports it at the host's `GET /`) and the
