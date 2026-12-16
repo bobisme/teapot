@@ -139,6 +139,8 @@ pub struct Account {
     started: Duration,
     counters: JobCounters,
     in_flight: u64,
+    /// bn-3gsw1: requests admitted so far, whatever became of them.
+    admitted: u64,
     refused_listed: Vec<RefusedRequest>,
     /// Refusals by reason (bn-11yf), at most [`REFUSED_REASONS`] reasons.
     refused_by_reason: BTreeMap<String, u64>,
@@ -168,6 +170,7 @@ impl Account {
                 own_traffic_refused: 0,
             },
             in_flight: 0,
+            admitted: 0,
             refused_listed: Vec::new(),
             refused_by_reason: BTreeMap::new(),
             last_sent: started,
@@ -211,6 +214,14 @@ impl Account {
         self.in_flight
     }
 
+    /// bn-3gsw1: requests admitted so far, whatever became of them: a
+    /// reading that has not moved means the job admitted nothing between
+    /// (`crate::oob_identity`, a shared probe).
+    #[must_use]
+    pub const fn admitted(&self) -> u64 {
+        self.admitted
+    }
+
     /// bn-ubh3: requests the budget still has room for (sent and in-flight
     /// ones counted): a race of N is refused whole when it is below N.
     #[must_use]
@@ -247,6 +258,7 @@ impl Account {
             return Err(Exhausted::Requests);
         }
         self.in_flight += 1;
+        self.admitted = self.admitted.saturating_add(1);
         Ok(())
     }
 

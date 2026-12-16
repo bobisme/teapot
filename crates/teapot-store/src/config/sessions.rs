@@ -11,9 +11,17 @@
 //! login = "login-alice"            # a macro under .teapot/macros/
 //! logged-out = "status:401 or res.header:location=*/login*"
 //! probe = "https://app.example.test/account"  # the page `sessions check` asks
+//! principal = { from = "json_pointer", expr = "/user" } # who the probe's answer names
 //! headers = ["Authorization", "X-Api-Key"]   # names only; values in project.db
 //! identity = ["alice", "alice@example.test"] # who the session is (authz)
 //! ```
+//!
+//! `principal` (bn-3gsw1): how to read the logged-in principal from the
+//! probe page's answer, a macro step's extract rule without its variable
+//! (`teapot_core::session::PrincipalRule`). It needs `probe`. A blind scan
+//! sends the probe page as its session right before and right after each
+//! send that carries a label, and two principals that differ around a send
+//! mark the findings of its label doubtful (docs/oob.md, "Session drift").
 //!
 //! `identity` (bn-28z2, `sessions set NAME --identity`): the user names,
 //! e-mail addresses and ids the operator declares the session to be. They
@@ -49,8 +57,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use teapot_core::session::{
-    LoggedOutRule, MAX_EXTRA_HEADERS, MAX_SESSIONS, MacroName, Session, SessionError, SessionName,
-    check_header_name, check_probe,
+    LoggedOutRule, MAX_EXTRA_HEADERS, MAX_SESSIONS, MacroName, PrincipalRule, Session,
+    SessionError, SessionName, check_header_name, check_probe,
 };
 
 use super::Applies::AtStart;
@@ -69,6 +77,9 @@ pub struct Declared {
     /// bn-oy72: the page `sessions check` probes when given no URL.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub probe: Option<String>,
+    /// bn-3gsw1: how to read the principal from the probe page's answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub principal: Option<PrincipalRule>,
     /// Names of the extra headers the session sends (values in project.db).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub headers: Vec<String>,
@@ -86,6 +97,8 @@ pub struct Resolved {
     pub logged_out: Option<LoggedOutRule>,
     /// The probe URL (bn-oy72).
     pub probe: Option<String>,
+    /// bn-3gsw1: the principal rule.
+    pub principal: Option<PrincipalRule>,
     /// Extra header names.
     pub headers: Vec<String>,
     /// The declared identity values.
@@ -108,6 +121,14 @@ impl Declared {
             .transpose()?;
         if let Some(probe) = &self.probe {
             check_probe(probe)?;
+        }
+        if let Some(principal) = &self.principal {
+            principal.check()?;
+            if self.probe.is_none() {
+                return Err(SessionError::BadPrincipal {
+                    why: "it reads the probe page's answer, and the session declares no probe page (set probe too)".to_owned(),
+                });
+            }
         }
         if self.headers.len() > MAX_EXTRA_HEADERS {
             return Err(SessionError::TooMany {
@@ -132,6 +153,7 @@ impl Declared {
             login,
             logged_out,
             probe: self.probe.clone(),
+            principal: self.principal.clone(),
             headers: self.headers.clone(),
             identity: self.identity.clone(),
         })
@@ -209,6 +231,13 @@ impl Section for Sessions {
             "The page `sessions check` asks when given no --url (an http or https URL, no query); `sessions capture` proposes it",
         ),
         KeyInfo::new(
+            "sessions.<name>.principal",
+            "map",
+            None,
+            AtStart,
+            "How to read the logged-in principal from the probe page's answer, as a macro extract rule: { from = \"json_pointer\", expr = \"/user\" }; a blind scan sends the probe right before and right after each send that carries a label (needs probe)",
+        ),
+        KeyInfo::new(
             "sessions.<name>.headers",
             "string-list",
             Some("[]"),
@@ -272,7 +301,8 @@ impl Sessions {
         self.named.get(name.as_str())
     }
 
-    /// Fills the declared fields of `session` (login, logged-out rule, probe) from
+    /// Fills the declared fields of `session` (login, logged-out rule, probe,
+    /// principal rule) from
     /// its `[sessions.<name>]` table, or clears them when there is none.
     /// Returns the declared extra header names.
     ///
@@ -288,6 +318,7 @@ impl Sessions {
         session.login = resolved.login;
         session.logged_out = resolved.logged_out;
         session.probe = resolved.probe;
+        session.principal = resolved.principal;
         Ok(resolved.headers)
     }
 
@@ -306,6 +337,7 @@ impl Sessions {
             login: session.login.as_ref().map(|m| m.as_str().to_owned()),
             logged_out: session.logged_out.as_ref().map(|r| r.as_str().to_owned()),
             probe: session.probe.clone(),
+            principal: session.principal.clone(),
             headers: session
                 .headers()
                 .iter()

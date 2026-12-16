@@ -520,6 +520,110 @@ impl World {
     }
 }
 
+/// bn-3gsw1: a principal rule that reads the testbed's `/app/me/identity`.
+const PRINCIPAL: &str = "{ from = \"json_pointer\", expr = \"/user\" }";
+
+impl World {
+    /// bn-3gsw1: session `alice`, logged in to the testbed as alice (its
+    /// `sid` cookie, made in the testbed's state), with the identity probe
+    /// `probe` (a testbed path and a principal rule as TOML) when given;
+    /// the engine is started again to read the declaration.
+    fn alice(&self, probe: Option<(&str, &str)>) {
+        let sid = teapot_testbed::endpoints::app::state::with(|s| s.start_session("alice"));
+        let file = self.root().join("alice-sid.txt");
+        fs::write(&file, format!("{sid}\n")).expect("sid file");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).expect("chmod");
+        let cookie = format!("sid=@{}", file.display());
+        self.ok(&[
+            "sessions",
+            "create",
+            "alice",
+            "--domain",
+            "127.0.0.1",
+            "--cookie",
+            &cookie,
+        ]);
+        // `config set` refuses every key of a session (secret-in-config):
+        // the declaration is written into config.toml as a person would.
+        if let Some((path, principal)) = probe {
+            let file = self.project().join(".teapot/config.toml");
+            let text = fs::read_to_string(&file).expect("config");
+            let lines = format!(
+                "[sessions.alice]\nprobe = \"http://127.0.0.1:{}{path}\"\nprincipal = {principal}\n",
+                self.port()
+            );
+            let text = if text.contains("[sessions.alice]\n") {
+                text.replacen("[sessions.alice]\n", &lines, 1)
+            } else {
+                format!("{text}\n{lines}")
+            };
+            fs::write(&file, text).expect("write");
+        }
+        self.ok(&["proxy", "stop", "--timeout", "10"]);
+        let pass = self
+            .root()
+            .join("engagement.pass.toml")
+            .display()
+            .to_string();
+        self.ok(&[
+            "proxy",
+            "start",
+            "--detach",
+            "--listen",
+            "127.0.0.1:0",
+            "--pass",
+            &pass,
+        ]);
+    }
+
+    /// bn-3gsw1: the identity probes' flows, in order: (path, status).
+    fn probe_flows(&self) -> Vec<(String, i64)> {
+        let conn = self.store();
+        let mut stmt = conn
+            .prepare(
+                "SELECT f.path, f.status FROM flows f WHERE EXISTS (SELECT 1 FROM flow_tags t \
+                 WHERE t.flow_id = f.id AND t.tag = 'identity-probe') ORDER BY f.id",
+            )
+            .expect("prepare");
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("query")
+            .map(|r| r.expect("row"))
+            .collect()
+    }
+
+    /// bn-3gsw1: the sends kept with an identity bracket: (flow, bracket),
+    /// one per flow, by flow.
+    fn brackets(&self) -> Vec<(i64, Value)> {
+        let conn = self.store();
+        let mut stmt = conn
+            .prepare(
+                "SELECT flow, min(identity) FROM oob_sends WHERE identity IS NOT NULL \
+                 GROUP BY flow ORDER BY flow",
+            )
+            .expect("prepare");
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))
+            .expect("query")
+            .map(|r| {
+                let (flow, text) = r.expect("row");
+                (flow, serde_json::from_str(&text).expect("a bracket"))
+            })
+            .collect()
+    }
+
+    /// bn-3gsw1: every principal digest the brackets keep.
+    fn digests(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .brackets()
+            .iter()
+            .flat_map(|(_, b)| [b["before"]["digest"].clone(), b["after"]["digest"].clone()])
+            .filter_map(|d| d.as_str().map(str::to_owned))
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
 impl Drop for World {
     fn drop(&mut self) {
         let _ = self.run(&["proxy", "stop", "--timeout", "10"]);
@@ -2323,4 +2427,379 @@ fn a_callback_credential_at_the_cut_bound_is_in_no_view_of_the_finding() {
         }
         hidden(format, &text);
     }
+}
+
+/// bn-3gsw1: the identity probe's part of a scan, the finding its doubt
+/// (`null` when none), the finding's id and the reply.
+fn identity_scan(w: &World, path: &str, extra: &[&str]) -> (Value, Value, i64, Value) {
+    let flow = w.import("GET", path, None);
+    let mut args = vec![
+        "--session",
+        "alice",
+        "--points",
+        "query",
+        "--oob-window",
+        "1",
+        "--oob-wait",
+        "6",
+    ];
+    args.extend_from_slice(extra);
+    let (exit, reply) = w.scan_exit(&flow, "ssrf.oob", &args);
+    let scan = &reply["scan"];
+    let matched = &scan["oob"]["matched"];
+    assert_eq!(matched["findings"], 1, "{reply:#}");
+    let id = matched["finding_ids"][0].as_i64().expect("finding id");
+    if extra.contains(&"--fail-on") {
+        // A doubt is information: the finding still fails the gate.
+        assert_eq!(exit, 3, "{reply:#}");
+        assert_eq!(gates(&reply), ["findings"], "{reply:#}");
+    } else {
+        assert_eq!(exit, 0, "{reply:#}");
+    }
+    let (exit, shown) = w.json(&["findings", "show", &id.to_string()]);
+    assert_eq!(exit, 0, "{shown:#}");
+    (
+        scan["oob"]["identity"].clone(),
+        shown["finding"]["doubt"].clone(),
+        id,
+        reply,
+    )
+}
+
+/// bn-3gsw1 (scourge ADR SSRF-06, review th-2gopp4): the payload that the
+/// target fetches switches the session to bob, and the scan's next send
+/// switches it back to alice (alice, bob, alice). The probe after that
+/// payload reads bob, so its finding is doubtful (`session-drift`), names
+/// no principal and no digest in any view or log, and still fails
+/// `--fail-on`. A probe before the scan's first send and one after its last
+/// would both read alice and see nothing.
+#[test]
+fn a_switch_to_another_principal_and_back_between_sends_makes_the_finding_doubtful() {
+    let oob = Oob::start();
+    oob.callbacks_from(TARGET, false);
+    let w = World::new(Some(&oob), "");
+    w.alice(Some(("/app/me/identity", PRINCIPAL)));
+    let (identity, doubt, id, reply) = identity_scan(
+        &w,
+        "/app/blind/fetchflip?url=https%3A%2F%2Fexample.test%2F",
+        &["--fail-on", "high"],
+    );
+    assert_eq!(identity["session"], "alice", "{reply:#}");
+    assert_eq!(identity["state"], "session-drift", "{reply:#}");
+    // The payload that switched, and the send after it that switched back.
+    assert_eq!(identity["doubted"], 2, "{reply:#}");
+    let matched = &reply["scan"]["oob"]["matched"];
+    assert_eq!(matched["identity_doubted"], 1, "{reply:#}");
+    assert_eq!(
+        matched["identity_doubted_ids"],
+        serde_json::json!([id]),
+        "{reply:#}"
+    );
+    assert_eq!(
+        reply["scan"]["findings"]["doubtful"],
+        serde_json::json!([id]),
+        "{reply:#}"
+    );
+    let types = advice_types(&reply);
+    assert_eq!(
+        types.iter().filter(|t| *t == "oob-identity-doubt").count(),
+        1,
+        "{types:?}"
+    );
+    assert_eq!(doubt["reason"], "session-drift", "{doubt:#}");
+    let about = &doubt["identity"];
+    assert_eq!(about["session"], "alice", "{doubt:#}");
+    assert!(about["probe"].is_null(), "{doubt:#}");
+    assert!(doubt["interaction"].is_null(), "{doubt:#}");
+    // The send the doubt names read alice before it and bob after it, and
+    // the scan ended as alice: its last probe reads what its first did.
+    let send = about["send"].as_i64().expect("the send");
+    let brackets = w.brackets();
+    let bracket = &brackets
+        .iter()
+        .find(|(flow, _)| *flow == send)
+        .expect("the send's bracket")
+        .1;
+    assert_ne!(bracket["before"]["digest"], bracket["after"]["digest"]);
+    let (first, last) = (&brackets[0].1, &brackets[brackets.len() - 1].1);
+    assert_eq!(first["before"]["digest"], last["after"]["digest"]);
+    // No view or log holds a principal's name or digest.
+    let digests = w.digests();
+    assert_eq!(digests.len(), 2, "{digests:?}");
+    let mut texts: Vec<(String, String)> = [
+        vec!["findings", "show", &id.to_string()],
+        vec!["findings", "show", &id.to_string(), "--json"],
+        vec!["findings", "export", "--as", "json"],
+        vec!["findings", "export", "--as", "sarif"],
+        vec!["findings", "export", "--as", "markdown"],
+    ]
+    .iter()
+    .map(|args| {
+        let out = w.run(args);
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+        let text = stdout(&out);
+        assert!(text.contains("session-drift"), "{args:?}: {text}");
+        (format!("{args:?}"), text)
+    })
+    .collect();
+    let logs = w.root().join("state/teapot/logs");
+    let mut read_logs = 0;
+    for entry in fs::read_dir(&logs).into_iter().flatten().flatten() {
+        if entry.path().is_file() {
+            read_logs += 1;
+            let text = String::from_utf8_lossy(&fs::read(entry.path()).expect("log")).into_owned();
+            texts.push((entry.path().display().to_string(), text));
+        }
+    }
+    assert!(read_logs > 0, "no engine log under {}", logs.display());
+    texts.push(("the scan's reply".to_owned(), reply.to_string()));
+    for (what, text) in &texts {
+        for digest in &digests {
+            assert!(!text.contains(digest.as_str()), "{what}: {text}");
+        }
+        assert!(
+            !text.contains("\"bob\"") && !text.contains(" bob"),
+            "{what}: {text}"
+        );
+    }
+    assert!(texts[4].1.contains("- Doubt: session-drift"));
+}
+
+/// bn-3gsw1: no drift: every bracket reads alice, so the finding is not
+/// doubtful and the scan says nothing about the probe. One send at a time
+/// shares its probes: the reading after a send is the reading before the
+/// next, so N sends cost N+1 probes.
+#[test]
+fn a_session_that_stays_the_same_principal_gives_no_doubt_and_shares_its_probes() {
+    let oob = Oob::start();
+    oob.callbacks_from(TARGET, false);
+    let w = World::new(Some(&oob), "");
+    w.alice(Some(("/app/me/identity", PRINCIPAL)));
+    let (identity, doubt, _, reply) = identity_scan(
+        &w,
+        "/app/blind/fetch?url=https%3A%2F%2Fexample.test%2F",
+        &[],
+    );
+    assert_eq!(identity["state"], "same", "{reply:#}");
+    assert!(doubt.is_null(), "{doubt:#}");
+    assert!(reply["scan"]["findings"]["doubtful"].is_null(), "{reply:#}");
+    let types = advice_types(&reply);
+    assert!(
+        !types
+            .iter()
+            .any(|t| t.starts_with("oob-identity") || t == "oob-drift-unchecked"),
+        "{types:?}"
+    );
+    // The control and each payload: every send that carried a label.
+    let brackets = w.brackets();
+    let sends = brackets.len();
+    let oob_part = &reply["scan"]["oob"];
+    assert_eq!(
+        oob_part["sends"].as_u64().expect("sends") + 1,
+        u64::try_from(sends).expect("n"),
+        "{reply:#}"
+    );
+    assert!(sends >= 3, "{brackets:?}");
+    assert_eq!(identity["brackets"], sends, "{reply:#}");
+    let probes = w.probe_flows();
+    assert_eq!(probes.len(), sends + 1, "{probes:?}");
+    assert_eq!(identity["probes"], sends + 1, "{reply:#}");
+    assert!(
+        probes
+            .iter()
+            .all(|(path, status)| path == "/app/me/identity" && *status == 200)
+    );
+    // Shared: each send's reading before is the one after the send before.
+    for pair in brackets.windows(2) {
+        assert_eq!(pair[0].1["after"], pair[1].1["before"], "{brackets:?}");
+    }
+    assert_eq!(w.digests().len(), 1);
+}
+
+/// bn-3gsw1: a probe page that does not answer 2xx: the probe failed, so
+/// the finding is doubtful (`identity-probe-failed`), saying which probe
+/// and why, and still counts. A failed reading is never shared.
+#[test]
+fn a_failing_probe_makes_the_finding_doubtful_with_its_reason() {
+    let oob = Oob::start();
+    oob.callbacks_from(TARGET, false);
+    let w = World::new(Some(&oob), "");
+    w.alice(Some(("/app/me/no-such-page", PRINCIPAL)));
+    let (identity, doubt, _, reply) = identity_scan(
+        &w,
+        "/app/blind/fetch?url=https%3A%2F%2Fexample.test%2F",
+        &["--fail-on", "high"],
+    );
+    assert_eq!(identity["state"], "identity-probe-failed", "{reply:#}");
+    assert!(
+        identity["why"]
+            .as_str()
+            .is_some_and(|w| w.starts_with("the probe before a send:") && w.contains("404")),
+        "{reply:#}"
+    );
+    assert_eq!(doubt["reason"], "identity-probe-failed", "{doubt:#}");
+    assert_eq!(doubt["identity"]["probe"], "before", "{doubt:#}");
+    assert!(
+        doubt["identity"]["why"]
+            .as_str()
+            .is_some_and(|w| w.contains("404")),
+        "{doubt:#}"
+    );
+    let flows = w.probe_flows();
+    assert_eq!(flows.len(), 2 * w.brackets().len(), "{flows:?}");
+    assert!(flows.iter().all(|(_, status)| *status == 404), "{flows:?}");
+    assert_eq!(w.digests().len(), 0);
+    let types = advice_types(&reply);
+    assert!(types.iter().any(|t| t == "oob-identity-doubt"), "{types:?}");
+}
+
+/// bn-3gsw1: a session with no principal rule is not checked: nothing is
+/// sent for it, and the scan says so once. A scan with no session has no
+/// identity part and says nothing.
+#[test]
+fn a_session_with_no_identity_probe_is_not_checked_and_the_scan_says_so_once() {
+    let oob = Oob::start();
+    oob.callbacks_from(TARGET, false);
+    let w = World::new(Some(&oob), "");
+    w.alice(None);
+    let flow = w.import(
+        "GET",
+        "/app/blind/safe?url=https%3A%2F%2Fexample.test%2F",
+        None,
+    );
+    let reply = w.scan_reply(
+        &flow,
+        "ssrf.oob",
+        &[
+            "--session",
+            "alice",
+            "--points",
+            "query",
+            "--oob-window",
+            "1",
+        ],
+    );
+    let identity = &reply["scan"]["oob"]["identity"];
+    assert_eq!(identity["session"], "alice", "{reply:#}");
+    assert_eq!(identity["state"], "unchecked", "{reply:#}");
+    let types = advice_types(&reply);
+    assert_eq!(
+        types.iter().filter(|t| *t == "oob-drift-unchecked").count(),
+        1,
+        "{types:?}"
+    );
+    assert_eq!(w.probe_flows().len(), 0);
+
+    let reply = w.scan_reply(
+        &flow,
+        "ssrf.oob",
+        &["--points", "query", "--oob-window", "1"],
+    );
+    assert!(reply["scan"]["oob"]["identity"].is_null(), "{reply:#}");
+    assert!(
+        !advice_types(&reply)
+            .iter()
+            .any(|t| t == "oob-drift-unchecked"),
+        "{reply:#}"
+    );
+}
+
+/// bn-9ys7f (bn-76hd round 2): a point whose control has no place in its
+/// carrier (a JSON value in no object) is not tested: its label is minted,
+/// nothing that carries it is sent, the scan counts it `uncontrolled` and
+/// says so (`oob-uncontrolled`), and a fetch of anything gives no finding.
+#[test]
+fn a_point_whose_control_has_no_place_sends_no_payload_and_the_scan_says_so() {
+    let oob = Oob::start();
+    oob.callbacks_from(TARGET, false);
+    let w = World::new(Some(&oob), "");
+    let flow = w.import_with(
+        "POST",
+        "/app/blind/jsonscan",
+        Some(("application/json", r#"["https://example.test/"]"#)),
+        &[],
+    );
+    let reply = w.scan_reply(
+        &flow,
+        "ssrf.oob",
+        &["--methods", "all", "--points", "body", "--oob-window", "1"],
+    );
+    let oob_part = &reply["scan"]["oob"];
+    assert!(
+        oob_part["uncontrolled"].as_u64().is_some_and(|n| n >= 1),
+        "{reply:#}"
+    );
+    assert_eq!(oob_part["sends"], 0, "{reply:#}");
+    let types = advice_types(&reply);
+    assert!(types.iter().any(|t| t == "oob-uncontrolled"), "{types:?}");
+    // No payload carried a label, so nothing was recorded as sent, and
+    // nothing called back.
+    assert_eq!(w.uncontrolled_sends(), 0);
+    let conn = w.store();
+    let payload_sends: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM oob_sends s JOIN oob_labels l ON l.label = s.label \
+             WHERE json_extract(l.blind, '$.is_control') IS NOT 1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count");
+    assert_eq!(payload_sends, 0);
+    assert_eq!(w.findings("ssrf.oob").len(), 0);
+}
+
+/// bn-9ys7f (bn-76hd round 2): only a poll that lists every interaction
+/// decides a point. After the decide time, a poll filtered by label (or by
+/// time) leaves the callback pending; the next unfiltered poll records the
+/// finding.
+#[test]
+fn only_an_unfiltered_poll_decides_a_pending_point() {
+    let oob = Oob::start();
+    oob.callbacks_from(TARGET, false);
+    let w = World::new(Some(&oob), "");
+    let flow = w.import(
+        "GET",
+        "/app/blind/fetch?url=https%3A%2F%2Fexample.test%2F",
+        None,
+    );
+    let scan = w.scan(
+        &flow,
+        "ssrf.oob",
+        &["--points", "query", "--oob-window", "1"],
+    );
+    let matched = scan["oob"]["matched"].clone();
+    assert_eq!(matched["pending"], 1, "{scan:#}");
+    let pending = &matched["inconclusive"][0];
+    let label = pending["label"].as_str().expect("label").to_owned();
+    let after = OffsetDateTime::parse(
+        pending["decide_after"].as_str().expect("decide_after"),
+        &Rfc3339,
+    )
+    .expect("a time");
+    let wait = after - OffsetDateTime::now_utc() + time::Duration::milliseconds(100);
+    if wait.is_positive() {
+        std::thread::sleep(wait.unsigned_abs());
+    }
+    let since = (OffsetDateTime::now_utc() - time::Duration::hours(1))
+        .format(&Rfc3339)
+        .expect("format");
+    for filter in [["--label", label.as_str()], ["--since", since.as_str()]] {
+        let mut args = vec!["oob", "poll"];
+        args.extend_from_slice(&filter);
+        let (exit, polled) = w.json(&args);
+        assert_eq!(exit, 0, "{polled:#}");
+        let tally = &polled["polled"]["blind"];
+        assert_eq!(
+            tally["findings"].as_u64().unwrap_or(0),
+            0,
+            "{filter:?}: {polled:#}"
+        );
+        assert!(w.findings("ssrf.oob").is_empty(), "{filter:?}");
+    }
+    let (exit, polled) = w.json(&["oob", "poll"]);
+    assert_eq!(exit, 0, "{polled:#}");
+    let tally = &polled["polled"]["blind"];
+    assert_eq!(tally["findings"], 1, "{polled:#}");
+    assert_eq!(tally["pending"], 0, "{polled:#}");
+    assert_eq!(w.findings("ssrf.oob").len(), 1);
 }

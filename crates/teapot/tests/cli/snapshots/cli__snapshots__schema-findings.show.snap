@@ -455,27 +455,38 @@ expression: pretty(schema)
         "description": "Why a finding is doubtful. Doubt is information: the finding\nkeeps its state and severity, and still fails `--fail-on`.",
         "properties": {
           "at": {
-            "description": "When the control's interaction arrived (RFC 3339, the out-of-band\nserver's clock).",
+            "description": "When the control's interaction arrived (RFC 3339, the out-of-band\nserver's clock), or when the identity probe the reason is about was\nanswered (the engine's clock).",
             "type": "string"
           },
+          "identity": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/FindingDoubtIdentity"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The identity probe, for its three reasons."
+          },
           "interaction": {
-            "description": "The control's interaction (`teapot oob show ID`).",
+            "description": "The control's interaction (`teapot oob show ID`); absent for an\nidentity doubt.",
             "type": "string"
           },
           "label": {
-            "description": "The control label.",
+            "description": "The control label; absent for an identity doubt.",
             "type": "string"
           },
           "reason": {
-            "description": "`control-late`: the blind check's path-fetch control label, sent\nwith every payload where no application reads it, was called after\nthe finding was decided, so the callback may have been a path's\n(a proxy, scanner or link unfurler) rather than the target's.",
+            "description": "`control-late`: the blind check's path-fetch control label, sent\nwith every payload where no application reads it, was called after\nthe finding was decided, so the callback may have been a path's\n(a proxy, scanner or link unfurler) rather than the target's.\n`session-drift`: the identity probe read one principal right\nbefore a send that carried the label and another right after it.\n`identity-probe-failed`: a probe before or after such a send got no\nusable answer. `identity-unread`: a probe's answer did not hold the\nprincipal its rule reads.",
             "type": "string"
           },
           "source": {
-            "description": "The interaction's source address and port.",
+            "description": "The interaction's source address and port; absent for an identity\ndoubt.",
             "type": "string"
           },
           "source_verified": {
-            "description": "Whether that source is verified (TCP); false for DNS over UDP,\nnull when the server did not say.",
+            "description": "Whether that source is verified (TCP); false for DNS over UDP,\nnull when the server did not say or for an identity doubt.",
             "type": [
               "boolean",
               "null"
@@ -484,10 +495,52 @@ expression: pretty(schema)
         },
         "required": [
           "reason",
-          "at",
-          "interaction",
-          "label",
-          "source"
+          "at"
+        ],
+        "type": "object"
+      },
+      "FindingDoubtIdentity": {
+        "description": "What the identity bracket of one send found, in a finding's doubt. It\nnames the probes by their flows, never a principal.",
+        "properties": {
+          "flow": {
+            "description": "The flow of the probe the reason is about (for a drift, the probe\nafter the send).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "probe": {
+            "description": "`before` or `after` the send: the probe that failed or read no\nname; absent for a drift.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "send": {
+            "description": "The send the bracket is about: the flow that carried the label.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "session": {
+            "description": "The session the scan sent as.",
+            "type": "string"
+          },
+          "why": {
+            "description": "What went wrong with that probe.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "session"
         ],
         "type": "object"
       },

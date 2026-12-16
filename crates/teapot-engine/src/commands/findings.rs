@@ -39,11 +39,12 @@ use teapot_api::registry::{ArgClass, CommandLine};
 
 use serde_json::{Map, Value};
 use teapot_api::commands::findings::{
-    EvidenceFlow, FindingDetail, FindingDismissed, FindingDoubt, FindingEndpoint, FindingListRow,
-    FindingPoint, FindingRepro, FindingStateChanged, FindingsActivity, FindingsDismiss,
-    FindingsDismissArgs, FindingsFix, FindingsList, FindingsListArgs, FindingsListed,
-    FindingsReopen, FindingsShow, FindingsShowArgs, FindingsStateArgs, MAX_EVIDENCE, MAX_LIMIT,
-    MAX_REASON, MAX_STATE_REASON, RaceFindingEvidence, SeverityCounts, release_span_text,
+    EvidenceFlow, FindingDetail, FindingDismissed, FindingDoubt, FindingDoubtIdentity,
+    FindingEndpoint, FindingListRow, FindingPoint, FindingRepro, FindingStateChanged,
+    FindingsActivity, FindingsDismiss, FindingsDismissArgs, FindingsFix, FindingsList,
+    FindingsListArgs, FindingsListed, FindingsReopen, FindingsShow, FindingsShowArgs,
+    FindingsStateArgs, MAX_EVIDENCE, MAX_LIMIT, MAX_REASON, MAX_STATE_REASON, RaceFindingEvidence,
+    SeverityCounts, release_span_text,
 };
 use teapot_api::commands::flows_race::{
     CHECK_ID as RACE_CHECK_ID, JOB_KIND as RACE_JOB_KIND, REPRO_STATE,
@@ -852,8 +853,31 @@ pub(crate) fn fact(page: &mut String, label: &str, value: &str) {
     }
 }
 
-/// bn-9ys7f: a doubt in words, for the `findings show` page.
+/// bn-9ys7f: a doubt in words, for the `findings show` page. bn-3gsw1: an
+/// identity doubt names the session, the send, the probe and why (never a
+/// principal).
 fn doubt_text(doubt: &FindingDoubt) -> String {
+    if let Some(identity) = &doubt.identity {
+        let what = match (identity.probe.as_deref(), identity.why.as_deref()) {
+            (Some(probe), Some(why)) => format!("the {probe} identity probe: {why}"),
+            (Some(probe), None) => format!("the {probe} identity probe"),
+            (None, _) => {
+                "the identity probes before and after it read different principals".to_owned()
+            }
+        };
+        let send = identity
+            .send
+            .map_or_else(String::new, |f| format!("send flow {f}, "));
+        return format!(
+            "{}: session {}, {send}{what} (at {}); it still counts{}",
+            doubt.reason,
+            identity.session,
+            doubt.at,
+            identity
+                .flow
+                .map_or_else(String::new, |f| format!(" (teapot flows show {f})"))
+        );
+    }
     format!(
         "{}: control {} called at {} from {}{}, after this finding was recorded; it still counts (teapot oob show {})",
         doubt.reason,
@@ -1167,6 +1191,13 @@ pub fn show_reply(
             label: d.label.clone(),
             source: d.source.clone(),
             source_verified: d.source_verified,
+            identity: d.identity.as_ref().map(|i| FindingDoubtIdentity {
+                session: i.session.clone(),
+                probe: i.probe.clone(),
+                why: i.why.clone(),
+                send: i.send,
+                flow: i.flow,
+            }),
         }),
         evidence,
         evidence_more: more,

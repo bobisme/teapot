@@ -279,7 +279,7 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
     } = outgoing;
     let one = JobSend {
         message,
-        parent: target.flow,
+        parent: Some(target.flow),
         destination: &target.destination,
         listed: &target.listed,
         label,

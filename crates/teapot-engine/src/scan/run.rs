@@ -1655,6 +1655,41 @@ impl Scheduler<'_> {
     }
 }
 
+/// bn-3gsw1: the scan's identity lane (`crate::oob_identity`): with a
+/// probe, each send of the job that carries a label is bracketed, and the
+/// report's oob part says `pending` until the end; with a named session
+/// that declares none, it says `unchecked` (once). Nothing with no named
+/// session.
+fn plan_identity(
+    engine: &EngineCtx,
+    job: &JobRef,
+    session: Option<&SessionRef>,
+    report: &mut ScanReport,
+) {
+    use crate::oob_identity::{self as identity, Lane, Plan};
+    use teapot_api::commands::scan::ScanOobIdentity;
+    let part = match identity::plan(engine, session) {
+        Plan::None => return,
+        Plan::Unchecked(name) => ScanOobIdentity {
+            session: name.to_string(),
+            state: identity::UNCHECKED.to_owned(),
+            ..ScanOobIdentity::default()
+        },
+        Plan::Probe(probe) => {
+            let session = probe.session.to_string();
+            crate::oob_blind::set_lane(job.id().0, Lane::new(probe));
+            ScanOobIdentity {
+                session,
+                state: identity::PENDING.to_owned(),
+                ..ScanOobIdentity::default()
+            }
+        }
+    };
+    if let Some(oob) = report.oob.as_mut() {
+        oob.identity = Some(part);
+    }
+}
+
 /// The scan in its job (module docs). Returns the final report; the caller
 /// writes it as the job's result.
 #[allow(
@@ -1699,6 +1734,17 @@ pub async fn run_in_job(
         oob.window_secs = oob_window.as_secs();
         crate::oob_blind::begin(job.id().0, oob_window)
     });
+    // bn-3gsw1: the identity lane, before the scan's first send, when its
+    // blind checks run (`crate::oob_identity`).
+    if active
+        && labels.is_some()
+        && p.report
+            .oob
+            .as_ref()
+            .is_some_and(|o| o.state != "not-configured")
+    {
+        plan_identity(engine, job, session.as_ref(), &mut p.report);
+    }
     if let Some(filter) = passive {
         "passive".clone_into(&mut p.report.stage);
         live.set(&p.report);

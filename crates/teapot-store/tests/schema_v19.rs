@@ -84,6 +84,7 @@ fn doubt(at: &str) -> Doubt {
         label: LABEL.to_owned(),
         source: "127.0.0.2:4000".to_owned(),
         source_verified: Some(true),
+        identity: None,
     }
 }
 

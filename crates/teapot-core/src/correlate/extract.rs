@@ -83,6 +83,101 @@ pub fn regex_value(re: &regex::Regex, text: &str) -> Option<String> {
     Some(m.as_str().to_owned())
 }
 
+/// bn-3gsw1: what an extract rule reads, exactly: the bytes and their
+/// kind ([`View::exact`]).
+///
+/// Two readings are the same value only when both are equal: nothing is trimmed, decoded twice or turned into text, so
+/// `"alice"` and `" alice "` differ, and so do the JSON number `1` and the
+/// JSON string `"1"`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Exact {
+    /// The kind: one of the `EXACT_*` tags.
+    pub tag: u8,
+    /// The bytes: a JSON string's decoded text, any other JSON value's own
+    /// text as the body holds it, or the bytes a non-JSON rule read.
+    pub bytes: Vec<u8>,
+}
+
+/// [`Exact::tag`]: bytes a header, cookie, selector or regex rule read.
+pub const EXACT_TEXT: u8 = b't';
+/// [`Exact::tag`]: a JSON string.
+pub const EXACT_STRING: u8 = b's';
+/// [`Exact::tag`]: a JSON number.
+pub const EXACT_NUMBER: u8 = b'n';
+/// [`Exact::tag`]: a JSON `true` or `false`.
+pub const EXACT_BOOL: u8 = b'b';
+/// [`Exact::tag`]: a JSON array.
+pub const EXACT_ARRAY: u8 = b'a';
+/// [`Exact::tag`]: a JSON object.
+pub const EXACT_OBJECT: u8 = b'o';
+
+/// The value of the last `Set-Cookie` named `name`, as the header holds
+/// it: the bytes after the first `=` up to the first `;`, untrimmed. The
+/// name is matched as [`set_cookie`] matches it.
+fn set_cookie_exact(headers: &Headers, name: &str) -> Option<Vec<u8>> {
+    headers
+        .get_all(b"set-cookie")
+        .filter_map(|raw| {
+            let first = raw.split(|&b| b == b';').next().unwrap_or_default();
+            let eq = first.iter().position(|&b| b == b'=')?;
+            let found = String::from_utf8_lossy(&first[..eq]).trim().to_owned();
+            (found == name).then(|| first[eq + 1..].to_vec())
+        })
+        .last()
+}
+
+/// A JSON pointer's reference token as an array index, as
+/// `serde_json::Value::pointer` reads one: digits, no `+`, no leading zero.
+fn json_index(token: &str) -> Option<usize> {
+    if token.starts_with('+') || (token.starts_with('0') && token.len() != 1) {
+        return None;
+    }
+    token.parse().ok()
+}
+
+/// The JSON value at `pointer` in `text`, exactly ([`Exact`]); `None` where
+/// [`View::extract`] finds nothing, and for `null` (no value).
+///
+/// It walks the document as `serde_json::Value::pointer` does (a repeated
+/// key: the last one), but keeps each value's own text, so a number is read
+/// as the body writes it, never through a float.
+fn json_exact(text: &str, pointer: &str) -> Option<Exact> {
+    use serde_json::value::RawValue;
+    use std::collections::HashMap;
+    let mut at: &RawValue = serde_json::from_str(text).ok()?;
+    if !pointer.is_empty() {
+        let tokens = pointer.strip_prefix('/')?;
+        for token in tokens.split('/') {
+            let token = token.replace("~1", "/").replace("~0", "~");
+            let inner = at.get();
+            at = match inner.trim_start().as_bytes().first()? {
+                b'{' => {
+                    let map: HashMap<String, &RawValue> = serde_json::from_str(inner).ok()?;
+                    *map.get(&token)?
+                }
+                b'[' => {
+                    let list: Vec<&RawValue> = serde_json::from_str(inner).ok()?;
+                    *list.get(json_index(&token)?)?
+                }
+                _ => return None,
+            };
+        }
+    }
+    let raw = at.get().trim();
+    let (tag, bytes) = match raw.as_bytes().first()? {
+        b'"' => (
+            EXACT_STRING,
+            serde_json::from_str::<String>(raw).ok()?.into_bytes(),
+        ),
+        b'{' => (EXACT_OBJECT, raw.as_bytes().to_vec()),
+        b'[' => (EXACT_ARRAY, raw.as_bytes().to_vec()),
+        b't' | b'f' => (EXACT_BOOL, raw.as_bytes().to_vec()),
+        b'n' => return None,
+        _ => (EXACT_NUMBER, raw.as_bytes().to_vec()),
+    };
+    Some(Exact { tag, bytes })
+}
+
 /// One response, read on demand: the body text, its JSON and its HTML are
 /// each made at most once.
 pub struct View<'a> {
@@ -145,5 +240,40 @@ impl<'a> View<'a> {
             }
             ExtractFrom::Regex => regex_value(&compile(&rule.expr)?, self.text()),
         }
+    }
+
+    /// bn-3gsw1: what `rule` reads here, exactly ([`Exact`]): where
+    /// [`View::extract`] reads, without its trims, its lossy text or its
+    /// JSON values made text. `None` when it finds nothing, or finds only
+    /// an empty value or a JSON `null`.
+    pub fn exact(&self, rule: &Extract) -> Option<Exact> {
+        let text = |bytes: Vec<u8>| Exact {
+            tag: EXACT_TEXT,
+            bytes,
+        };
+        let found = match rule.from {
+            ExtractFrom::SetCookie => set_cookie_exact(self.headers, &rule.expr).map(text),
+            ExtractFrom::Header => self
+                .headers
+                .get(rule.expr.as_bytes())
+                .map(|v| text(v.to_vec())),
+            ExtractFrom::JsonPointer => {
+                json_exact(std::str::from_utf8(self.body).ok()?, &rule.expr)
+            }
+            ExtractFrom::CssSelector => {
+                let selection = self.html()?.select(&rule.expr).ok()?;
+                selection
+                    .items
+                    .first()
+                    .map(|item| text(selected_value(item).into_bytes()))
+            }
+            // A body that is not UTF-8 is not read: its lossy text would
+            // make two different bytes one character.
+            ExtractFrom::Regex => {
+                regex_value(&compile(&rule.expr)?, std::str::from_utf8(self.body).ok()?)
+                    .map(|v| text(v.into_bytes()))
+            }
+        }?;
+        (!found.bytes.is_empty()).then_some(found)
     }
 }

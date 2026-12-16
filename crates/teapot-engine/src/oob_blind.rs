@@ -767,6 +767,9 @@ struct JobState {
     sends: u64,
     controls: u64,
     uncontrolled: u64,
+    /// bn-3gsw1: the job's identity lane, when its session declares a
+    /// probe (`crate::oob_identity`).
+    identity: Option<crate::oob_identity::Lane>,
 }
 
 /// The label caches of the running scan jobs. bn-bpe4: an entry exists only
@@ -836,6 +839,7 @@ pub fn begin(job: u64, window: Duration) -> JobLabels {
             sends: 0,
             controls: 0,
             uncontrolled: 0,
+            identity: None,
         },
     );
     JobLabels { job }
@@ -851,6 +855,18 @@ pub fn has_cache(job: u64) -> bool {
 /// sent: nothing carrying its label went (`ScanOob::uncontrolled`).
 pub fn uncontrolled(job: u64) {
     with_job(job, |s| s.uncontrolled += 1);
+}
+
+/// bn-3gsw1: gives job `job` its identity lane (`crate::oob_identity`):
+/// each of its sends that carries a label is bracketed from now on. Does
+/// nothing when the job holds no label cache.
+pub fn set_lane(job: u64, lane: crate::oob_identity::Lane) {
+    with_job(job, |s| s.identity = Some(lane));
+}
+
+/// bn-3gsw1: `f` on job `job`'s identity lane; `None` when it has none.
+pub fn with_lane<R>(job: u64, f: impl FnOnce(&mut crate::oob_identity::Lane) -> R) -> Option<R> {
+    with_job(job, |s| s.identity.as_mut().map(f)).flatten()
 }
 
 /// What one scan job minted, sent and was refused (its end takes it).
@@ -1009,9 +1025,17 @@ pub fn carries(payload: &[u8], label: &str) -> bool {
 /// A payload's carries the point's label and its control's; `control`
 /// marks the control's own request.
 ///
+/// bn-3gsw1: `bracket` is the send's identity bracket
+/// (`crate::oob_identity`), kept with it in the same write, so a send of a
+/// job with a probe is never recorded without one.
+///
 /// # Errors
 ///
 /// The store.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the send's job, labels, flow, write time, role and bracket"
+)]
 pub async fn record_send(
     cx: &Cx,
     engine: &EngineCtx,
@@ -1020,6 +1044,7 @@ pub async fn record_send(
     flow: u64,
     written_ns: Option<i64>,
     control: bool,
+    bracket: Option<store::Bracket>,
 ) -> Result<(), CommandError> {
     let labels = labels.to_vec();
     let recorded_ns = nanos(engine.clock.now_utc());
@@ -1027,6 +1052,9 @@ pub async fn record_send(
         for label in &labels {
             store::insert_send(tx, label, SendRow { flow, written_ns }, recorded_ns)
                 .map_err(|e| store_error(&e))?;
+            if let Some(bracket) = &bracket {
+                store::bracket_send(tx, label, flow, bracket).map_err(|e| store_error(&e))?;
+            }
         }
         Ok(())
     })
@@ -1122,6 +1150,16 @@ impl Tally {
         out.doubted += 1;
         if out.doubted_ids.len() < BLIND_LISTED {
             out.doubted_ids.push(id);
+        }
+    }
+
+    /// bn-3gsw1: counts finding `id` recorded doubtful by its scan's
+    /// identity probe.
+    fn identity_doubted(&mut self, id: i64) {
+        let out = &mut self.out;
+        out.identity_doubted += 1;
+        if out.identity_doubted_ids.len() < BLIND_LISTED {
+            out.identity_doubted_ids.push(id);
         }
     }
 
@@ -1303,15 +1341,15 @@ pub async fn settle(
             let judged = if v == Verdict::Finding {
                 record(cx, ctx, &label, &blind, &sends, &interaction, row)
                     .await?
-                    .map(|(id, doubted)| (Some(id), doubted))
+                    .map(|(id, judged)| (Some(id), judged))
             } else {
                 write_in(cx, ctx, move |tx| {
                     store::judge(tx, &row).map_err(|e| store_error(&e))
                 })
                 .await?
-                .map(|doubted| (None, doubted))
+                .map(|judged| (None, judged))
             };
-            let Some((finding, doubted)) = judged else {
+            let Some((finding, judged)) = judged else {
                 // Judged by another settle in the meantime.
                 continue;
             };
@@ -1319,10 +1357,15 @@ pub async fn settle(
             if let Some(id) = finding {
                 tally.finding(id, late);
             }
+            // bn-3gsw1: the identity doubt, written with the finding and
+            // its verdict ([`store::judge`]).
+            if let Some(id) = judged.identity {
+                tally.identity_doubted(id);
+            }
             if v.inconclusive() {
                 tally.inconclusive(&label.label, &blind, v);
             }
-            for id in doubted {
+            for id in judged.doubted {
                 tally.doubted(id);
             }
         }
@@ -1519,7 +1562,7 @@ async fn record(
     sends: &[SendRow],
     i: &InteractionRow,
     row: VerdictRow,
-) -> Result<Option<(i64, Vec<i64>)>, CommandError> {
+) -> Result<Option<(i64, store::Judged)>, CommandError> {
     let late = row.late;
     let info = blind.info()?;
     // A finding's label has its times and (bn-bpe4) every send its write
@@ -1581,24 +1624,24 @@ async fn record(
     // are one write ([`store::judge`]): a crash or another settle cannot
     // come between them. A verdict another settle wrote first undoes the
     // finding's write.
-    let then: Then<Vec<i64>> = Arc::new(move |tx, recorded| {
+    let then: Then<store::Judged> = Arc::new(move |tx, recorded| {
         let row = VerdictRow {
             finding: Some(recorded.id),
             ..row.clone()
         };
-        let Some(doubted) = store::judge(tx, &row).map_err(finding_error)? else {
+        let Some(judged) = store::judge(tx, &row).map_err(finding_error)? else {
             return Ok(None);
         };
         store::keep_interaction(tx, recorded.id, &kept, KEPT_INTERACTIONS)
             .map_err(finding_error)?;
-        Ok(Some(doubted))
+        Ok(Some(judged))
     });
     let linked = ctx
         .findings
         .record_linked(cx, &info, report, then)
         .await
         .map_err(|e| CommandError::system(e.reason(), format!("a blind finding: {e}")))?;
-    Ok(linked.map(|(outcome, doubted)| (outcome.recorded.id, doubted)))
+    Ok(linked.map(|(outcome, judged)| (outcome.recorded.id, judged)))
 }
 
 /// bn-25qzi: an out-of-band store error inside a finding's write.
@@ -1647,6 +1690,19 @@ pub fn advice(blind: &OobBlind) -> Vec<Advice> {
                 format!(
                     "{} finding(s) were marked doubtful (doubt: control-late): the point's control label, sent with every payload where no application reads it, was called after the finding was decided, so something on the path may fetch the URLs it sees. The findings stay as they were and still fail --fail-on; see `teapot findings show ID`",
                     blind.doubted
+                ),
+            )
+            .with_command("teapot findings list"),
+        );
+    }
+    if blind.identity_doubted > 0 {
+        out.push(
+            Advice::new(
+                AdviceLevel::Warn,
+                crate::oob_identity::IDENTITY_DOUBT,
+                format!(
+                    "{} finding(s) were recorded doubtful by the identity bracket of a send that carried their label (doubt: session-drift, identity-probe-failed or identity-unread): the session the scan sent as may not have been the same principal right before and right after that send. The findings stay as they were and still fail --fail-on; see `teapot findings show ID`",
+                    blind.identity_doubted
                 ),
             )
             .with_command("teapot findings list"),
@@ -1706,8 +1762,12 @@ pub fn scan_advice(oob: &ScanOob) -> Vec<Advice> {
         .as_ref()
         .map_or_else(Vec::new, advice)
         .into_iter()
-        .filter(|a| a.kind != PENDING)
+        .filter(|a| a.kind != PENDING && a.kind != crate::oob_identity::IDENTITY_DOUBT)
         .collect();
+    // bn-3gsw1: what the identity probe found, said once.
+    if let Some(advice) = oob.identity.as_ref().and_then(crate::oob_identity::advice) {
+        out.push(advice);
+    }
     if oob.undecided > 0 {
         let when = oob.decide_after.as_deref().map_or_else(
             || "run `teapot oob poll`".to_owned(),
@@ -1835,6 +1895,7 @@ async fn wait_for(
 /// `undecided`, `decide_after`, `reason`).
 ///
 /// `wait`: `--oob-wait`; `None`: the default bound ([`default_wait`]).
+/// bn-3gsw1: the identity part is what the job's brackets found.
 pub async fn end_stage(
     cx: &Cx,
     engine: &EngineCtx,
@@ -1843,6 +1904,9 @@ pub async fn end_stage(
     wait: Option<Duration>,
     oob: &mut ScanOob,
 ) {
+    if let Some(part) = with_lane(job.id().0, |lane| lane.part()) {
+        oob.identity = Some(part);
+    }
     let tally = labels.tally();
     oob.labels = tally.minted;
     oob.sends = tally.sends;

@@ -390,7 +390,7 @@ pub(crate) async fn send_as<R: Resolve + 'static, D: Dial>(
 ) -> Result<Answer, Ended> {
     let one = JobSend {
         message,
-        parent: target.flow,
+        parent: Some(target.flow),
         destination: &target.destination,
         listed: &target.listed,
         label,

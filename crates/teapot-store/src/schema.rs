@@ -65,6 +65,11 @@
 //! a control's `doubt_source` (the interaction of its first `control`
 //! verdict; filled from a v20 store's earliest) and the
 //! `oob_labels_unpropagated` index of the called controls never searched.
+//! Version 22 is `sql/v22_oob_identity.sql` (bn-3gsw1, plan 9.12): the
+//! blind scans' identity brackets (`oob_sends.identity`, one per send that
+//! carried a label) and a finding's doubt reasons `session-drift`,
+//! `identity-probe-failed` and `identity-unread`; `findings.doubt` is made
+//! again with its values.
 //!
 //! Migrations run only under the engine lock (plan 5.1): see
 //! [`crate::project::ProjectDir::acquire`]. Every connection checks the result
@@ -216,6 +221,12 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 21,
         sql: &[include_str!("../sql/v21_oob_doubt_source.sql")],
+    },
+    // bn-3gsw1 (plan 9.12): the identity brackets and their doubt reasons
+    // (tests/schema_v22.rs).
+    Migration {
+        version: 22,
+        sql: &[include_str!("../sql/v22_oob_identity.sql")],
     },
 ];
 

@@ -553,6 +553,11 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
         "set_cookie_pair",
         SLICE,
     ),
+    (
+        "teapot-core/src/correlate/extract.rs",
+        "set_cookie_exact",
+        SLICE,
+    ),
     ("teapot-core/src/correlate/extract.rs", "new", CAP),
     ("teapot-core/src/correlate/mod.rs", "correlate", CAP),
     ("teapot-core/src/correlate/search.rs", "key", SLICE),

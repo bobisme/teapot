@@ -259,6 +259,10 @@ impl<'a> Source<'a> {
         row.endpoint.template = self.text(&row.endpoint.template);
         if let Some(doubt) = &mut row.doubt {
             doubt.source = self.text(&doubt.source);
+            // bn-3gsw1: a probe's why can quote a refusal's message.
+            if let Some(identity) = &mut doubt.identity {
+                identity.why = identity.why.as_deref().map(|w| self.text(w));
+            }
         }
         if let Some(point) = &mut row.point {
             point.point = self.json(std::mem::take(&mut point.point));

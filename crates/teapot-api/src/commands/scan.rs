@@ -361,6 +361,39 @@ pub struct ScanOob {
     /// What the scan's own poll judged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched: Option<crate::commands::oob::OobBlind>,
+    /// The identity probe of the session the scan sent as
+    /// (session drift); absent when it sent as no named session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<ScanOobIdentity>,
+}
+
+/// What a blind scan's identity probe found: the session's
+/// probe page, sent as the session right before and right after each send
+/// that carries a label, read by its principal rule.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScanOobIdentity {
+    /// The session the scan sent as.
+    pub session: String,
+    /// `unchecked` (the session declares no probe page or no principal
+    /// rule: drift was not checked), `pending` (while the scan runs),
+    /// `unsent` (no send carried a label, so none was bracketed), `same`
+    /// (every send's probes before and after read one principal), or the
+    /// first doubt a send's bracket gave: `session-drift`,
+    /// `identity-probe-failed` or `identity-unread`.
+    pub state: String,
+    /// Which send and probe, and what went wrong, for a doubt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// Sends that carried a label and were bracketed.
+    #[serde(default)]
+    pub brackets: u64,
+    /// Of those, the ones whose bracket gave a doubt.
+    #[serde(default)]
+    pub doubted: u64,
+    /// Probes sent: one before and one after each bracketed send, less one
+    /// for each send that shared the probe after the send before it.
+    #[serde(default)]
+    pub probes: u64,
 }
 
 /// Arguments of `teapot scan status`.

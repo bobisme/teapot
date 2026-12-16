@@ -348,6 +348,20 @@ expression: pretty(schema)
             "minimum": 0,
             "type": "integer"
           },
+          "identity_doubted": {
+            "description": "Findings this collection recorded doubtful by the identity\nbracket of a send that carried their label (`doubt: session-drift`,\n`identity-probe-failed` or `identity-unread`). They stay findings\nand still fail `--fail-on`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "identity_doubted_ids": {
+            "description": "Their ids (the first 50). Absent when none.",
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
+          },
           "inconclusive": {
             "description": "The points that could not be decided (the first 50), once\nper label and verdict.",
             "items": {
@@ -757,6 +771,17 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "identity": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ScanOobIdentity"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The identity probe of the session the scan sent as\n(session drift); absent when it sent as no named session."
+          },
           "labels": {
             "description": "Labels minted (one per point, check and scan), controls not\ncounted.",
             "format": "uint64",
@@ -828,6 +853,52 @@ expression: pretty(schema)
           "sends",
           "wait_secs",
           "polled"
+        ],
+        "type": "object"
+      },
+      "ScanOobIdentity": {
+        "description": "What a blind scan's identity probe found: the session's\nprobe page, sent as the session right before and right after each send\nthat carries a label, read by its principal rule.",
+        "properties": {
+          "brackets": {
+            "default": 0,
+            "description": "Sends that carried a label and were bracketed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "doubted": {
+            "default": 0,
+            "description": "Of those, the ones whose bracket gave a doubt.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "probes": {
+            "default": 0,
+            "description": "Probes sent: one before and one after each bracketed send, less one\nfor each send that shared the probe after the send before it.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session": {
+            "description": "The session the scan sent as.",
+            "type": "string"
+          },
+          "state": {
+            "description": "`unchecked` (the session declares no probe page or no principal\nrule: drift was not checked), `pending` (while the scan runs),\n`unsent` (no send carried a label, so none was bracketed), `same`\n(every send's probes before and after read one principal), or the\nfirst doubt a send's bracket gave: `session-drift`,\n`identity-probe-failed` or `identity-unread`.",
+            "type": "string"
+          },
+          "why": {
+            "description": "Which send and probe, and what went wrong, for a doubt.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "session",
+          "state"
         ],
         "type": "object"
       },

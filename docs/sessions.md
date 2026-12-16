@@ -103,6 +103,26 @@ Everything else stays strict at every length: a password, a hidden field,
 a token, an `Authorization` value. A password of three bytes still refuses
 the capture.
 
+## Who the session is: the identity probe
+
+The page `sessions check` asks is the session's `probe` in `config.toml`.
+When that page names the logged-in user, `principal` says how to read the
+name from its answer, as a macro step's extract rule without its variable:
+
+```toml
+[sessions.alice]
+probe = "https://app.example.test/api/me"
+principal = { from = "json_pointer", expr = "/user" }
+```
+
+A blind scan reads the name right before and right after each send that
+carries a label, and marks a finding doubtful when a send of its label
+read two names or a probe failed (docs/oob.md, "Session drift"). The name
+is read exactly (nothing trimmed; for JSON, its type too) and kept only as
+a salted SHA-256 digest, never shown. `principal` needs `probe` (`sessions capture`
+proposes one). `config set` refuses every key of a session, so write
+`principal` in `config.toml` and restart the engine.
+
 ## Credentials in a macro URL
 
 A macro file that holds a literal credential is refused when it is loaded

@@ -839,8 +839,14 @@ pub fn decode_base64(text: &str) -> Result<Vec<u8>, ProblemKind> {
         .map_err(|e| ProblemKind::Base64(e.to_string()))
 }
 
-/// Checks an extract expression for its kind.
-fn check_expr(from: ExtractFrom, expr: &str) -> Result<(), String> {
+/// Checks an extract expression for its kind: the one check of every
+/// extract rule, a macro step's and (bn-3gsw1) a session's principal rule
+/// (`crate::session::PrincipalRule`).
+///
+/// # Errors
+///
+/// Why the expression is refused.
+pub fn check_expr(from: ExtractFrom, expr: &str) -> Result<(), String> {
     if expr.len() > MAX_EXPR_BYTES {
         return Err(format!("longer than {MAX_EXPR_BYTES} bytes"));
     }

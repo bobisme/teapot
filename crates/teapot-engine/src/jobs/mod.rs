@@ -2166,6 +2166,14 @@ impl JobRef {
         self.shared.account().counters()
     }
 
+    /// bn-3gsw1: requests admitted so far, and those admitted and not yet
+    /// settled, read together (`crate::oob_identity`).
+    #[must_use]
+    pub fn admissions(&self) -> (u64, u64) {
+        let account = self.shared.account();
+        (account.admitted(), account.in_flight())
+    }
+
     /// Its refusals so far: counted by reason, and the first ones listed
     /// (bn-11yf: the browser crawl's result).
     #[must_use]

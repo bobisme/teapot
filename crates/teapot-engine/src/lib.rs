@@ -51,6 +51,7 @@ pub mod obs;
 pub mod oob;
 // bn-283t: the blind checks' labels, sends and verdicts.
 pub mod oob_blind;
+pub mod oob_identity;
 mod operator_edit;
 pub mod passthrough;
 pub mod pipeline;

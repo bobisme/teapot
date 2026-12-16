@@ -702,6 +702,7 @@ fn control_doubt(conn: &Connection, control: &str) -> Result<Option<crate::findi
                 label: control.to_owned(),
                 source: r.get(2)?,
                 source_verified: r.get(3)?,
+                identity: None,
             })
         })
         .optional()?)
@@ -828,6 +829,135 @@ pub fn doubt_unclaimed(
         marked.extend(doubt_controlled(conn, &control, at_ns)?);
     }
     Ok(marked)
+}
+
+// ---- bn-3gsw1: the identity brackets ---------------------------------------------
+
+/// bn-3gsw1: a probe that read a principal.
+pub const PROBE_READ: &str = "read";
+/// bn-3gsw1: a probe that got no usable answer.
+pub const PROBE_FAILED: &str = "failed";
+/// bn-3gsw1: a probe whose answer did not hold the principal.
+pub const PROBE_UNREAD: &str = "unread";
+
+/// bn-3gsw1: what one identity probe read (a side of a [`Bracket`]).
+///
+/// `digest` is the full SHA-256 of the principal read, salted by the scan
+/// job (`teapot_core::session::principal_digest`), never the name; it is
+/// compared and never shown.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IdentityProbe {
+    /// [`PROBE_READ`], [`PROBE_FAILED`] or [`PROBE_UNREAD`].
+    pub outcome: String,
+    /// The digest of the principal read (`read` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    /// What failed, in words (`failed` and `unread`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// The answer's status, when there was one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// The probe's flow, when one was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<u64>,
+    /// When it was answered or failed (RFC 3339, the engine's clock).
+    pub at: String,
+}
+
+/// bn-3gsw1: the identity bracket of one send that carried a label
+/// (`oob_sends.identity`, store v22): the probe right before the send and
+/// the one right after it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Bracket {
+    /// The session the scan sent as.
+    pub session: String,
+    /// Read right before the send (possibly the one after the send before,
+    /// when nothing else of the job went between).
+    pub before: IdentityProbe,
+    /// Read right after it.
+    pub after: IdentityProbe,
+}
+
+impl Bracket {
+    /// The doubt this bracket gives a finding of send `send`'s label, if
+    /// any: the probe before failed or read no name, then the probe after,
+    /// then two digests that differ. `None` when both read one principal.
+    #[must_use]
+    pub fn doubt(&self, send: u64) -> Option<crate::findings::Doubt> {
+        use crate::findings::{
+            DOUBT_IDENTITY_UNREAD, DOUBT_PROBE_FAILED, DOUBT_SESSION_DRIFT, Doubt, IdentityDoubt,
+        };
+        let make = |reason: &str, probe: Option<&str>, about: &IdentityProbe| Doubt {
+            reason: reason.to_owned(),
+            at: about.at.clone(),
+            interaction: String::new(),
+            label: String::new(),
+            source: String::new(),
+            source_verified: None,
+            identity: Some(IdentityDoubt {
+                session: self.session.clone(),
+                probe: probe.map(str::to_owned),
+                why: probe.and_then(|_| about.why.clone()),
+                send: Some(send),
+                flow: about.flow,
+            }),
+        };
+        let judged = |probe: &IdentityProbe, which: &str| match probe.outcome.as_str() {
+            PROBE_READ if probe.digest.is_some() => None,
+            PROBE_UNREAD => Some(make(DOUBT_IDENTITY_UNREAD, Some(which), probe)),
+            _ => Some(make(DOUBT_PROBE_FAILED, Some(which), probe)),
+        };
+        judged(&self.before, "before")
+            .or_else(|| judged(&self.after, "after"))
+            .or_else(|| {
+                (self.before.digest != self.after.digest)
+                    .then(|| make(DOUBT_SESSION_DRIFT, None, &self.after))
+            })
+    }
+}
+
+/// bn-3gsw1: keeps `bracket` with the send of `flow` that carried `label`,
+/// once: false when the send is not recorded or has its bracket already.
+///
+/// # Errors
+///
+/// SQLite errors, and a bracket that does not fit its column.
+pub fn bracket_send(conn: &Connection, label: &str, flow: u64, bracket: &Bracket) -> Result<bool> {
+    let text = serde_json::to_string(bracket).map_err(|e| OobStoreError::Detail(e.to_string()))?;
+    let n = conn
+        .prepare_cached(
+            "UPDATE oob_sends SET identity = ?3 WHERE label = ?1 AND flow = ?2 AND identity IS NULL",
+        )?
+        .execute(params![label, opt_i64(Some(flow)), text])?;
+    Ok(n > 0)
+}
+
+/// bn-3gsw1: the doubt the brackets of `label`'s sends give its finding:
+/// the first that gives one, in the order of [`sends`]. `None` when none
+/// does, and when no send of it has a bracket (its scan had no probe).
+///
+/// # Errors
+///
+/// SQLite errors, and a bracket that does not read.
+pub fn label_doubt(conn: &Connection, label: &str) -> Result<Option<crate::findings::Doubt>> {
+    let rows: Vec<(u64, String)> = conn
+        .prepare_cached(
+            "SELECT flow, identity FROM oob_sends WHERE label = ?1 AND identity IS NOT NULL \
+             ORDER BY written_ns IS NULL, written_ns, flow",
+        )?
+        .query_map([label], |r| {
+            Ok((opt_u64(r.get(0)?).unwrap_or(0), r.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for (flow, text) in rows {
+        let bracket: Bracket =
+            serde_json::from_str(&text).map_err(|e| OobStoreError::Detail(e.to_string()))?;
+        if let Some(doubt) = bracket.doubt(flow) {
+            return Ok(Some(doubt));
+        }
+    }
+    Ok(None)
 }
 
 /// bn-76hd: how many interactions of ended scans' check labels have no
@@ -960,6 +1090,16 @@ pub struct VerdictRow {
     pub at: i64,
 }
 
+/// What [`judge`] marked doubtful with a verdict it wrote.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Judged {
+    /// Findings marked `control-late` (the control's doubt).
+    pub doubted: Vec<i64>,
+    /// bn-3gsw1: the verdict's finding, when the identity brackets of its
+    /// label's sends marked it ([`label_doubt`]).
+    pub identity: Option<i64>,
+}
+
 /// Writes a verdict once. `Ok(false)`: the interaction had one already
 /// (another poll judged it first), and nothing changed.
 ///
@@ -991,6 +1131,13 @@ pub fn insert_verdict(conn: &Connection, row: &VerdictRow) -> Result<bool> {
 /// - a verdict that names a finding (`finding`) marks it when the point's
 ///   control has a doubt source.
 ///
+/// bn-3gsw1: a verdict that names a finding first marks it with the doubt
+/// the identity brackets of its label's sends give ([`label_doubt`]): that
+/// doubt is fixed when the finding is decided (the sends are recorded), so
+/// it is written with the finding, in the same transaction, by this one
+/// path. A finding keeps its first doubt, so a late control's doubt does
+/// not replace it, nor the other way round.
+///
 /// Review th-2qfx3s: besides the one search per control, every statement
 /// reads or writes one row by its key, so a control called 100,000 times
 /// costs each later verdict the same as the second.
@@ -999,7 +1146,7 @@ pub fn insert_verdict(conn: &Connection, row: &VerdictRow) -> Result<bool> {
 ///
 /// SQLite errors (an interaction or label the project does not hold is
 /// refused by the foreign keys), and a doubt that does not fit its column.
-pub fn judge(conn: &Connection, row: &VerdictRow) -> Result<Option<Vec<i64>>> {
+pub fn judge(conn: &Connection, row: &VerdictRow) -> Result<Option<Judged>> {
     let written = conn
         .prepare_cached(
             "INSERT INTO oob_verdicts (interaction, label, verdict, finding, late, at) \
@@ -1016,11 +1163,16 @@ pub fn judge(conn: &Connection, row: &VerdictRow) -> Result<Option<Vec<i64>>> {
     if written != 1 {
         return Ok(None);
     }
-    let mut marked = Vec::new();
-    if let Some(finding) = row.finding
-        && doubt_finding(conn, finding, &row.label)?
-    {
-        marked.push(finding);
+    let mut judged = Judged::default();
+    if let Some(finding) = row.finding {
+        if let Some(doubt) = label_doubt(conn, &row.label)?
+            && crate::findings::mark_doubt(conn, finding, &doubt)?
+        {
+            judged.identity = Some(finding);
+        }
+        if doubt_finding(conn, finding, &row.label)? {
+            judged.doubted.push(finding);
+        }
     }
     if row.verdict == VERDICT_CONTROL {
         // The first `control` verdict decides the control's doubt; a later
@@ -1028,9 +1180,11 @@ pub fn judge(conn: &Connection, row: &VerdictRow) -> Result<Option<Vec<i64>>> {
         // nothing.
         conn.prepare_cached(DECIDE_SOURCE)?
             .execute(params![row.label, row.interaction])?;
-        marked.extend(doubt_controlled(conn, &row.label, row.at)?);
+        judged
+            .doubted
+            .extend(doubt_controlled(conn, &row.label, row.at)?);
     }
-    Ok(Some(marked))
+    Ok(Some(judged))
 }
 
 /// The verdict word of an interaction of a control label.
@@ -1569,7 +1723,10 @@ mod tests {
             late: false,
             at: 20,
         };
-        judge(conn, &verdict).expect("verdict").expect("written")
+        judge(conn, &verdict)
+            .expect("verdict")
+            .expect("written")
+            .doubted
     }
 
     /// Review th-2qfx3s, the reviewer's case: one control called many
@@ -1674,7 +1831,10 @@ mod tests {
             late: true,
             at,
         };
-        judge(conn, &verdict).expect("verdict").expect("written")
+        judge(conn, &verdict)
+            .expect("verdict")
+            .expect("written")
+            .doubted
     }
 
     /// Review th-1u58og: a control's late check does work bounded by the

@@ -40,8 +40,9 @@ use crate::upstream::resolve::Resolve;
 pub struct JobSend<'a> {
     /// The message, built from the stored flow's [`replay_source`](crate::replay::replay_source).
     pub message: Message,
-    /// The stored flow: the send's parent.
-    pub parent: FlowId,
+    /// The stored flow: the send's parent. bn-3gsw1: `None` for a request
+    /// no stored flow gave (a scan's identity probe).
+    pub parent: Option<FlowId>,
     /// The flow's own destination, and only there.
     pub destination: &'a Destination,
     /// `GET /path`, for a refusal row (never a value).
@@ -71,6 +72,8 @@ pub struct Answer {
     pub body: Vec<u8>,
     /// The session sender or the job saw a challenge in it.
     pub blocked: bool,
+    /// bn-3gsw1: the answer matched the session's logged-out rule.
+    pub logged_out: bool,
 }
 
 /// Why a send gave no answer. Never a judgement.
@@ -136,7 +139,7 @@ pub async fn send<R: Resolve + 'static, D: Dial>(
         Err(AdmitError::Ended(ended)) => return Err(Ended::Ended(ended)),
         Err(AdmitError::Skipped(_)) => return Err(Ended::Blocked),
     };
-    let mut send = Send::replay(message, destination.clone(), Some(parent));
+    let mut send = Send::replay(message, destination.clone(), parent);
     send.origin = origin;
     send.kind = WorkKind::Job;
     send.label = label;
@@ -164,6 +167,7 @@ pub async fn send<R: Resolve + 'static, D: Dial>(
     admission.sent();
     *written += 1;
     let blocked = answered.blocked().cloned();
+    let logged_out = answered.is_logged_out();
     if !answered.job_block_accounted() {
         job.record_block(&request_target.host, blocked.as_ref());
     }
@@ -207,5 +211,6 @@ pub async fn send<R: Resolve + 'static, D: Dial>(
         headers,
         body,
         blocked: blocked.is_some(),
+        logged_out,
     })
 }

@@ -223,28 +223,92 @@ pub struct FindingRow {
 /// label was called after the finding was decided.
 pub const DOUBT_CONTROL_LATE: &str = "control-late";
 
+/// bn-3gsw1: the reason word of a session that switched principal.
+///
+/// The identity probe read one principal right before a send that carried
+/// the finding's label and another right after it (scourge ADR SSRF-06).
+pub const DOUBT_SESSION_DRIFT: &str = "session-drift";
+
+/// bn-3gsw1: the reason word of a failed identity probe.
+///
+/// A probe before or after a send that carried the finding's label got no
+/// usable answer (no whole answer, a refusal, a challenge, a logged-out
+/// answer, a status that is not 2xx).
+pub const DOUBT_PROBE_FAILED: &str = "identity-probe-failed";
+
+/// bn-3gsw1: the reason word of a blind finding whose send's identity
+/// probe got an answer that did not hold the principal its rule reads.
+pub const DOUBT_IDENTITY_UNREAD: &str = "identity-unread";
+
+/// Every reason a doubt may give (the column's CHECK, store v21).
+pub const DOUBT_REASONS: [&str; 4] = [
+    DOUBT_CONTROL_LATE,
+    DOUBT_SESSION_DRIFT,
+    DOUBT_PROBE_FAILED,
+    DOUBT_IDENTITY_UNREAD,
+];
+
 /// bn-9ys7f: why a finding is doubtful (`findings.doubt`, a JSON object).
 ///
-/// Only [`DOUBT_CONTROL_LATE`] today: the blind check's control label,
-/// sent with every payload where no application reads it, was called after
-/// the finding was decided, so something on the path may fetch the URLs
-/// it sees, and the finding's callback may have been that path's.
+/// [`DOUBT_CONTROL_LATE`]: the blind check's control label, sent with
+/// every payload where no application reads it, was called after the
+/// finding was decided, so something on the path may fetch the URLs it
+/// sees, and the finding's callback may have been that path's. `at`,
+/// `interaction`, `label`, `source` and `source_verified` describe the
+/// control's call.
+///
+/// bn-3gsw1: [`DOUBT_SESSION_DRIFT`], [`DOUBT_PROBE_FAILED`] and
+/// [`DOUBT_IDENTITY_UNREAD`]: the identity bracket of a send that carried
+/// the label ([`IdentityDoubt`], in `identity`); `at` is the time of the
+/// probe the reason is about, and the control's fields are empty (absent
+/// in JSON; `source_verified` null).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Doubt {
-    /// `control-late`.
+    /// One of [`DOUBT_REASONS`].
     pub reason: String,
     /// When the control's interaction arrived (RFC 3339, the out-of-band
-    /// server's clock).
+    /// server's clock), or when the identity probe was answered (the
+    /// engine's clock).
     pub at: String,
     /// The control's interaction (`teapot oob show ID`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub interaction: String,
     /// The control label.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
     /// The interaction's source address and port.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source: String,
     /// Whether that source is verified (TCP); false for DNS over UDP, null
-    /// when the server did not say.
+    /// when the server did not say (and for an identity doubt).
+    #[serde(default)]
     pub source_verified: Option<bool>,
+    /// bn-3gsw1: the identity probe, for its three reasons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<IdentityDoubt>,
+}
+
+/// bn-3gsw1: what the identity bracket of one send found, in a finding's
+/// doubt. It names the probes by their flows; it never holds a principal's
+/// name or digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityDoubt {
+    /// The session the scan sent as.
+    pub session: String,
+    /// `before` or `after` the send: the probe that failed or read no name;
+    /// absent for a drift.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<String>,
+    /// What went wrong with that probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// The send the bracket is about: the flow that carried the label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send: Option<u64>,
+    /// The flow of the probe the reason is about (for a drift, the probe
+    /// after the send).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<u64>,
 }
 
 /// One stored evidence row.
@@ -801,12 +865,13 @@ pub fn set_verify(
 ///
 /// # Errors
 ///
-/// [`FindingError::Invalid`] for a doubt over its bound or with another
-/// reason; SQLite errors.
+/// [`FindingError::Invalid`] for a doubt over its bound or with a reason
+/// not in [`DOUBT_REASONS`]; SQLite errors.
 pub fn mark_doubt(conn: &Connection, id: i64, doubt: &Doubt) -> Result<bool, FindingError> {
-    if doubt.reason != DOUBT_CONTROL_LATE {
+    if !DOUBT_REASONS.contains(&doubt.reason.as_str()) {
         return Err(FindingError::Invalid(format!(
-            "a doubt's reason is {DOUBT_CONTROL_LATE}"
+            "a doubt's reason is one of {}",
+            DOUBT_REASONS.join(", ")
         )));
     }
     let text = serde_json::to_string(doubt)?;

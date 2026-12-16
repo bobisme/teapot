@@ -1879,6 +1879,7 @@ async fn send_message(
         destination.host.clone(),
         destination.port,
     );
+    let before = Box::pin(identity_before(cx, engine, call, kind)).await;
     let admission = match admit_one(cx, call, &label, &request_target, on_lane).await? {
         Ok(admission) => admission,
         Err(refusal) => return Ok(refusal),
@@ -1975,8 +1976,7 @@ async fn send_message(
     };
     state(call).own(hop.flow);
     if let Some(written) = &written {
-        let written_ns = written.whole_at().map(crate::commands::oob::nanos);
-        Box::pin(record_carried(cx, engine, call, hop.flow, written_ns)).await;
+        Box::pin(record_carried(cx, engine, call, hop.flow, written, before)).await;
     }
     let mut r = hop_response(call, job, hop, blocked.as_ref())?;
     // bn-3bhm: a read-back answered logged out is not a page read: no
@@ -1991,22 +1991,57 @@ async fn send_message(
     Ok(r)
 }
 
+/// bn-3gsw1: the reading right before a send of `kind` that carries a
+/// label: its identity bracket's first side (`crate::oob_identity`).
+/// `None` for any other send, and for a job with no identity lane. Called
+/// before the send's admission: the probe takes its own.
+async fn identity_before(
+    cx: &Cx,
+    engine: &EngineCtx,
+    call: &Active,
+    kind: Kind,
+) -> Option<teapot_store::oob::IdentityProbe> {
+    let carries = matches!(kind, Kind::Payload | Kind::Control) && state(call).carrying.is_some();
+    if !carries {
+        return None;
+    }
+    Box::pin(crate::oob_identity::before(cx, engine, &call.run.job)).await
+}
+
+/// bn-3gsw1: the bracket of a send that had a reading `before` it: the
+/// reading right after it is taken now.
+async fn identity_after(
+    cx: &Cx,
+    engine: &EngineCtx,
+    job: &JobRef,
+    before: Option<teapot_store::oob::IdentityProbe>,
+) -> Option<teapot_store::oob::Bracket> {
+    Box::pin(crate::oob_identity::after(cx, engine, job, before?)).await
+}
+
 /// bn-283t: records that payload `flow` carried the run's label, when it
 /// did. A send that carried it and is not recorded (no flow, the store
 /// refused) leaves the run unevaluated.
 ///
-/// bn-bpe4: `written_ns` is when the sender finished writing the request
+/// bn-bpe4: `written` tells when the sender finished writing the request
 /// (engine clock, [`crate::replay::WriteClock`]): the lower bound of the
 /// label's send window. `None` (the write failed midway, or the transport
 /// does not tell) is recorded as unknown, and the label then makes no
 /// finding (`oob_blind`, rule `write-unknown`).
+///
+/// bn-3gsw1: with a reading `before` the send, the reading right after it
+/// is taken first (the probe after the send, `crate::oob_identity`), and
+/// the send's identity bracket is recorded with it.
 async fn record_carried(
     cx: &Cx,
     engine: &EngineCtx,
     call: &Active,
     flow: Option<FlowId>,
-    written_ns: Option<i64>,
+    written: &crate::replay::WriteClock,
+    before: Option<teapot_store::oob::IdentityProbe>,
 ) {
+    let written_ns = written.whole_at().map(crate::commands::oob::nanos);
+    let bracket = Box::pin(identity_after(cx, engine, &call.run.job, before)).await;
     let Some(carried) = state(call).carrying.clone() else {
         return;
     };
@@ -2020,6 +2055,7 @@ async fn record_carried(
             flow.0,
             written_ns,
             carried.control,
+            bracket,
         )
         .await
         .map_err(|e| e.reason().to_owned()),

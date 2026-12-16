@@ -437,11 +437,91 @@ result: the scan stays incomplete, and the poll's reply counts the points
 it decided and their findings (late). The default wait decides every
 point within the scan ("The wait").
 
-The verdicts do not check that the session stayed the same principal
-from the first send to the last (session drift). That needs an identity
-probe: a request whose answer names the principal the server sees, read
-before and after. Teapot has none; a session's logged-out rule says only
-logged in or not. A blind finding names the session the scan sent as.
+A blind finding names the session the scan sent as. Whether that session
+was the same principal right before and right after each send that carried
+the label is checked by the identity probe ("Session drift").
+
+### Session drift
+
+A callback proves that a party saw the label. If the session the scan
+sent as logged out, or became another user, around the send that carried
+the label, the finding may not be that user's. The identity probe checks it (scourge
+ADR SSRF-06). Declare it on the session, in `config.toml`:
+
+```toml
+[sessions.alice]
+probe = "https://app.example.test/api/me"            # a page that names the logged-in user
+principal = { from = "json_pointer", expr = "/user" } # how to read the name from it
+```
+
+`probe` is the page `teapot sessions check` asks. `principal` is a macro
+extract rule without its variable name: `from` is `json_pointer`,
+`css_selector`, `regex`, `header` or `set_cookie`, and `expr` is checked
+and read exactly as in a macro step. `principal` needs `probe`; a bad
+rule fails the config load.
+
+A scan whose blind checks run and that sends as such a session reads the
+name right before and right after each send that carries a label (each
+payload, and the point's path-fetch control): a bracket per send. Each
+probe is one `GET` of the probe page, as the session, admitted like the
+scan's other sends (scope, the pass, the budget), with no redirect
+followed. The probe before a send may log the session in, as any send of
+the scan would. The probe after never does, so a send that logged the
+session out shows as logged out. Each probe's flow carries the tag
+`identity-probe`.
+
+Sends one after another share a probe: the reading after a send is the
+reading before the next when it read a name and the scan admitted nothing
+else in between, so N sends in a row cost N+1 probes. A send that runs
+beside other sends gets its own probe before it.
+
+The name is read exactly: the bytes the rule reads, nothing trimmed, and
+for `json_pointer` the JSON type too, so `"alice"` and `" alice "` are two
+names, and so are the number `1` and the string `"1"`. A number is its own
+text, as the body writes it. A JSON `null`, an empty value or nothing at
+all reads no name; a `regex` rule reads nothing from a body that is not
+UTF-8. Each reading is kept as the full SHA-256 of the scan job, the type
+and the length-prefixed bytes, with the send (`oob_sends.identity`), and
+two readings are one name only when the digests are equal. Neither the
+name nor its digest is shown, logged or exported.
+
+A blind finding, recorded by the scan's end or by a later `teapot oob
+poll`, is marked doubtful when a bracket of a send that carried its label
+gives one of these (the first such send, in the order they were written):
+
+| Doubt | When |
+| --- | --- |
+| `identity-probe-failed` | a probe before or after the send got no usable answer: refused, no whole answer, a challenge, an answer that matched the session's logged-out rule, a status that is not 2xx |
+| `identity-unread` | a probe's answer did not hold a name where the rule reads |
+| `session-drift` | the probes before and after the send read different names |
+
+A doubt is information: the finding keeps its state and severity, and
+still fails `--fail-on`. The doubt says the session, the send (its flow),
+which probe and why, and the flow of that probe; never a name or a
+digest. `findings show`, the three exports and the scan's
+`findings.doubtful` list show it. The doubt is written with the finding
+and its verdict, in one write. A finding keeps its first doubt: one
+already doubtful (`control-late`) is not marked again, and a late
+control's doubt does not replace an identity doubt.
+
+The limit of the method: a bracket sees the name at its two ends only. A
+switch to another user and back inside one bracket is not seen. With one
+send at a time that window is the send's own round trip (the target
+switches, acts and switches back before it answers). With sends that run
+at the same time, another send of the scan can also run inside a bracket,
+and a switch and back made by those sends inside it is not seen either;
+`[jobs] concurrency = 1` narrows it to one send at a time per host.
+
+The scan's oob part has `identity`: the session, `state`, `why`, and the
+counts `brackets` (sends bracketed), `doubted` (of those, the ones that
+gave a doubt) and `probes` (probes sent). `state` is `same`, `unsent` (no
+send carried a label), `unchecked`, or the first doubt a bracket gave
+(`pending` while the scan runs). The advice `oob-identity-doubt` says the
+doubt once. With a named session that declares no `principal` (or no
+`probe`), nothing is sent: `state` is `unchecked`, and the advice
+`oob-drift-unchecked` says once that drift was not checked. With no named
+session, there is no `identity` and no advice. A poll's tally counts the
+findings it recorded doubtful by a bracket (`identity_doubted`).
 
 ### Deciding
 

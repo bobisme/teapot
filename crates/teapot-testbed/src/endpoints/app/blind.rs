@@ -38,6 +38,7 @@
 //! | `GET /app/blind/hdrscan` | The same for headers: every `http://` URL in any header's value is fetched, the query never |
 //! | `GET /app/blind/unfurlfirst` | An unfurler whose queue reorders (review th-3jbqc1): the URL of the first query field is fetched at once, the URLs of the other fields are queued until `flush`, whatever `defer` says |
 //! | `GET /app/blind/fetchcred` | PLANTED SSRF that leaks a credential (review th-zpzef8): fetches the query field `url` twice, its query each time padded with `x` so that a URL password of the target's own (`https://alice:TopSecret123@host/`, then with `%40` for the `@`) ends at the 256th byte of the request target |
+//! | `GET /app/blind/fetchflip` | PLANTED SSRF that switches the caller's principal and back (bn-3gsw1, review th-2gopp4): a request whose query field `url` is an `http://` URL with a literal address fetches it, and the caller's session (its `sid` cookie) then belongs to `bob`, so a page that names the logged-in user (`/app/me/identity`) names bob after it; the caller's next request here gives the session back to `alice` |
 //! | `GET /app/blind/resolve` | PLANTED SSRF by name (bn-bpe4): the host name of the query field `url` (an `http://` or `https://` URL, or a bare name) is looked up as a recursive resolver asks: one `A` query with a random id, no recursion asked, an EDNS0 OPT record and the name in mixed case; a literal address is not looked up and nothing is fetched |
 
 use std::io::{self, Read as _, Write as _};
@@ -118,6 +119,12 @@ pub const ROUTES: &[AppRoute] = &[
         "/app/blind/fetchcred",
         "fetchcred",
         "PLANTED SSRF: fetches url twice with a credential of its own",
+    ),
+    AppRoute::new(
+        "GET",
+        "/app/blind/fetchflip",
+        "fetchflip",
+        "PLANTED SSRF: fetches url as bob, then the caller is alice again",
     ),
     AppRoute::new(
         "GET",
@@ -557,11 +564,35 @@ fn simulate_shell(host: &str) {
     }
 }
 
+/// bn-3gsw1: the sessions `fetchflip` gave to bob, by token.
+static FLIPPED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// bn-3gsw1: `fetchflip`: after a request that `fetched`, the caller's
+/// session belongs to bob; the caller's next request gives it back to
+/// alice (alice, then bob, then alice).
+fn flip_principal(call: &Call, fetched: bool) {
+    let Some(token) = super::auth::session_token(call) else {
+        return;
+    };
+    let mut flipped = FLIPPED.lock().unwrap_or_else(PoisonError::into_inner);
+    let user = if let Some(at) = flipped.iter().position(|t| t == token) {
+        flipped.swap_remove(at);
+        "alice"
+    } else if fetched && flipped.len() < 64 {
+        flipped.push(token.to_owned());
+        "bob"
+    } else {
+        return;
+    };
+    drop(flipped);
+    super::state::with(|s| s.switch_session(token, user));
+}
+
 /// What route `id` does with the request and `body`; always `ok`.
 fn handle(id: &str, req: &Request, body: &[u8]) -> Out {
     let query = req.query.as_bytes();
     match id {
-        "fetch" => fetch_url(&field(query, "url")),
+        "fetch" | "fetchflip" => fetch_url(&field(query, "url")),
         "fetchhex" => {
             if let Some(url) = unhex(&field(query, "u")) {
                 fetch_url(&url);
@@ -643,6 +674,10 @@ pub async fn serve<S: Stream>(conn: &mut Conn<S>, req: &Request, call: &Call) ->
         Vec::new()
     };
     let out = handle(call.id, req, &body);
+    if call.id == "fetchflip" {
+        let fetched = http_target(&field(req.query.as_bytes(), "url")).is_some();
+        flip_principal(call, fetched);
+    }
     let headers: Vec<(&str, &str)> = out.headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
     conn.respond(req, out.status, &headers, &out.body).await
 }

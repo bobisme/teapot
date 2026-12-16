@@ -255,6 +255,43 @@ fn callbacks_lines(out: &mut dyn Write, detail: &serde_json::Value) -> Result<()
     Ok(())
 }
 
+/// bn-9ys7f: a finding's doubt as one line. bn-3gsw1: an identity doubt
+/// names the session, the send, the probe and why (never a principal).
+fn doubt_line(out: &mut dyn Write, doubt: &crate::findings::Doubt) -> Result<(), ExportError> {
+    if let Some(identity) = &doubt.identity {
+        let what = match (identity.probe.as_deref(), identity.why.as_deref()) {
+            (Some(probe), Some(why)) => {
+                format!("the {} identity probe: {}", text(probe), text(why))
+            }
+            (Some(probe), None) => format!("the {} identity probe", text(probe)),
+            (None, _) => {
+                "the identity probes before and after it read different principals".to_owned()
+            }
+        };
+        let send = identity
+            .send
+            .map_or_else(String::new, |f| format!("send flow {f}, "));
+        writeln!(
+            out,
+            "- Doubt: {}: session {}, {send}{what} (at {})",
+            text(&doubt.reason),
+            code(&identity.session),
+            text(&doubt.at)
+        )?;
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "- Doubt: {}: control label {} was called at {} from {}, after the finding was decided (interaction {})",
+        text(&doubt.reason),
+        code(&doubt.label),
+        text(&doubt.at),
+        code(&doubt.source),
+        code(&doubt.interaction)
+    )?;
+    Ok(())
+}
+
 fn finding_section(out: &mut dyn Write, f: &Exported) -> Result<(), ExportError> {
     let row = &f.row;
     writeln!(out, "### {}. {}\n", row.id, text(&row.title))?;
@@ -296,15 +333,7 @@ fn finding_section(out: &mut dyn Write, f: &Exported) -> Result<(), ExportError>
     }
     // bn-9ys7f: a doubt is information; the finding still counts.
     if let Some(doubt) = &row.doubt {
-        writeln!(
-            out,
-            "- Doubt: {}: control label {} was called at {} from {}, after the finding was decided (interaction {})",
-            text(&doubt.reason),
-            code(&doubt.label),
-            text(&doubt.at),
-            code(&doubt.source),
-            code(&doubt.interaction)
-        )?;
+        doubt_line(out, doubt)?;
     }
     callbacks_lines(out, &row.detail)?;
     writeln!(out, "- Reproduction: {}", text(&row.repro_state))?;

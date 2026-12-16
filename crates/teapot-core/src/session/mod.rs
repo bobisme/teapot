@@ -75,8 +75,10 @@ pub mod csrf;
 pub mod logged_out;
 pub mod login;
 mod origin;
+mod principal;
 
 pub use origin::{MAX_ORIGIN_LEN, OriginError, OriginPattern};
+pub use principal::{PRINCIPAL_VARIABLE, PrincipalRule, digest as principal_digest};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -983,6 +985,13 @@ pub enum SessionError {
         /// What is wrong.
         why: &'static str,
     },
+    /// bn-3gsw1: a principal rule is not usable: its expression is
+    /// refused for its kind, or the session declares no probe page.
+    #[error("principal rule is not usable: {why}")]
+    BadPrincipal {
+        /// What is wrong.
+        why: String,
+    },
     /// bn-oy72: a probe URL is not one `sessions check` can send.
     #[error("probe URL {url:?} is not valid: {why}")]
     BadProbe {
@@ -1465,7 +1474,7 @@ impl SessionState {
 ///
 /// The live fields (`jar`, `headers` values, `origins`, `csrf`, `state`,
 /// `login_generation`, times) are kept in `project.db`; `login`,
-/// `logged_out` and `probe` are declared in config.toml and filled in by the caller
+/// `logged_out`, `probe` and `principal` are declared in config.toml and filled in by the caller
 /// that loads both.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
@@ -1483,6 +1492,11 @@ pub struct Session {
     /// (declared; `sessions capture` proposes it): an `http` or `https` URL
     /// with no query, checked by `teapot_store::config::sessions`.
     pub probe: Option<String>,
+    /// bn-3gsw1: the rule that reads the logged-in principal from the
+    /// probe page's answer (declared, `[sessions.<name>] principal`): the
+    /// identity probe a blind scan sends right before and right after each
+    /// send that carries a label (docs/oob.md, "Session drift").
+    pub principal: Option<PrincipalRule>,
     /// CSRF tokens.
     pub csrf: CsrfState,
     /// Active or paused.
@@ -1510,6 +1524,7 @@ impl Session {
             login: None,
             logged_out: None,
             probe: None,
+            principal: None,
             csrf: CsrfState::new(),
             state: SessionState::Active,
             login_generation: 0,

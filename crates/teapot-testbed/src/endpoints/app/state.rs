@@ -416,6 +416,16 @@ impl State {
             .and_then(|s| Self::user(&s.user))
     }
 
+    /// bn-3gsw1: the session `token` now belongs to `user` (a server-side
+    /// switch of principal behind an unchanged cookie); whether it existed.
+    pub fn switch_session(&mut self, token: &str, user: &str) -> bool {
+        self.sessions
+            .iter_mut()
+            .find(|s| s.token == token)
+            .map(|s| user.clone_into(&mut s.user))
+            .is_some()
+    }
+
     /// End a session; whether it existed.
     pub fn end_session(&mut self, token: &str) -> bool {
         let before = self.sessions.len();

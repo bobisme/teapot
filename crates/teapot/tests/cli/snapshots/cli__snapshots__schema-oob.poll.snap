@@ -299,6 +299,20 @@ expression: pretty(schema)
             "minimum": 0,
             "type": "integer"
           },
+          "identity_doubted": {
+            "description": "Findings this collection recorded doubtful by the identity\nbracket of a send that carried their label (`doubt: session-drift`,\n`identity-probe-failed` or `identity-unread`). They stay findings\nand still fail `--fail-on`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "identity_doubted_ids": {
+            "description": "Their ids (the first 50). Absent when none.",
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
+          },
           "inconclusive": {
             "description": "The points that could not be decided (the first 50), once\nper label and verdict.",
             "items": {

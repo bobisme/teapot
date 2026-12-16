@@ -189,7 +189,10 @@ use crate::macros::{Extract, ExtractFrom, Sub};
 use crate::session::Secret;
 use crate::shape::{Input, Location};
 
-pub use extract::EXTRACT_MAX_BODY;
+pub use extract::{
+    EXACT_ARRAY, EXACT_BOOL, EXACT_NUMBER, EXACT_OBJECT, EXACT_STRING, EXACT_TEXT,
+    EXTRACT_MAX_BODY, Exact,
+};
 
 /// Most exchanges considered; later ones are ignored.
 pub const MAX_EXCHANGES: usize = 256;
@@ -563,4 +566,14 @@ pub fn correlate(exchanges: &[Exchange<'_>]) -> Correlation {
 #[must_use]
 pub fn extract_value(rule: &Extract, reply: &Reply<'_>) -> Option<String> {
     extract::View::new(reply.headers, reply.body, EXTRACT_MAX_BODY).extract(rule)
+}
+
+/// bn-3gsw1: what `rule` reads from `reply`, exactly ([`Exact`]).
+///
+/// It reads where [`extract_value`] reads: the same rule, the same body bound, nothing
+/// trimmed or made text. `None` when it finds nothing, an empty value or a
+/// JSON `null`.
+#[must_use]
+pub fn extract_exact(rule: &Extract, reply: &Reply<'_>) -> Option<Exact> {
+    extract::View::new(reply.headers, reply.body, EXTRACT_MAX_BODY).exact(rule)
 }

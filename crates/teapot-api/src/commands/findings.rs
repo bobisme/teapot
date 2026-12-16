@@ -390,19 +390,55 @@ pub struct FindingDoubt {
     /// with every payload where no application reads it, was called after
     /// the finding was decided, so the callback may have been a path's
     /// (a proxy, scanner or link unfurler) rather than the target's.
+    /// `session-drift`: the identity probe read one principal right
+    /// before a send that carried the label and another right after it.
+    /// `identity-probe-failed`: a probe before or after such a send got no
+    /// usable answer. `identity-unread`: a probe's answer did not hold the
+    /// principal its rule reads.
     pub reason: String,
     /// When the control's interaction arrived (RFC 3339, the out-of-band
-    /// server's clock).
+    /// server's clock), or when the identity probe the reason is about was
+    /// answered (the engine's clock).
     pub at: String,
-    /// The control's interaction (`teapot oob show ID`).
+    /// The control's interaction (`teapot oob show ID`); absent for an
+    /// identity doubt.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub interaction: String,
-    /// The control label.
+    /// The control label; absent for an identity doubt.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
-    /// The interaction's source address and port.
+    /// The interaction's source address and port; absent for an identity
+    /// doubt.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source: String,
     /// Whether that source is verified (TCP); false for DNS over UDP,
-    /// null when the server did not say.
+    /// null when the server did not say or for an identity doubt.
     pub source_verified: Option<bool>,
+    /// The identity probe, for its three reasons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<FindingDoubtIdentity>,
+}
+
+/// What the identity bracket of one send found, in a finding's doubt. It
+/// names the probes by their flows, never a principal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FindingDoubtIdentity {
+    /// The session the scan sent as.
+    pub session: String,
+    /// `before` or `after` the send: the probe that failed or read no
+    /// name; absent for a drift.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<String>,
+    /// What went wrong with that probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// The send the bracket is about: the flow that carried the label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send: Option<u64>,
+    /// The flow of the probe the reason is about (for a drift, the probe
+    /// after the send).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<u64>,
 }
 
 /// One group of outcomes from a recorded race observation.

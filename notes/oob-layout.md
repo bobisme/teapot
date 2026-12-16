@@ -799,7 +799,7 @@ later poll recorded a high finding.
 | SSRF-03: the interaction carries this round's token | Yes: a fresh label per point, check and scan, matched by the server; another project's labels are refused (section 9). |
 | SSRF-04: the source is outside the excluded set | Partly: the mint's address (teapot's egress) is excluded and shown as `source-excluded`. No operator list of other excluded sources. (bn-9ys7f: `oob.excluded-sources`, section 17.) |
 | SSRF-05: after the send and within the window | Yes: `before-send` (certainly before, by the clock bounds) and `after-window` (`--oob-window`, default 60 s); a point is decided only after its window and the server's storage delay, `pending` until then; the scan's end waits for that (at most `--oob-wait`), and a scan that ends with a point not decided yet is incomplete (`oob-pending`). An interaction within one mint round trip before the send counts as after it. |
-| SSRF-06: the session did not drift | No: a blind finding does not claim an authenticated route, and the scan's session handling (logged-out answers) applies to its sends as to any check's. |
+| SSRF-06: the session did not drift | No: a blind finding does not claim an authenticated route, and the scan's session handling (logged-out answers) applies to its sends as to any check's. (Built since by bn-3gsw1: section 17.) |
 | SSRF-07: an echoed URL is never a finding | Yes: the answer to a payload is never read; only interactions count. |
 | SSRF-08: every interaction's original bytes are kept and named | Yes: raw bytes with their SHA-256 (section 9), named in the finding's detail. A truncated head or body is kept as truncated, not refused. |
 
@@ -1191,20 +1191,119 @@ for the blind checks.
   more server time than round trip, past the rounding): such times would
   narrow the bounds past what holds. A v18 label takes its one server time
   as both, which gives the bounds it had.
-- **Session drift (SSRF-06): not done.** The ADR asks for an identity
-  probe before (I1) and after (I2) the stimulus, by the acting principal,
-  and calls a round invalid when they differ (`SESSION_DRIFT`). Teapot has
-  no identity probe: nothing reads, at two times, a request whose answer
-  names the principal the server sees. What it has is not that: a
-  session's logged-out rule (logged in or not, per answer, and relogin
-  events), and declared identity values (`sessions set --identity`, read
-  only by `authz compare` to tell a page is the session's own). The data
-  needed: per session, a probe request and a rule that extracts the
-  principal from its answer, sent before a point's first send and after
-  its last. That would be new sends per point and a design call, so it is
-  left for a bone. A partial signal teapot could read today is whether a
-  send of the label met a logged-out answer (expiry, not a switch); it is
-  not the ADR's check and was not built.
+- **Session drift (SSRF-06): not done here; built by bn-3gsw1.** The
+  ADR asks for an identity probe before (I1) and after (I2) the stimulus,
+  by the acting principal, and calls a round invalid when they differ
+  (`SESSION_DRIFT`). bn-9ys7f found no identity probe in teapot and left
+  it for a bone. As built (bn-3gsw1):
+  - **Where it is declared.** On the session, beside the page `sessions
+    check` asks: `[sessions.<name>] probe` (bn-oy72) and `principal = {
+    from, expr }`, a macro step's extract rule without its variable
+    (`teapot_core::session::PrincipalRule`: `ExtractFrom`, checked by
+    `macros::check_expr`, read where `correlate::extract_value` reads by
+    its exact form `correlate::extract_exact`). No second extraction
+    language. **Decision** (worker): the session config, not `[oob]`: the
+    probe belongs to the identity, and every scan that sends as the
+    session gets it. `principal` without `probe` fails the config load.
+    `config set` refuses every session key (secret-in-config), so it is
+    written in `config.toml`.
+  - **When: a bracket per send** (review cr-38xho4 round 1, th-2gopp4;
+    **decision**, lead). Round 1 probed once at the scan's start and once
+    at its end, so a switch to bob and back between them (alice, bob,
+    alice) left a finding sent as bob clean. Now every send that carries
+    a label (a payload, and the run's path-fetch control) is bracketed in
+    `lua::ops::check::send_message`: `oob_identity::before` before its
+    admission and `oob_identity::after` right after it was sent, both
+    through `job_send::send` (now with an optional parent): admitted in
+    the job, `follow = 0`, tag `identity-probe`. The probe before uses
+    the default options (a logged-out session logs in, as the send would);
+    the probe after uses `probe()` (never logs in, so a logout the send
+    made shows). The job's lane (`oob_identity::Lane`, held with its label
+    cache, `oob_blind::set_lane`/`with_lane`) keeps the reading after the
+    last send with the job's admission count then (`JobRef::admissions`,
+    a new `Account::admitted`): the next send shares it as its reading
+    before when it read a name, nothing of the job was in flight when it
+    was taken and nothing was admitted since; so N sends in a row cost
+    N+1 probes, and a send beside others gets its own. **The limit**
+    (docs/oob.md): a switch and back inside one bracket: the send's own
+    round trip with one send at a time, and with sends at once whatever
+    other sends of the scan do inside it.
+  - **What is judged** (`oob_identity::judge`): a challenge, a
+    logged-out answer (the session's rule; `job_send::Answer::logged_out`
+    is new), a status that is not 2xx, or no answer is `failed`; a rule
+    that finds nothing, an empty value or a JSON `null` is `unread`; else
+    `read`. **Exact and typed** (th-2rs0i0, decision, lead): the reading
+    is `correlate::Exact`, the bytes the rule reads and a type tag (text,
+    or the JSON string, number, bool, array, object). Nothing is trimmed;
+    a JSON pointer walks the document's raw values (`serde_json`
+    `RawValue`, as `Value::pointer` walks it: the last of a repeated key,
+    no `+` or leading zero in an index), so a number is its own text and
+    never a float; a string is decoded; a header and a cookie value are
+    the bytes as sent; a `regex` reads nothing from a body that is not
+    UTF-8. **No truncation** (th-2jskwk, decision, lead): it is kept as
+    `session::principal_digest`, the full SHA-256 of a fixed prefix, the
+    scan job (8 bytes), the tag (1 byte), the length (8 bytes) and the
+    bytes, compared whole; the job keeps two scans' digests apart. No
+    finding, export, reply or log holds a name or a digest.
+  - **Store v22** (`sql/v22_oob_identity.sql`): `oob_sends.identity`, the
+    send's bracket as JSON (`oob::Bracket`: session, `before`, `after`,
+    each an `IdentityProbe`: outcome, digest, why, status, flow, at),
+    written by `oob_blind::record_send` in the write that records the
+    send (`oob::bracket_send`, once), so a send of a job with a probe is
+    never recorded without one. `findings.doubt`'s CHECK takes
+    `session-drift`, `identity-probe-failed`, `identity-unread`; the
+    column is made again by add, copy, `DROP COLUMN`, rename (nothing
+    refers to it; the table and its foreign keys stay). `Doubt` gains
+    `identity` (`IdentityDoubt`: session, probe `before` or `after`, why,
+    the send's flow, the probe's flow); its control fields are empty for
+    an identity doubt. (Round 1's per-job `oob_identity` table is gone;
+    it was never released.) Numbered v22, after bn-25qzi's v21.
+  - **The doubt** (`Bracket::doubt`): the probe before failed or read no
+    name, then the probe after, then two digests that differ.
+    `oob::label_doubt` gives a label's finding the first doubt of its
+    sends' brackets, in the order they were written. **One judge path**
+    (decision, lead, after bn-25qzi): `oob::judge`, the one place a
+    verdict and its doubts are written, marks a verdict's finding with
+    that doubt first, then with its control's (`doubt_finding`), in the
+    caller's transaction: for a finding, the `record_linked` write that
+    records the finding (`oob_blind::record`), so the finding, its verdict
+    and every doubt it gets are one write. It returns `oob::Judged`
+    (`doubted`: the late-control marks; `identity`: the identity mark),
+    which the poll's tally counts apart. A finding keeps its first doubt:
+    an identity doubt is known when the finding is decided, so a late
+    control's doubt does not replace it. A send recorded before v22 has no bracket and gives none.
+  - **Said.** `ScanOob::identity` (`ScanOobIdentity`: session, `state`
+    `unchecked`, `pending`, `unsent`, `same` or the first doubt, `why`,
+    and `brackets`, `doubted`, `probes`). Advice `oob-drift-unchecked`
+    (a named session with no probe, once; nothing for no session) and
+    `oob-identity-doubt` (the doubt, once per scan; a poll counts
+    `identity_doubted`/`identity_doubted_ids`). `findings show`, the JSON,
+    SARIF and Markdown exports show the identity doubt; the exports scrub
+    its `why`.
+  - **Tests.** Core `session::principal::tests` (`"alice"` and `" alice
+    "`, `1` and `"1"`, a number past 2^53, the reviewer's two names whose
+    8-digit fingerprints are equal, the job salt, untrimmed header and
+    cookie); store `schema_v22.rs` (the upgrade keeps a doubt and its
+    finding's evidence and gives an old send no bracket, the reasons, one
+    bracket per send, a label's first doubt, each case); engine
+    `oob_identity::tests` (`judge`, the three pairs as a drift, the
+    advice); CLI (`oob_blind.rs`, testbed `/app/me/identity` and the new
+    `/app/blind/fetchflip`, which gives the caller's session to bob after
+    a fetch and back to alice on the next request): alice, bob, alice
+    gives the fetching send `session-drift` though the first and last
+    readings are equal, still fails `--fail-on`, and no view or log holds
+    a name or a digest; no switch gives `same`, no doubt and N+1 probes
+    for N sends, each shared; a 404 probe page gives
+    `identity-probe-failed` from the probe before, two probes a send; a
+    session with no `principal` gives `unchecked` and one advice, and no
+    session gives no part.
+  - **bn-9ys7f's two e2e tests** (bn-76hd round 2):
+    `a_point_whose_control_has_no_place_sends_no_payload_and_the_scan_says_so`
+    (a JSON array body: the label is minted, no payload is sent or
+    recorded, `uncontrolled` and `oob-uncontrolled`, no finding) and
+    `only_an_unfiltered_poll_decides_a_pending_point` (after the decide
+    time, polls with `--label` and with `--since` record nothing; the next
+    plain poll records the finding).
 - **Tests.** Unit (`oob_blind::tests`): a listed network excluded like
   the egress; an unverified or unreported source never excludes, the
   clock still applies; the two server times narrow the spread, the decide
@@ -1229,7 +1328,7 @@ for the blind checks.
 | --- | --- |
 | SSRF-04 | Yes: teapot's egress and `oob.excluded-sources`, verified sources only. |
 | SSRF-05 | Yes, with bounds narrowed by the server's work on the mint. |
-| SSRF-06 | No: needs an identity probe (above). |
+| SSRF-06 | Yes since bn-3gsw1: the session's identity probe, a bracket per send (above). |
 | SSRF-02 | Yes; a control called after the finding now marks it doubtful. |
 
 ## 18. As built (bn-bpe4)

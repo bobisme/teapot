@@ -460,6 +460,15 @@ pub struct OobBlind {
     /// Their ids (the first 50). Absent when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub doubted_ids: Vec<i64>,
+    /// Findings this collection recorded doubtful by the identity
+    /// bracket of a send that carried their label (`doubt: session-drift`,
+    /// `identity-probe-failed` or `identity-unread`). They stay findings
+    /// and still fail `--fail-on`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub identity_doubted: u64,
+    /// Their ids (the first 50). Absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identity_doubted_ids: Vec<i64>,
     /// A send that carried the label has no known write time (its
     /// write failed midway, or the transport does not say when it ended),
     /// so the send window has no lower bound: never a finding
