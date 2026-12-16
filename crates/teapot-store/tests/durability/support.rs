@@ -8,12 +8,11 @@
 //! `--include-ignored`) skips them.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
-use teapot_test_support::pipe::read_all;
+use teapot_test_support::pipe::{Line, LineReader, read_all};
 
 use rusqlite::Connection;
 use teapot_core::flow::{
@@ -439,29 +438,16 @@ pub fn spawn_child(name: &str, env: &[(&str, &std::ffi::OsStr)]) -> Child {
 }
 
 /// The lines a child prints, delivered as they come.
-pub fn lines(child: &mut Child) -> mpsc::Receiver<String> {
-    let stdout = child.stdout.take().expect("stdout");
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if tx.send(line).is_err() {
-                return;
-            }
-        }
-    });
-    rx
+pub fn lines(child: &mut Child) -> LineReader {
+    LineReader::spawn(child.stdout.take().expect("stdout"))
 }
 
 /// Reads the `C <idx>` lines of `rx` into `reported` until `want` of them
 /// came, the child's output ended, or the hang guard. True when `want` came.
-pub fn read_reports(
-    rx: &mpsc::Receiver<String>,
-    reported: &mut BTreeSet<u64>,
-    want: usize,
-) -> bool {
+pub fn read_reports(rx: &LineReader, reported: &mut BTreeSet<u64>, want: usize) -> bool {
     let deadline = Instant::now() + CHILD_GUARD;
     while reported.len() < want {
-        let Ok(line) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
+        let Line::Text(line) = rx.recv_until(deadline) else {
             return false;
         };
         if let Some(idx) = line.strip_prefix("C ").and_then(|n| n.trim().parse().ok()) {

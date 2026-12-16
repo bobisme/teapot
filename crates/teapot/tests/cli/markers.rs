@@ -9,10 +9,10 @@
 //! neutral name, and `bearer` plus its token as two separate words.
 
 use std::fmt::Write as _;
-use std::io::{BufRead as _, BufReader, Read as _};
+use std::io::{BufReader, Read as _};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
-use teapot_test_support::pipe::{DRAIN_BOUND, join_within};
+use teapot_test_support::pipe::{DRAIN_BOUND, Line, LineReader};
 
 use serde_json::Value;
 
@@ -274,35 +274,21 @@ pub fn observe_stream(
         .expect("teapot runs");
     let out = child.stdout.take().expect("stdout");
     let err = child.stderr.take().expect("stderr");
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
-    let reader = std::thread::spawn(move || {
-        for line in BufReader::new(out).lines().map_while(Result::ok) {
-            if tx.send(line).is_err() {
-                break;
-            }
-        }
-    });
+    let reader = LineReader::spawn(out);
     let mut stdout_text = String::new();
-    let began = Instant::now();
-    while began.elapsed() < Duration::from_secs(60) {
-        match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(line) => {
-                let done = line.contains(until);
-                stdout_text.push_str(&line);
-                stdout_text.push('\n');
-                if done {
-                    break;
-                }
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(_) => break,
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while let Line::Text(line) = reader.recv_until(deadline) {
+        let done = line.contains(until);
+        stdout_text.push_str(&line);
+        stdout_text.push('\n');
+        if done {
+            break;
         }
     }
     let _ = child.kill();
     let _ = child.wait();
-    join_within(reader, DRAIN_BOUND, "the stdout reader");
     // What was already queued when the stop came.
-    while let Ok(line) = rx.try_recv() {
+    for line in reader.drain(DRAIN_BOUND) {
         stdout_text.push_str(&line);
         stdout_text.push('\n');
     }

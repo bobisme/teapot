@@ -45,6 +45,15 @@
 //! yet. [`pipe::join_within`] is the same wait for a reader a test wrote
 //! itself. See the module docs.
 //!
+//! A test that reacts to output as it arrives uses [`pipe::ChunkReader`]
+//! (bytes) or [`pipe::LineReader`] (lines, for a child that prints a `READY`
+//! line or a frame per line): `recv_until` waits for the next one against a
+//! deadline (once it has passed, nothing is returned, even a queued item),
+//! and `drain` takes the rest, bounded, after the child is gone. A
+//! `LineReader` cuts a line at a cap and stops at a cap on all its text, so a
+//! child that never stops writing cannot grow memory. Do not write a
+//! `BufReader::lines` thread that sends `String`s down a channel (bn-3m07e).
+//!
 //! # A holder that exits (bn-7v4mk)
 //!
 //! A test that asserts on a lock, socket or file after it stops a product

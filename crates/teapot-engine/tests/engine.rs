@@ -18,7 +18,7 @@ use teapot_core::dirs::Env;
 use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
 use teapot_store::lock::EngineLock;
 use teapot_store::project::ProjectDir;
-use teapot_test_support::pipe::{DRAIN_BOUND, join_within};
+use teapot_test_support::pipe::{DRAIN_BOUND, Line, LineReader};
 
 const CHILD_VAR: &str = "TEAPOT_ENGINE_TEST_CHILD";
 const LINGER_VAR: &str = "TEAPOT_ENGINE_TEST_LINGER";
@@ -321,9 +321,10 @@ struct ChildEngine {
     child: Child,
     listener: SocketAddr,
     socket: PathBuf,
-    lines: mpsc::Receiver<String>,
-    /// The thread that forwards the child's stdout lines to `lines`.
-    reader: Option<JoinHandle<()>>,
+    lines: LineReader,
+    /// What the child printed after `READY`, once it has exited and its
+    /// stdout is read to the end (`ChildEngine::wait`).
+    printed: Vec<String>,
 }
 
 impl ChildEngine {
@@ -340,20 +341,10 @@ impl ChildEngine {
         }
         let mut child = command.spawn().expect("spawn child");
         let stdout = child.stdout.take().expect("stdout");
-        let (tx, lines) = mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            use std::io::BufRead;
-            for line in std::io::BufReader::new(stdout)
-                .lines()
-                .map_while(Result::ok)
-            {
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
-        });
+        let lines = LineReader::spawn(stdout);
+        let ready_by = Instant::now() + Duration::from_secs(30);
         let ready = loop {
-            let Ok(line) = lines.recv_timeout(Duration::from_secs(30)) else {
+            let Line::Text(line) = lines.recv_until(ready_by) else {
                 let _ = child.kill();
                 let _ = child.wait();
                 panic!("the child engine did not start");
@@ -369,7 +360,7 @@ impl ChildEngine {
             listener: listener.parse().expect("listener"),
             socket: PathBuf::from(socket),
             lines,
-            reader: Some(reader),
+            printed: Vec::new(),
         }
     }
 
@@ -384,11 +375,9 @@ impl ChildEngine {
         loop {
             if let Some(status) = self.child.try_wait().expect("try_wait") {
                 // The child is gone; the reader may not have forwarded its
-                // last lines yet. A test reads `lines` with `try_iter` after
-                // this, which does not wait for it (bn-16vk).
-                if let Some(reader) = self.reader.take() {
-                    join_within(reader, DRAIN_BOUND, "the child engine's stdout reader");
-                }
+                // last lines yet: take them now, so a test reads `printed`
+                // after this without a race (bn-16vk).
+                self.printed.extend(self.lines.drain(DRAIN_BOUND));
                 return status;
             }
             if Instant::now() > deadline {
@@ -421,7 +410,7 @@ fn sigterm_shuts_the_engine_down_gracefully() {
     child.signal(rustix::process::Signal::TERM);
     let status = child.wait(Duration::from_secs(30));
     assert!(status.success(), "{status:?}");
-    let last: Vec<String> = child.lines.try_iter().collect();
+    let last = &child.printed;
     assert!(
         last.iter().any(|l| l.contains("STOPPED quiescent=true")),
         "{last:?}"

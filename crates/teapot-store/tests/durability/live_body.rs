@@ -24,6 +24,7 @@ use teapot_store::queue::MarkState;
 use teapot_store::record::{BodyChunk, MessageKind, Record};
 use teapot_store::recovery::{self, ENGINE_STOPPED};
 use teapot_store::writer::Writer;
+use teapot_test_support::pipe::Line;
 
 use crate::support::{
     BLOBS, CHILD_DIR, CHILD_GUARD, CHILD_SEED, Rng, lines, reap, request_head, response_head,
@@ -106,7 +107,7 @@ fn kill_mid_stream(root: &std::path::Path, chunks: usize, kill_at: usize) -> usi
     let deadline = Instant::now() + CHILD_GUARD;
     let mut reported = None;
     while reported.is_none_or(|n| n < kill_at) {
-        let Ok(line) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
+        let Line::Text(line) = rx.recv_until(deadline) else {
             let _ = child.kill();
             let (status, stderr) = reap(child);
             panic!("the child stopped reporting at {reported:?} ({status}): {stderr}");

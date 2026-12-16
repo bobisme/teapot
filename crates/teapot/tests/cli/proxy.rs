@@ -8,15 +8,15 @@
 //! started is left (its command lines name the test's directory).
 
 use std::fs;
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, Output, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
-use teapot_test_support::pipe::read_all;
+use teapot_test_support::pipe::{Line, LineReader, read_all};
 
 use asupersync::Cx;
 use asupersync::runtime::RuntimeBuilder;
@@ -432,7 +432,7 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
 /// first.
 struct Foreground {
     child: Child,
-    lines: mpsc::Receiver<String>,
+    lines: LineReader,
     stderr: Option<ChildStderr>,
 }
 
@@ -447,14 +447,7 @@ impl Foreground {
             .spawn()
             .expect("spawn");
         let out = child.stdout.take().expect("stdout");
-        let (tx, lines) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
-        });
+        let lines = LineReader::spawn(out);
         let stderr = child.stderr.take();
         let mut fg = Self {
             child,
@@ -467,12 +460,12 @@ impl Foreground {
     }
 
     fn next_line(&mut self) -> String {
-        match self.lines.recv_timeout(GUARD) {
-            Ok(line) => line,
-            Err(e) => {
+        match self.lines.recv_until(Instant::now() + GUARD) {
+            Line::Text(line) => line,
+            other => {
                 let _ = self.child.kill();
                 let err = self.stderr.take().map_or_else(String::new, read_all);
-                panic!("no line from the foreground engine ({e}): {err}");
+                panic!("no line from the foreground engine ({other:?}): {err}");
             }
         }
     }
@@ -513,14 +506,7 @@ impl Foreground {
         };
         let err = self.stderr.take().map_or_else(String::new, read_all);
         // Everything until stdout closes, with a hang guard.
-        let mut rest = Vec::new();
-        loop {
-            match self.lines.recv_timeout(GUARD) {
-                Ok(line) => rest.push(line),
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => panic!("stdout did not close: {err}"),
-            }
-        }
+        let rest = self.lines.drain(GUARD);
         (status.code().unwrap_or(-1), rest, err)
     }
 }

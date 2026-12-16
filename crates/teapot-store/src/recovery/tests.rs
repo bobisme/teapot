@@ -445,18 +445,15 @@ fn a_real_kill_between_blob_and_row() {
         .spawn()
         .expect("spawn");
     let stdout = child.stdout.take().expect("stdout");
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        use std::io::BufRead as _;
-        for line in io::BufReader::new(stdout).lines().map_while(Result::ok) {
-            if let Some((_, hash)) = line.split_once("DURABLE ") {
-                let _ = tx.send(hash.trim().to_owned());
-                return;
-            }
-        }
-    });
+    let reader = teapot_test_support::pipe::LineReader::spawn(stdout);
     let deadline = Instant::now() + Duration::from_secs(60);
-    let hash = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    let mut hash = None;
+    while let teapot_test_support::pipe::Line::Text(line) = reader.recv_until(deadline) {
+        if let Some((_, found)) = line.split_once("DURABLE ") {
+            hash = Some(found.trim().to_owned());
+            break;
+        }
+    }
     child.kill().expect("kill");
     let status = child.wait().expect("wait");
     let hash: BodyHash = hash

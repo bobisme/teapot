@@ -36,6 +36,7 @@ use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
 use teapot_engine::replay::{Message, Send};
 use teapot_store::open::open_read;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::pipe::{Line, LineReader};
 use teapot_testbed::server::Testbed;
 
 /// A hang guard for every wait in this file, not a performance bound.
@@ -1243,19 +1244,10 @@ fn a_kill_between_a_finding_and_the_watermark_checks_again_without_a_second_repo
         .spawn()
         .expect("spawn child");
     let stdout = child.stdout.take().expect("stdout");
-    let (tx, lines) = mpsc::channel();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stdout)
-            .lines()
-            .map_while(Result::ok)
-        {
-            if tx.send(line).is_err() {
-                break;
-            }
-        }
-    });
+    let lines = LineReader::spawn(stdout);
+    let held_by = Instant::now() + GUARD;
     loop {
-        let Ok(line) = lines.recv_timeout(GUARD) else {
+        let Line::Text(line) = lines.recv_until(held_by) else {
             let _ = child.kill();
             let _ = child.wait();
             panic!("the child never held");

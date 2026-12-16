@@ -11,14 +11,14 @@
 //! (a job row in `project.db`, `proxy status`, engine stop, and a kill -9
 //! then restart).
 
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use asupersync::Cx;
 use asupersync::io::{AsyncReadExt, AsyncWriteExt};
@@ -45,6 +45,7 @@ use teapot_lab::peer::{HttpPeer, Peer};
 use teapot_lab::vnet::VirtualNet;
 use teapot_store::config::jobs::JobLimits;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::pipe::{Line, LineReader};
 
 // The helpers are `pub` for `job_lanes.rs` (bn-32mb).
 pub const HTTP: &str = "192.0.2.30:80";
@@ -1277,19 +1278,10 @@ fn a_job_left_running_by_kill_9_is_interrupted_at_restart_and_the_project_verifi
         .spawn()
         .expect("spawn child");
     let stdout = child.stdout.take().expect("stdout");
-    let (tx, lines) = mpsc::channel();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stdout)
-            .lines()
-            .map_while(Result::ok)
-        {
-            if tx.send(line).is_err() {
-                break;
-            }
-        }
-    });
+    let lines = LineReader::spawn(stdout);
+    let ready_by = Instant::now() + Duration::from_secs(60);
     let id: u64 = loop {
-        let Ok(line) = lines.recv_timeout(Duration::from_secs(60)) else {
+        let Line::Text(line) = lines.recv_until(ready_by) else {
             let _ = child.kill();
             let _ = child.wait();
             panic!("the child engine did not start a job");

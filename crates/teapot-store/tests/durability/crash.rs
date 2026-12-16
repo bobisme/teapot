@@ -40,6 +40,7 @@ use teapot_store::blob::{BlobStore, FaultPoint};
 use teapot_store::project::ProjectDir;
 use teapot_store::recovery;
 use teapot_store::writer::{BlobSink, BodyKey, SinkError, StoreBlobs, StoredBlob, Writer};
+use teapot_test_support::pipe::Line;
 
 use crate::support::{
     BLOBS, CHILD_DIR, CHILD_GUARD, CHILD_SEED, Plan, assert_recovers, capture, lines, read_reports,
@@ -415,8 +416,7 @@ fn a_crash_during_recovery_is_survived() {
         let deadline = Instant::now() + CHILD_GUARD;
         let mut printed = Vec::new();
         loop {
-            let Ok(line) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            else {
+            let Line::Text(line) = rx.recv_until(deadline) else {
                 let (status, stderr) = reap(child);
                 panic!("the recovery child did not start ({status}): {printed:?} {stderr}");
             };

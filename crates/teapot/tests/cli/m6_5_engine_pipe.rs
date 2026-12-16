@@ -11,7 +11,6 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -22,7 +21,7 @@ use teapot_api::socket::protocol::{
 };
 use teapot_store::lock::EngineLock;
 use teapot_store::project::ProjectDir;
-use teapot_test_support::pipe::{DRAIN_BOUND, join_within, read_all};
+use teapot_test_support::pipe::{DRAIN_BOUND, Line, LineReader, read_all};
 
 use crate::exit_codes::{code, stderr, stdout};
 
@@ -178,8 +177,7 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
 struct Pipe {
     child: Child,
     stdin: Option<ChildStdin>,
-    lines: Option<mpsc::Receiver<String>>,
-    reader: Option<std::thread::JoinHandle<()>>,
+    lines: LineReader,
 }
 
 impl Pipe {
@@ -192,20 +190,12 @@ impl Pipe {
             .expect("spawn the pipe");
         let stdin = child.stdin.take();
         let out = child.stdout.take().expect("stdout");
-        let (tx, rx) = mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            for line in BufReader::new(out).lines() {
-                let Ok(line) = line else { return };
-                if tx.send(line).is_err() {
-                    return;
-                }
-            }
-        });
+        // A frame is at most `MAX_SERVER_FRAME` bytes.
+        let lines = LineReader::spawn_capped(out, MAX_SERVER_FRAME + 1);
         Self {
             child,
             stdin,
-            lines: Some(rx),
-            reader: Some(reader),
+            lines,
         }
     }
 
@@ -235,12 +225,9 @@ impl Pipe {
 
     /// The next frame on stdout.
     fn frame(&self) -> ServerFrame {
-        let line = self
-            .lines
-            .as_ref()
-            .expect("stdout read")
-            .recv_timeout(GUARD)
-            .expect("a frame from the pipe");
+        let Line::Text(line) = self.lines.recv_until(Instant::now() + GUARD) else {
+            panic!("no frame from the pipe within {GUARD:?}");
+        };
         decode(line.as_bytes(), MAX_SERVER_FRAME)
             .unwrap_or_else(|e| panic!("not a frame ({e}): {line}"))
     }
@@ -283,15 +270,9 @@ impl Pipe {
             std::thread::sleep(Duration::from_millis(10));
         };
         // The child is gone, but a grandchild may still hold its stdout:
-        // wait for the reader with a bound, then take what it queued
-        // (`rx.iter()` would wait for ever; bn-v0tg).
-        if let Some(reader) = self.reader.take() {
-            join_within(reader, bound, "the pipe's stdout reader");
-        }
-        let rest = self
-            .lines
-            .take()
-            .map_or_else(Vec::new, |rx| rx.try_iter().collect());
+        // take what the reader has, with a bound (`rx.iter()` would wait for
+        // ever; bn-v0tg).
+        let rest = self.lines.drain(bound);
         let err = self.child.stderr.take().map_or_else(String::new, read_all);
         (status.code().expect("exited, not killed"), rest, err)
     }
@@ -323,7 +304,7 @@ fn finish_fails_in_bounded_time_when_a_grandchild_holds_the_pipes_stdout() {
         .downcast::<String>()
         .expect("a formatted message");
     assert!(
-        message.contains("the pipe's stdout reader did not end within"),
+        message.contains("did not reach end of file within"),
         "{message}"
     );
     assert!(

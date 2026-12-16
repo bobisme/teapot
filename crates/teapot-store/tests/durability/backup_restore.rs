@@ -25,6 +25,7 @@ use teapot_store::open;
 use teapot_store::project::ProjectDir;
 use teapot_store::verify::{ProblemKind, VerifyError, VerifyOptions, verify};
 use teapot_store::writer::Writer;
+use teapot_test_support::pipe::Line;
 
 use crate::support::{
     BLOBS, CHILD_DIR, CHILD_GUARD, Plan, Reporter, assert_private, assert_recovers, at, copy_dir,
@@ -225,8 +226,7 @@ fn a_backup_killed_at_any_stage_never_passes_for_whole() {
         let rx = lines(&mut child);
         let deadline = Instant::now() + CHILD_GUARD;
         loop {
-            let Ok(line) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            else {
+            let Line::Text(line) = rx.recv_until(deadline) else {
                 let (status, err) = reap(child);
                 panic!("{stage}: the backup child never stopped ({status}): {err}");
             };
