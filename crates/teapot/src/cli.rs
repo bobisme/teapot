@@ -50,6 +50,11 @@ pub struct Catalog {
     /// build, and a test that parses a thousand lines paid it a thousand
     /// times. clap documents `try_get_matches_from_mut` for reuse.
     tree: Arc<OnceLock<Mutex<Command>>>,
+    /// bn-237vt: the same tree without the per-command help prose. Writing
+    /// every command's help (wrapping hundreds of paragraphs) was most of a
+    /// process start, and only `--help` and errors print it. [`Catalog::parse`]
+    /// parses on this one and falls back to `tree` for help and errors.
+    lean: Arc<OnceLock<Mutex<Command>>>,
 }
 
 #[derive(Debug, Default)]
@@ -77,6 +82,7 @@ impl Catalog {
         Ok(Self {
             grammar: argv::Catalog::new(public, hidden)?,
             tree: Arc::default(),
+            lean: Arc::default(),
         })
     }
 
@@ -140,6 +146,11 @@ impl Catalog {
     /// The clap command tree, with the global flags.
     #[must_use]
     pub fn command(&self) -> Command {
+        self.command_with(true)
+    }
+
+    /// [`Catalog::command`], with each command's help prose only when `help`.
+    fn command_with(&self, help: bool) -> Command {
         let root = Command::new("teapot")
             .version(env!("CARGO_PKG_VERSION"))
             .about("Intercepting proxy and web security testing from the terminal")
@@ -148,7 +159,7 @@ impl Catalog {
                 "In a terminal, open the UI with `teapot` or `teapot --project <DIR>`.\n\
                  Run `teapot demo` for a guided tour with a local practice app.",
             )
-            .after_help(root_help())
+            .after_help(if help { root_help() } else { String::new() })
             .max_term_width(PROSE_WIDTH)
             .subcommand_required(true)
             .arg_required_else_help(true);
@@ -160,7 +171,7 @@ impl Catalog {
         let mut commands: Vec<Command> = tree
             .children
             .iter()
-            .map(|(segment, node)| build(segment, node))
+            .map(|(segment, node)| build(segment, node, help))
             .map(|cmd| {
                 if cmd.get_name() == crate::oob::NOUN {
                     crate::oob::merged(&cmd)
@@ -183,8 +194,24 @@ impl Catalog {
     ///
     /// clap's error for anything it rejects (help and version included).
     pub fn parse(&self, args: &[OsString]) -> Result<Parsed<'_>, Box<clap::Error>> {
-        let tree = self.tree.get_or_init(|| Mutex::new(self.command()));
         // A panic in an earlier parse already failed that caller.
+        let lean = self
+            .lean
+            .get_or_init(|| Mutex::new(self.command_with(false)));
+        let lean_result = {
+            let mut command = lean.lock().unwrap_or_else(PoisonError::into_inner);
+            self.parse_in(&mut command, args)
+        };
+        // The version text does not depend on the help prose.
+        if lean_result
+            .as_ref()
+            .map_or_else(|e| e.kind() == ErrorKind::DisplayVersion, |_| true)
+        {
+            return lean_result;
+        }
+        // Help and every error print from the full tree (the lean one has no
+        // help prose to show), so what they print is the same as before.
+        let tree = self.tree.get_or_init(|| Mutex::new(self.command()));
         let mut command = tree.lock().unwrap_or_else(PoisonError::into_inner);
         self.parse_in(&mut command, args)
     }
@@ -320,12 +347,15 @@ fn root_help() -> String {
     ))
 }
 
-fn build(segment: &'static str, node: &Node<'_>) -> Command {
+fn build(segment: &'static str, node: &Node<'_>, help: bool) -> Command {
     let mut cmd = Command::new(segment).hide(node.all_hidden());
     if let Some(info) = node.info {
         let spec = info.spec();
         // No `long_about`: it would switch `--help` to clap's long layout.
-        cmd = cmd.about(spec.summary).after_help(command_help(info));
+        cmd = cmd.about(spec.summary);
+        if help {
+            cmd = cmd.after_help(command_help(info));
+        }
         for arg in info.cli_args() {
             if argv::SHARED.contains(&arg.name.as_str()) {
                 continue;
@@ -354,7 +384,7 @@ fn build(segment: &'static str, node: &Node<'_>) -> Command {
         if node.info.is_some() {
             cmd = cmd.args_conflicts_with_subcommands(true);
         }
-        cmd = cmd.subcommands(node.children.iter().map(|(s, n)| build(s, n)));
+        cmd = cmd.subcommands(node.children.iter().map(|(s, n)| build(s, n, help)));
     }
     cmd
 }
@@ -542,12 +572,20 @@ fn wrap_words(text: &str, width: usize) -> Vec<String> {
     }
     let mut lines = Vec::new();
     let mut line = String::new();
+    // bn-237vt: the columns of `line`, kept as words join it. Measuring the
+    // whole line for every word was quadratic, and in a debug build (the
+    // width code inlines into this crate) it was most of a process start.
+    let mut line_cols = 0;
     for word in words {
-        if !line.is_empty() && display_cols(&line) + 1 + display_cols(word) > width {
+        let cols = display_cols(word);
+        if !line.is_empty() && line_cols + 1 + cols > width {
             lines.push(std::mem::take(&mut line));
         }
-        if !line.is_empty() {
+        if line.is_empty() {
+            line_cols = cols;
+        } else {
             line.push(' ');
+            line_cols += 1 + cols;
         }
         line.push_str(word);
     }
@@ -1101,6 +1139,38 @@ mod tests {
         assert_eq!(
             p.args,
             json!({"text": ["a", "b"], "fail": "gate", "level": 2, "one": true})
+        );
+    }
+
+    /// bn-237vt: `parse` reads a line on a tree without help prose, and prints
+    /// help and errors from the full one. What it prints is what the full
+    /// tree prints, and a line that parses does so on both.
+    #[test]
+    fn the_lean_tree_prints_what_the_full_tree_prints() {
+        let lines: [&[&str]; 6] = [
+            &["teapot", "debug", "echo", "--help"],
+            &["teapot", "debug", "echo"],
+            &["teapot", "debug", "ecko"],
+            &["teapot", "--help"],
+            &["teapot", "debug", "echo", "x", "--level", "2"],
+            &["teapot", "--version"],
+        ];
+        let c = catalog();
+        let full = c.command();
+        for line in lines {
+            let args = os(line);
+            let expected = full.clone().try_get_matches_from_mut(&args);
+            match (c.parse(&args), expected) {
+                (Err(got), Err(want)) => assert_eq!(got.to_string(), want.to_string(), "{line:?}"),
+                (Ok(_), Ok(_)) => {}
+                (got, want) => panic!("{line:?}: {got:?} against {want:?}"),
+            }
+        }
+        // The help prose is there: the full tree's `--help` carries it.
+        let help = c.parse(&os(&["teapot", "debug", "echo", "--help"]));
+        assert!(
+            help.is_err_and(|e| e.to_string().contains("Agent workflow")),
+            "help prose missing"
         );
     }
 
