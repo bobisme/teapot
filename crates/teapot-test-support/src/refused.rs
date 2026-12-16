@@ -22,12 +22,20 @@ use std::os::fd::OwnedFd;
 use rustix::net::sockopt::set_socket_reuseport;
 use rustix::net::{AddressFamily, SocketType, bind, getsockname, listen, socket};
 
+use crate::shadow::{ShadowedListener, V6Shadow};
+
+/// How many ports are tried when `[::1]` holds the one the kernel gave.
+const TRIES: usize = 64;
+
 /// A port that refuses connections while this value lives.
 #[derive(Debug)]
 pub struct RefusedPort {
     addr: SocketAddr,
     // Held, never read: closing it would free the port.
     _socket: OwnedFd,
+    // At `127.0.0.1` the `[::1]` side of the port too: the name `localhost`
+    // must be refused as well, not answered by another process (bn-yi2fj).
+    _v6: Option<V6Shadow>,
 }
 
 impl RefusedPort {
@@ -66,16 +74,58 @@ impl RefusedPort {
     ///
     /// The OS error of `socket`, `bind` or `getsockname`.
     pub fn try_on(ip: IpAddr) -> io::Result<Self> {
-        let family = if ip.is_ipv4() {
+        if ip != IpAddr::V4(Ipv4Addr::LOCALHOST) {
+            return Self::try_at(SocketAddr::new(ip, 0));
+        }
+        // At 127.0.0.1 the port is also held at `[::1]` (see `_v6`); another
+        // process that holds it there makes this number unusable, so take
+        // another.
+        for _ in 0..TRIES {
+            let held = Self::try_at(SocketAddr::new(ip, 0))?;
+            match V6Shadow::of(&[held.port()]) {
+                Ok(v6) => return Ok(held.with_v6(v6)),
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "no port of 127.0.0.1 was free at [::1] too",
+        ))
+    }
+
+    /// This port, with the `[::1]` side of it held too.
+    fn with_v6(self, v6: V6Shadow) -> Self {
+        Self {
+            _v6: Some(v6),
+            ..self
+        }
+    }
+
+    /// Holds `addr` itself, bound and not listening: a given port, not the
+    /// kernel's choice (port 0 still asks for one). It fails with "address in
+    /// use" when anything holds the number at that address, which is the
+    /// answer a caller that needs that exact port acts on
+    /// ([`crate::shadow`]).
+    ///
+    /// # Errors
+    ///
+    /// The OS error of `socket`, `bind` or `getsockname`.
+    pub fn try_at(addr: SocketAddr) -> io::Result<Self> {
+        let family = if addr.is_ipv4() {
             AddressFamily::INET
         } else {
             AddressFamily::INET6
         };
         let fd = socket(family, SocketType::STREAM, None)?;
-        bind(&fd, &SocketAddr::new(ip, 0))?;
+        bind(&fd, &addr)?;
         let addr = SocketAddr::try_from(getsockname(&fd)?)
             .map_err(|_| io::Error::other("the held socket is not an IP socket"))?;
-        Ok(Self { addr, _socket: fd })
+        Ok(Self {
+            addr,
+            _socket: fd,
+            _v6: None,
+        })
     }
 
     /// [`RefusedPort::try_on`], for a test: it cannot go on without its port.
@@ -135,7 +185,8 @@ impl RefusedPort {
     ///
     /// The OS error of making or binding the held socket, or that the
     /// listener was not made by [`refusable_listener`].
-    pub fn replacing(listener: TcpListener) -> io::Result<Self> {
+    pub fn replacing(listener: ShadowedListener) -> io::Result<Self> {
+        let (listener, v6) = listener.into_parts();
         let port = listener.local_addr()?.port();
         let fd = socket(AddressFamily::INET, SocketType::STREAM, None)?;
         set_socket_reuseport(&fd, true)?;
@@ -144,6 +195,7 @@ impl RefusedPort {
         Ok(Self {
             addr: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
             _socket: fd,
+            _v6: Some(v6),
         })
     }
 }
@@ -152,15 +204,29 @@ impl RefusedPort {
 /// later turn into a refused port without freeing it. It sets
 /// `SO_REUSEPORT` for that; use it only for a peer that goes away.
 ///
+/// The handle holds `[::1]` at the same port while it lives, and so does the
+/// refused port it turns into.
+///
 /// # Errors
 ///
 /// The OS error of `socket`, `setsockopt`, `bind` or `listen`.
-pub fn refusable_listener() -> io::Result<TcpListener> {
-    let fd = socket(AddressFamily::INET, SocketType::STREAM, None)?;
-    set_socket_reuseport(&fd, true)?;
-    bind(&fd, &SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
-    listen(&fd, 128)?;
-    Ok(TcpListener::from(fd))
+pub fn refusable_listener() -> io::Result<ShadowedListener> {
+    for _ in 0..TRIES {
+        let fd = socket(AddressFamily::INET, SocketType::STREAM, None)?;
+        set_socket_reuseport(&fd, true)?;
+        bind(&fd, &SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+        listen(&fd, 128)?;
+        let listener = TcpListener::from(fd);
+        match V6Shadow::of(&[listener.local_addr()?.port()]) {
+            Ok(v6) => return Ok(ShadowedListener::new(listener, v6)),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AddrInUse,
+        "no port of 127.0.0.1 was free at [::1] too",
+    ))
 }
 
 impl Default for RefusedPort {

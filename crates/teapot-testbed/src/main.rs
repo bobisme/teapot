@@ -35,6 +35,8 @@ enum ArgError {
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, ArgError> {
     let mut options = Options {
         ips: Vec::new(),
+        // The binary serves people and tools, not tests (bn-yi2fj).
+        hold_v6: false,
         ..Options::default()
     };
     let mut ca_out = None;

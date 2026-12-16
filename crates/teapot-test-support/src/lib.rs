@@ -101,12 +101,22 @@
 //!   the test owns what answers there (bn-35axj).
 //! - Something that cannot bind port 0 (OpenSSH's `sshd`): it is handed the
 //!   bound socket (`sshd -i`).
+//! - A server at `127.0.0.1:P` that the test reaches by the name
+//!   `localhost` (bn-yi2fj): the product resolves `localhost` to `::1` first
+//!   on a normal Linux host, and another process can listen at `[::1]:P`.
+//!   Every shared helper that starts such a server (`Testbed`,
+//!   [`shadow::tcp_v4_shadowed`], [`refused::refusable_listener`],
+//!   [`refused::RefusedPort`]) holds `[::1]:P` for as long as its handle
+//!   lives. A test that binds its own `TcpListener` on `127.0.0.1` and dials
+//!   it by name uses [`shadow::tcp_v4_shadowed`]. See the module docs of
+//!   [`shadow`].
 
 pub mod pair;
 pub mod pipe;
 pub mod printed;
 pub mod procs;
 pub mod refused;
+pub mod shadow;
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;

@@ -35,7 +35,7 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read as _, Write as _};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -45,6 +45,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use teapot_store::config::browser::SANDBOX_OFF;
+use teapot_test_support::shadow::tcp_v4_shadowed;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -88,7 +89,10 @@ impl Peer {
     /// Answers every request with `answer(path)`; its thread ends with the
     /// test process.
     fn start(answer: fn(&str) -> String) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        // The off-scope peers are named `localhost:port`; the handle holds
+        // the `[::1]` side of the port while it lives, so another process
+        // cannot answer there (bn-yi2fj).
+        let listener = tcp_v4_shadowed();
         let addr = listener.local_addr().expect("addr");
         let connections = Arc::new(AtomicUsize::new(0));
         let heads = Arc::new(Mutex::new(Vec::new()));

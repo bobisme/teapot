@@ -6,7 +6,7 @@
 //! accept loops and every open connection, then joins the runtime's threads, so
 //! no listener and no thread is left behind.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
@@ -19,6 +19,39 @@ use rustls_pki_types::CertificateDer;
 
 use super::{BindError, Recorder, check_bind, serve};
 use crate::tls::{self, KeyAlg, TestbedTls, TlsError};
+
+/// How many times a testbed on ephemeral ports is started again when
+/// `[::1]` holds one of its ports.
+const HOLD_TRIES: usize = 64;
+
+/// `EAFNOSUPPORT` on Linux: no IPv6 at all.
+const EAFNOSUPPORT: i32 = 97;
+
+/// Holds `[::1]:port` for each port: bound, not listening, so nobody else can
+/// listen there and a connect is refused. On a host with no IPv6 loopback
+/// nothing can answer at `::1`, and nothing is held.
+fn hold_v6(ports: &[u16]) -> std::io::Result<Vec<socket2::Socket>> {
+    use socket2::{Domain, Socket, Type};
+    let no_ipv6 = |e: &std::io::Error| {
+        e.kind() == std::io::ErrorKind::AddrNotAvailable || e.raw_os_error() == Some(EAFNOSUPPORT)
+    };
+    let mut held = Vec::with_capacity(ports.len());
+    for &port in ports {
+        let socket = match Socket::new(Domain::IPV6, Type::STREAM, None) {
+            Ok(socket) => socket,
+            Err(e) if no_ipv6(&e) => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        // No `SO_REUSEADDR`: a socket that sets it (std's `TcpListener::bind`)
+        // could otherwise bind the same address and listen.
+        match socket.bind(&SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port).into()) {
+            Ok(()) => held.push(socket),
+            Err(e) if no_ipv6(&e) => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(held)
+}
 
 /// What to start.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +70,14 @@ pub struct Options {
     /// selects `h2` reaches the testbed's HTTP/2 interop peer; other clients
     /// continue to use the HTTP/1 endpoint router.
     pub offer_h2: bool,
+    /// Hold `[::1]` at the port of every `127.0.0.1` listener, for as long as
+    /// the testbed lives (bn-yi2fj). `localhost` resolves to `::1` first on a
+    /// normal Linux host, and another process listening at `[::1]:P` would
+    /// answer a client that dials the testbed by that name. The hold is a
+    /// socket bound and not listening: a connect to it is refused, and the
+    /// client goes on to `127.0.0.1`. A port where the testbed's own `::1`
+    /// listener already is needs no hold.
+    pub hold_v6: bool,
 }
 
 impl Default for Options {
@@ -49,6 +90,7 @@ impl Default for Options {
             key_alg: KeyAlg::default(),
             workers: 2,
             offer_h2: false,
+            hold_v6: true,
         }
     }
 }
@@ -103,6 +145,10 @@ pub struct Testbed {
     thread_prefix: String,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
+    /// `[::1]` at each `127.0.0.1` listener's port, held while the testbed
+    /// lives ([`Options::hold_v6`]).
+    #[allow(dead_code, reason = "held, never read: dropping it frees the ports")]
+    v6_holds: Vec<socket2::Socket>,
 }
 
 impl std::fmt::Debug for Testbed {
@@ -148,7 +194,64 @@ impl Testbed {
     ///
     /// # Errors
     /// See [`StartError`].
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "every caller passes the options by value; each start gets its own copy"
+    )]
     pub fn start_with(options: Options) -> Result<Self, StartError> {
+        // Ephemeral ports: when `[::1]` already holds one, start again on
+        // others. A port asked for by number is the caller's to retry
+        // ([`StartError::is_addr_in_use`]).
+        let retry = options.port == 0 && options.tls_port == 0;
+        for _ in 0..HOLD_TRIES {
+            match Self::start_unheld(options.clone()).and_then(|t| t.holding_v6(&options)) {
+                Err(e) if retry && e.is_addr_in_use() => {}
+                done => return done,
+            }
+        }
+        Err(StartError::Io {
+            what: "bind",
+            source: std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                "no testbed port was free at [::1] too",
+            ),
+        })
+    }
+
+    /// Holds `[::1]` at the port of each `127.0.0.1` listener
+    /// ([`Options::hold_v6`]), except a port where the testbed's own `::1`
+    /// listener already is. When something else holds one, the testbed is
+    /// stopped and the error is the "in use" of the bind.
+    fn holding_v6(mut self, options: &Options) -> Result<Self, StartError> {
+        if !options.hold_v6 {
+            return Ok(self);
+        }
+        let own_v6: Vec<u16> = self
+            .listeners
+            .iter()
+            .filter(|l| l.addr.ip() == IpAddr::V6(Ipv6Addr::LOCALHOST))
+            .map(|l| l.addr.port())
+            .collect();
+        let ports: Vec<u16> = self
+            .listeners
+            .iter()
+            .filter(|l| l.addr.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .map(|l| l.addr.port())
+            .filter(|port| !own_v6.contains(port))
+            .collect();
+        match hold_v6(&ports) {
+            Ok(held) => {
+                self.v6_holds = held;
+                Ok(self)
+            }
+            Err(source) => Err(StartError::Io {
+                what: "bind",
+                source,
+            }),
+        }
+    }
+
+    fn start_unheld(options: Options) -> Result<Self, StartError> {
         for ip in &options.ips {
             check_bind(*ip)?;
         }
@@ -205,6 +308,7 @@ impl Testbed {
                 thread_prefix,
                 stop: Some(stop),
                 thread: Some(thread),
+                v6_holds: Vec::new(),
             }),
             Ok(Err(e)) => {
                 let _ = thread.join();
@@ -373,5 +477,125 @@ async fn abort_and_join(cx: &Cx, tasks: Vec<TaskHandle<()>>) {
     }
     for mut task in tasks {
         let _ = task.join(cx).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::ErrorKind;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
+
+    use super::*;
+
+    fn has_ipv6_loopback() -> bool {
+        !hold_v6(&[0]).expect("a probe").is_empty()
+    }
+
+    /// bn-yi2fj: while the testbed lives, `[::1]` at each of its `127.0.0.1`
+    /// ports (plain and TLS) cannot be bound by another socket, and a connect
+    /// there is refused; after it is dropped, the ports are free again. A port
+    /// another process takes in that gap is not the testbed's: the round is
+    /// tried again.
+    #[test]
+    fn a_testbed_holds_ipv6_localhost_for_its_life() {
+        if !has_ipv6_loopback() {
+            return;
+        }
+        for _ in 0..16 {
+            let testbed = Testbed::start().expect("testbed");
+            let ports: Vec<u16> = testbed.listeners().iter().map(|l| l.addr.port()).collect();
+            assert_eq!(ports.len(), 2, "a plain and a TLS listener");
+            for &port in &ports {
+                let err = TcpListener::bind((Ipv6Addr::LOCALHOST, port)).expect_err("held");
+                assert_eq!(err.kind(), ErrorKind::AddrInUse, "[::1]:{port}: {err}");
+                let err = TcpStream::connect((Ipv6Addr::LOCALHOST, port)).expect_err("refused");
+                assert_eq!(
+                    err.kind(),
+                    ErrorKind::ConnectionRefused,
+                    "[::1]:{port}: {err}"
+                );
+            }
+            drop(testbed);
+            let freed: Vec<_> = ports
+                .iter()
+                .map(|&port| TcpListener::bind((Ipv6Addr::LOCALHOST, port)))
+                .collect();
+            if freed.iter().all(Result::is_ok) {
+                return;
+            }
+            for e in freed.iter().filter_map(|r| r.as_ref().err()) {
+                assert_eq!(e.kind(), ErrorKind::AddrInUse, "{e}");
+            }
+        }
+        panic!("every round lost its port at [::1] to another process after the drop");
+    }
+
+    /// A port asked for by number that `[::1]` holds is the caller's error, as
+    /// "address in use": `pair::beside` takes another number.
+    #[test]
+    fn a_port_asked_for_that_ipv6_localhost_holds_is_in_use() {
+        if !has_ipv6_loopback() {
+            return;
+        }
+        let blocker = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).expect("a [::1] listener");
+        let port = blocker.local_addr().expect("addr").port();
+        let err = Testbed::start_on_port(port).expect_err("the number is taken at [::1]");
+        assert!(err.is_addr_in_use(), "{err}");
+    }
+
+    /// bn-yi2fj, review th-1kdnny: a testbed on both loopback addresses has
+    /// its own `[::1]` listeners on other ports. Each `127.0.0.1` port is
+    /// still held at `[::1]`, or another process could listen there and
+    /// answer a client that dials the testbed as `localhost`.
+    #[test]
+    fn a_testbed_on_both_addresses_holds_ipv6_localhost_at_each_ipv4_port() {
+        if !has_ipv6_loopback() {
+            return;
+        }
+        let testbed = Testbed::start_with(Options {
+            ips: vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()],
+            ..Options::default()
+        })
+        .expect("testbed");
+        let at = |ip: IpAddr| -> Vec<u16> {
+            testbed
+                .listeners()
+                .iter()
+                .filter(|l| l.addr.ip() == ip)
+                .map(|l| l.addr.port())
+                .collect()
+        };
+        let v4 = at(Ipv4Addr::LOCALHOST.into());
+        let v6 = at(Ipv6Addr::LOCALHOST.into());
+        assert_eq!(
+            (v4.len(), v6.len()),
+            (2, 2),
+            "plain and TLS at each address"
+        );
+        for port in v4 {
+            assert!(!v6.contains(&port), "separate ephemeral ports");
+            let err = TcpListener::bind((Ipv6Addr::LOCALHOST, port)).expect_err("held");
+            assert_eq!(err.kind(), ErrorKind::AddrInUse, "[::1]:{port}: {err}");
+            let err = TcpStream::connect((Ipv6Addr::LOCALHOST, port)).expect_err("refused");
+            assert_eq!(
+                err.kind(),
+                ErrorKind::ConnectionRefused,
+                "[::1]:{port}: {err}"
+            );
+        }
+    }
+
+    /// The shipped binary's option set holds nothing.
+    #[test]
+    fn a_testbed_without_the_hold_leaves_ipv6_localhost_free() {
+        if !has_ipv6_loopback() {
+            return;
+        }
+        let testbed = Testbed::start_with(Options {
+            hold_v6: false,
+            ..Options::default()
+        })
+        .expect("testbed");
+        assert!(testbed.v6_holds.is_empty(), "nothing is held");
     }
 }

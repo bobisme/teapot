@@ -61,6 +61,7 @@ use teapot_lua::ops::{JobError, OpValue};
 use teapot_store::open::open_read;
 use teapot_store::project::ProjectDir;
 use teapot_test_support::refused::{RefusedPort, refusable_listener};
+use teapot_test_support::shadow::tcp_v4_shadowed;
 use teapot_testbed::endpoints::app::race::{injected_sleep, jitter_ms, seed_for};
 use teapot_testbed::server::Testbed;
 
@@ -312,10 +313,13 @@ impl Peer {
     ) -> Self {
         // A peer that will die needs a listener that can turn into a held,
         // refusing port (bn-2wsm).
+        //
+        // Both hold the `[::1]` side of the port while they live (a scan's
+        // host is also reached as `localhost`, bn-yi2fj).
         let listener = if die_after.is_some() {
             refusable_listener()
         } else {
-            TcpListener::bind("127.0.0.1:0")
+            Ok(tcp_v4_shadowed())
         }
         .expect("bind");
         let addr = listener.local_addr().expect("addr");
