@@ -16,7 +16,9 @@
 //! the note; default 0 = never), `STORE_BENCH_KEEP=1` (keep the project
 //! afterwards),
 //! `STORE_BENCH_MAX_MB` (disk guard, default 1500: the run stops and cleans
-//! up when the data directory passes it), and the experiment
+//! up when the data directory passes it), `STORE_BENCH_MIGRATE=1` (then time
+//! the schema 24 upgrade of the same project and query it again, bn-3mos),
+//! and the experiment
 //! `STORE_BENCH_CHECKPOINT=restart|truncate|full` with
 //! `STORE_BENCH_CHECKPOINT_MS` (default 1000): a second checkpointer, see
 //! `notes/m1-storage-benchmark.md`.
@@ -1671,7 +1673,98 @@ fn run(root: &Path, flows: u64, threads: u64, pace: u64, scale: u64) -> u32 {
             .max(disk_bytes(root)))
     );
     drop(acquired);
+    let mut mismatches = mismatches;
+    if env_u64("STORE_BENCH_MIGRATE", 0) == 1 {
+        mismatches += migrate_from_v23(&dir, &proj_root, &expected, &samples.lock().expect("s"));
+    }
     mismatches
+}
+
+/// bn-3mos, `STORE_BENCH_MIGRATE=1`: the schema version 24 upgrade at this
+/// size. Puts the body text index back to version 23's `detail = column`
+/// table, empty (its old text cannot be read back from a contentless table),
+/// then times the engine start that migrates: the rebuild reads and
+/// extracts every indexed body from its blob and writes the new index in
+/// one transaction. The old index's pages are not there to free, so a real
+/// version 23 project's upgrade also drops and reuses about the old index's
+/// size. Then the queries run again against the generator.
+fn migrate_from_v23(
+    dir: &ProjectDir,
+    proj_root: &Path,
+    expected: &[Option<u64>],
+    samples: &[(FlowId, Kind)],
+) -> u32 {
+    println!("\n## Upgrade from schema 23 (bn-3mos)");
+    {
+        let mut conn = rusqlite::Connection::open(dir.db_path()).expect("raw connection");
+        let tx = conn.transaction().expect("tx");
+        tx.execute_batch(
+            "DROP TRIGGER body_text_forget;
+             DROP TABLE body_text;
+             CREATE VIRTUAL TABLE body_text USING fts5 (
+    text,
+    content = '', contentless_delete = 1, detail = column,
+    tokenize = 'trigram case_sensitive 1'
+);
+             INSERT INTO body_text (body_text, rank) VALUES ('automerge', 8);
+             CREATE TRIGGER body_text_forget AFTER DELETE ON body_index BEGIN
+    DELETE FROM body_text WHERE rowid >= old.id * 1048576 AND rowid < (old.id + 1) * 1048576;
+END;",
+        )
+        .expect("version 23 body table");
+        tx.pragma_update(None, "user_version", 23).expect("version");
+        tx.commit().expect("commit");
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .expect("checkpoint");
+        conn.execute_batch("VACUUM").expect("vacuum");
+        let (bodies, text): (i64, i64) = conn
+            .query_row(
+                "SELECT count(*), coalesce(sum(text_len), 0) FROM body_index WHERE chunks > 0",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("bodies");
+        println!(
+            "version 23 project: {bodies} indexed bodies, {:.1} MB of text; project.db {:.1} MB",
+            text as f64 / 1e6,
+            mb(std::fs::metadata(dir.db_path()).map_or(0, |m| m.len()))
+        );
+    }
+    let wal = dir.db_path().with_extension("db-wal");
+    let stop = Arc::new(AtomicBool::new(false));
+    let peak = Arc::new(AtomicU64::new(0));
+    let watcher = {
+        let (stop, peak, wal) = (Arc::clone(&stop), Arc::clone(&peak), wal.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let n = std::fs::metadata(&wal).map_or(0, |m| m.len());
+                peak.fetch_max(n, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })
+    };
+    drop_cache(proj_root);
+    let rss = status_kb("VmHWM");
+    let t = Instant::now();
+    let acquired = dir.acquire("bench-migrate").expect("migrate");
+    let took = t.elapsed();
+    stop.store(true, Ordering::Relaxed);
+    watcher.join().expect("watcher");
+    println!(
+        "migrated {:?} in {:.2} s (cold cache); peak WAL {:.1} MB; after: project.db {:.1} MB, WAL {:.1} MB; peak RSS before {:.0} MB, after {:.0} MB",
+        acquired.migrated,
+        took.as_secs_f64(),
+        mb(peak.load(Ordering::Relaxed)),
+        mb(std::fs::metadata(dir.db_path()).map_or(0, |m| m.len())),
+        mb(std::fs::metadata(&wal).map_or(0, |m| m.len())),
+        rss as f64 / 1e3,
+        status_kb("VmHWM") as f64 / 1e3,
+    );
+    drop(acquired);
+    println!("\n## Queries after the upgrade");
+    queries(dir, &filters(), expected, samples)
 }
 
 /// Splits the database by table and index, when SQLite was built with dbstat.

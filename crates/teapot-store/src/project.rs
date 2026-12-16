@@ -45,9 +45,13 @@ use std::sync::Arc;
 
 use teapot_core::dirs::{self, DirsError, Env};
 
+use crate::blob::{BlobConfig, BlobStore};
+use crate::budget::{Probes as _, SystemProbes};
+use crate::config::Config;
+use crate::config::budget::Budget;
 use crate::lock::{EngineLock, LockError};
 use crate::open::{self, OpenError};
-use crate::schema::{self, Migrated, SchemaError};
+use crate::schema::{self, Migrated, SchemaError, Space};
 
 /// Name of the store directory inside a project.
 pub const STORE_DIR: &str = ".teapot";
@@ -157,6 +161,21 @@ impl ProjectDir {
     /// [`ProjectError::NotADirectory`] for a store that is not safely ours, and
     /// I/O, SQLite or schema errors.
     pub fn acquire(&self, instance: &str) -> Result<Acquired, ProjectError> {
+        self.acquire_reporting(instance, &|_| {})
+    }
+
+    /// [`ProjectDir::acquire`], telling `progress` how far a long migration
+    /// has got (schema version 24 rebuilds the body text index from the
+    /// blobs): at its start, every few seconds and at its end.
+    ///
+    /// # Errors
+    ///
+    /// As [`ProjectDir::acquire`].
+    pub fn acquire_reporting(
+        &self,
+        instance: &str,
+        progress: &dyn Fn(schema::Progress),
+    ) -> Result<Acquired, ProjectError> {
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -182,7 +201,7 @@ impl ProjectDir {
             root: fd_path(&root_dir),
             store: fd_path(&store_dir),
         };
-        let (id, created, migrated) = anchored.initialize_store()?;
+        let (id, created, migrated) = anchored.initialize_store(progress)?;
         Ok(Acquired {
             lock,
             id,
@@ -257,7 +276,7 @@ impl ProjectDir {
             });
         }
         let (lock, root_dir) = lock_namespace(lock, inspected.root_dir, &self.root)?;
-        let (id, created, migrated) = anchored.initialize_store()?;
+        let (id, created, migrated) = anchored.initialize_store(&|_| {})?;
         if id != inspected.id {
             return Err(ProjectError::Changed {
                 path: self.db_path(),
@@ -358,7 +377,7 @@ impl ProjectDir {
             root: self.root.clone(),
             store: anchored_store,
         };
-        let (id, created, migrated) = anchored.initialize_store()?;
+        let (id, created, migrated) = anchored.initialize_store(&|_| {})?;
         let reset = Acquired {
             lock,
             id,
@@ -388,7 +407,10 @@ impl ProjectDir {
         Ok(())
     }
 
-    fn initialize_store(&self) -> Result<(ProjectId, bool, Migrated), ProjectError> {
+    fn initialize_store(
+        &self,
+        progress: &dyn Fn(schema::Progress),
+    ) -> Result<(ProjectId, bool, Migrated), ProjectError> {
         for dir in [self.blobs_dir(), self.scripts_dir(), self.macros_dir()] {
             make_private_dir(&dir)?;
         }
@@ -403,11 +425,66 @@ impl ProjectDir {
         }
 
         let mut conn = open::open_write_unchecked(self)?;
-        let migrated = schema::migrate(&mut conn)?;
+        let migrated = self.migrate(&mut conn, progress)?;
         schema::check(&conn)?;
         let id = ensure_project_row(&conn)?;
         drop(conn);
         Ok((id, created, migrated))
+    }
+
+    /// Migrates under the held engine lock. A project older than a version
+    /// that rebuilds from blobs (24, the body text index) gets the blob store
+    /// and its disk budget: the budget from `config.toml` (refused with
+    /// [`ProjectError::Config`] when the file does not load), the disk
+    /// measured now. After such a rebuild the WAL, which held the whole new
+    /// index, is checkpointed and truncated.
+    fn migrate(
+        &self,
+        conn: &mut rusqlite::Connection,
+        progress: &dyn Fn(schema::Progress),
+    ) -> Result<Migrated, ProjectError> {
+        const REBUILDS_FROM_BLOBS: u32 = 24;
+        let found = schema::version(conn)?;
+        if found == 0 || found >= REBUILDS_FROM_BLOBS {
+            return Ok(schema::migrate(conn)?);
+        }
+        let blobs = BlobStore::open(self, BlobConfig::default())
+            .map_err(|e| io_error(&self.blobs_dir(), io::Error::other(e.to_string())))?;
+        // The operator's budget or no migration: a `config.toml` that does
+        // not load must never relax the guard to the defaults (review
+        // cr-3jumwt). A missing file is the defaults, as everywhere.
+        let budget = Config::load(&self.config_path())
+            .map_err(|e| e.to_string())
+            .and_then(|config| config.section::<Budget>().map_err(|e| e.to_string()))
+            .and_then(|budget| budget.resolve().map_err(|e| e.to_string()))
+            .map_err(|detail| ProjectError::Config {
+                path: self.config_path(),
+                detail,
+            })?;
+        let space = Space {
+            store_bytes: SystemProbes
+                .store_bytes(self)
+                .map_err(|e| io_error(self.store(), e))?,
+            free_bytes: SystemProbes
+                .free_bytes(self)
+                .map_err(|e| io_error(self.store(), e))?,
+            max_store: budget.max_store,
+            min_free: budget.min_free,
+        };
+        let context = schema::Context {
+            blobs: Some(&blobs),
+            space: Some(space),
+            progress: Some(progress),
+        };
+        let migrated = schema::migrate_with(conn, &context)?;
+        if migrated.to >= REBUILDS_FROM_BLOBS
+            && let Err(err) = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                r.get::<_, i64>(0)
+            })
+        {
+            tracing::warn!(error = %err, "checkpoint after the schema upgrade failed");
+        }
+        Ok(migrated)
     }
 }
 
@@ -642,6 +719,18 @@ pub enum ProjectError {
     /// The random generator failed.
     #[error("cannot generate a project ID: {0}")]
     Random(String),
+    /// `config.toml` does not load, and a schema upgrade needs its disk
+    /// budget. Nothing was changed.
+    #[error(
+        "{}: {detail}; the project database needs a schema upgrade checked against this file's [budget], so nothing was changed. Fix the file, then start again",
+        path.display()
+    )]
+    Config {
+        /// The file.
+        path: PathBuf,
+        /// Why it does not load.
+        detail: String,
+    },
     /// A file system operation failed.
     #[error("{}: {source}", path.display())]
     Io {

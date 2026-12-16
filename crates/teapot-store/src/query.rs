@@ -372,7 +372,9 @@ pub struct ScanReport {
     /// Body bytes read for them.
     pub body_bytes: u64,
     /// Rows that could not be read back (a value this build does not know, a
-    /// damaged row) and were left out.
+    /// damaged row) and were left out, and bodies the evaluator needed whose
+    /// blob could not be read (a missing or damaged file; decided as having
+    /// no text, bn-3mos).
     pub unreadable: u64,
     /// Set when a limit stopped the call early: more rows may match.
     pub stopped: Option<Stop>,
@@ -1774,7 +1776,7 @@ impl<'a> Residual<'a> {
 
     const fn report(&self, scan: &mut ScanReport) {
         scan.checked_in_memory = self.checked;
-        scan.unreadable = self.unreadable;
+        scan.unreadable = self.unreadable + self.ctx.unreadable.get();
         scan.body_bytes = self.ctx.used.get();
     }
 }
@@ -1795,6 +1797,8 @@ struct StoreContext<'a> {
     /// Bytes read for the flow being decided.
     this_flow: Cell<u64>,
     exhausted: Cell<bool>,
+    /// Bodies whose blob could not be read.
+    unreadable: Cell<u64>,
     /// Bodies of the flow being decided, read once each (`None`: not read
     /// yet).
     cache: RefCell<[Option<BodyText<'static>>; 2]>,
@@ -1815,6 +1819,7 @@ impl<'a> StoreContext<'a> {
             used: Cell::new(0),
             this_flow: Cell::new(0),
             exhausted: Cell::new(false),
+            unreadable: Cell::new(0),
             cache: RefCell::new([None, None]),
         }
     }
@@ -1863,7 +1868,9 @@ impl<'a> StoreContext<'a> {
         self.this_flow
             .set(self.this_flow.get() + bytes.len() as u64);
         if read.is_err() {
-            // As the indexer: an unreadable body has no text.
+            // As the indexer: an unreadable body has no text. Counted, so a
+            // query says it decided without it.
+            self.unreadable.set(self.unreadable.get() + 1);
             return BodyText::Unavailable;
         }
         // The evaluator's own reading, binary rule included.

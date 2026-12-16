@@ -332,6 +332,27 @@ fn matches_are_trigram_ands_and_short_needles_refused() {
 }
 
 #[test]
+fn body_matches_are_one_phrase() {
+    assert_eq!(fts_body_match("ab"), None);
+    assert_eq!(fts_body_match("a\0bc"), None);
+    assert_eq!(fts_body_match(&"x".repeat(MAX_NEEDLE_BYTES + 1)), None);
+    assert_eq!(fts_body_match("abc").as_deref(), Some("\"abc\""));
+    assert_eq!(
+        fts_body_match("Invalid Credentials").as_deref(),
+        Some("\"invalid credentials\"")
+    );
+    assert_eq!(
+        fts_body_match("Say \"Hi\" AND *").as_deref(),
+        Some("\"say \"\"hi\"\" and *\"")
+    );
+    // Only ASCII letters are folded, as in the evaluator.
+    assert_eq!(fts_body_match("ÉCOLE").as_deref(), Some("\"École\""));
+    let long = "y".repeat(MAX_NEEDLE_BYTES);
+    assert_eq!(fts_body_match(&long).map(|m| m.len()), Some(long.len() + 2));
+    assert!(fts_body_is_exact("abcd") && fts_body_is_exact(&long) && !fts_body_is_exact("ab"));
+}
+
+#[test]
 fn coding_keys_follow_the_evaluators_rule() {
     use super::extract::coding_key;
     assert_eq!(coding_key(&headers(&[])), "");
@@ -1231,6 +1252,84 @@ fn deleted_flows_and_collected_blobs_leave_the_index() {
     assert!(report.is_clean(), "{report:?}");
 }
 
+/// bn-3mos: a body needle is one phrase on a `detail = full` table, so the
+/// index finds exactly the bodies that contain it: not a body that only has
+/// its trigrams apart, never a binary one, in any ASCII case, and it follows
+/// a deleted body out and the same body stored again back in. A query over
+/// covered flows then checks nothing in memory.
+#[test]
+fn body_phrases_are_exact_and_follow_deletes_and_reinserts() {
+    let (_tmp, dir, acquired) = project();
+    let needle = "abcd";
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend_from_slice(b" abcd ");
+    let (decoy, real, upper, image) = {
+        let writer = start_writer(&dir, &acquired);
+        let indexer = start_indexer(&dir, &acquired, &writer, fast());
+        let tx = writer.sender();
+        let ids = (
+            store(&tx, &page(b"abc xyz bcd dab")),
+            store(&tx, &page(b"xx abcd xx")),
+            store(&tx, &page(b"<p>ABCD</p>")),
+            store(
+                &tx,
+                &flow(
+                    request("/i.png", &[], None),
+                    Some(response(&[("Content-Type", b"image/png")], Some(png))),
+                ),
+            ),
+        );
+        drain(&writer, &indexer);
+        indexer.shutdown();
+        writer.shutdown().expect("writer");
+        ids
+    };
+    let mut conn = crate::open::open_write(&dir, &acquired.lock).expect("open");
+    assert_eq!(body(&conn, needle, BodySide::Either), [real, upper]);
+    assert_eq!(body(&conn, "ABCD", BodySide::Response), [real, upper]);
+    assert_eq!(body(&conn, needle, BodySide::Request), NONE);
+    assert_eq!(text(&conn, "bc xy"), [decoy]);
+    let _ = image;
+    // The query decides all of them from the index.
+    let reader = FlowReader::open(&dir).expect("reader");
+    let filter = teapot_core::filter::parse("body:abcd").expect("parse");
+    let n = reader.count(&filter, ScanLimits::default()).expect("count");
+    assert_eq!(
+        (n.matched, n.complete, n.scan.checked_in_memory),
+        (2, true, 0)
+    );
+    drop(reader);
+
+    // Delete `real`, collect its blob: its body row and chunks go.
+    conn.execute(
+        "DELETE FROM flows WHERE id = ?1",
+        [real.to_rowid().expect("rowid")],
+    )
+    .expect("delete");
+    let mut blobs = BlobStore::open(&dir, BlobConfig::default()).expect("blobs");
+    blobs.collect_garbage(&mut conn, 100).expect("gc");
+    assert_eq!(body(&conn, needle, BodySide::Either), [upper]);
+    drop(conn);
+
+    // The same body again, in a new flow: indexed and found again.
+    let again = {
+        let writer = start_writer(&dir, &acquired);
+        let indexer = start_indexer(&dir, &acquired, &writer, fast());
+        let id = store(&writer.sender(), &page(b"xx abcd xx"));
+        drain(&writer, &indexer);
+        indexer.shutdown();
+        writer.shutdown().expect("writer");
+        id
+    };
+    let conn = open_read(&dir).expect("read");
+    assert_eq!(body(&conn, needle, BodySide::Either), [upper, again]);
+    assert_eq!(
+        count(&conn, "SELECT count(*) FROM body_text_docsize"),
+        count(&conn, "SELECT coalesce(sum(chunks), 0) FROM body_index"),
+        "no chunk of the deleted body is left"
+    );
+}
+
 #[test]
 fn a_backup_carries_the_index() {
     let (_tmp, dir, acquired) = project();
@@ -1462,14 +1561,33 @@ fn index_results_equal_the_evaluator() {
                 assert!(needle.chars().count() < MIN_NEEDLE_CHARS, "{needle}");
                 continue;
             };
-            // The index never misses a flow that contains the needle, and for
-            // a needle of one trigram it finds exactly those among the
-            // covered flows (bn-3m0n: `detail = column` keeps no positions).
+            // The index never misses a flow that contains the needle. For a
+            // needle of one trigram it finds exactly those among the covered
+            // flows (bn-3m0n: URL and header text keep no positions); for
+            // body text it finds exactly those at any length (bn-3mos: one
+            // phrase on `detail = full`), unless the needle has a newline or
+            // U+FFFD, which the query compiler confirms in memory.
             for id in &want {
                 assert!(
                     from_index.contains(id) || not_covered.contains(id),
                     "index missed {id:?} for {source}"
                 );
+            }
+            let body_exact = side.is_some()
+                && fts_body_is_exact(needle)
+                && !needle.contains('\n')
+                && !needle.contains('\u{FFFD}');
+            if body_exact {
+                for (f, id) in flows.iter().zip(&ids) {
+                    if not_covered.contains(id) {
+                        continue;
+                    }
+                    assert_eq!(
+                        from_index.contains(id),
+                        matcher.matches_default(f),
+                        "body index is not exact for {id:?} and {source}"
+                    );
+                }
             }
             if fts_is_exact(needle) {
                 for (f, id) in flows.iter().zip(&ids) {

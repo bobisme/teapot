@@ -75,6 +75,13 @@
 //! `written_ns`, its end. A CHECK makes a send have both or neither; the
 //! upgrade gives every send that has a `written_ns` that time as its
 //! `began_ns`, the bound v22 judged before-send by (review cr-2z6m5q).
+//! Version 24 is `sql/v24_body_text_full.sql` (bn-3mos,
+//! notes/m6-5-fts-design.md): `body_text` at FTS5 `detail = full`, so a body
+//! needle is an exact phrase. Its Rust step ([`Migration::rebuild`],
+//! `crate::index::rebuild_body_text`) writes every indexed body's chunks
+//! again from its blob in the same transaction, after checking the disk
+//! budget ([`Context::space`]); until that transaction commits, the database
+//! stays at version 23 with its old index.
 //!
 //! Migrations run only under the engine lock (plan 5.1): see
 //! [`crate::project::ProjectDir::acquire`]. Every connection checks the result
@@ -86,7 +93,9 @@
 
 use std::sync::OnceLock;
 
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, Transaction, TransactionBehavior};
+
+use crate::blob::BlobStore;
 
 /// One migration: the SQL that takes the schema from `version - 1` to
 /// `version`.
@@ -96,6 +105,68 @@ pub struct Migration {
     pub version: u32,
     /// SQL statements, run in order as one batch each.
     pub sql: &'static [&'static str],
+    /// Rust work in the same transaction (version 24 fills the body text
+    /// index again from the blobs). When set, it runs the SQL itself, when
+    /// it is ready to (after measuring what the SQL drops).
+    pub rebuild: Option<Rebuild>,
+}
+
+/// A migration's Rust step: runs inside the migration's transaction, before
+/// the version bump, and runs the migration's SQL (`sql`, one batch each).
+pub type Rebuild =
+    fn(&Transaction<'_>, &Context<'_>, sql: &[&'static str]) -> Result<(), SchemaError>;
+
+/// What a migration's Rust step may use besides the database.
+///
+/// The project's blobs, its disk budget and where to say how far it got.
+/// [`migrate`] gives none (a database with no project, as in tests), so it
+/// refuses a version 24 upgrade of a database with indexed body text
+/// ([`SchemaError::NeedsBlobs`]); `ProjectDir::acquire` gives the blobs and
+/// the budget, and the engine a progress report.
+#[derive(Clone, Copy, Default)]
+pub struct Context<'a> {
+    /// The project's blob store, to read bodies stored as files.
+    pub blobs: Option<&'a BlobStore>,
+    /// The disk as measured before migrating, with the budget's limits.
+    pub space: Option<Space>,
+    /// Told how far a long step has got: at its start, every few seconds
+    /// and at its end.
+    pub progress: Option<&'a dyn Fn(Progress)>,
+}
+
+impl std::fmt::Debug for Context<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Context")
+            .field("blobs", &self.blobs)
+            .field("space", &self.space)
+            .field("progress", &self.progress.is_some())
+            .finish()
+    }
+}
+
+/// How far a migration's Rust step has got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    /// The version being made.
+    pub version: u32,
+    /// Units done (version 24: bodies).
+    pub done: u64,
+    /// Units in all.
+    pub total: u64,
+}
+
+/// The disk before a migration, and the budget ([`crate::config::budget`])
+/// it must stay within.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Space {
+    /// Bytes the store uses (database, WAL, blobs).
+    pub store_bytes: u64,
+    /// Bytes free on the store's filesystem.
+    pub free_bytes: u64,
+    /// `budget.max-store-mib`, in bytes.
+    pub max_store: u64,
+    /// `budget.min-free-mib`, in bytes.
+    pub min_free: u64,
 }
 
 /// Every migration, in order. Entry `i` has version `i + 1`.
@@ -106,14 +177,17 @@ pub const MIGRATIONS: &[Migration] = &[
             include_str!("../sql/v1_core.sql"),
             include_str!("../sql/v1_fts.sql"),
         ],
+        rebuild: None,
     },
     Migration {
         version: 2,
         sql: &[include_str!("../sql/v2_fts_detail.sql")],
+        rebuild: None,
     },
     Migration {
         version: 3,
         sql: &[include_str!("../sql/v3_live_bodies.sql")],
+        rebuild: None,
     },
     // M3 (notes/m3-layout.md): two bones add a migration. Whichever merges
     // first takes version 4; the other takes 5 after syncing (rename its
@@ -123,11 +197,13 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 4,
         sql: &[include_str!("../sql/v4_noise.sql")],
+        rebuild: None,
     },
     // bn-1gbx: the script_store table (`vN_script_store.sql`).
     Migration {
         version: 5,
         sql: &[include_str!("../sql/v5_script_store.sql")],
+        rebuild: None,
     },
     // M4 (notes/m4-layout.md): bn-1d7b wrote version 6 for every M4 table. A
     // bone that needs a further change takes the next version after syncing
@@ -137,12 +213,14 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 6,
         sql: &[include_str!("../sql/v6_m4.sql")],
+        rebuild: None,
     },
     // bn-39r3 (lead decision): sessions.origins and sitemap_nodes.operation,
     // the one v7 file of M4 (tests/schema_v7.rs).
     Migration {
         version: 7,
         sql: &[include_str!("../sql/v7_m4_origins.sql")],
+        rebuild: None,
     },
     // M5 (notes/m5-layout.md): bn-2qw2 wrote version 8 for every M5 table and
     // column. No M5 bone adds a version: one that needs a change edits
@@ -155,89 +233,112 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 8,
         sql: &[include_str!("../sql/v8_m5.sql")],
+        rebuild: None,
     },
     // M6 (notes/m6-layout.md, bn-24ce): its single schema migration.
     Migration {
         version: 9,
         sql: &[include_str!("../sql/v9_m6.sql")],
+        rebuild: None,
     },
     Migration {
         version: 10,
         sql: &[include_str!("../sql/v10_header_index.sql")],
+        rebuild: None,
     },
     Migration {
         version: 11,
         sql: &[include_str!("../sql/v11_run_groups.sql")],
+        rebuild: None,
     },
     // bn-28z2 (review cr-2htawl): authz_results.identity_partial.
     Migration {
         version: 12,
         sql: &[include_str!("../sql/v12_authz_identity_partial.sql")],
+        rebuild: None,
     },
     // bn-3hnr (notes/m6-5-layout.md): api_documents, api_operations,
     // api_parameters (tests/schema_v13.rs).
     Migration {
         version: 13,
         sql: &[include_str!("../sql/v13_api_docs.sql")],
+        rebuild: None,
     },
     // bn-i3c1 (notes/m6-5-layout.md): run_baselines, run_baseline_items
     // (tests/schema_v14.rs).
     Migration {
         version: 14,
         sql: &[include_str!("../sql/v14_run_baselines.sql")],
+        rebuild: None,
     },
     // bn-a4rr (plan 9.12): oob_labels, oob_interactions (tests/schema_v15.rs).
     Migration {
         version: 15,
         sql: &[include_str!("../sql/v15_oob.sql")],
+        rebuild: None,
     },
     // bn-283t (plan 9.12): the blind checks' label columns, oob_sends,
     // oob_verdicts (tests/schema_v16.rs).
     Migration {
         version: 16,
         sql: &[include_str!("../sql/v16_oob_blind.sql")],
+        rebuild: None,
     },
     // bn-76hd (plan 9.12): the controls' and window's verdict words
     // (tests/schema_v17.rs).
     Migration {
         version: 17,
         sql: &[include_str!("../sql/v17_oob_controls.sql")],
+        rebuild: None,
     },
     // bn-gg3q (plan 9.12): every interaction field and callback name the
     // server gives (tests/schema_v18.rs).
     Migration {
         version: 18,
         sql: &[include_str!("../sql/v18_oob_fields.sql")],
+        rebuild: None,
     },
     // bn-9ys7f (plan 9.12): the mint's server times and a finding's doubt
     // (tests/schema_v19.rs).
     Migration {
         version: 19,
         sql: &[include_str!("../sql/v19_oob_doubt.sql")],
+        rebuild: None,
     },
     // bn-bpe4 (plan 9.12): a blind send's write time and the verdict word
     // `write-unknown` (tests/schema_v20.rs).
     Migration {
         version: 20,
         sql: &[include_str!("../sql/v20_oob_write_time.sql")],
+        rebuild: None,
     },
     // bn-25qzi (plan 9.12): a control's doubt source and the index of the
     // controls never searched (tests/schema_v21.rs).
     Migration {
         version: 21,
         sql: &[include_str!("../sql/v21_oob_doubt_source.sql")],
+        rebuild: None,
     },
     // bn-3gsw1 (plan 9.12): the identity brackets and their doubt reasons
     // (tests/schema_v22.rs).
     Migration {
         version: 22,
         sql: &[include_str!("../sql/v22_oob_identity.sql")],
+        rebuild: None,
     },
     // bn-2xo4j (plan 9.12): when a blind send's write began
     // (tests/schema_v23.rs).
     Migration {
         version: 23,
         sql: &[include_str!("../sql/v23_oob_write_began.sql")],
+        rebuild: None,
+    },
+    // bn-3mos (notes/m6-5-fts-design.md): the body text index at FTS5
+    // `detail = full`, filled again from the blobs (tests/schema_v24.rs).
+    Migration {
+        version: 24,
+        sql: &[include_str!("../sql/v24_body_text_full.sql")],
+        rebuild: Some(crate::index::rebuild_body_text),
     },
 ];
 
@@ -282,6 +383,31 @@ pub enum SchemaError {
     /// A migration list that does not count 1, 2, 3, ...
     #[error("migration list is out of order at version {0}")]
     BadList(u32),
+    /// A migration that rebuilds an index from the blobs was run on a
+    /// database alone ([`migrate`], [`apply`]), without the project's blob
+    /// store. Nothing was changed: run it through `ProjectDir::acquire`.
+    #[error(
+        "upgrading the project database to schema version {version} rebuilds the body text index from the project's blobs, which this caller did not give; nothing was changed. Start the engine for the project (`teapot proxy start`) to upgrade it"
+    )]
+    NeedsBlobs {
+        /// The version that needs them.
+        version: u32,
+    },
+    /// A migration that rebuilds an index needs more disk than the budget
+    /// leaves. Nothing was changed.
+    #[error(
+        "upgrading the project database to schema version {version} rebuilds the body text index and needs about {needed} bytes of disk, but the budget leaves {available} (budget.min-free-mib, budget.max-store-mib); nothing was changed. Free disk space or raise the limits, then start the engine again"
+    )]
+    NoSpace {
+        /// The version that needs the space.
+        version: u32,
+        /// Bytes the rebuild may write: the new index, counted once in the
+        /// WAL and once in the database.
+        needed: u64,
+        /// Bytes the budget leaves: the smaller of the free space above
+        /// `min-free-mib` and the room below `max-store-mib`.
+        available: u64,
+    },
     /// SQLite failed.
     #[error("schema: {0}")]
     Sqlite(#[from] rusqlite::Error),
@@ -319,6 +445,16 @@ pub fn migrate(conn: &mut Connection) -> Result<Migrated, SchemaError> {
     apply(conn, MIGRATIONS)
 }
 
+/// [`migrate`] with the project's blobs and disk (`ProjectDir::acquire`).
+///
+/// # Errors
+///
+/// As [`migrate`], and [`SchemaError::NoSpace`] when a rebuild would cross
+/// the disk budget.
+pub fn migrate_with(conn: &mut Connection, context: &Context<'_>) -> Result<Migrated, SchemaError> {
+    apply_with(conn, MIGRATIONS, context)
+}
+
 /// Applies `migrations` above the current version. [`migrate`] passes
 /// [`MIGRATIONS`]; tests pass a longer list to exercise version `n` to `n + 1`.
 ///
@@ -327,6 +463,19 @@ pub fn migrate(conn: &mut Connection) -> Result<Migrated, SchemaError> {
 /// As [`migrate`], and [`SchemaError::BadList`] when the list does not count
 /// from 1 without gaps.
 pub fn apply(conn: &mut Connection, migrations: &[Migration]) -> Result<Migrated, SchemaError> {
+    apply_with(conn, migrations, &Context::default())
+}
+
+/// [`apply`] with a [`Context`] for the migrations' Rust steps.
+///
+/// # Errors
+///
+/// As [`apply`] and [`migrate_with`].
+pub fn apply_with(
+    conn: &mut Connection,
+    migrations: &[Migration],
+    context: &Context<'_>,
+) -> Result<Migrated, SchemaError> {
     for (i, migration) in migrations.iter().enumerate() {
         if usize::try_from(migration.version).ok() != Some(i + 1) {
             return Err(SchemaError::BadList(migration.version));
@@ -348,8 +497,12 @@ pub fn apply(conn: &mut Connection, migrations: &[Migration]) -> Result<Migrated
         if now >= migration.version {
             continue;
         }
-        for sql in migration.sql {
-            tx.execute_batch(sql)?;
+        if let Some(rebuild) = migration.rebuild {
+            rebuild(&tx, context, migration.sql)?;
+        } else {
+            for sql in migration.sql {
+                tx.execute_batch(sql)?;
+            }
         }
         tx.pragma_update(None, "user_version", migration.version)?;
         tx.commit()?;
@@ -556,6 +709,7 @@ mod tests {
         let bad = [Migration {
             version: 2,
             sql: &[""],
+            rebuild: None,
         }];
         assert!(matches!(
             apply(&mut conn, &bad),
@@ -572,6 +726,7 @@ mod tests {
              CREATE INDEX flows_in_scope ON flows (in_scope);
              UPDATE flows SET in_scope = 1 WHERE host = 'in.example';",
         ],
+        rebuild: None,
     };
 
     /// Version 1 rows, the fixture the n to n + 1 test migrates.
@@ -845,6 +1000,7 @@ mod tests {
         let broken = Migration {
             version: 2,
             sql: &["ALTER TABLE flows ADD COLUMN extra INTEGER;", "NOT SQL"],
+            rebuild: None,
         };
         assert!(apply(&mut conn, &[MIGRATIONS[0], broken]).is_err());
         assert_eq!(version(&conn).ok(), Some(1));

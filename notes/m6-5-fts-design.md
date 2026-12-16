@@ -252,8 +252,10 @@ drain costs above are accepted design tradeoffs, not a production rollout.
 The production schema stays at version 11 until bn-3mos adds an atomic
 version-12 migration, complete backfill,
 disk guard, exact answer and recovery tests, and an installed 100,000-flow
-qualification. It follows the shared schema layout in bn-204y. The
-M6 index remains the released baseline until that work lands. URL/header and
+qualification. (It landed as version 24; see
+[Implementation](#implementation-bn-3mos-schema-24) below.) It follows the
+shared schema layout in bn-204y. The M6 index remains the released
+baseline until that work lands. URL/header and
 bare-text performance remain separate issues.
 
 The body-once probe did not exercise the complete query planner or installed
@@ -282,3 +284,113 @@ The disposable project remains only in this workspace's
 The control and full raw-log SHA-256 digests are respectively
 `0b9d08f77da5210be06153aa871d5efae3e1007b71bd6334d529faa12aede2ff`
 and `406e16981b169fbbae1b5535418503bfbf594530ee5df9c03a05b6f4bc04bacd`.
+
+## Implementation (bn-3mos, schema 24)
+
+Other migrations took versions 12 to 23 first, so the change is
+**schema version 24** (`crates/teapot-store/sql/v24_body_text_full.sql`).
+
+- **Index.** `body_text` is FTS5 `detail = full`. A body needle is one
+  quoted phrase (`index::fts_body_match`), an exact substring test on the
+  indexed text, so `filter_sql` makes a body hit *sure* at every length the
+  index answers (3 characters to 1,024 bytes, no NUL), not only at 3
+  characters. A needle with a newline or U+FFFD is still confirmed in
+  memory, as before. `flow_text` and `header_text` stay `detail = column`:
+  bare words keep their URL and header candidates, and `url:` stays a
+  superset.
+- **Migration.** One transaction under the engine lock, before the engine
+  serves anything (`index/rebuild.rs`). It measures the old index, checks
+  the disk budget, drops the old table, makes the new one, and writes every
+  indexed body's chunks again from its blob with the indexer's own read,
+  extraction and chunking. `body_index` (one row per distinct hash and
+  coding), `body_links`, the watermark and the URL and header index are not
+  touched. `text` bodies are written whole, `cut` ones to their recorded
+  length, `partial` ones up to their recorded chunk; the indexer finishes
+  those as after any restart. A body that no longer reads as recorded (a
+  lost or damaged blob) becomes `partial` with no chunks: queries check its
+  flows in memory and the indexer indexes it again. A body the indexer
+  then finds `unreadable` stays outside the index's coverage, so the
+  evaluator reads its blob at query time: a restored file is found, a
+  missing one is counted in the query's `unreadable` (review cr-3jumwt).
+  `schema::migrate` on a database alone refuses this upgrade
+  (`NeedsBlobs`) rather than empty the body index. A crash, an error or a
+  refusal leaves version 23 whole, its old index answering; the next start
+  migrates. Afterwards the WAL is checkpointed and truncated.
+- **Disk guard.** The new index is estimated as the larger of 4 times the
+  text and 3 times the old index's segment bytes, counted twice (WAL and
+  database), against `budget.min-free-mib` and `budget.max-store-mib`.
+  Refused: `SchemaError::NoSpace`, nothing changed. A `config.toml` that
+  does not load refuses the upgrade (`ProjectError::Config`); it never
+  falls back to the default budget.
+- **Progress.** The engine prints "upgrading the project store to schema
+  24: rebuilding the body text index, N of M bodies" on stderr at the
+  start, every 2 s and at the end; its log starts only once the project is
+  open.
+- **Tests.** `crates/teapot-store/tests/schema_v24.rs` builds a real
+  version 23 project (captured and indexed by the product, its body index
+  put back to version 23's exact table and chunks) and checks: migration
+  once, the same rows and links, a fresh schema, exact body phrases with no
+  flow checked in memory, every body, bare, header and URL answer equal to
+  the evaluator's, backup, restore and verify; a rebuild that fails, a
+  migration killed while its WAL grows, and a disk budget refusal each
+  leave version 23 whole; a lost blob goes back to the indexer. The index
+  generator test (`index_results_equal_the_evaluator`) now also requires
+  body hits to be exactly the evaluator's on covered flows, and
+  `body_phrases_are_exact_and_follow_deletes_and_reinserts` covers case,
+  binary, trigram decoys and delete then reinsert.
+
+### 100,000-flow run (diagnostic, loaded host)
+
+[`experiments/bn-3mos/qualify.py`](../experiments/bn-3mos/qualify.py)
+builds the release `store_100k` benchmark and runs it on the frozen
+bn-1u2z workload (8 capture threads, 25 % body scale, indexer on, no
+pacing, 12 GB guard) with `STORE_BENCH_MIGRATE=1`, which then times the
+version 23 to 24 upgrade of the same project and checks every answer
+again. By default it waits for bn-1u2z's ten quiet seconds first.
+
+It ran once with `--no-wait` on 2026-12-16 while other workers built:
+load1 53.1 / 50.3 / 47.8 and CPU PSI some avg10 4.13 at the start, load1
+28.3 at the end. **This is not qualification evidence. The lead must rerun
+`python3 experiments/bn-3mos/qualify.py` on a quiet host for the gate.**
+The run exited 0, every generator answer matched before and after the
+upgrade, and project and backup verified clean. Binary SHA-256
+`f53027da326dbdaf729c4ae1e2e76675576dcd96981cfebd783ae87d05658118`
+(built from the work tree before its last, non-performance edits: the
+progress report and the guard's estimate), log SHA-256
+`b219a05986c1c6dd4e38feb19faac0fb36f86c6f2fc1b826749a1b29aea2867e`,
+`Cargo.lock` SHA-256
+`2407f664b6e7f506729e4e85522439036004c3f9265ecefc892d9248f505b935`.
+
+| Measure | bn-3mos (loaded) | Target |
+|---|---:|---:|
+| Unpaused capture | 6,957 flows/s | >= 5,000 |
+| Send-to-commit p50 / p95 / p99 | 292.95 / 333.56 / 351.42 ms | |
+| Indexed at final commit | 6,521 | |
+| Index backlog peak | 93,529 | |
+| Drain after final commit | 19.68 s | |
+| `body:"invalid credentials"` T4 count, cold/warm | 396.18 / 16.50 ms | < 500 / < 50 |
+| Same T5 all, cold/warm | 754.3 / 35.7 ms | < 1,000 / < 250 |
+| `body:"add to basket"` T4 count, cold/warm | 252.78 / 10.64 ms | < 500 / < 50 |
+| Same T5 all, cold/warm | 495.9 / 20.0 ms | < 1,000 / < 250 |
+| Flows checked in memory (residual), both body filters | 0 | |
+| `login` (bare) T4 count, cold/warm | 599.76 / 49.86 ms | < 500 / < 50 (miss) |
+| `body_text` pages | 232.7 MB | |
+| Peak project plus backup disk | 1,179.9 MB | |
+| Peak RSS | 169 MB | |
+| Upgrade 23 to 24: 76,808 bodies, 70.2 MB text | 10.34 s cold, peak WAL 302.7 MB | |
+
+The upgrade time is measured on a version 23 table emptied first (a
+contentless table's text cannot be read back to rebuild the old one), so a
+real version 23 project also drops and reuses about 134 MB of old index
+pages; its peak extra disk is the WAL plus the growth, about 300 + 100 MB
+at this size, inside the guard's estimate (about 800 MB here).
+
+**Cost against bn-1u2z.** The body-only `detail = full` index is the same
+size as the qualified full arms (232.7 MB of body pages; 1,179.9 MB peak
+project plus backup against 1,179.6 and 1,181.0 MB, against 983 to 985 MB
+for the controls), and the drain (19.68 s) is inside the full arms' 20.28
+to 22.44 s, against the controls' 17.6 to 18.2 s. Those costs are accepted
+as in the decision above. Body T4/T5 meet their targets even on the loaded
+host. Bare `login` still misses T4 cold through the URL and header
+candidate indexes (`detail = column`): that and the `url:` superset are
+separate work, not part of this change.

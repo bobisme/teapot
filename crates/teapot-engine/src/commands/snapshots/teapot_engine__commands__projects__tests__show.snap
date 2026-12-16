@@ -21,9 +21,9 @@ expression: "shape(&dir, &shown)"
     "flows": 0,
     "found": "explicit",
     "id": "<id>",
-    "latest_schema": 23,
+    "latest_schema": 24,
     "path": "<dir>",
-    "schema_version": 23,
+    "schema_version": 24,
     "wal_bytes": 0
   }
 }

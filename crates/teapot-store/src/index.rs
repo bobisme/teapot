@@ -1,7 +1,7 @@
 //! The background indexer covers URLs, distinct header lines, and decoded
 //! bodies keyed by blob hash and coding (plan 5.4, 6.6).
 //!
-//! # Tables (`sql/v1_fts.sql`, `sql/v10_header_index.sql`)
+//! # Tables (`sql/v1_fts.sql`, `sql/v10_header_index.sql`, `sql/v24_body_text_full.sql`)
 //!
 //! | Table | Rows |
 //! |---|---|
@@ -9,7 +9,7 @@
 //! | `header_lines`, `header_text` (FTS5) | one row per distinct ASCII-folded header name and value |
 //! | `header_links` | one link per flow and distinct header line, with a request/response mask |
 //! | `body_index` | one per distinct body: blob hash and content coding, state, indexed length |
-//! | `body_text` (FTS5) | the text of a `body_index` row in overlapping chunks of about 32 KiB, rowid = body id * 2^20 + chunk number |
+//! | `body_text` (FTS5, `detail = full` since version 24) | the text of a `body_index` row in overlapping chunks of about 32 KiB, rowid = body id * 2^20 + chunk number |
 //! | `body_links` | which `body_index` row a flow's request or response body reads as |
 //! | `index_state` | the watermark |
 //! | `index_waiting` | flows below the watermark that were live when reached |
@@ -96,7 +96,16 @@
 //!   Schema version 2 (bn-3m0n) cut that cost: the tables keep no positions
 //!   (`detail = column`), merge when 8 segments are on a level, and a backlog
 //!   goes in batches of 500 flows; the writer's time per flow fell by a third
-//!   (`notes/m1-storage-benchmark.md`, "Cheaper text index").
+//!   (`notes/m1-storage-benchmark.md`, "Cheaper text index"). Version 24
+//!   (bn-3mos) gave body text its positions back for exact phrases; the
+//!   100,000-flow cost is in `notes/m6-5-fts-design.md`.
+//!
+//! # Version 24 rebuild
+//!
+//! Moving a project to version 24 writes every indexed body's chunks again
+//! from its blob, in the migration's transaction, under the engine lock
+//! (`index/rebuild.rs`): the same rows the indexer would write, the
+//! deduplication, links and watermark kept, the disk budget checked first.
 //!
 //! # Watermark
 //!
@@ -114,15 +123,17 @@
 //! The filter evaluator (`teapot_core::filter::eval`) is the definition. For a
 //! needle (a bare word, or `body:` text):
 //!
-//! - **3 to 1,024 bytes long, at least 3 characters**: [`fts_match`] gives the
-//!   FTS5 `MATCH` string, the AND of the needle's trigrams (the indexes
-//!   store no positions). A needle of exactly 3
-//!   characters is one trigram and a match is exactly the evaluator's
-//!   "contains, without ASCII case" on the indexed text ([`fts_is_exact`]): the
-//!   text is ASCII lower-cased before insertion, the tokenizer is `trigram
-//!   case_sensitive 1`. A longer needle is a superset for the URL and body
-//!   tables. For headers, the query compiler confirms each candidate once
-//!   against the original folded name and value before joining it to flows.
+//! - **3 to 1,024 bytes long, at least 3 characters**: for body text,
+//!   [`fts_body_match`] gives one FTS5 phrase. `body_text` keeps positions
+//!   (`detail = full`, schema version 24, bn-3mos), so the phrase is exactly
+//!   the evaluator's "contains, without ASCII case" on the indexed text
+//!   ([`fts_body_is_exact`]): the text is ASCII lower-cased before insertion,
+//!   the tokenizer is `trigram case_sensitive 1`. For URL and header text,
+//!   [`fts_match`] gives the AND of the needle's trigrams (those tables keep
+//!   no positions); a needle of exactly 3 characters is one trigram and
+//!   exact ([`fts_is_exact`]), a longer one a superset. For headers, the
+//!   query compiler confirms each candidate once against the original
+//!   folded name and value before joining it to flows.
 //!   Bare words search all three tables and body terms search `body_text`
 //!   through `body_links` (`body_links.body_id = body_text.rowid >> 20`);
 //!   `req.body:` / `res.body:` restrict `body_links.kind`. Body chunks overlap
@@ -138,8 +149,14 @@
 //!   is covered: the indexer and the evaluator use the same rule
 //!   (`teapot_core::filter::eval::is_binary_body`), and the evaluator never
 //!   searches such a body, so "no text in the index" is its answer too
-//!   (bn-qui). `unavailable` and `unreadable` bodies have no text to the
-//!   evaluator either: nothing to scan.
+//!   (bn-qui). An `unavailable` body (an unknown coding, or a decode that
+//!   gave nothing) has no text to the evaluator either: the same bytes give
+//!   the same answer, so it is covered. An `unreadable` body is not covered
+//!   (bn-3mos, review cr-3jumwt): its blob could not be read when it was
+//!   indexed, which may have been for a while only (a file restored later),
+//!   so its flows are evaluated in memory, which reads the blob now; a
+//!   body still unreadable then is counted in the query's
+//!   `ScanReport::unreadable`, not silently taken as "no match".
 //! - **URL and header text** is written in the batch that moves
 //!   the watermark past the flow (or takes it out of `index_waiting`), so for
 //!   `url:`, `header:` and `has:cookie` only the backlog ([`BACKLOG_SQL`]) is
@@ -175,6 +192,7 @@
 
 mod extract;
 mod header;
+mod rebuild;
 #[cfg(test)]
 mod tests;
 
@@ -195,6 +213,7 @@ use teapot_core::flow::{BodyHash, FlowId, Headers};
 pub use self::extract::BodyState;
 use self::extract::{BodyText, Destination};
 use self::header::{HeaderLine, HeaderLinks};
+pub(crate) use self::rebuild::rebuild_body_text;
 use crate::blob::{BlobConfig, BlobError, BlobStore, Verify};
 use crate::lock::EngineLock;
 use crate::open::{self, OpenError};
@@ -235,12 +254,12 @@ pub const BACKLOG_SQL: &str = backlog_sql!();
 /// Flows a body search must evaluate in memory. One column, `flow_id`.
 ///
 /// The index does not cover them (module docs, "What a query can rely on"):
-/// the backlog, and flows with a `partial` or `cut` body.
+/// the backlog, and flows with a `partial`, `cut` or `unreadable` body.
 pub const NOT_COVERED_SQL: &str = concat!(
     backlog_sql!(),
     "
 UNION SELECT l.flow_id FROM body_links AS l JOIN body_index AS b ON b.id = l.body_id
-      WHERE b.state IN ('partial', 'cut')"
+      WHERE b.state IN ('partial', 'cut', 'unreadable')"
 );
 
 /// The indexer's settings. The defaults suit an engine; tests shrink them.
@@ -348,14 +367,15 @@ impl IndexerConfig {
 /// query stays small (a 1,024-byte needle would be 1,022 terms).
 const MAX_MATCH_TRIGRAMS: usize = 12;
 
-/// The FTS5 `MATCH` string for a needle.
+/// The FTS5 `MATCH` string for a needle in URL or header text.
 ///
-/// The tables are `detail = column` (schema version 2), which keeps no
+/// Those tables are `detail = column` (schema version 2), which keeps no
 /// positions, so FTS5 refuses a phrase. A substring test is then the AND of
-/// the needle's trigrams (ASCII lower-cased, each quoted): every flow or body
-/// chunk that contains the needle matches, and so may some that have its
-/// trigrams apart. The result is a superset, exact only when
-/// [`fts_is_exact`]. `None` when the needle has fewer than
+/// the needle's trigrams (ASCII lower-cased, each quoted): every row that
+/// contains the needle matches, and so may some that have its trigrams
+/// apart. The result is a superset, exact only when [`fts_is_exact`]. Body
+/// text keeps positions since version 24: [`fts_body_match`]. Also the test
+/// of whether the index answers a needle at all: `None` when it has fewer than
 /// [`MIN_NEEDLE_CHARS`] characters or more than [`MAX_NEEDLE_BYTES`] bytes
 /// (the index cannot answer; evaluate in memory).
 #[must_use]
@@ -399,6 +419,36 @@ pub fn fts_match(needle: &str) -> Option<String> {
     Some(out)
 }
 
+/// The FTS5 `MATCH` string for a needle in body text: one quoted phrase, the
+/// needle ASCII lower-cased with its quotes doubled.
+///
+/// `body_text` keeps positions (`detail = full`, schema version 24), so the
+/// trigram tokenizer reads a phrase as consecutive trigrams: a match is a
+/// chunk that contains the needle, exactly ([`fts_body_is_exact`]). Chunks
+/// overlap by [`MAX_NEEDLE_BYTES`] - 1 bytes, so a needle is never split
+/// between two. `None` for the needles [`fts_match`] refuses.
+#[must_use]
+pub fn fts_body_match(needle: &str) -> Option<String> {
+    fts_match(needle)?;
+    let mut out = String::with_capacity(needle.len() + 2);
+    out.push('"');
+    for c in needle.chars() {
+        if c == '"' {
+            out.push('"');
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    out.push('"');
+    Some(out)
+}
+
+/// True when a `MATCH` of [`fts_body_match`] is exactly the substring test
+/// on the indexed body text: for every needle the index answers.
+#[must_use]
+pub fn fts_body_is_exact(needle: &str) -> bool {
+    fts_match(needle).is_some()
+}
+
 /// [`fts_match`] limited to FTS5 columns, e.g. `{url}`: `{url} : ("a" AND
 /// "b")`.
 #[must_use]
@@ -439,10 +489,11 @@ fn ids(conn: &Connection, sql: &str, phrase: &str) -> rusqlite::Result<Vec<FlowI
     Ok(out)
 }
 
-/// Flows whose indexed URL, header text or body text has `needle`'s trigrams.
+/// Flows whose indexed URL or header text has `needle`'s trigrams, or whose
+/// indexed body text contains it.
 ///
 /// Every flow that contains it, and for a needle over 3 characters possibly
-/// more: see [`fts_is_exact`].
+/// more through the URL and header tables: see [`fts_is_exact`].
 ///
 /// A bare word; ascending. `None` for a needle the index cannot answer.
 /// Index only: add [`NOT_COVERED_SQL`]'s flows, checked in memory, for the
@@ -452,26 +503,31 @@ fn ids(conn: &Connection, sql: &str, phrase: &str) -> rusqlite::Result<Vec<FlowI
 ///
 /// SQLite errors.
 pub fn flows_with_text(conn: &Connection, needle: &str) -> rusqlite::Result<Option<Vec<FlowId>>> {
-    let Some(phrase) = fts_match(needle) else {
+    let (Some(trigrams), Some(phrase)) = (fts_match(needle), fts_body_match(needle)) else {
         return Ok(None);
     };
-    ids(
-        conn,
+    let mut stmt = conn.prepare_cached(
         "SELECT rowid FROM flow_text WHERE flow_text MATCH ?1 \
          UNION SELECT l.flow_id FROM header_text AS t JOIN header_links AS l ON l.line_id = t.rowid \
          WHERE header_text MATCH ?1 \
          UNION SELECT l.flow_id FROM body_text AS t JOIN body_links AS l ON l.body_id = (t.rowid >> 20) \
-         WHERE body_text MATCH ?1 ORDER BY 1",
-        &phrase,
-    )
-    .map(Some)
+         WHERE body_text MATCH ?2 ORDER BY 1",
+    )?;
+    let rows = stmt.query_map([&trigrams, &phrase], |r| r.get::<_, i64>(0))?;
+    let mut out = Vec::new();
+    for id in rows {
+        if let Some(id) = FlowId::from_rowid(id?) {
+            out.push(id);
+        }
+    }
+    Ok(Some(out))
 }
 
-/// Flows whose indexed body text on `side` has `needle`'s trigrams.
+/// Flows whose indexed body text on `side` contains `needle`.
 ///
-/// Ascending; a superset of the flows that contain it, as [`flows_with_text`].
-/// `None` for a needle the index cannot answer. Index only, as
-/// [`flows_with_text`].
+/// Ascending; exactly the indexed bodies that contain it
+/// ([`fts_body_is_exact`]). `None` for a needle the index cannot answer.
+/// Index only, as [`flows_with_text`].
 ///
 /// # Errors
 ///
@@ -481,7 +537,7 @@ pub fn flows_with_body_text(
     needle: &str,
     side: BodySide,
 ) -> rusqlite::Result<Option<Vec<FlowId>>> {
-    let Some(phrase) = fts_match(needle) else {
+    let Some(phrase) = fts_body_match(needle) else {
         return Ok(None);
     };
     let sql = match side {
@@ -1770,42 +1826,14 @@ impl Run {
         batch.flows.push(row);
     }
 
-    /// Reads and extracts one body, outside any transaction. A body that
-    /// cannot be read, or whose extraction panics, is `unreadable`.
+    /// Reads and extracts one body, outside any transaction.
     fn body_text(&self, hash: &BodyHash, coding: &str) -> BodyText {
-        let cap = self.config.max_body_text;
-        let read = || -> Result<Vec<u8>, BlobError> {
-            let reader = self.blobs.open_blob(&self.conn, hash, Verify::Length)?;
-            let limit = if coding.is_empty() {
-                extract::plain_prefix(cap) as u64
-            } else {
-                // A coded body is decoded from all its stored bytes (at most
-                // the capture limit, 20 MiB, which is also the decoders'
-                // input cap).
-                MAX_BODY_TEXT as u64
-            };
-            let mut bytes = Vec::new();
-            reader
-                .take(limit)
-                .read_to_end(&mut bytes)
-                .map_err(|e| BlobError::Io {
-                    path: self.blobs.path_of(hash),
-                    source: e,
-                })?;
-            Ok(bytes)
-        };
-        let bytes = match read() {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                tracing::warn!(hash = %hash, error = %err, "indexer: body unreadable");
-                return BodyText::empty(BodyState::Unreadable);
-            }
-        };
-        catch_unwind(AssertUnwindSafe(|| extract::body_text(coding, &bytes, cap))).unwrap_or_else(
-            |_| {
-                tracing::error!(hash = %hash, "indexer: body extraction panicked");
-                BodyText::empty(BodyState::Unreadable)
-            },
+        read_body_text(
+            &self.blobs,
+            &self.conn,
+            hash,
+            coding,
+            self.config.max_body_text,
         )
     }
 
@@ -1826,6 +1854,52 @@ impl Run {
         s.newest_flow = newest;
         s.lag = self.marks.front().map(|&(_, at)| now - at);
     }
+}
+
+/// Reads one body from `blobs` and extracts its index text, cut to `cap`
+/// bytes. The one read the indexer and the version 24 rebuild share, so both
+/// write the same text for a (hash, coding). A body that cannot be read, or
+/// whose extraction panics, is `unreadable`.
+fn read_body_text(
+    blobs: &BlobStore,
+    conn: &Connection,
+    hash: &BodyHash,
+    coding: &str,
+    cap: usize,
+) -> BodyText {
+    let read = || -> Result<Vec<u8>, BlobError> {
+        let reader = blobs.open_blob(conn, hash, Verify::Length)?;
+        let limit = if coding.is_empty() {
+            extract::plain_prefix(cap) as u64
+        } else {
+            // A coded body is decoded from all its stored bytes (at most
+            // the capture limit, 20 MiB, which is also the decoders'
+            // input cap).
+            MAX_BODY_TEXT as u64
+        };
+        let mut bytes = Vec::new();
+        reader
+            .take(limit)
+            .read_to_end(&mut bytes)
+            .map_err(|e| BlobError::Io {
+                path: blobs.path_of(hash),
+                source: e,
+            })?;
+        Ok(bytes)
+    };
+    let bytes = match read() {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::warn!(hash = %hash, error = %err, "indexer: body unreadable");
+            return BodyText::empty(BodyState::Unreadable);
+        }
+    };
+    catch_unwind(AssertUnwindSafe(|| extract::body_text(coding, &bytes, cap))).unwrap_or_else(
+        |_| {
+            tracing::error!(hash = %hash, "indexer: body extraction panicked");
+            BodyText::empty(BodyState::Unreadable)
+        },
+    )
 }
 
 /// Refreshes the backlog counts, at most every [`BACKLOG_REFRESH`].

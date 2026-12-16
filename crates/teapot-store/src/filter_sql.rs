@@ -25,7 +25,8 @@
 //! **Values are always bound parameters** (`?N`), never written into the
 //! statement: filter text is hostile input. The statement text is made only of
 //! the fixed fragments in this file. FTS5 query strings are built with
-//! [`crate::index::fts_match`] (its trigrams quoted and joined by `AND`, quotes doubled) and bound too.
+//! [`crate::index::fts_match`] (its trigrams quoted and joined by `AND`, quotes doubled) or, for
+//! body text, [`crate::index::fts_body_match`] (one quoted phrase, quotes doubled) and bound too.
 //!
 //! # What each term compiles to
 //!
@@ -50,7 +51,7 @@
 //! | `shape:<key>` | `maybe` only: the key's node in `sitemap_nodes` gives scheme, host, port and method, looked up first and read through `flows_host` (below); `sure` is false (bn-ybs6, bn-2epn) | the shape also holds the path template and the parameter names, which only `teapot_core::shape` reads, so the evaluator decides every candidate row |
 //! | `has:response/body` | `messages` rows: exact | |
 //! | `tag:`, `session:` | `flow_tags` / `session` with `LIKE`: exact (whole value, ASCII case folded) | |
-//! | bare word, `body:` text | FTS5 (`flow_text`, `body_text`): exact on covered flows for a 3-character needle; longer needles are a trigram superset. A confirmed hit on a distinct header line is exact | the backlog and partially indexed bodies remain unknown. Needles of 1–2 characters, over 1,024 bytes, or with NUL are evaluated in memory |
+//! | bare word, `body:` text | FTS5: a body hit (`body_text`, one phrase on a `detail = full` table since schema version 24, bn-3mos) is exact on covered bodies at any length; a URL hit (`flow_text`) is exact for a 3-character needle and a trigram superset beyond. A confirmed hit on a distinct header line is exact | the backlog and partially indexed or cut bodies remain unknown; a needle with a newline or U+FFFD is confirmed in memory. Needles of 1–2 characters, over 1,024 bytes, or with NUL are evaluated in memory |
 //! | `url:` | lower-cased FTS5 superset | URLs are matched case-sensitively by the evaluator |
 //! | `header:`, `has:cookie` | exact name, value and side tests against the shared header dictionary | flows still in the backlog are evaluated in memory |
 //! | any `~/regex/` | unknown (narrowed where cheap: a body regex needs a body) | SQLite has no regex |
@@ -116,7 +117,9 @@ use teapot_core::noise::NoiseClass;
 use teapot_core::scope::Scope;
 use teapot_core::shape::canonical_host;
 
-use crate::index::{BACKLOG_SQL, NOT_COVERED_SQL, fts_is_exact, fts_match};
+use crate::index::{
+    BACKLOG_SQL, NOT_COVERED_SQL, fts_body_is_exact, fts_body_match, fts_is_exact, fts_match,
+};
 
 /// The recorded request version, with the same fallback as
 /// `Flow::request_http_version`. Compare the lossless start-line BLOB directly
@@ -914,13 +917,16 @@ impl Builder<'_> {
                  AND (instr(h.name, {value}) > 0 OR instr(h.value, {value}) > 0)"
             )
         });
-        let bodies = self.body_hits("", &phrase);
+        let bodies = self.body_hits("", needle);
         let backlog = self.backlog();
         let nc = self.not_covered();
         let maybe = self.union(&[&headers, &urls, &bodies, &nc]);
         let mut sure = vec![in_set(&headers)];
         if reliable(needle) && fts_is_exact(needle) {
             sure.push(Sql::and([in_set(&urls), in_set(&backlog).not()]));
+        }
+        // bn-3mos: a body phrase is exact at any length the index answers.
+        if reliable(needle) && fts_body_is_exact(needle) {
             sure.push(Sql::and([in_set(&bodies), in_set(&nc).not()]));
         }
         Cond {
@@ -929,11 +935,13 @@ impl Builder<'_> {
         }
     }
 
-    /// Flows with a body (of the side `kind` names) whose indexed text has
-    /// `phrase`.
-    fn body_hits(&mut self, kind: &str, phrase: &str) -> String {
+    /// Flows with a body (of the side `kind` names) whose indexed text
+    /// contains `needle` (one FTS5 phrase, [`fts_body_match`]). The caller
+    /// has checked that the index answers `needle` ([`fts_match`]).
+    fn body_hits(&mut self, kind: &str, needle: &str) -> String {
+        let phrase = fts_body_match(needle).unwrap_or_default();
         self.set(&format!("body\0{kind}\0{phrase}"), |b| {
-            let p = b.param(phrase.to_owned());
+            let p = b.param(phrase.clone());
             format!(
                 "SELECT l.flow_id FROM body_text AS t JOIN body_links AS l \
                  ON l.body_id = (t.rowid >> 20) WHERE body_text MATCH {p}{kind}"
@@ -961,20 +969,20 @@ impl Builder<'_> {
     fn body(&mut self, side: Side, test: &BodyTest) -> Cond {
         match test {
             BodyTest::Contains(needle) => {
-                let Some(phrase) = fts_match(needle) else {
+                if fts_body_match(needle).is_none() {
                     return Cond::unknown();
-                };
+                }
                 let kind = match side {
                     Side::Request => " AND l.kind = 'request'",
                     Side::Response => " AND l.kind = 'response'",
                     Side::Either => "",
                 };
-                let hits = self.body_hits(kind, &phrase);
+                let hits = self.body_hits(kind, needle);
                 let nc = self.not_covered();
                 let maybe = self.union(&[&hits, &nc]);
                 Cond {
                     maybe: in_set(&maybe),
-                    sure: if reliable(needle) && fts_is_exact(needle) {
+                    sure: if reliable(needle) && fts_body_is_exact(needle) {
                         Sql::and([in_set(&hits), in_set(&nc).not()])
                     } else {
                         Sql::False
@@ -1328,7 +1336,8 @@ fn in_set(set: &str) -> Sql {
 
 /// True when an FTS match for `needle` can be exactly the evaluator's answer
 /// on a covered flow (`crate::index`, "What a query can rely on"); the caller
-/// also needs [`fts_is_exact`], since the index finds trigrams, not phrases.
+/// also needs [`fts_is_exact`] for URL text, whose index finds trigrams, not
+/// phrases, or [`fts_body_is_exact`] for body text.
 fn reliable(needle: &str) -> bool {
     !needle.contains('\n') && !needle.contains('\u{FFFD}')
 }

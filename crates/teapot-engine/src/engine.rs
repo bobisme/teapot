@@ -1075,7 +1075,18 @@ pub fn run(
 
     // 4. The project, under the engine lock.
     let instance = instance_id()?;
-    let acquired = project.acquire(&instance)?;
+    // bn-3mos: a schema upgrade that rebuilds an index can take a while, and
+    // the log starts only once the project is open (step 5), so say how far
+    // it has got here.
+    let acquired = project.acquire_reporting(&instance, &|p| {
+        let _ = io::Write::write_fmt(
+            &mut io::stderr(),
+            format_args!(
+                "teapot: upgrading the project store to schema {}: rebuilding the body text index, {} of {} bodies\n",
+                p.version, p.done, p.total
+            ),
+        );
+    })?;
     let project_id = acquired.id;
     // bn-6vy: the lock, and later the supervisor and indexer, live here so
     // `proxy capture resume` can reach them; dropped last.

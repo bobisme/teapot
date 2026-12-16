@@ -97,7 +97,7 @@ Version 12 is taken and shipped. Release 1.1 starts at **v13**.
   |---|---|---|---|
   | 13 | bn-3hnr | `store/sql/v13_api_docs.sql` | `api_documents`, `api_operations`, `api_parameters` |
   | 14 | bn-i3c1 | `store/sql/v14_run_baselines.sql` | `run_baselines`, `run_baseline_items` |
-  | 15 | bn-3mos | `store/sql/v15_body_fts_full.sql` | body text index at FTS5 `detail=full` |
+  | ~~15~~ 24 | bn-3mos | `store/sql/v24_body_text_full.sql` | body text index at FTS5 `detail=full` (15 to 23 went to the out-of-band work first) |
   | ~~16~~ | bn-1m2s | none | Discoveries are leads (`params.discovered`) and `store/param_discoveries.rs` reads them for the inventory: the lead tables hold the endpoint, point, evidence flows and detail, so no table or version is added. |
 
   If a bone merges out of this order, it takes the next free number before
@@ -421,7 +421,7 @@ bn-15m8 own no files.
 |---|---|---|---|---|
 | bn-204y | 0 | This note and the slot comments | The slot groups above | done prerequisites |
 | bn-cr34 | 1 | `testbed/endpoints/app/{api_docs,hidden_params,jwt}.rs` and their fixture files | App router and module lists, after the existing groups | bn-204y |
-| bn-3mos | 2 | v15 file and `schema_v15.rs`, body index rebuild, results added to `notes/m6-5-fts-design.md` | `store/index.rs` and `store/index/`; body phrase path in `store/filter_sql.rs`; start-up rebuild hook; `MIGRATIONS` tail after bn-i3c1 | bn-1u2z, bn-204y |
+| bn-3mos | 2 | v24 file and `schema_v24.rs` (planned as v15), body index rebuild, results added to `notes/m6-5-fts-design.md` | `store/index.rs` and `store/index/`; body phrase path in `store/filter_sql.rs`; start-up rebuild hook; `MIGRATIONS` tail after bn-i3c1 | bn-1u2z, bn-204y |
 | bn-2zg9 | 2 | `{api,engine}/commands/upstream_override.rs`, `lab-tests/m6_5_override.rs` | Override state in `engine/challenge/mod.rs` and `engine/upstream/mod.rs`; refusal text in `engine/upstream/impersonate.rs`; TUI notice action; `bot-protection` topic step | bn-204y, bn-2s4b, bn-2fg4 (new), bn-3nsj (new) |
 | bn-23n5 | 4 | `lab-tests/m6_5_containment.rs`, `cli-tests/leakage_m6_5.rs`, `cli-tests/m6_5_help.rs` (M6.5 surface check), help-alone agent trial | Reuses the fake ssh harness and setup lab | Every feature leaf (tracker list) |
 | bn-1844 | Exit | `notes/m6-5-exit.md`, `cli-tests/m6_5_exit.rs`, workspace version `0.2.0` | README, `docs/limits.md`, install text, plan section 11 | bn-1u2z, bn-23n5, bn-3mos |
@@ -500,7 +500,8 @@ The layout depends on these. bn-204y does not change the tracker.
 
 1. bn-2is, bn-2oo and bn-204y say the store is v11 and the next migration
    v12. Main and `v0.1.0` are at v12 (bn-28z2). Release 1.1 starts at
-   v13. bn-3mos's title ("v12 migration") is wrong; it plans v15.
+   v13. bn-3mos's title ("v12 migration") is wrong; it planned v15 and
+   landed as v24, after the out-of-band versions 15 to 23.
 2. They say no final hosted release exists. `v0.1.0` was published on
    2026-12-09 (bn-2mxd).
 3. They say the installed binary reports `commit=null` by recipe. bn-20qx
