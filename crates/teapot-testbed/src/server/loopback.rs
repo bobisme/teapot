@@ -53,6 +53,28 @@ fn hold_v6(ports: &[u16]) -> std::io::Result<Vec<socket2::Socket>> {
     Ok(held)
 }
 
+/// The `127.0.0.1` ports whose `[::1]` side the testbed holds. A port is left
+/// out only when the testbed's own `::1` listener is at that number and speaks
+/// the same service (plain or TLS): a client that dials `localhost:P` then
+/// reaches an answer of the same kind at either address. A `::1` listener of
+/// the other service at that number is no cover (an HTTP dial would meet TLS),
+/// so the port stays in the list, the bind finds it taken, and the testbed is
+/// started again on other ports.
+fn v4_ports_to_hold(listeners: &[Listener]) -> Vec<u16> {
+    listeners
+        .iter()
+        .filter(|l| l.addr.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST))
+        .filter(|l| {
+            !listeners.iter().any(|own| {
+                own.addr.ip() == IpAddr::V6(Ipv6Addr::LOCALHOST)
+                    && own.addr.port() == l.addr.port()
+                    && own.tls == l.tls
+            })
+        })
+        .map(|l| l.addr.port())
+        .collect()
+}
+
 /// What to start.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
@@ -219,27 +241,15 @@ impl Testbed {
     }
 
     /// Holds `[::1]` at the port of each `127.0.0.1` listener
-    /// ([`Options::hold_v6`]), except a port where the testbed's own `::1`
-    /// listener already is. When something else holds one, the testbed is
-    /// stopped and the error is the "in use" of the bind.
+    /// ([`Options::hold_v6`]), except where the testbed's own `::1` listener
+    /// serves the same service at that port ([`v4_ports_to_hold`]). When
+    /// something else holds one, the testbed is stopped and the error is the
+    /// "in use" of the bind.
     fn holding_v6(mut self, options: &Options) -> Result<Self, StartError> {
         if !options.hold_v6 {
             return Ok(self);
         }
-        let own_v6: Vec<u16> = self
-            .listeners
-            .iter()
-            .filter(|l| l.addr.ip() == IpAddr::V6(Ipv6Addr::LOCALHOST))
-            .map(|l| l.addr.port())
-            .collect();
-        let ports: Vec<u16> = self
-            .listeners
-            .iter()
-            .filter(|l| l.addr.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST))
-            .map(|l| l.addr.port())
-            .filter(|port| !own_v6.contains(port))
-            .collect();
-        match hold_v6(&ports) {
+        match hold_v6(&v4_ports_to_hold(&self.listeners)) {
             Ok(held) => {
                 self.v6_holds = held;
                 Ok(self)
@@ -573,9 +583,14 @@ mod tests {
             "plain and TLS at each address"
         );
         for port in v4 {
-            assert!(!v6.contains(&port), "separate ephemeral ports");
             let err = TcpListener::bind((Ipv6Addr::LOCALHOST, port)).expect_err("held");
             assert_eq!(err.kind(), ErrorKind::AddrInUse, "[::1]:{port}: {err}");
+            if v6.contains(&port) {
+                // The testbed's own `::1` listener of the same service is at
+                // this number (a collision of the two ephemeral ports): it
+                // answers, nothing is held beside it.
+                continue;
+            }
             let err = TcpStream::connect((Ipv6Addr::LOCALHOST, port)).expect_err("refused");
             assert_eq!(
                 err.kind(),
@@ -583,6 +598,40 @@ mod tests {
                 "[::1]:{port}: {err}"
             );
         }
+    }
+
+    /// bn-20osu, review th-2rnl41: the own-`::1` exception compares the
+    /// service too. An own `::1` listener of the other service at the same
+    /// number covers nothing, so the port is still held (and the bind finds it
+    /// taken, which starts the testbed again).
+    #[test]
+    fn an_own_ipv6_listener_excuses_a_port_only_for_the_same_service() {
+        let v4 = |port, tls| Listener {
+            addr: SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port),
+            tls,
+        };
+        let v6 = |port, tls| Listener {
+            addr: SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port),
+            tls,
+        };
+        // No own `::1` listener: every `127.0.0.1` port is held.
+        assert_eq!(
+            v4_ports_to_hold(&[v4(10, false), v4(11, true)]),
+            vec![10, 11]
+        );
+        // Same number and service at `::1`: excused.
+        assert_eq!(
+            v4_ports_to_hold(&[v4(10, false), v4(11, true), v6(10, false), v6(11, true)]),
+            Vec::<u16>::new()
+        );
+        // Same number, other service: HTTP at `127.0.0.1:10` is not covered by
+        // TLS at `[::1]:10`, and the reverse.
+        assert_eq!(
+            v4_ports_to_hold(&[v4(10, false), v4(11, true), v6(10, true), v6(11, false)]),
+            vec![10, 11]
+        );
+        // A `::1` listener at another number covers nothing.
+        assert_eq!(v4_ports_to_hold(&[v4(10, false), v6(12, false)]), vec![10]);
     }
 
     /// The shipped binary's option set holds nothing.
