@@ -18,22 +18,42 @@ sudo apt-get update
 #   this user, on a socket they hold (`sshd -i`), never the system service.
 # zsh, fish: the printed-command tests read each line in every shell.
 # python3-requests, python3-httpx, python3-h2: the interop clients.
+# unzip: the bun release below.
 sudo apt-get install -y --no-install-recommends \
     libnss3-tools openssh-server zsh fish \
-    python3-requests python3-httpx python3-h2
+    python3-requests python3-httpx python3-h2 unzip
 # The package starts the system sshd on port 22; nothing here uses it.
 sudo systemctl disable --now ssh.socket ssh.service >/dev/null 2>&1 || true
 
 # Node and Bun: clients of the HTTP/1.1 and HTTP/2 qualification suites
 # (interop, m6_http2_interop), which CI's allow list never covers. The hosted
-# image has Node; say so plainly if it ever does not. Bun from npm, pinned.
+# image has Node; say so plainly if it ever does not. Bun from its release
+# zip, pinned with its checksum (bn-38jm1): bun 1.2.0 (npm, before) dropped
+# the arguments after `bun -e <code>`, so the client fetched "[eval]".
 command -v node >/dev/null || {
     echo "::error::no node on this runner; the interop qualification suites need it (bn-1ct1r)"
     exit 1
 }
-if ! command -v bun >/dev/null; then
-    sudo npm install --global --no-fund --no-audit bun@1.2.0
+BUN_VERSION=1.4.5
+BUN_SHA256=94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb # bun-linux-x64.zip, from the release's SHASUMS256.txt
+if [ "$(uname -m)" != x86_64 ]; then
+    echo "::error::the pinned bun is the x86_64 build; this runner is $(uname -m) (bn-38jm1)"
+    exit 1
 fi
+bun_dir=$(mktemp -d)
+curl -fsSL --retry 3 -o "$bun_dir/bun.zip" \
+    "https://github.com/oven-sh/bun/releases/download/bun-v$BUN_VERSION/bun-linux-x64.zip"
+echo "$BUN_SHA256  $bun_dir/bun.zip" | sha256sum --check --strict
+unzip -q "$bun_dir/bun.zip" -d "$bun_dir"
+sudo install -m 0755 "$bun_dir/bun-linux-x64/bun" /usr/local/bin/bun
+[ "$(/usr/local/bin/bun --version)" = "$BUN_VERSION" ] || {
+    echo "::error::bun at /usr/local/bin is not $BUN_VERSION (bn-38jm1)"
+    exit 1
+}
+[ "$(command -v bun)" = /usr/local/bin/bun ] || {
+    echo "::error::another bun ($(command -v bun)) comes first on PATH (bn-38jm1)"
+    exit 1
+}
 
 # Unprivileged user namespaces: the private-network labs (`unshare -Urn` with
 # a dummy link, `unshare -Urnpm`). Recent Ubuntu images restrict them with

@@ -33,6 +33,7 @@ use std::fmt;
 use std::time::Duration;
 
 use ftui_core::event::Event as FtuiEvent;
+use ftui_render::budget::FrameBudgetConfig;
 use ftui_render::frame::Frame;
 use ftui_render::frame_guardrails::{GuardrailsConfig, QueueConfig};
 use ftui_runtime::subscription::Subscription as RuntimeSubscription;
@@ -144,10 +145,34 @@ pub fn run<M: Model>(model: M) -> Result<(), ProgramError> {
     Ok(())
 }
 
+/// The frame budget teapot gives ftui: long enough that no frame is ever
+/// over it (bn-38jm1).
+///
+/// ftui 0.7.0 does not present a frame whose drawing took longer than its
+/// budget (16 ms by default), and keeps the screen as it was. A screen that
+/// takes longer than that to draw (a slow or loaded machine, a debug build, a
+/// large terminal) then never changes at all. A late frame is still the
+/// truth; drawing it late is always better than not at all.
+const FRAME_BUDGET: Duration = Duration::from_secs(10);
+
 fn terminal_config() -> ProgramConfig {
     ProgramConfig::fullscreen()
         .with_mouse()
         .with_signal_interception(false)
+        // bn-38jm1: every frame is drawn and presented in full, however long
+        // it takes (see FRAME_BUDGET). The load governor's target is the
+        // budget, so it does not degrade a slow frame either.
+        .with_budget(FrameBudgetConfig {
+            total: FRAME_BUDGET,
+            allow_frame_skip: false,
+            ..FrameBudgetConfig::default()
+        })
+        // bn-38jm1: off, ftui's conformal frame-time gate. It degrades one
+        // level on each frame it predicts over budget, past the governor's
+        // floor, to a blank screen (`Skeleton`) and then to skipped frames; a
+        // skipped frame adds no sample, so the screen stayed blank for good
+        // (the remote TUI on a slow CI runner).
+        .without_conformal()
         .with_guardrails(GuardrailsConfig {
             // Frankentui counts in-flight effects here. A routine tick can
             // dispatch seven short reads together even on an idle screen

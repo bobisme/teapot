@@ -279,8 +279,10 @@ struct Client {
     facility: Facility,
 }
 
-/// Node's and Bun's fetch: prints the body, exits 1 on an error.
-const FETCH_JS: &str = "fetch(process.argv[process.argv.length-1]).then(r=>r.text()).then(t=>process.stdout.write(t)).catch(e=>{console.error(String(e),e&&e.cause?String(e.cause):'');process.exit(1)})";
+/// Node's and Bun's fetch: prints the body, exits 1 on an error. A runtime
+/// that does not hand `-e` its arguments (bun 1.2.0, bn-38jm1) exits 2 and
+/// says so, instead of fetching whatever the last argument is.
+const FETCH_JS: &str = "const u=process.argv[process.argv.length-1];if(!/^https?:\\/\\//.test(u)){console.error('the URL is not the last argument of -e: '+JSON.stringify(process.argv));process.exit(2)}fetch(u).then(r=>r.text()).then(t=>process.stdout.write(t)).catch(e=>{console.error(String(e),e&&e.cause?String(e.cause):'');process.exit(1)})";
 
 const CLIENTS: &[Client] = &[
     Client {
