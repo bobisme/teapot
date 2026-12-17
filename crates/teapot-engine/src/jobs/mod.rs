@@ -2081,7 +2081,10 @@ impl JobRef {
     pub fn record_challenge_solve_error(&self, host: &str, message: &str) {
         let mut errors = locked(&self.shared.challenge_solve_errors);
         if errors.len() < CHALLENGE_NOTICES_LISTED {
-            errors.push((lanes::canonical_host(host), message.to_owned()));
+            errors.push((
+                lanes::canonical_host(host),
+                crate::clearance::jobs::reason_text(message),
+            ));
         }
     }
 

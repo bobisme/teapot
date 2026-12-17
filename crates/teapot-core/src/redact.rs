@@ -1506,9 +1506,41 @@ impl Redactor {
     }
 
     /// Redacts text with no structure (an error message, a note).
+    ///
+    /// bn-1atnd (review th-3n036y): free text can hold a URL, a query or a
+    /// pair that an error message quotes with its separator written as an
+    /// encoding (`password%3Dx`, `password%253Dx`, `%70assword=x`,
+    /// `password\u003dx`, `password&#61;x`). [`Redactor::scrub`] reads the
+    /// text as written, so the text is also read in each view a consumer may
+    /// decode it to: percent (and `+`), HTML character references and `\u`
+    /// escapes (to ASCII), composed, to [`TEXT_LAYERS`] rounds. A text that
+    /// decodes to nothing different is scrubbed as written. Otherwise the
+    /// text as written is scrubbed (what that masks, it masks in place) and
+    /// the result is decoded and scrubbed again: when that masks anything,
+    /// an encoding hid it from the first read, and the whole text is masked.
+    /// The decoded views have no offset map back to the text as written, so
+    /// the rule asks only whether the redactor still masks something, never
+    /// what it looks like or whether a word of it stands elsewhere. A text
+    /// that holds a secret an encoding hides next to a plain one is masked
+    /// whole, and so is a text that needs more rounds.
     #[must_use]
     pub fn text(&self, text: &str) -> String {
-        String::from_utf8_lossy(&self.scrub(text.as_bytes())).into_owned()
+        let masked = || String::from_utf8_lossy(MASK).into_owned();
+        let scrubbed = self.scrub(text.as_bytes());
+        let kept = || String::from_utf8_lossy(&scrubbed).into_owned();
+        let Some(view) = text_view(text.as_bytes()) else {
+            return masked();
+        };
+        if view == text.as_bytes() {
+            return kept();
+        }
+        // What the as-written read kept, decoded: anything the redactor
+        // still masks in it was hidden by an encoding, whatever it looks
+        // like and wherever else it stands.
+        match text_view(&scrubbed) {
+            Some(left) if self.scrub(&left) == left => kept(),
+            _ => masked(),
+        }
     }
 
     /// Redacts body bytes by their content type, then by secret format.
@@ -2145,6 +2177,77 @@ fn json_scalar_end(input: &[u8], start: usize) -> Option<(usize, bool)> {
     number.is_finite().then_some((j, false))
 }
 
+/// `text` decoded as far as it goes: percent (and `+`), HTML character
+/// references and JSON escapes, composed, to [`TEXT_LAYERS`] rounds. `None`
+/// when it is still changing after them.
+fn text_view(text: &[u8]) -> Option<Vec<u8>> {
+    let mut view = text.to_vec();
+    for round in 0.. {
+        let mut next = percent_decode(&view, true);
+        next = html::reference_view(&next).0;
+        next = json_escape_view(&next);
+        if next == view {
+            break;
+        }
+        if round >= TEXT_LAYERS {
+            return None;
+        }
+        view = next;
+    }
+    Some(view)
+}
+
+/// Rounds of decoding [`Redactor::text`] reads a text through.
+const TEXT_LAYERS: usize = 4;
+
+/// `text` with its `\uXXXX` escapes to an ASCII character decoded, under
+/// any number of layers of backslashes (`\\u0041`); any other backslash is
+/// left as written. A view for reading, never written back.
+fn json_escape_view(text: &[u8]) -> Vec<u8> {
+    let hex4 = |at: usize| -> Option<u32> {
+        let digits = text.get(at..at + 4)?;
+        digits
+            .iter()
+            .all(u8::is_ascii_hexdigit)
+            .then(|| u32::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok())
+            .flatten()
+    };
+    // The ASCII character whose escape starts at `at` (the `u`), and the
+    // escape's width past it. Only ASCII is read: a name in another script
+    // is the redactor's own business (it takes a name it cannot read for a
+    // secret).
+    let escape = |at: usize| -> Option<(u8, usize)> {
+        (text.get(at) == Some(&b'u'))
+            .then(|| hex4(at + 1))
+            .flatten()
+            .and_then(|code| u8::try_from(code).ok())
+            .filter(u8::is_ascii)
+            .map(|b| (b, 5))
+    };
+    let mut out = Vec::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        if text[i] != b'\\' {
+            out.push(text[i]);
+            i += 1;
+            continue;
+        }
+        // A run of backslashes (a layer of escaping each) and a `\u` escape.
+        let mut at = i;
+        while text.get(at) == Some(&b'\\') {
+            at += 1;
+        }
+        if let Some((b, width)) = escape(at) {
+            out.push(b);
+            i = at + width;
+        } else {
+            out.extend_from_slice(&text[i..at]);
+            i = at;
+        }
+    }
+    out
+}
+
 /// Percent-decodes `text` (and `+` as a space when `plus`), leniently: a bad
 /// escape stays as it is.
 #[must_use]
@@ -2187,6 +2290,84 @@ const fn hex(digit: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// bn-1atnd (review th-3n036y): free text read in its decoded views.
+    mod free_text {
+        use super::*;
+
+        #[test]
+        fn an_encoded_credential_pair_is_masked() {
+            let r = Redactor::standard();
+            for text in [
+                "Page.navigate failed: password%3DTopSecret123",
+                "Page.navigate failed: password%253DTopSecret123",
+                "Page.navigate failed: %70assword=TopSecret123",
+                "Page.navigate failed: password\\u003dTopSecret123",
+                "Page.navigate failed: password&#61;TopSecret123",
+                "Page.navigate failed: password&#x3D;TopSecret123",
+                "Page.navigate failed: password&amp;#61;TopSecret123",
+                "Page.navigate failed: {\"password\":\"TopSecret123\"}",
+                "Page.navigate failed: a=1&password%3dTopSecret123&b=2",
+                "Page.navigate failed: password%3A+TopSecret123",
+            ] {
+                let out = r.text(text);
+                assert!(!out.contains("TopSecret123"), "{text} -> {out}");
+            }
+        }
+
+        /// Round 2 (th-3n036y.3): no rule may depend on what the secret
+        /// looks like or on a word standing twice.
+        #[test]
+        fn an_encoded_pair_is_masked_whatever_its_value_looks_like() {
+            let r = Redactor::standard();
+            for text in [
+                // A value of symbols only, and one that is all punctuation.
+                "Page.navigate failed: password%3D%22%21%40%23%22",
+                "Page.navigate failed: password%3D%21%40%23",
+                "Page.navigate failed: password%3D%2F%2F%2F",
+                "Page.navigate failed: password%3D%22%22%22%22",
+                // A word that stands plain elsewhere in the text.
+                "TopSecret123 password%3DTopSecret123",
+                "password%3DTopSecret123 TopSecret123 TopSecret123",
+                // An encoded secret next to a plain one.
+                "token=PlainOne99 password%3DTopSecret123",
+                "password%3DTopSecret123 and token=PlainOne99",
+                "api_key=AAA111 then password%253Dp%2540ss",
+            ] {
+                let out = r.text(text);
+                assert!(!out.contains("password%3D"), "{text} -> {out}");
+                assert!(!out.contains("password%253D"), "{text} -> {out}");
+                assert!(!out.contains("TopSecret123"), "{text} -> {out}");
+                assert!(!out.contains("PlainOne99"), "{text} -> {out}");
+                assert_eq!(r.text(&out), out, "second pass: {text}");
+            }
+        }
+
+        #[test]
+        fn ordinary_text_is_kept_and_a_second_pass_changes_nothing() {
+            let r = Redactor::standard();
+            for text in [
+                "net::ERR_CONNECTION_RESET at https://example.test/a%20b?x=1",
+                "timed out after 30s (50% done)",
+                "a \\u00e9 and &amp; fine",
+                "GET /search?q=a%20b%26c&page=2 failed with 500",
+            ] {
+                assert_eq!(r.text(text), text);
+            }
+            let once = r.text("failed: password%3DTopSecret123");
+            assert_eq!(r.text(&once), once);
+        }
+
+        #[test]
+        fn text_needing_too_many_layers_is_masked() {
+            let r = Redactor::standard();
+            let mut text = "password=TopSecret123".to_owned();
+            for _ in 0..8 {
+                text = text.replace('%', "%25").replace('=', "%3D");
+            }
+            assert!(!r.text(&text).contains("TopSecret123"));
+        }
+    }
 
     /// th-3696t2: the JSON walker reports `whole` for exactly the inputs
     /// `serde_json` reads as one value, and a second pass changes nothing.

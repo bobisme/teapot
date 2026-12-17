@@ -555,3 +555,32 @@ fn challenge_notice_bound_preserves_a_dropped_switch_and_error_undo() {
         );
     });
 }
+
+#[test]
+fn a_solve_error_is_masked_and_bounded_when_the_job_keeps_it() {
+    Lab::new("bounded solve errors").run(0, |cx| async move {
+        let (jobs, _records) = jobs();
+        let job = jobs
+            .start(&cx, JobSpec::new("scan", json!({})))
+            .await
+            .expect("job");
+        let id = job.id().0;
+        let job_ref = job.job_ref();
+        let huge = format!("cdp: {}", "x".repeat(1024 * 1024));
+        job_ref.record_challenge_solve_error("a.example.test", &huge);
+        job_ref.record_challenge_solve_error(
+            "b.example.test",
+            "browser failed: https://alice:TopSecret123@host/",
+        );
+        let errors = jobs.challenge_solve_errors(id);
+        assert_eq!(errors.len(), 2);
+        assert!(errors[0].1.len() <= crate::clearance::jobs::NotCleared::MAX_REASON);
+        assert!(!errors[1].1.contains("TopSecret123"), "{}", errors[1].1);
+        job_ref.record_challenge_solve_error(
+            "c.example.test",
+            "Page.navigate failed: password%3DTopSecret123",
+        );
+        let errors = jobs.challenge_solve_errors(id);
+        assert!(!errors[2].1.contains("TopSecret123"), "{}", errors[2].1);
+    });
+}

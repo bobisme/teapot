@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::{Future, poll_fn};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::pin::Pin;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,6 +26,8 @@ use asupersync::time::sleep;
 use teapot_core::challenge::Challenge;
 use teapot_core::flow::{Destination, FlowId};
 use teapot_core::session::Secret;
+
+use crate::findings::clean::Cleaner;
 
 use super::{CapturedClearance, Clearances, RecordError, Recorded};
 
@@ -148,8 +151,32 @@ impl SolveError {
 /// Keys are the job's canonical host keys.
 #[derive(Debug, Default)]
 pub struct NotCleared {
-    hosts: Mutex<BTreeMap<String, NotClearedHost>>,
-    omitted: AtomicU64,
+    state: Mutex<NotClearedState>,
+}
+
+#[derive(Debug, Default)]
+struct NotClearedState {
+    hosts: BTreeMap<String, NotClearedHost>,
+    /// Bytes of host names and reasons in `hosts`.
+    bytes: usize,
+    /// Hashes of the distinct hosts not kept, at most
+    /// [`NotCleared::MAX_OMITTED_TRACKED`].
+    omitted: BTreeSet<u64>,
+}
+
+/// bn-1atnd: a failure's words as a job keeps them.
+///
+/// Masked whole by the project redactor, then cut to
+/// [`NotCleared::MAX_REASON`] (one over four times that is withheld). A
+/// browser error can carry a page's or a peer's text, so every reason a job
+/// retains goes through this at insertion.
+#[must_use]
+pub fn reason_text(reason: &str) -> String {
+    static CLEANER: std::sync::OnceLock<Cleaner> = std::sync::OnceLock::new();
+    CLEANER
+        .get_or_init(Cleaner::standard)
+        .text(reason, NotCleared::MAX_REASON)
+        .0
 }
 
 /// One host a job saw challenged and did not clear.
@@ -157,7 +184,8 @@ pub struct NotCleared {
 pub struct NotClearedHost {
     /// Canonical host.
     pub host: String,
-    /// Why it was not cleared, in words; never a credential.
+    /// Why it was not cleared, in words; masked and at most
+    /// [`NotCleared::MAX_REASON`] bytes.
     pub reason: String,
     /// A solve ran for it and failed: later solves are skipped.
     pub failed_solve: bool,
@@ -166,6 +194,17 @@ pub struct NotClearedHost {
 impl NotCleared {
     /// Hosts kept; past this many, hosts are counted only.
     pub const MAX_HOSTS: usize = 4096;
+    /// Longest reason kept, in bytes (bn-1atnd). A reason is masked whole,
+    /// then cut to this; one over four times this is withheld.
+    pub const MAX_REASON: usize = 512;
+    /// Most bytes the table holds in all (bn-1atnd): every host name twice
+    /// and every reason, a reason not yet replaced by a failed solve counted
+    /// at [`Self::MAX_REASON`]. A host that would pass it is counted as
+    /// omitted instead.
+    pub const MAX_BYTES: usize = 3 * 1024 * 1024;
+    /// Distinct omitted hosts told apart (bn-1atnd). Past this the count of
+    /// omitted hosts stops at this many: it is a lower bound.
+    pub const MAX_OMITTED_TRACKED: usize = 4096;
 
     /// A solve ran for `host` and failed. Later solves for it are skipped.
     pub fn failed_solve(&self, host: &str, reason: &str) {
@@ -177,36 +216,63 @@ impl NotCleared {
         self.note(host, reason, false);
     }
 
+    /// What a row is charged against [`Self::MAX_BYTES`]: its host name
+    /// twice (the map key and the row), and its reason. A row no solve has
+    /// failed for is charged [`Self::MAX_REASON`] for the reason, whatever
+    /// its length: a failed solve may replace it, and the replacement
+    /// always fits (bn-1atnd, reviews th-1nqn52 and th-1uz6zk).
+    const fn cost(host: &str, reason: &str, failed_solve: bool) -> usize {
+        let reason = if failed_solve {
+            reason.len()
+        } else {
+            Self::MAX_REASON
+        };
+        host.len() * 2 + reason
+    }
+
     fn note(&self, host: &str, reason: &str, failed_solve: bool) {
-        let mut hosts = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(seen) = hosts.get_mut(host) {
+        // Mask, then cut (`Redactor::text`, `clean::kept`), before the lock.
+        let reason = reason_text(reason);
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = &mut *guard;
+        if let Some(seen) = state.hosts.get_mut(host) {
             if failed_solve && !seen.failed_solve {
-                reason.clone_into(&mut seen.reason);
+                // Its charge held room for a reason of any length.
+                state.bytes = state.bytes - Self::cost(host, &seen.reason, false)
+                    + Self::cost(host, &reason, true);
+                seen.reason = reason;
                 seen.failed_solve = true;
             }
             return;
         }
-        if hosts.len() >= Self::MAX_HOSTS {
-            drop(hosts);
-            self.omitted.fetch_add(1, Ordering::Relaxed);
+        let cost = Self::cost(host, &reason, failed_solve);
+        if state.hosts.len() >= Self::MAX_HOSTS || state.bytes + cost > Self::MAX_BYTES {
+            if state.omitted.len() < Self::MAX_OMITTED_TRACKED {
+                let mut hasher = DefaultHasher::new();
+                host.hash(&mut hasher);
+                state.omitted.insert(hasher.finish());
+            }
             return;
         }
-        hosts.insert(
+        state.bytes += cost;
+        state.hosts.insert(
             host.to_owned(),
             NotClearedHost {
                 host: host.to_owned(),
-                reason: reason.to_owned(),
+                reason,
                 failed_solve,
             },
         );
+        drop(guard);
     }
 
     /// The failure of an earlier solve for `host`, when one failed.
     #[must_use]
     pub fn solve_failure(&self, host: &str) -> Option<String> {
-        self.hosts
+        self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .hosts
             .get(host)
             .filter(|seen| seen.failed_solve)
             .map(|seen| seen.reason.clone())
@@ -215,14 +281,11 @@ impl NotCleared {
     /// Every kept host in host order, and how many more were not kept.
     #[must_use]
     pub fn list(&self) -> (Vec<NotClearedHost>, u64) {
-        let hosts = self
-            .hosts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .cloned()
-            .collect();
-        (hosts, self.omitted.load(Ordering::Relaxed))
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        (
+            state.hosts.values().cloned().collect(),
+            state.omitted.len() as u64,
+        )
     }
 }
 
@@ -1331,5 +1394,155 @@ mod tests {
             host: host.to_owned(),
             port: 443,
         }
+    }
+}
+
+#[cfg(test)]
+mod not_cleared_tests {
+    use super::NotCleared;
+
+    #[test]
+    fn a_huge_reason_is_bounded_at_insertion() {
+        let table = NotCleared::default();
+        table.failed_solve("a.example", &"x".repeat(1024 * 1024));
+        table.not_attempted("b.example", &"y".repeat(NotCleared::MAX_REASON * 3));
+        let (rows, omitted) = table.list();
+        assert_eq!(omitted, 0);
+        for row in &rows {
+            assert!(
+                row.reason.len() <= NotCleared::MAX_REASON,
+                "{}",
+                row.reason.len()
+            );
+        }
+        let solved = table.solve_failure("a.example").expect("failure kept");
+        assert!(solved.len() <= NotCleared::MAX_REASON);
+    }
+
+    #[test]
+    fn a_secret_in_a_reason_never_reaches_the_table() {
+        let table = NotCleared::default();
+        table.not_attempted(
+            "a.example",
+            "browser failed: https://alice:TopSecret123@host/ AKIAIOSFODNN7EXAMPLE",
+        );
+        table.failed_solve(
+            "b.example",
+            "Authorization: Bearer Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5",
+        );
+        let (rows, _) = table.list();
+        for row in rows {
+            for secret in [
+                "TopSecret123",
+                "AKIAIOSFODNN7EXAMPLE",
+                "Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5",
+            ] {
+                assert!(!row.reason.contains(secret), "{}", row.reason);
+            }
+        }
+    }
+
+    #[test]
+    fn a_repeated_omitted_host_counts_once() {
+        let table = NotCleared::default();
+        for i in 0..NotCleared::MAX_HOSTS {
+            table.not_attempted(&format!("h{i}.example"), "no browser");
+        }
+        for _ in 0..3 {
+            table.not_attempted("extra.example", "no browser");
+        }
+        table.failed_solve("extra.example", "failed");
+        assert_eq!(table.list().1, 1);
+        table.not_attempted("more.example", "no browser");
+        assert_eq!(table.list().1, 2);
+        assert_eq!(table.list().0.len(), NotCleared::MAX_HOSTS);
+    }
+
+    /// Bytes the table holds: each host twice, and each reason.
+    fn held(table: &NotCleared) -> usize {
+        let (rows, _) = table.list();
+        rows.iter().map(|r| r.host.len() * 2 + r.reason.len()).sum()
+    }
+
+    #[test]
+    fn the_byte_budget_counts_what_is_retained() {
+        let table = NotCleared::default();
+        let reason = "z".repeat(NotCleared::MAX_REASON);
+        // 200-byte host names: both copies count.
+        for i in 0..NotCleared::MAX_HOSTS {
+            let host = format!("h{i:04}.{}.{}.example", "a".repeat(100), "b".repeat(90));
+            table.not_attempted(&host, &reason);
+            table.not_attempted(&host, &reason);
+        }
+        let (rows, omitted) = table.list();
+        assert!(held(&table) <= NotCleared::MAX_BYTES, "{}", held(&table));
+        assert!(omitted > 0);
+        assert_eq!(rows.len() as u64 + omitted, NotCleared::MAX_HOSTS as u64);
+    }
+
+    #[test]
+    fn a_failed_solve_replaces_the_reason_in_a_full_table() {
+        let table = NotCleared::default();
+        table.not_attempted("a.example", "x");
+        let long = "z".repeat(NotCleared::MAX_REASON);
+        let mut i = 0;
+        while table.list().1 == 0 {
+            table.not_attempted(&format!("h{i}.example"), &long);
+            i += 1;
+        }
+        table.failed_solve("a.example", &"n".repeat(NotCleared::MAX_REASON));
+        let (rows, _) = table.list();
+        let a = rows.iter().find(|r| r.host == "a.example").expect("row");
+        assert!(a.failed_solve);
+        assert_eq!(a.reason, "n".repeat(NotCleared::MAX_REASON));
+        assert_eq!(table.solve_failure("a.example"), Some(a.reason.clone()));
+        assert!(held(&table) <= NotCleared::MAX_BYTES);
+    }
+
+    /// Spellings of `password=TopSecret123` a browser error can carry.
+    const ENCODED: &[&str] = &[
+        "Page.navigate failed: password%3DTopSecret123",
+        "Page.navigate failed: password%253DTopSecret123",
+        "Page.navigate failed: %70assword=TopSecret123",
+        "Page.navigate failed: password\\u003dTopSecret123",
+        "Page.navigate failed: password&#61;TopSecret123",
+        "Page.navigate failed: password&#x3d;TopSecret123",
+        "Page.navigate failed: {\"password\":\"TopSecret123\"}",
+        "Page.navigate failed: https://h/?a=1&password%3dTopSecret123",
+        "Page.navigate failed: password&amp;#61;TopSecret123",
+        "Page.navigate failed: password%3D%22%21%40%23%22",
+        "TopSecret123 Page.navigate failed: password%3DTopSecret123",
+    ];
+
+    #[test]
+    fn an_encoded_credential_never_reaches_the_table_or_a_solve_error() {
+        for (n, text) in ENCODED.iter().enumerate() {
+            let table = NotCleared::default();
+            table.failed_solve("a.example", text);
+            table.not_attempted("b.example", text);
+            let (rows, _) = table.list();
+            for row in rows {
+                assert!(!row.reason.contains("TopSecret123"), "{n}: {}", row.reason);
+                assert!(!row.reason.contains("password%3D"), "{n}: {}", row.reason);
+            }
+            let kept = super::reason_text(text);
+            assert!(!kept.contains("TopSecret123"), "{n}: {kept}");
+        }
+    }
+
+    #[test]
+    fn an_ordinary_reason_is_kept_as_written() {
+        let text = "browser failed: Page.navigate failed: net::ERR_CONNECTION_RESET";
+        assert_eq!(super::reason_text(text), text);
+    }
+
+    #[test]
+    fn the_omitted_count_stops_at_its_tracking_bound() {
+        let table = NotCleared::default();
+        let total = NotCleared::MAX_HOSTS + NotCleared::MAX_OMITTED_TRACKED + 50;
+        for i in 0..total {
+            table.not_attempted(&format!("h{i}.example"), "no browser");
+        }
+        assert_eq!(table.list().1, NotCleared::MAX_OMITTED_TRACKED as u64);
     }
 }
