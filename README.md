@@ -21,7 +21,7 @@ same release as the archive, so it does not prove who published the archive.
 
 ```sh
 # Set version to the release you downloaded.
-version=0.2.0
+version=0.2.1
 sha256sum -c "teapot-${version}-x86_64-unknown-linux-gnu.tar.gz.sha256"
 ```
 

@@ -13,12 +13,42 @@ fn path(case: &str, ext: &str) -> PathBuf {
         .join(format!("{case}.{ext}"))
 }
 
+/// `text` with the crate version replaced by `VERSION` where it stands
+/// alone: not inside a longer run of digits and dots, so a fixture address
+/// such as `192.0.2.1` is kept when the version is `0.2.1` (bn-2ewne).
+fn standalone_version(text: &str) -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    let part = |c: char| c.is_ascii_digit() || c == '.';
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(version) {
+        let before = rest[..at].chars().next_back();
+        let after = rest[at + version.len()..].chars().next();
+        out.push_str(&rest[..at]);
+        if before.is_some_and(part) || after.is_some_and(part) {
+            out.push_str(version);
+        } else {
+            out.push_str("VERSION");
+        }
+        rest = &rest[at + version.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[test]
+fn only_a_standalone_version_is_replaced() {
+    let v = env!("CARGO_PKG_VERSION");
+    assert_eq!(
+        standalone_version(&format!("\"{v}\" 1{v} {v}.9 x{v}y")),
+        format!("\"VERSION\" 1{v} {v}.9 xVERSIONy")
+    );
+}
+
 fn check(case: &str, ext: &str, actual: &[u8]) {
     // The crate version is the one thing in a golden file that is not ours.
-    let actual: Vec<u8> = std::str::from_utf8(actual).map_or_else(
-        |_| actual.to_vec(),
-        |t| t.replace(env!("CARGO_PKG_VERSION"), "VERSION").into_bytes(),
-    );
+    let actual: Vec<u8> = std::str::from_utf8(actual)
+        .map_or_else(|_| actual.to_vec(), |t| standalone_version(t).into_bytes());
     let file = path(case, ext);
     if std::env::var_os("TEAPOT_UPDATE_GOLDEN").is_some() {
         std::fs::write(&file, &actual).expect("write golden");

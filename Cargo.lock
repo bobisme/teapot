@@ -3510,7 +3510,7 @@ dependencies = [
 
 [[package]]
 name = "teapot"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "asupersync",
  "base64",
@@ -3548,7 +3548,7 @@ dependencies = [
 
 [[package]]
 name = "teapot-api"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "asupersync",
  "insta",
@@ -3571,7 +3571,7 @@ dependencies = [
 
 [[package]]
 name = "teapot-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aho-corasick",
  "base64",
@@ -3608,7 +3608,7 @@ dependencies = [
 
 [[package]]
 name = "teapot-engine"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aho-corasick",
  "asupersync",
@@ -3656,7 +3656,7 @@ dependencies = [
 
 [[package]]
 name = "teapot-impersonate"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "flate2",
  "futures-util",
@@ -3671,7 +3671,7 @@ dependencies = [
 
 [[package]]
 name = "teapot-lab"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "asupersync",
  "hallpass",
@@ -3687,7 +3687,7 @@ dependencies = [
 
 [[package]]
 name = "teapot-lua"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hmac",
  "md-5",
@@ -3705,7 +3705,7 @@ dependencies = [
 
 [[package]]
 name = "teapot-oob"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "asupersync",
  "base64",
@@ -3730,7 +3730,7 @@ dependencies = [
 
 [[package]]
 name = "teapot-store"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64",
  "blake3",
@@ -3755,7 +3755,7 @@ dependencies = [
 
 [[package]]
 name = "teapot-test-support"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3766,7 +3766,7 @@ dependencies = [
 
 [[package]]
 name = "teapot-testbed"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "asupersync",
  "flate2",
@@ -3787,7 +3787,7 @@ dependencies = [
 
 [[package]]
 name = "teapot-tui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ftui-core",
  "ftui-extras",

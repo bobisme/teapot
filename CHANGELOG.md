@@ -3,6 +3,31 @@
 Release notes for each published version of teapot. Releases target Linux
 x86_64 with glibc. Commands and file formats may change before 1.0.
 
+## 0.2.1
+
+A patch release. No schema or protocol change: projects and peers of 0.2.0
+work as they are.
+
+### Fixed
+
+- The TUI shows every frame however slowly it draws. Before, a frame that
+  took longer than 16 ms was never shown, and slow frames could blank the
+  screen for good, so the TUI froze or went blank on a slow host, in a
+  large terminal or over SSH (bn-38jm1).
+- `proxy stop` no longer reports success while the engine still holds the
+  project. An engine lock is reported free only when it can be taken; a
+  lock held with an unreadable record is held by an unknown process, and
+  stop keeps waiting on any lock error and names it if it times out
+  (bn-3t691).
+- Redaction of a URL query too large for the work meter masks it at once
+  instead of reading every pair first; the output is the same (bn-1lfi8).
+
+### Testing
+
+- A test that needs something of the host (sshd, user namespaces, a
+  terminal, a client program) skips only through one helper, and fails in
+  CI instead of skipping; CI now provides those facilities (bn-1ct1r).
+
 ## 0.2.0
 
 The M6.5 milestone ("release 1.1"). The qualification record is
