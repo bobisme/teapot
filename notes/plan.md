@@ -1362,6 +1362,8 @@ Two names for what ships: M1 and M2 together are the **capture preview** (HTTP/1
 - Run baselines and `--fail-on new` (9.15).
 - Remote attach over SSH (10.4) and `proxy qr`.
 
+- **Done 2026-12-16: shipped as version 0.2.0.** [The M6.5 exit record](m6-5-exit.md) maps every 1.1 row to installed-archive output or named tests and records the archive, its SHA-256, the platform (Linux x86_64 glibc only), the upgrade notes (schema 24, forward-only) and the tour findings. The cross-feature suites are in [the qualification note](m6-5-qualification.md). The body-search performance gate was judged on a loaded run (every target met at load ~50); a quiet-host rerun is scheduled. The URL, header and bare-text search targets are separate work (bn-31p15).
+
 **M7. Advanced attacks and ecosystem.** After 1.1, in this order unless you say otherwise.
 
 - Out-of-band interaction server and the blind checks that depend on it. (Brought forward: built in bn-gwy8, bn-bze7, bn-a4rr and bn-283t, and shipped in 0.2.0.)
