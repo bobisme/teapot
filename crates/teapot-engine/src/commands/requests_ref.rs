@@ -1049,10 +1049,10 @@ impl Handler<Offline> for RequestsLookup {
         // known to be in flight, so it reads as uncertain with
         // `engine_running` true.
         let running = existing(ctx).ok().and_then(|dir| {
+            // An error is not known to be free: an engine may be running
+            // (held with an unreadable record, or a probe error; bn-3t691).
             EngineLock::holder(&dir.lock_path())
-                .ok()
-                .flatten()
-                .map(|h| h.instance)
+                .map_or_else(|_| Some(String::new()), |holder| holder.map(|h| h.instance))
         });
         let holder = Holder {
             running,

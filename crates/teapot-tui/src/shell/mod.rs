@@ -179,12 +179,15 @@ impl Shell {
 
     /// The engine could not be reached: say so once, in a sentence. The views
     /// keep what they loaded; commands fail with the same sentence.
+    ///
+    /// Every poll that finds the engine gone says it again (bn-3t691): what
+    /// else was put on the status line since (a view's own result, a note
+    /// about a count that failed first) must not hide the one sentence that
+    /// tells a person to quit.
     fn note_gone(&mut self) {
-        if !self.gone {
-            self.gone = true;
-            self.result_life = None;
-            self.status = Some((Role::Error, format!("{ENGINE_STOPPED}; q quits")));
-        }
+        self.gone = true;
+        self.result_life = None;
+        self.status = Some((Role::Error, format!("{ENGINE_STOPPED}; q quits")));
     }
 
     /// The view with the focus.
@@ -265,6 +268,10 @@ impl Shell {
     /// An error already there (a refused command, "the engine has stopped")
     /// stays: it says more than a note about a count.
     pub fn set_status(&mut self, role: Role, text: &str) {
+        // With the engine gone the status line keeps the sentence that says so.
+        if self.gone {
+            return;
+        }
         if matches!(&self.status, Some((Role::Error, old)) if !old.starts_with("noise count failed"))
         {
             return;
@@ -483,4 +490,46 @@ impl Shell {
 #[must_use]
 pub fn status_call() -> Call {
     Call::new("proxy.status", json!({}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::actions::CommandDone;
+    use teapot_api::socket::protocol::reason;
+
+    fn poll_failed() -> CommandDone {
+        CommandDone {
+            action: STATUS_ACTION,
+            call: status_call(),
+            frozen: None,
+            result: Err(teapot_api::registry::CommandError::system(
+                reason::ENGINE_UNREACHABLE,
+                ENGINE_STOPPED,
+            )),
+        }
+    }
+
+    /// bn-3t691: a note about a failed count that arrives before the poll
+    /// finds the engine gone, or a result put over the sentence after it, must
+    /// not leave the status line without "q quits".
+    #[test]
+    fn the_gone_sentence_wins_over_what_else_reaches_the_status_line() {
+        let sentence = format!("{ENGINE_STOPPED}; q quits");
+        let mut shell = Shell::default();
+        shell.set_status(Role::Error, "noise count failed: the engine has stopped");
+        assert!(shell.on_done(&poll_failed()));
+        assert_eq!(shell.status(), Some(sentence.as_str()));
+        assert!(shell.engine_gone());
+
+        // Something puts its own text over it; the next poll says it again.
+        shell.show_result(Role::Error, "some result");
+        assert_eq!(shell.status(), Some("some result"));
+        assert!(shell.on_done(&poll_failed()));
+        assert_eq!(shell.status(), Some(sentence.as_str()));
+
+        // A count that fails after that does not replace it.
+        shell.set_status(Role::Error, "noise count failed: the engine has stopped");
+        assert_eq!(shell.status(), Some(sentence.as_str()));
+    }
 }

@@ -67,6 +67,15 @@ pub enum LockError {
         /// What the holder wrote.
         holder: Option<Holder>,
     },
+    /// The lock is held, but its record names nobody that can be read: empty
+    /// (a holder starting or leaving), long or malformed. Only
+    /// [`EngineLock::holder`] returns it. The lock is held, so it is never
+    /// read as "free".
+    #[error("the engine lock {} is held by an unknown process (its record cannot be read)", path.display())]
+    HeldUnknown {
+        /// The lock file.
+        path: PathBuf,
+    },
     /// The lock file is a symbolic link or not a regular file.
     #[error("{} is not a regular file; refusing to use it as the engine lock", path.display())]
     NotAFile {
@@ -204,7 +213,10 @@ impl EngineLock {
     ///
     /// [`LockError::NotAFile`] when it is a symbolic link, a FIFO or anything
     /// but a regular file (it is not followed or waited on);
-    /// [`LockError::Io`] when the file exists but cannot be opened or tested.
+    /// [`LockError::Io`] when the file exists but cannot be opened or tested;
+    /// [`LockError::HeldUnknown`] when the lock is held and its record stays
+    /// unreadable (`None` is returned only after a shared lock was actually
+    /// taken, never as the end of a wait: bn-3t691).
     pub fn holder(path: &Path) -> Result<Option<Holder>, LockError> {
         let io_err = |source| LockError::Io {
             path: path.to_owned(),
@@ -248,7 +260,7 @@ impl EngineLock {
                 let _ = file.unlock();
                 Ok(None)
             }
-            Err(TryLockError::WouldBlock) => Ok(read_holder(&mut file)),
+            Err(TryLockError::WouldBlock) => settled_holder(&mut file, path),
             Err(TryLockError::Error(e)) => Err(io_err(e)),
         }
     }
@@ -313,6 +325,45 @@ impl Drop for EngineLock {
         // A clean shutdown leaves the next engine's `previous` empty.
         let _ = self.file.set_len(0);
         let _ = self.file.unlock();
+    }
+}
+
+/// How long [`EngineLock::holder`] waits for the record of a held lock to
+/// show, or for the lock to go.
+const RECORD_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The record of a lock `file` that is held. A held lock has an empty record
+/// for a moment at both ends of an engine's life: a new holder truncates the
+/// file before it writes, and a leaving one clears the record before it
+/// unlocks. Waits up to [`RECORD_SETTLE`] for the record or for the release.
+/// "Free" (`Ok(None)`) is answered only when a shared lock was taken; a record
+/// that stays unreadable while the lock is held is [`LockError::HeldUnknown`]
+/// (bn-3t691).
+fn settled_holder(file: &mut File, path: &Path) -> Result<Option<Holder>, LockError> {
+    let end = std::time::Instant::now() + RECORD_SETTLE;
+    loop {
+        if let Some(holder) = read_holder(file) {
+            return Ok(Some(holder));
+        }
+        match file.try_lock_shared() {
+            Ok(()) => {
+                let _ = file.unlock();
+                return Ok(None);
+            }
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(source)) => {
+                return Err(LockError::Io {
+                    path: path.to_owned(),
+                    source,
+                });
+            }
+        }
+        if std::time::Instant::now() >= end {
+            return Err(LockError::HeldUnknown {
+                path: path.to_owned(),
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
     }
 }
 
@@ -391,6 +442,70 @@ mod tests {
             }
         }
         grandchild
+    }
+
+    fn clear_record(path: &Path) {
+        OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open")
+            .set_len(0)
+            .expect("clear the record");
+    }
+
+    /// bn-3t691: an engine that is leaving clears its record, then unlocks.
+    /// `holder` must not say "nobody" in between: the stop that waits on it
+    /// would return, and the next acquire would find the project held.
+    #[test]
+    fn a_held_lock_with_a_cleared_record_is_not_reported_free() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("lock");
+        let lock = EngineLock::acquire(&path, "leaving").expect("lock");
+        clear_record(&path);
+        let leaving = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(lock);
+        });
+        let began = std::time::Instant::now();
+        assert_eq!(EngineLock::holder(&path).expect("holder"), None);
+        assert!(
+            began.elapsed() >= std::time::Duration::from_millis(100),
+            "said free while the lock was held: {:?}",
+            began.elapsed()
+        );
+        drop(EngineLock::acquire(&path, "next").expect("free at once"));
+        leaving.join().expect("thread");
+    }
+
+    /// bn-3t691 (review cr-kmiuv9): a lock held past the settle with an
+    /// unreadable record is held by an unknown process, never free.
+    #[test]
+    fn a_lock_held_with_an_unreadable_record_is_never_free() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("lock");
+        let lock = EngineLock::acquire(&path, "silent").expect("lock");
+        clear_record(&path);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(RECORD_SETTLE + std::time::Duration::from_secs(1));
+            drop(lock);
+        });
+        let began = std::time::Instant::now();
+        match EngineLock::holder(&path) {
+            Err(LockError::HeldUnknown { .. }) => {}
+            other => panic!("expected held-unknown, got {other:?}"),
+        }
+        assert!(began.elapsed() >= RECORD_SETTLE);
+        assert!(EngineLock::acquire(&path, "second").is_err(), "still held");
+        release.join().expect("thread");
+        assert_eq!(EngineLock::holder(&path).expect("holder"), None);
+        // A malformed record is the same.
+        let lock = EngineLock::acquire(&path, "garbled").expect("lock");
+        std::fs::write(&path, b"not json").expect("garble");
+        assert!(matches!(
+            EngineLock::holder(&path),
+            Err(LockError::HeldUnknown { .. })
+        ));
+        drop(lock);
     }
 
     #[test]

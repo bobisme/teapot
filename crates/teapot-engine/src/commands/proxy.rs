@@ -869,21 +869,38 @@ fn find_engine_inner(
 
 /// Waits until the engine `instance` is gone from `dir`: it no longer holds
 /// the engine lock, which its graceful shutdown releases last (after its
-/// socket is removed). True when it went within `timeout`.
-#[must_use]
-pub fn wait_gone(dir: &ProjectDir, instance: &str, timeout: Duration) -> bool {
+/// socket is removed).
+///
+/// Only a probe that says the lock is free (`Ok(None)`), or held by another
+/// instance, means gone. Any probe error (a record that cannot be read, an
+/// I/O error) is "not known to be free": it keeps waiting (bn-3t691).
+///
+/// # Errors
+///
+/// `Err` when the engine was still there after `timeout`: the last probe
+/// error as text, or an empty text when the lock was held by the engine.
+pub fn wait_gone(dir: &ProjectDir, instance: &str, timeout: Duration) -> Result<(), String> {
+    let path = dir.lock_path();
+    wait_gone_by(|| EngineLock::holder(&path), instance, timeout)
+}
+
+/// [`wait_gone`] over `probe` (a test gives it errors).
+fn wait_gone_by(
+    mut probe: impl FnMut() -> Result<Option<teapot_store::lock::Holder>, LockError>,
+    instance: &str,
+    timeout: Duration,
+) -> Result<(), String> {
     let clock = SystemClock::shared();
     let began = clock.monotonic();
     loop {
-        let held = matches!(
-            EngineLock::holder(&dir.lock_path()),
-            Ok(Some(h)) if h.instance == instance
-        );
-        if !held {
-            return true;
-        }
+        let why = match probe() {
+            Ok(None) => return Ok(()),
+            Ok(Some(h)) if h.instance != instance => return Ok(()),
+            Ok(Some(_)) => String::new(),
+            Err(e) => e.to_string(),
+        };
         if clock.monotonic().saturating_sub(began) >= timeout {
-            return false;
+            return Err(why);
         }
         std::thread::sleep(POLL);
     }
@@ -928,7 +945,7 @@ pub fn finish_stop_until(
     timeout: u64,
     mut envelope: Envelope,
 ) -> Result<Envelope, CommandError> {
-    if !wait_gone(
+    if let Err(why) = wait_gone(
         dir,
         &found.holder.instance,
         teapot_api::socket::client::remaining_until(deadline),
@@ -936,8 +953,13 @@ pub fn finish_stop_until(
         return Err(CommandError::system(
             "engine-stop-timeout",
             format!(
-                "the engine (pid {}) accepted the stop but was still running after {timeout} s",
-                found.holder.pid
+                "the engine (pid {}) accepted the stop but was still running after {timeout} s{}",
+                found.holder.pid,
+                if why.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (the lock cannot be shown free: {why})")
+                }
             ),
         )
         .with_fix(CommandLine::with_classed(
@@ -2314,6 +2336,53 @@ fn detached_reply(
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
+
+    /// bn-3t691 (review cr-kmiuv9): a probe error is not a released lock.
+    #[test]
+    fn a_probe_error_does_not_end_the_wait_for_a_stop() {
+        let io = || LockError::Io {
+            path: PathBuf::from("/lock"),
+            source: std::io::Error::from_raw_os_error(5),
+        };
+        let clock = SystemClock::shared();
+        let began = clock.monotonic();
+        let why = wait_gone_by(|| Err(io()), "a", Duration::from_millis(300))
+            .expect_err("the wait times out");
+        assert!(why.contains("engine lock"), "{why}");
+        assert!(clock.monotonic().saturating_sub(began) >= Duration::from_millis(300));
+        let unknown = wait_gone_by(
+            || {
+                Err(LockError::HeldUnknown {
+                    path: PathBuf::from("/lock"),
+                })
+            },
+            "a",
+            Duration::from_millis(100),
+        );
+        assert!(unknown.is_err());
+        // Free, or another instance, ends it.
+        assert_eq!(wait_gone_by(|| Ok(None), "a", Duration::ZERO), Ok(()));
+        let other = teapot_store::lock::Holder {
+            pid: 1,
+            instance: "b".to_owned(),
+        };
+        assert_eq!(
+            wait_gone_by(|| Ok(Some(other.clone())), "a", Duration::ZERO),
+            Ok(())
+        );
+        // An error that then clears ends it.
+        let mut n = 0;
+        let ok = wait_gone_by(
+            || {
+                n += 1;
+                if n < 3 { Err(io()) } else { Ok(None) }
+            },
+            "a",
+            Duration::from_secs(5),
+        );
+        assert_eq!(ok, Ok(()));
+    }
+
     use std::os::unix::fs::PermissionsExt as _;
 
     /// A real start-up capture (bn-3mc2): the state directory is the
