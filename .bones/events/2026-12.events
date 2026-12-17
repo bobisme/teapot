@@ -2714,3 +2714,7 @@
 1797484603527660	teapot-lead	itc:AQ		item.update	bn-2vgo3	{"field":"parent","value":"bn-1pr17"}	blake3:PzIpRR9vL_n7ELheCNzBgOhXSGJSbW31NdQQUn9d9rk
 1797484603610946	teapot-lead	itc:AQ		item.update	bn-2vgo3	{"field":"title","value":"frame_budget_pty passes an unquoted executable path to script -c, so it fails in a checkout path with spaces"}	blake3:lulbNNicuG1DPeh66tbX_ArH40k4LPxQKsqviwGcC8A
 1797484603627835	teapot-lead	itc:AQ		item.update	bn-2vgo3	{"field":"size","value":"xs"}	blake3:pWtCtWBGDRes_b3_S__-6DrqmtBHwlA6r62xEtqbUCw
+1797489997581101	teapot-lead	itc:AQ		item.create	bn-2ewne	{"description":"Owner approved 2026-12-17. Patch release from main after CI went green (615a071f2): version bump, CHANGELOG entry, tag v0.2.1, verify the draft archive, publish, just install.","kind":"task","labels":["release"],"size":"xs","title":"Release 0.2.1: the TUI presents every frame on slow hosts; proxy stop never reports success while the engine holds the project"}	blake3:I0rMDuPNUHChE_FJY9dlglemPGpBF2wW9TSfF4tXSdg
+1797489997639315	teapot-lead	itc:AQ		item.move	bn-2ewne	{"state":"doing"}	blake3:WXNmWcqf50r90Dn0n08mG7Kp7fudJDEQ2vaAeKycYhs
+1797489997652570	teapot-lead	itc:AQ		item.assign	bn-2ewne	{"action":"assign","agent":"teapot-lead"}	blake3:jR3USmWP_G7bTmCEczqPFe2r5xyB0zo_ZOQZCQJJpUk
+1797490463215821	teapot-lead	itc:AQ		item.move	bn-2ewne	{"reason":"release: 0.2.1","state":"done"}	blake3:SOBCvmP_2WkZhz52qRKSjirrEoHHhKbTVZkMXL8JkrE
