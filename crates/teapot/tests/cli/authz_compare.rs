@@ -76,6 +76,9 @@ pub fn teapot_command(root: &Path, project: &Path, args: &[&str]) -> Command {
         .arg("--project")
         .arg(project)
         .env("HOME", root)
+        // Marks every process the world starts: the environment survives a
+        // fork and a change of parent (m6_5_release.rs finds them by it).
+        .env("TEAPOT_TEST_WORLD", root)
         .env("PATH", root.join("bin"))
         .env("XDG_RUNTIME_DIR", root.join("run"))
         .env("XDG_DATA_HOME", root.join("data"))

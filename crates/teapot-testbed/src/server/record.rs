@@ -22,6 +22,33 @@ use super::Request;
 /// How many request lines a [`ConnRecord`] keeps (the count goes on past it).
 pub const MAX_TARGETS: usize = 64;
 
+/// How many bytes of a request body a [`RecordedBody`] keeps.
+pub const MAX_BODY_KEPT: usize = 64 * 1024;
+
+/// A request body, as the testbed read it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedBody {
+    /// SHA-256 of the whole body.
+    pub sha256: [u8; 32],
+    /// Length of the whole body.
+    pub len: u64,
+    /// The first [`MAX_BODY_KEPT`] bytes.
+    pub prefix: Vec<u8>,
+}
+
+impl RecordedBody {
+    /// The record of `body`.
+    #[must_use]
+    pub fn of(body: &[u8]) -> Self {
+        use sha2::Digest as _;
+        Self {
+            sha256: sha2::Sha256::digest(body).into(),
+            len: body.len() as u64,
+            prefix: body[..body.len().min(MAX_BODY_KEPT)].to_vec(),
+        }
+    }
+}
+
 /// One accepted connection, as the testbed saw it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConnRecord {
@@ -44,6 +71,10 @@ pub struct ConnRecord {
     /// The heads of the first [`MAX_TARGETS`] requests, exactly as received
     /// (bn-2phr: a test reads what a header said at the origin).
     pub heads: Vec<Vec<u8>>,
+    /// The body of each request in `targets`, by position: `None` for a
+    /// request whose body was not read to its end (and for every HTTP/2
+    /// request: not recorded).
+    pub bodies: Vec<Option<RecordedBody>>,
     /// The peer closed its side: a read returned end of stream or a reset, or a
     /// write found the connection gone.
     pub peer_closed: bool,
@@ -106,6 +137,7 @@ impl Recorder {
             requests: 0,
             targets: Vec::new(),
             heads: Vec::new(),
+            bodies: Vec::new(),
             peer_closed: false,
             ended: false,
             alpn: None,
@@ -166,16 +198,22 @@ pub struct ConnHandle {
 }
 
 impl ConnHandle {
-    pub(crate) async fn request(&self, req: &Request) {
+    /// Records a request; its position in the record's lists when it is one
+    /// of the first [`MAX_TARGETS`] (the one a later [`Self::body`] fills).
+    pub(crate) async fn request(&self, req: &Request) -> Option<usize> {
         let target = format!("{} {}", req.method, req.target);
-        {
+        let kept = {
             let mut r = lock(&self.record);
             r.requests += 1;
             if r.targets.len() < MAX_TARGETS {
                 r.targets.push(target.clone());
                 r.heads.push(req.raw.clone());
+                r.bodies.push(None);
+                Some(r.targets.len() - 1)
+            } else {
+                None
             }
-        }
+        };
 
         let gate = {
             let mut gates = lock(&self.request_gates);
@@ -188,6 +226,17 @@ impl ConnHandle {
             *lock(&gate.entered) = true;
             gate.entered_cv.notify_all();
             gate.release.notified().await;
+        }
+        kept
+    }
+
+    /// The body of the request kept at `at` (what [`Self::request`] returned;
+    /// a request past the cap has no slot and records nothing).
+    pub(crate) fn body(&self, at: Option<usize>, body: Option<RecordedBody>) {
+        if let Some(at) = at
+            && let Some(slot) = lock(&self.record).bodies.get_mut(at)
+        {
+            *slot = body;
         }
     }
 
@@ -312,5 +361,42 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_past_the_cap_leaves_the_kept_bodies_alone() {
+        let recorder = Recorder::new();
+        let addr = SocketAddr::from(([127, 0, 0, 1], 1));
+        let conn = recorder.open(addr, addr, false);
+        {
+            let mut r = lock(&conn.record);
+            for i in 0..MAX_TARGETS {
+                r.targets.push(format!("GET /{i}"));
+                r.heads.push(Vec::new());
+                r.bodies
+                    .push(Some(RecordedBody::of(&[u8::try_from(i).expect("small")])));
+            }
+        }
+        // Request 65 was not kept: `request` gave it no slot.
+        conn.body(None, Some(RecordedBody::of(b"sixty-fifth")));
+        let kept = recorder.connections().remove(0);
+        assert_eq!(kept.bodies.len(), MAX_TARGETS);
+        assert_eq!(
+            kept.bodies[MAX_TARGETS - 1],
+            Some(RecordedBody::of(&[
+                u8::try_from(MAX_TARGETS - 1).expect("small")
+            ]))
+        );
+        // A kept request fills its own slot.
+        conn.body(Some(3), Some(RecordedBody::of(b"three")));
+        assert_eq!(
+            recorder.connections().remove(0).bodies[3],
+            Some(RecordedBody::of(b"three"))
+        );
     }
 }

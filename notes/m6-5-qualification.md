@@ -40,8 +40,39 @@ engine and a restart.
 ### What containment checks
 
 - Every request the testbed read is a flow the engine recorded as its own
-  (`originated`), by method and path, and the reverse. Nothing went to any
-  other port.
+  (`originated`), and the reverse, one to one. A request is compared whole:
+  destination host and port, method, path, every query pair, every header
+  (name and value, in order) and a SHA-256 of the body, against the
+  testbed's own record of the head and body it read. The target is parsed
+  whole (scheme and authority of an absolute form, path, each query pair as
+  spelled), and the authority and the `Host` header must be the
+  destination. Raw against raw: the target, every header value and the
+  body digest of the store equal the testbed's record byte for byte. The one
+  exception is a bearer credential: the store's writer masks every
+  registered secret before it writes, so the raw token is in no file of the
+  project (checked by scanning them), and that field is compared with the
+  product's own redaction of the wire value
+  (`teapot_core::redact::literal::mask`), only for a JWT issued for a subject
+  the test planted. A mask in a query, another header or a body is a
+  mismatch, whatever it stands for; a literal `[REDACTED]` is no wildcard.
+  The store holds only the mask of a credential, so the credentials are
+  counted on the wire. The test derives, from the steps it drives, the
+  multiset of credentials the run sends and how many times each (`token
+  attack`: the canary token and the invalid control 3 times each, every case
+  `attack::cases` builds once; `token edit --apply`, `token sign --apply`
+  with the HMAC key and with the PEM key once each; each recomputed with the
+  product's own token code), and requires the `Authorization` values the
+  testbed read to equal it exactly: none missing, none extra, none
+  duplicated. The non-token control is random, so it is judged by shape
+  (base64url text of the token's length, no dot), 3 times, the same text.
+  A message names the step or the subject and the counts, never a token.
+  The end state, by the lead's ruling: a swap among equal-mask credentials
+  either changes the multiset (fails) or is a permutation of two requests
+  whose stored records are identical, which sent exactly the expected
+  credentials the expected number of times; nothing observable tells it
+  apart. A per-request identity needs a keyed digest the store keeps
+  (bn-dreo6, a product change).
+  The pairing is a maximum bipartite match.
 - The units the engine handed out equal the requests the testbed read. The
   out-of-band API spends no unit (`docs/oob.md`): the pass gates it by
   address only.
@@ -64,12 +95,27 @@ escaped, in base64, and with only its letters and digits (so a terminal
 escape or markup between its halves does not hide it). The PEM key is
 found from any 24 characters of its body, so a cut body counts.
 
+The walk is strict: a file or directory that cannot be read or listed
+fails the test. Symlinks, sockets and FIFOs hold no stored bytes and are not
+read.
+
 Out of the content sweep: the project database (the private store; only
 the API example is checked there, as it is masked at import) and the
 test's own input files. A complete view of a flow (`flows show`, `flows
 export --as curl|httpie|raw`) prints the bearer token a recorded flow
 carries by design ("complete (not redacted), contains the credentials that
 were sent"); the other canaries are checked there too.
+
+The listener check finds the world's processes from three sources, and
+counts every listener any of them owns: the parent tree of the engine and
+of the test; every own-uid process with `TEAPOT_TEST_WORLD=<root>` in its
+environment (set on every command the suite runs, inherited across fork,
+`setsid` and a change of parent; `/proc/*/environ`); and every process
+whose command line names the world root (`procs::mentioning`). A helper
+that clears its environment, leaves the root off its command line and
+reparents, all three at once, is outside the threat model: it would be a
+process hiding from this test on purpose, and teapot spawns nothing of the
+kind.
 
 ## Platforms
 

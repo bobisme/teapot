@@ -34,7 +34,10 @@ use asupersync::time::sleep;
 use asupersync::tls::TlsAcceptor;
 
 pub use loopback::{Listener, Options, StartError, Testbed};
-pub use record::{ConnHandle, ConnRecord, Counted, MAX_TARGETS, Recorder, RequestGate};
+pub use record::{
+    ConnHandle, ConnRecord, Counted, MAX_BODY_KEPT, MAX_TARGETS, RecordedBody, Recorder,
+    RequestGate,
+};
 
 use crate::routes;
 
@@ -517,6 +520,8 @@ pub struct Conn<S> {
     client_hello: Option<ClientHelloFacts>,
     /// The current request's body has not been read yet.
     body_pending: bool,
+    /// The current request's body, once it has been read.
+    body_seen: Option<RecordedBody>,
 }
 
 impl<S: Stream> Conn<S> {
@@ -528,6 +533,7 @@ impl<S: Stream> Conn<S> {
             buf: Vec::new(),
             client_hello: None,
             body_pending: false,
+            body_seen: None,
         }
     }
 
@@ -538,6 +544,7 @@ impl<S: Stream> Conn<S> {
             buf: Vec::new(),
             client_hello: Some(client_hello),
             body_pending: false,
+            body_seen: None,
         }
     }
 
@@ -634,6 +641,19 @@ impl<S: Stream> Conn<S> {
     /// # Errors
     /// Fails on transport errors, a bad framing or a body over the limit.
     pub async fn read_body(
+        &mut self,
+        req: &Request,
+        send_continue: bool,
+    ) -> Result<Vec<u8>, ConnError> {
+        if !self.body_pending {
+            return Ok(Vec::new());
+        }
+        let body = self.read_body_bytes(req, send_continue).await?;
+        self.body_seen = Some(RecordedBody::of(&body));
+        Ok(body)
+    }
+
+    async fn read_body_bytes(
         &mut self,
         req: &Request,
         send_continue: bool,
@@ -821,14 +841,17 @@ async fn serve_requests<S: Stream>(conn: &mut Conn<S>, record: &ConnHandle) {
             }
             Ok(None) | Err(_) => return,
         };
-        record.request(&req).await;
+        let kept = record.request(&req).await;
+        conn.body_seen = None;
         match routes::dispatch(conn, &req).await {
             Ok(Next::KeepAlive) => {
                 if conn.skip_body(&req).await.is_err() {
                     return;
                 }
+                record.body(kept, conn.body_seen.take());
             }
             Ok(Next::Close) => {
+                record.body(kept, conn.body_seen.take());
                 // A FIN (and over TLS a close_notify), so a body delimited by the
                 // close ends cleanly rather than with a reset or a truncation.
                 let _ = conn.io.shutdown().await;

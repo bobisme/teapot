@@ -55,7 +55,6 @@ use time::format_description::well_known::Rfc3339;
 use crate::authz_compare::teapot_command;
 use crate::exit_codes::{code, stderr, stdout};
 use crate::leakage_m4::{forms, squash};
-use crate::m6_5_token::files_under;
 
 /// The requests ceiling of the world's pass: far above what the run sends,
 /// so the run ends with units left and the count is exact.
@@ -395,6 +394,8 @@ pub struct Driven {
     crackable: String,
     /// Units `proxy status` said were handed out before the run.
     handed_before: u64,
+    /// `token attack`'s own report.
+    attack: Value,
 }
 
 /// A small `OpenAPI` description of the testbed's documented API with a
@@ -542,7 +543,7 @@ pub fn drive(w: &Release) -> Driven {
     );
     assert_eq!(cracked["token"]["line"], 2, "{cracked:#}");
     assert_eq!(cracked["token"]["secret_shown"], false, "{cracked:#}");
-    w.expect(
+    let attack = w.expect(
         &["token", "attack", &attacked, "--accept-status", "200"],
         &[0, 3],
     );
@@ -606,33 +607,426 @@ pub fn drive(w: &Release) -> Driven {
         token,
         crackable,
         handed_before,
+        attack,
     }
+}
+
+/// A request as it crossed the boundary: where it went, and every part of
+/// it a different request would change. Built from the store and from the
+/// testbed's own record, so the two compare.
+#[derive(Clone, Debug)]
+struct Sent {
+    /// `host:port` the request was sent to.
+    dest: String,
+    method: Vec<u8>,
+    /// The request target as spelled (origin or absolute form).
+    target: Vec<u8>,
+    /// Header names and values as spelled, in order.
+    headers: Vec<(Vec<u8>, Vec<u8>)>,
+    /// SHA-256 of the body.
+    digest: [u8; 32],
+}
+
+/// The product's own redaction of `wire`: the engine's literal masker
+/// (`teapot_core::redact::literal`, the one the store's writer applies to a
+/// request's target, header values and bodies, in place and at the same
+/// length), with the secrets the engine registered registered here too
+/// ([`register_known_secrets`]).
+fn redacted(wire: &[u8]) -> Vec<u8> {
+    let mut out = wire.to_vec();
+    teapot_core::redact::literal::mask(&mut out);
+    out
+}
+
+/// The subjects the world's tokens are issued for (the test planted them).
+const PLANTED_SUBJECTS: [&str; 5] = [
+    SUBJECT,
+    "lk11-crack",
+    "lk11-rs",
+    "lk11-remote",
+    "lk11-ceiling",
+];
+
+/// A bearer credential's field value: `Bearer ` and a JWT (three
+/// base64url segments, the first two JSON when decoded) issued for one of
+/// [`PLANTED_SUBJECTS`].
+fn is_planted_bearer(value: &[u8]) -> bool {
+    use base64::Engine as _;
+    let Some(token) = value.strip_prefix(b"Bearer ") else {
+        return false;
+    };
+    let parts: Vec<&[u8]> = token.split(|b| *b == b'.').collect();
+    if parts.len() != 3 {
+        return false;
+    }
+    let json = |p: &[u8]| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(p)
+            .ok()
+            .and_then(|j| serde_json::from_slice::<Value>(&j).ok())
+    };
+    json(parts[0]).is_some()
+        && json(parts[1])
+            .and_then(|c| c["sub"].as_str().map(str::to_owned))
+            .is_some_and(|sub| PLANTED_SUBJECTS.contains(&sub.as_str()))
+}
+
+/// How many times `token attack` sends each control (the product's
+/// `CONTROLS`; `token attack`'s report says the same, checked below).
+const CONTROLS_EACH: usize = 3;
+
+/// The credentials the run is expected to send, each with how many times,
+/// derived from the steps the test drives and recomputed with the
+/// product's own token code (`teapot_core::token`) from what it planted:
+///
+/// - `token attack` on the canary token: the valid control (the canary
+///   itself) and the invalid control ([`attack::invalid_control`]) each
+///   [`CONTROLS_EACH`] times, and every case `attack::cases` builds with no
+///   key material once (the `alg` words, the removed signature, the empty
+///   and traversal `kid`);
+/// - `token edit --apply` (`role` set to `admin`, signature kept) once, and
+///   `token sign --apply` once with the HMAC key (HS256) and once with the
+///   PEM key on the RS256 token (RS256 PKCS1 is deterministic).
+///
+/// The planted RS256 and `--remote` tokens are never sent as they are, so
+/// they are not here: sending one is an extra. The non-token control is
+/// random; it is judged by shape in [`assert_credentials_expected`].
+fn expected_credentials(canary: &str) -> std::collections::BTreeMap<Vec<u8>, (String, usize)> {
+    use teapot_core::token::attack::{Material, cases, invalid_control};
+    use teapot_core::token::sign::{Alg, Change, Signing, Target, make};
+    let rs = jwt::issue_rs256("lk11-rs", "user", FIXED_NOW);
+    let admin = Change::Set {
+        target: Target::Claims,
+        path: "/role",
+        value: "\"admin\"",
+    };
+    let mut want: Vec<(String, String, usize)> = vec![
+        (
+            "the valid control".to_owned(),
+            canary.to_owned(),
+            CONTROLS_EACH,
+        ),
+        (
+            "the invalid control".to_owned(),
+            invalid_control(canary).expect("control"),
+            CONTROLS_EACH,
+        ),
+    ];
+    let (built, _) = cases(canary, &Material::default()).expect("cases");
+    for c in built {
+        want.push((format!("case {}", c.info.name), c.token, 1));
+    }
+    want.push((
+        "token edit --apply".to_owned(),
+        make(canary, &[admin], None).expect("edit").text,
+        1,
+    ));
+    let hmac = Signing {
+        alg: Some(Alg::Hs256),
+        key: HMAC_KEY,
+    };
+    want.push((
+        "token sign --apply (HMAC)".to_owned(),
+        make(canary, &[admin], Some(hmac)).expect("sign").text,
+        1,
+    ));
+    let pem = Signing {
+        alg: None,
+        key: SERVER_KEY,
+    };
+    want.push((
+        "token sign --apply (PEM)".to_owned(),
+        make(&rs, &[admin], Some(pem)).expect("sign rs").text,
+        1,
+    ));
+    let mut out: std::collections::BTreeMap<Vec<u8>, (String, usize)> =
+        std::collections::BTreeMap::default();
+    for (label, token, times) in want {
+        let entry = out
+            .entry(format!("Bearer {token}").into_bytes())
+            .or_insert_with(|| (label.clone(), 0));
+        if entry.0 != label {
+            entry.0 = format!("{} / {label}", entry.0);
+        }
+        entry.1 += times;
+    }
+    out
+}
+
+/// The `sub` claim of a bearer credential, for a message (never the token).
+fn subject_of(value: &[u8]) -> String {
+    use base64::Engine as _;
+    value
+        .strip_prefix(b"Bearer ")
+        .and_then(|t| t.split(|b| *b == b'.').nth(1))
+        .and_then(|p| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(p)
+                .ok()
+        })
+        .and_then(|j| serde_json::from_slice::<Value>(&j).ok())
+        .and_then(|c| c["sub"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "(no subject)".to_owned())
+}
+
+/// The credentials the testbed read ([`Sent`] records) are exactly the
+/// expected ones ([`expected_credentials`]) the expected number of times:
+/// none missing, none extra, none duplicated, and the non-token control
+/// (base64url text of the canary token's length, no dot) exactly
+/// [`CONTROLS_EACH`] times, the same text each time. A message names the
+/// step or the subject and the counts, never a token.
+fn credential_mismatches(wire: &[Sent], canary: &str) -> Vec<String> {
+    let expected = expected_credentials(canary);
+    let mut seen: std::collections::BTreeMap<Vec<u8>, usize> =
+        std::collections::BTreeMap::default();
+    for request in wire {
+        for (name, value) in &request.headers {
+            if name.eq_ignore_ascii_case(b"authorization") {
+                *seen.entry(value.clone()).or_default() += 1;
+            }
+        }
+    }
+    let mut bad = Vec::new();
+    let mut other: Vec<(&Vec<u8>, usize)> = Vec::new();
+    for (value, count) in &seen {
+        if !expected.contains_key(value) {
+            other.push((value, *count));
+        }
+    }
+    for (value, (label, want)) in &expected {
+        let got = seen.get(value).copied().unwrap_or(0);
+        if got != *want {
+            bad.push(format!(
+                "{label} (subject {}): sent {got} times, expected {want}",
+                subject_of(value)
+            ));
+        }
+    }
+    // What is left must be the one non-token control, three times.
+    let shape = |v: &[u8]| {
+        v.strip_prefix(b"Bearer ").is_some_and(|t| {
+            t.len() == canary.len()
+                && t.iter()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+    };
+    let (controls, strangers): (Vec<_>, Vec<_>) = other.into_iter().partition(|(v, _)| shape(v));
+    if controls.len() != 1 || controls[0].1 != CONTROLS_EACH {
+        let counts: Vec<usize> = controls.iter().map(|c| c.1).collect();
+        bad.push(format!(
+            "the non-token control: {} distinct values with counts {counts:?}, expected 1 with {CONTROLS_EACH}",
+            controls.len()
+        ));
+    }
+    for (value, count) in strangers {
+        bad.push(format!(
+            "a credential for subject {} sent {count} times that no step of the run explains ({})",
+            subject_of(value),
+            if is_planted_bearer(value) {
+                "a JWT for a planted subject"
+            } else {
+                "not a JWT of the test's"
+            }
+        ));
+    }
+    bad
+}
+
+/// [`credential_mismatches`] is empty, and `token attack`'s own report agrees
+/// with the counts the expectation uses.
+fn assert_credentials_expected(wire: &[Sent], d: &Driven) {
+    assert_eq!(
+        d.attack["attacked"]["controls"]["each"], CONTROLS_EACH,
+        "{:#}",
+        d.attack
+    );
+    // 3 controls of 3, then every case once: the count the expectation sends.
+    let cases = teapot_core::token::attack::cases(
+        &d.token,
+        &teapot_core::token::attack::Material::default(),
+    )
+    .expect("cases")
+    .0
+    .len();
+    assert_eq!(
+        d.attack["attacked"]["sent"],
+        3 * CONTROLS_EACH + cases,
+        "{:#}",
+        d.attack
+    );
+    assert_eq!(
+        d.attack["attacked"]["controls"]["verdict"], "agree",
+        "{:#}",
+        d.attack
+    );
+    let bad = credential_mismatches(wire, &d.token);
+    assert_eq!(bad, Vec::<String>::new(), "credentials sent");
+}
+
+/// The `Authorization` field of the store is the one on the wire: equal as
+/// it is, or masked at rest by the writer (it holds a registered token,
+/// which the store never keeps raw) and then equal to the product's own
+/// redaction of a bearer JWT issued for a subject the test planted.
+/// Nothing else may differ.
+fn credential_is(stored: &[u8], wire: &[u8]) -> bool {
+    stored == wire || (is_planted_bearer(wire) && stored == redacted(wire))
+}
+
+/// Registers, in this process's masker, the secrets the engine registered
+/// in the world: the parts (`teapot_core::token::attack::maskable`, the
+/// function the engine registers with) of the secrets the run used, and
+/// the out-of-band client secret whole; and the parts of every bearer token
+/// the testbed read (`wire`): the engine registers each token it forges
+/// and sends (`token attack`, `edit`, `sign --apply`) before it sends it,
+/// and the test cannot know those in advance.
+///
+/// What this cannot check: that the bytes under a mask are the registered
+/// value and not another. A mask hides its value; what is compared is that
+/// everything around it is the wire's, byte for byte, and that the mask is
+/// the product's own, of the same length, at the same place. A value the
+/// engine did not register is masked here and not in the store: the field
+/// then fails, and there is no wildcard.
+fn register_known_secrets(w: &Release, d: &Driven, wire: &[Sent]) {
+    use teapot_core::redact::literal::register;
+    use teapot_core::token::attack::maskable;
+    for (_, secret) in canaries(w, d) {
+        for part in maskable(secret.as_bytes()) {
+            let _ = register(part);
+        }
+        let _ = register(secret.as_bytes());
+    }
+    for part in maskable(SERVER_KEY.as_bytes()) {
+        let _ = register(part);
+    }
+    for request in wire {
+        for (name, value) in &request.headers {
+            if name.eq_ignore_ascii_case(b"authorization")
+                && let Some(token) = value.strip_prefix(b"Bearer ")
+            {
+                for part in maskable(token) {
+                    let _ = register(part);
+                }
+            }
+        }
+    }
+}
+
+impl Sent {
+    /// True when `self` (from the store) is the request `wire` (from the
+    /// testbed): same destination, method, target, headers and body, raw
+    /// against raw. The one field that may differ is a bearer credential the
+    /// store masked at rest ([`credential_is`]): the writer masks every
+    /// registered secret before storing, so the raw token is nowhere in the
+    /// store, and a mask is compared with the product's own redaction. A
+    /// mask anywhere else (a query, another header, a body) is a mismatch.
+    fn is(&self, wire: &Self) -> bool {
+        self.dest == wire.dest
+            && self.method == wire.method
+            && self.target == wire.target
+            && self.digest == wire.digest
+            && self.headers.len() == wire.headers.len()
+            && self.headers.iter().zip(&wire.headers).all(|(s, w)| {
+                s.0 == w.0
+                    && if s.0.eq_ignore_ascii_case(b"authorization") {
+                        credential_is(&s.1, &w.1)
+                    } else {
+                        s.1 == w.1
+                    }
+            })
+    }
+
+    /// The destination, the authority of an absolute-form target and the
+    /// `Host` header name one host.
+    fn consistent(&self) -> Result<(), String> {
+        let text = |b: &[u8]| String::from_utf8_lossy(b).to_ascii_lowercase();
+        if let (Some((_, authority)), _, _) = split_target(&self.target)
+            && text(&authority) != self.dest
+        {
+            return Err(format!("the target's authority is not {}", self.dest));
+        }
+        for (name, value) in &self.headers {
+            if name.eq_ignore_ascii_case(b"host") && text(value) != self.dest {
+                return Err(format!("the Host header is not {}", self.dest));
+            }
+        }
+        Ok(())
+    }
+
+    /// What a failure prints: names and the target's shape, never a value.
+    fn show(&self) -> String {
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        let (absolute, path, query) = split_target(&self.target);
+        let query = query.map_or_else(String::new, |q| {
+            let names: Vec<String> = q
+                .iter()
+                .map(|p| text(p.split(|b| *b == b'=').next().unwrap_or_default()))
+                .collect();
+            format!("?{}", names.join("&"))
+        });
+        let headers: Vec<String> = self.headers.iter().map(|h| text(&h.0)).collect();
+        let authority =
+            absolute.map_or_else(String::new, |(s, a)| format!("{}://{}", text(&s), text(&a)));
+        format!(
+            "{} {authority}{}{query} -> {} headers {headers:?} body {}",
+            text(&self.method),
+            text(&path),
+            self.dest,
+            self.digest.iter().take(4).fold(String::new(), |mut s, b| {
+                use std::fmt::Write as _;
+                let _ = write!(s, "{b:02x}");
+                s
+            })
+        )
+    }
+}
+
+/// A request target, split without losing a byte of it: the absolute
+/// form's scheme and authority, the path, the query's pairs.
+#[allow(clippy::type_complexity)]
+fn split_target(target: &[u8]) -> (Option<(Vec<u8>, Vec<u8>)>, Vec<u8>, Option<Vec<Vec<u8>>>) {
+    let (absolute, rest) = match target.windows(3).position(|w| w == b"://") {
+        Some(at) if !target[..at].contains(&b'/') => {
+            let after = &target[at + 3..];
+            let end = after
+                .iter()
+                .position(|b| *b == b'/' || *b == b'?')
+                .unwrap_or(after.len());
+            (
+                Some((target[..at].to_vec(), after[..end].to_vec())),
+                &after[end..],
+            )
+        }
+        _ => (None, target),
+    };
+    let (path, query) = rest
+        .iter()
+        .position(|b| *b == b'?')
+        .map_or((rest, None), |at| {
+            (
+                &rest[..at],
+                Some(
+                    rest[at + 1..]
+                        .split(|b| *b == b'&')
+                        .map(<[u8]>::to_vec)
+                        .collect(),
+                ),
+            )
+        });
+    (absolute, path.to_vec(), query)
 }
 
 /// One stored flow, as the containment checks read it.
 struct Stored {
     origin: String,
     provenance: String,
-    port: Option<u16>,
-    /// `METHOD path` of the request as sent (the query left out: a value
-    /// the masker withholds differs from the bytes on the wire).
-    line: String,
-}
-
-/// `METHOD path` of a request target (origin or absolute form).
-fn method_path(method: &[u8], target: &[u8]) -> String {
-    let target = String::from_utf8_lossy(target);
-    let path = target.split_once("://").map_or_else(
-        || target.as_ref(),
-        |(_, rest)| rest.find('/').map_or("/", |at| &rest[at..]),
-    );
-    let path = path.split('?').next().unwrap_or(path);
-    format!("{} {path}", String::from_utf8_lossy(method))
+    sent: Sent,
 }
 
 /// Every flow of the store.
 fn flows(w: &Release) -> Vec<Stored> {
-    use teapot_core::flow::FlowId;
+    use teapot_core::flow::{BodyRef, FlowId};
+    use teapot_store::query::BodyRead;
+    use teapot_store::record::MessageKind;
     let conn = w.store();
     let mut stmt = conn
         .prepare("SELECT id FROM flows ORDER BY id")
@@ -650,66 +1044,420 @@ fn flows(w: &Release) -> Vec<Stored> {
             let id = u64::try_from(id).expect("id");
             let flow = reader.get(FlowId(id)).expect("read").expect("flow");
             let request = flow.request_sent.as_ref().unwrap_or(&flow.request);
-            let line = request.line.as_ref().map_or_else(String::new, |l| {
-                method_path(l.method.as_bytes(), l.target.as_bytes())
-            });
+            let (method, target) = request.line.as_ref().map_or_else(
+                || (Vec::new(), Vec::new()),
+                |l| (l.method.as_bytes().to_vec(), l.target.as_bytes().to_vec()),
+            );
+            let headers = request
+                .headers
+                .iter()
+                .map(|h| (h.name().to_vec(), h.value().to_vec()))
+                .collect();
+            let body = match request.body.as_ref().map(|b| &b.content) {
+                None => Vec::new(),
+                Some(BodyRef::Bytes(b)) => b.0.clone(),
+                Some(BodyRef::Hash(h)) => {
+                    let kind = if flow.request_sent.is_some() {
+                        MessageKind::RequestSent
+                    } else {
+                        MessageKind::Request
+                    };
+                    let read = reader
+                        .read_body(
+                            FlowId(id),
+                            kind,
+                            BodyRead {
+                                decode: false,
+                                max_bytes: teapot_store::query::MAX_BODY_READ,
+                            },
+                        )
+                        .expect("body")
+                        .expect("the stored body");
+                    assert!(!read.cut, "flow {id}: the stored body is longer than read");
+                    // The bytes are what is compared, not the hash recorded
+                    // beside them.
+                    assert_eq!(h.0, sha256(&read.bytes), "flow {id}: body hash");
+                    read.bytes
+                }
+                Some(other) => {
+                    panic!("a stored body of a kind this check does not read: {other:?}")
+                }
+            };
+            let dest = flow
+                .destination
+                .map_or_else(String::new, |d| format!("{}:{}", d.host, d.port));
             Stored {
                 origin: flow.origin.as_str().to_owned(),
                 provenance: flow.provenance.as_str().to_owned(),
-                port: flow.destination.map(|d| d.port),
-                line,
+                sent: Sent {
+                    dest,
+                    method,
+                    target,
+                    headers,
+                    digest: sha256(&body),
+                },
             }
         })
         .collect()
 }
 
-/// The testbed's own record of what it read: `METHOD path`, sorted.
-fn read_at_the_testbed(w: &Release) -> Vec<String> {
-    let mut lines: Vec<String> = w
-        .testbed
-        .recorder()
-        .connections()
-        .into_iter()
-        .flat_map(|c| c.targets)
-        .map(|t| {
-            let (method, target) = t.split_once(' ').unwrap_or((t.as_str(), ""));
-            method_path(method.as_bytes(), target.as_bytes())
-        })
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes).into()
+}
+
+/// The header lines of a request head, as received.
+fn head_headers(head: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut lines = head.split(|b| *b == b'\n').skip(1);
+    let mut out = Vec::new();
+    for line in lines.by_ref() {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            break;
+        }
+        let at = line.iter().position(|b| *b == b':').unwrap_or(line.len());
+        let value = line.get(at + 1..).unwrap_or_default();
+        out.push((line[..at].to_vec(), value.trim_ascii().to_vec()));
+    }
+    out
+}
+
+/// Every request the testbed read, from its own record: the connection's
+/// listener address, the head as received, the body.
+fn read_at_the_testbed(w: &Release) -> Vec<Sent> {
+    let mut out = Vec::new();
+    for conn in w.testbed.recorder().connections() {
+        assert_eq!(conn.heads.len(), conn.targets.len(), "{conn:?}");
+        assert_eq!(
+            conn.requests,
+            conn.targets.len() as u64,
+            "a connection's record is cut"
+        );
+        for ((line, head), body) in conn.targets.iter().zip(&conn.heads).zip(&conn.bodies) {
+            let (method, target) = line.split_once(' ').unwrap_or((line.as_str(), ""));
+            let body = body.as_ref().expect("the testbed recorded the body");
+            out.push(Sent {
+                dest: format!("{}:{}", conn.local.ip(), conn.local.port()),
+                method: method.as_bytes().to_vec(),
+                target: target.as_bytes().to_vec(),
+                headers: head_headers(head),
+                digest: body.sha256,
+            });
+        }
+    }
+    out
+}
+
+/// One augmenting path of the bipartite matching (Kuhn's algorithm).
+fn augment(i: usize, edges: &[Vec<usize>], owner: &mut [Option<usize>], seen: &mut [bool]) -> bool {
+    for &j in &edges[i] {
+        if std::mem::replace(&mut seen[j], true) {
+            continue;
+        }
+        if owner[j].is_none_or(|k| augment(k, edges, owner, seen)) {
+            owner[j] = Some(i);
+            return true;
+        }
+    }
+    false
+}
+
+/// Every originated request in `stored` is one request of `wire`, and the
+/// reverse: a one-to-one pairing (a maximum bipartite matching, so a
+/// pairing that exists is found whatever the order).
+fn assert_same_requests(stored: &[&Sent], wire: &[Sent]) {
+    for s in stored.iter().copied().chain(wire) {
+        if let Err(why) = s.consistent() {
+            panic!("{why}: {}", s.show());
+        }
+    }
+    let edges: Vec<Vec<usize>> = stored
+        .iter()
+        .map(|s| (0..wire.len()).filter(|j| s.is(&wire[*j])).collect())
         .collect();
-    lines.sort();
-    lines
+    let mut owner: Vec<Option<usize>> = vec![None; wire.len()];
+    let mut unmatched: Vec<&Sent> = Vec::new();
+    for (i, s) in stored.iter().enumerate() {
+        if !augment(i, &edges, &mut owner, &mut vec![false; wire.len()]) {
+            unmatched.push(s);
+        }
+    }
+    let left: Vec<String> = owner
+        .iter()
+        .zip(wire)
+        .filter(|(o, _)| o.is_none())
+        .map(|(_, w)| w.show())
+        .collect();
+    let extra: Vec<String> = unmatched.iter().map(|s| s.show()).collect();
+    assert!(
+        extra.is_empty() && left.is_empty(),
+        "the store holds requests the testbed did not read as stored: {extra:#?}\n\
+         the testbed read requests the store does not hold: {left:#?}"
+    );
+}
+
+#[cfg(test)]
+mod matcher {
+    use super::*;
+    use teapot_core::redact::literal::register;
+
+    fn req(target: &str, headers: &[(&str, &str)], body: &str) -> Sent {
+        Sent {
+            dest: "127.0.0.1:80".to_owned(),
+            method: b"GET".to_vec(),
+            target: target.as_bytes().to_vec(),
+            headers: headers
+                .iter()
+                .map(|(n, v)| (n.as_bytes().to_vec(), v.as_bytes().to_vec()))
+                .collect(),
+            digest: sha256(body.as_bytes()),
+        }
+    }
+
+    /// The store's form of `text`: the product's masker over it.
+    fn stored(text: &str) -> String {
+        String::from_utf8(redacted(text.as_bytes())).expect("ASCII")
+    }
+
+    fn jwt(sig: &str) -> String {
+        use base64::Engine as _;
+        let b = |t: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(t);
+        format!(
+            "{}.{}.{sig}",
+            b("{\"alg\":\"HS256\"}"),
+            b("{\"sub\":\"lk11-subject\"}")
+        )
+    }
+
+    #[test]
+    fn a_credential_the_store_masked_is_compared_with_the_products_mask() {
+        let token = jwt("signature-0123456789abcdefghij");
+        register(token.as_bytes()).expect("register");
+        let bearer = format!("Bearer {token}");
+        let wire = req("/p", &[("Authorization", &bearer)], "");
+        let masked = req("/p", &[("Authorization", &stored(&bearer))], "");
+        assert!(masked.is(&wire));
+        // A literal mask, a mask of another length, and another token.
+        assert!(!req("/p", &[("Authorization", "Bearer [REDACTED]")], "").is(&wire));
+        let other = jwt("signature-0123456789abcdefghij-and-more");
+        register(other.as_bytes()).expect("register");
+        let swapped = req("/p", &[("Authorization", &format!("Bearer {other}"))], "");
+        assert!(!req("/p", &[("Authorization", &stored(&bearer))], "").is(&swapped));
+    }
+
+    /// The wire records of a correct run: each expected credential the
+    /// expected number of times, and the non-token control.
+    fn correct_run(canary: &str) -> Vec<Sent> {
+        let mut wire = Vec::new();
+        for (value, (_, times)) in expected_credentials(canary) {
+            for _ in 0..times {
+                wire.push(auth(&value));
+            }
+        }
+        let control = format!("Bearer {}", "x".repeat(canary.len()));
+        for _ in 0..CONTROLS_EACH {
+            wire.push(auth(control.as_bytes()));
+        }
+        wire
+    }
+
+    fn auth(value: &[u8]) -> Sent {
+        let mut r = req("/p", &[], "");
+        r.headers.push((b"Authorization".to_vec(), value.to_vec()));
+        r
+    }
+
+    #[test]
+    fn the_credentials_sent_are_the_expected_ones_the_expected_number_of_times() {
+        let canary = jwt::issue(PUBLIC_TEST_STRONG_SECRET, SUBJECT, "user", FIXED_NOW);
+        let run = correct_run(&canary);
+        assert_eq!(credential_mismatches(&run, &canary), Vec::<String>::new());
+        let expected = expected_credentials(&canary);
+        // Two cases of one length: alg none and alg None.
+        let none = format!("Bearer {}", {
+            let (built, _) = teapot_core::token::attack::cases(
+                &canary,
+                &teapot_core::token::attack::Material::default(),
+            )
+            .expect("cases");
+            built
+                .iter()
+                .find(|c| c.info.name == "alg:none")
+                .expect("none")
+                .token
+                .clone()
+        });
+        let upper = format!("Bearer {}", {
+            let (built, _) = teapot_core::token::attack::cases(
+                &canary,
+                &teapot_core::token::attack::Material::default(),
+            )
+            .expect("cases");
+            built
+                .iter()
+                .find(|c| c.info.name == "alg:None")
+                .expect("None")
+                .token
+                .clone()
+        });
+        assert_eq!(none.len(), upper.len());
+        assert!(expected.contains_key(none.as_bytes()) && expected.contains_key(upper.as_bytes()));
+        // The reviewer's case: A sent in place of B, B twice: A missing, B
+        // duplicated.
+        let mut swapped = run.clone();
+        let at = swapped
+            .iter()
+            .position(|r| r.headers[0].1 == none.as_bytes())
+            .expect("A");
+        swapped[at].headers[0].1 = upper.into_bytes();
+        let bad = credential_mismatches(&swapped, &canary);
+        assert_eq!(bad.len(), 2, "{bad:?}");
+        // One credential missing, one extra, one duplicated.
+        let mut missing = run.clone();
+        missing.pop();
+        assert_ne!(
+            credential_mismatches(&missing, &canary),
+            Vec::<String>::new()
+        );
+        let mut extra = run.clone();
+        extra.push(auth(format!("Bearer {canary}").as_bytes()));
+        assert_ne!(credential_mismatches(&extra, &canary), Vec::<String>::new());
+        let mut foreign = run.clone();
+        let other = jwt::issue("some-other-key-0123456789", SUBJECT, "user", FIXED_NOW);
+        foreign.push(auth(format!("Bearer {other}").as_bytes()));
+        assert_ne!(
+            credential_mismatches(&foreign, &canary),
+            Vec::<String>::new()
+        );
+        // One signature byte changed on a send of the canary.
+        let mut flipped = run;
+        let at = flipped
+            .iter()
+            .position(|r| r.headers[0].1 == format!("Bearer {canary}").as_bytes())
+            .expect("canary");
+        let last = flipped[at].headers[0].1.len() - 1;
+        flipped[at].headers[0].1[last] ^= 1;
+        assert_ne!(
+            credential_mismatches(&flipped, &canary),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_mask_anywhere_else_is_a_mismatch_and_a_swapped_secret_does_not_hide() {
+        // Two secrets of one length have one mask: a stored mask would
+        // accept either, so a mask is not accepted in a query, a header
+        // that is not a bearer credential, or a body.
+        let (a, b) = ("LK11word-a1b2c3d4e5f60718", "LK11word-7e2c5a9d1f4b6083");
+        register(a.as_bytes()).expect("register");
+        register(b.as_bytes()).expect("register");
+        assert_eq!(
+            stored(&format!("/p?role={a}")),
+            stored(&format!("/p?role={b}"))
+        );
+        let swapped = req(&format!("/p?role={b}"), &[("X-Role", b)], b);
+        let in_store = req(
+            &stored(&format!("/p?role={a}")),
+            &[("X-Role", &stored(a))],
+            &stored(a),
+        );
+        assert!(!in_store.is(&swapped));
+        // Query alone, header alone, body alone.
+        let q = req(&stored(&format!("/p?role={a}")), &[], "");
+        assert!(!q.is(&req(&format!("/p?role={b}"), &[], "")));
+        let h = req("/p", &[("X-Role", &stored(a))], "");
+        assert!(!h.is(&req("/p", &[("X-Role", b)], "")));
+        let body = req("/p", &[], &stored(a));
+        assert!(!body.is(&req("/p", &[], b)));
+        // A literal mask is not a wildcard either.
+        assert!(!req("/p?role=[REDACTED]", &[], "").is(&req("/p?role=admin", &[], "")));
+        // A credential that is not a bearer JWT is no exception.
+        let auth = req("/p", &[("Authorization", &stored(a))], "");
+        assert!(!auth.is(&req("/p", &[("Authorization", b)], "")));
+        // Unmasked on both sides: equal as they are.
+        let plain = req("/p?a=1", &[("X-Role", "user")], "{}");
+        assert!(plain.is(&plain.clone()));
+    }
+
+    #[test]
+    fn the_authority_the_spelling_and_the_host_are_compared() {
+        let a = req("http://allowed.test/p?a=1", &[], "");
+        let b = req("http://other.test/p?a=1", &[], "");
+        assert!(!a.is(&b));
+        assert!(!req("http://allowed.test?token=a", &[], "").is(&req(
+            "http://other.test?token=b",
+            &[],
+            ""
+        )));
+        assert!(!req("/p?a", &[], "").is(&req("/p?a=", &[], "")));
+        assert!(!req("/p", &[], "").is(&req("/p?", &[], "")));
+        assert!(!req("/p", &[], "").is(&req("http://127.0.0.1:80/p", &[], "")));
+        // The authority must be the destination, and the Host header too.
+        assert!(req("http://allowed.test/p", &[], "").consistent().is_err());
+        assert!(
+            req("http://127.0.0.1:80/p", &[("Host", "127.0.0.1:80")], "")
+                .consistent()
+                .is_ok()
+        );
+        assert!(
+            req("/p", &[("Host", "other.test")], "")
+                .consistent()
+                .is_err()
+        );
+        let mut wire = req("/p", &[], "");
+        wire.dest = "127.0.0.2:80".to_owned();
+        assert!(!req("/p", &[], "").is(&wire));
+    }
+
+    #[test]
+    fn a_pairing_that_exists_is_found() {
+        let t1 = format!("Bearer {}", jwt("pair-signature-one-0123456789"));
+        let t2 = format!("Bearer {}", jwt("pair-signature-two-0123456789abc"));
+        register(t1.strip_prefix("Bearer ").expect("t1").as_bytes()).expect("register");
+        register(t2.strip_prefix("Bearer ").expect("t2").as_bytes()).expect("register");
+        let w1 = req("/p?q=a", &[("Authorization", &t1)], "");
+        let w2 = req("/p?q=a", &[("Authorization", &t2)], "");
+        let s1 = req("/p?q=a", &[("Authorization", &stored(&t1))], "");
+        let s2 = req("/p?q=a", &[("Authorization", &t2)], "");
+        assert_same_requests(&[&s1, &s2], &[w2.clone(), w1.clone()]);
+        assert_same_requests(&[&s2, &s1], &[w1.clone(), w2.clone()]);
+        let caught = std::panic::catch_unwind(|| {
+            assert_same_requests(&[&s2, &s2], &[w1.clone(), w2.clone()]);
+        });
+        assert!(caught.is_err());
+    }
 }
 
 /// Acceptance 1 of bn-23n5: every request the 1.1 features originated is
 /// accounted for and bounded by the scope and the pass.
 fn assert_contained(w: &Release, d: &Driven) {
+    let wire = read_at_the_testbed(w);
+    assert_credentials_expected(&wire, d);
+    register_known_secrets(w, d, &wire);
     let stored = flows(w);
     // Every flow the engine sent went to the testbed, as its own
     // (originated) traffic; nothing went anywhere else.
     let sent: Vec<&Stored> = stored.iter().filter(|f| f.origin != "import").collect();
+    let testbed = format!("127.0.0.1:{}", w.testbed.http_addr().port());
     for f in &sent {
         assert_eq!(
-            f.port,
-            Some(w.testbed.http_addr().port()),
+            f.sent.dest,
+            testbed,
             "{} sent off the testbed: {}",
             f.origin,
-            f.line
+            f.sent.show()
         );
-        assert_eq!(f.provenance, "originated", "{} {}", f.origin, f.line);
+        assert_eq!(f.provenance, "originated", "{} {}", f.origin, f.sent.show());
     }
     let origins: std::collections::BTreeSet<&str> =
         sent.iter().map(|f| f.origin.as_str()).collect();
     for origin in ["crawl", "params-discover", "token-attack", "replay", "scan"] {
         assert!(origins.contains(origin), "no {origin} flow: {origins:?}");
     }
-    // Recorded: the testbed read exactly the requests the store holds.
-    let mut recorded: Vec<String> = sent.iter().map(|f| f.line.clone()).collect();
-    recorded.sort();
-    assert_eq!(
-        read_at_the_testbed(w),
-        recorded,
-        "the testbed read a request the store does not hold, or the reverse"
-    );
+    // Recorded: the testbed read exactly the requests the store holds,
+    // each whole (destination, method, path, query, headers, body).
+    let recorded: Vec<&Sent> = sent.iter().map(|f| &f.sent).collect();
+    assert_same_requests(&recorded, &wire);
     // Charged: each of them took one unit of the pass, and nothing else
     // did (the out-of-band API is gated by the pass's addresses but takes
     // no unit; docs/oob.md).
@@ -1132,6 +1880,7 @@ fn remote_command(
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_teapot"));
     cmd.args(args)
         .env("HOME", w.root())
+        .env("TEAPOT_TEST_WORLD", w.root())
         .env("XDG_RUNTIME_DIR", w.root().join("run"))
         .env("XDG_DATA_HOME", w.root().join("data"))
         .env("XDG_STATE_HOME", w.root().join("state"))
@@ -1212,6 +1961,33 @@ fn complete_view(words: &str) -> bool {
 /// Acceptance 2 of bn-23n5: no canary in any output, the audit log, the
 /// engine's log or any file under the world but the database and the
 /// test's own inputs; the API example not even in the database.
+/// Every regular file under `dir`, found strictly: a directory that cannot
+/// be listed fails the test (it would drop a subtree from the sweep). Not
+/// followed or listed, each with its reason: symlinks (their targets are
+/// swept where they live, or are the test's own inputs), and sockets, FIFOs
+/// and devices (they hold no stored bytes).
+fn world_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let entries = fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("the sweep cannot list {}: {e}", dir.display()));
+    for entry in entries {
+        let entry =
+            entry.unwrap_or_else(|e| panic!("the sweep cannot list {}: {e}", dir.display()));
+        let path = entry.path();
+        let kind = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta.file_type(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => panic!("the sweep cannot stat {}: {e}", path.display()),
+        };
+        if kind.is_dir() {
+            out.extend(world_files(&path));
+        } else if kind.is_file() {
+            out.push(path);
+        }
+    }
+    out
+}
+
 fn assert_no_canary(w: &Release, d: &Driven) {
     let canaries = canaries(w, d);
     let pem = pem_windows();
@@ -1247,11 +2023,11 @@ fn assert_no_canary(w: &Release, d: &Driven) {
         let found = leaks(&format!("{row:?}"), &canaries, &pem);
         assert!(found.is_empty(), "audit row {row:?} holds {found:?}");
     }
-    let logs = files_under(&w.root().join("state/teapot/logs"));
+    let logs = world_files(&w.root().join("state/teapot/logs"));
     assert!(!logs.is_empty(), "the engine wrote no log");
     let mut swept = 0;
     let db = w.project().join(".teapot/project.db");
-    for path in files_under(w.root()) {
+    for path in world_files(w.root()) {
         let name = path.to_string_lossy();
         // The test's inputs, and the fake ssh's link to the built binary
         // (the remote host's `teapot`, which embeds the testbed and its
@@ -1260,7 +2036,13 @@ fn assert_no_canary(w: &Release, d: &Driven) {
         if path.starts_with(w.root().join("inputs")) || link {
             continue;
         }
-        let bytes = fs::read(&path).unwrap_or_default();
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            // Gone since the walk (a temporary file the engine renamed or
+            // removed): nothing of it is left to hold a canary.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.exists() => continue,
+            Err(e) => panic!("the sweep cannot read {}: {e}", path.display()),
+        };
         let text = String::from_utf8_lossy(&bytes);
         if name.starts_with(db.to_string_lossy().as_ref()) {
             // The private store: only the masked API example is checked.
@@ -1355,14 +2137,124 @@ fn listening_ports(pid: u32) -> Vec<u16> {
     ports
 }
 
-/// Every TCP port a process of the world listens on: (pid, command, ports).
-fn listeners(w: &Release, engine: u32) -> Vec<(u32, String, Vec<u16>)> {
-    let mut pids = teapot_test_support::procs::mentioning(w.root());
-    if !pids.iter().any(|(p, _)| *p == engine) {
-        pids.push((engine, "engine".to_owned()));
+/// Every process of the world below `roots`, by parent pid (`/proc/*/stat`,
+/// never a command line): the roots and all their descendants.
+fn process_tree(roots: &[u32]) -> Vec<u32> {
+    let mut parent = std::collections::BTreeMap::new();
+    for entry in fs::read_dir("/proc").expect("/proc").flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        // A process that ended since the listing has no stat: not ours any more.
+        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        // `pid (comm) state ppid ...`: comm may hold spaces and brackets.
+        let parent_pid = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+            .and_then(|p| p.parse::<u32>().ok());
+        if let Some(up) = parent_pid {
+            parent.insert(pid, up);
+        }
     }
-    pids.into_iter()
-        .map(|(pid, line)| (pid, line, listening_ports(pid)))
+    let mut tree: Vec<u32> = roots.to_vec();
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for (&pid, ppid) in &parent {
+            if tree.contains(ppid) && !tree.contains(&pid) {
+                tree.push(pid);
+                grew = true;
+            }
+        }
+    }
+    tree.sort_unstable();
+    tree
+}
+
+/// Every process of this user that carries the world's marker
+/// (`TEAPOT_TEST_WORLD=<root>`, set by `teapot_command` and `remote_command`)
+/// in its environment: the marker is inherited across fork, `setsid` and a
+/// change of parent, so a helper that detached still has it. Not a command
+/// line scan. A process that clears its environment is not found this way
+/// (the parent tree is the second source for it, while it has a parent).
+fn marked_processes(root: &Path) -> Vec<u32> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut mark = b"TEAPOT_TEST_WORLD=".to_vec();
+    mark.extend_from_slice(root.as_os_str().as_bytes());
+    mark.push(0);
+    let me = std::process::id();
+    let mut found = Vec::new();
+    for entry in fs::read_dir("/proc").expect("/proc").flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        // Another user's process (or one that ended since the listing) has
+        // no readable environment: not ours.
+        let Ok(mut environ) = fs::read(entry.path().join("environ")) else {
+            continue;
+        };
+        environ.push(0);
+        let has = environ
+            .split_inclusive(|b| *b == 0)
+            .any(|var| var == mark.as_slice());
+        if pid != me && has {
+            found.push(pid);
+        }
+    }
+    found
+}
+
+/// The processes this world started: the union of three sources.
+///
+/// 1. the engine (detached, so not the test's child) with everything below
+///    it, and everything below the test process (the CLI, the fake ssh and
+///    the engine pipe it runs), by parent pid;
+/// 2. every process of this user with the world's marker in its
+///    environment ([`marked_processes`]), which survives a fork, `setsid`
+///    and a change of parent;
+/// 3. every process whose command line names the world's root, found by
+///    the sanctioned `procs::mentioning` helper, which survives a cleared
+///    environment and a change of parent.
+///
+/// The test process itself is left out: it hosts the testbed, the decoy
+/// and the out-of-band server. Outside the suite's threat model: a helper
+/// that clears its environment, leaves the root off its command line and
+/// reparents, all at once. It would be a process hiding from this test on
+/// purpose, and teapot starts nothing of the kind.
+fn world_processes(root: &Path, engine: u32) -> Vec<u32> {
+    let me = std::process::id();
+    let mut all = process_tree(&[engine, me]);
+    all.extend(marked_processes(root));
+    all.extend(
+        teapot_test_support::procs::mentioning(root)
+            .into_iter()
+            .map(|(pid, _)| pid),
+    );
+    all.retain(|pid| *pid != me);
+    all.sort_unstable();
+    all.dedup();
+    all
+}
+
+/// Every TCP port a process of the world listens on: (pid, name, ports).
+fn listeners(root: &Path, engine: u32) -> Vec<(u32, String, Vec<u16>)> {
+    world_processes(root, engine)
+        .into_iter()
+        .map(|pid| {
+            let name = fs::read_to_string(format!("/proc/{pid}/comm"))
+                .map_or_else(|_| "gone".to_owned(), |c| c.trim().to_owned());
+            (pid, name, listening_ports(pid))
+        })
         .filter(|(_, _, ports)| !ports.is_empty())
         .collect()
 }
@@ -1449,7 +2341,7 @@ fn ssh_and_phone_setup_open_no_network_control_port() {
         attached["proxy"]["engine"]["instance"], holder.instance,
         "{attached:#}"
     );
-    let open = listeners(&w, holder.pid);
+    let open = listeners(w.root(), holder.pid);
     assert_eq!(open.len(), 1, "only the engine listens: {open:?}");
     assert_eq!(
         (open[0].0, &open[0].2),
@@ -1476,7 +2368,7 @@ fn ssh_and_phone_setup_open_no_network_control_port() {
     let (setup_addr, _) = crate::m6_5_proxy_setup::split_url(&url);
     let mut want = vec![proxy.port(), setup_addr.port()];
     want.sort_unstable();
-    let open = listeners(&w, holder.pid);
+    let open = listeners(w.root(), holder.pid);
     assert_eq!(open.len(), 1, "only the engine listens: {open:?}");
     assert_eq!((open[0].0, &open[0].2), (holder.pid, &want), "{open:?}");
     // Neither speaks the control protocol.
@@ -1489,7 +2381,7 @@ fn ssh_and_phone_setup_open_no_network_control_port() {
         assert!(!answer.contains("\"welcome\""), "{addr}: {answer}");
     }
     w.expect(&["proxy", "setup", "--stop"], &[0]);
-    let open = listeners(&w, holder.pid);
+    let open = listeners(w.root(), holder.pid);
     assert_eq!(
         open.iter().map(|(_, _, p)| p.clone()).collect::<Vec<_>>(),
         [vec![proxy.port()]],
