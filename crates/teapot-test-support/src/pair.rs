@@ -143,9 +143,16 @@ mod tests {
         );
         let a = held.local_addr().expect("held");
         let b = other.local_addr().expect("other");
-        assert_eq!(tried.len(), 2, "{tried:?}");
-        assert_ne!(tried[0], tried[1]);
-        assert_eq!(a.port(), tried[1]);
+        // At least two: the blocker refuses the first number. A parallel test
+        // can also hold a later number at 127.0.0.2, so `beside` may ask
+        // again (bn-230x5); every number it tries is a new one, and the pair
+        // it returns is on the last.
+        assert!(tried.len() >= 2, "{tried:?}");
+        let mut distinct = tried.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), tried.len(), "{tried:?}");
+        assert_eq!(Some(&a.port()), tried.last());
         assert_eq!(a.port(), b.port());
         assert_eq!((a.ip(), b.ip()), (one.into(), two.into()));
         // Held: nobody else takes either.
