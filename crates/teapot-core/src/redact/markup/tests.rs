@@ -476,17 +476,26 @@ fn references_are_budgeted_over_both_reads() {
     let kept = format!("<a>{}</a>", "&amp;".repeat(half));
     assert_eq!(xml(&kept), kept);
     assert!(whole(&xml(&format!("<a>{}</a>", "&amp;".repeat(half + 1)))));
-    // Near the size cap, in text and in an attribute: masked, in bounded
-    // time.
+    // Near the size cap, in text and in an attribute: masked at the
+    // references cap, within the work meter (bn-1lfi8: the cap and the
+    // meter, not a wall clock, bound the time).
     let n = (super::MAX_MARKUP - 64) / 2;
     for body in [
         format!("<p>{}</p>", "&z".repeat(n)),
         format!("<p title=\"{}\">x</p>", "&z".repeat(n - 8)),
     ] {
-        let start = std::time::Instant::now();
+        let _ = super::take_steps();
+        let _ = crate::redact::work::take_used();
         assert_eq!(r.body_bytes(&typed("text/html"), body.as_bytes()), MASK);
-        let took = start.elapsed();
-        assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+        let references = super::take_steps();
+        assert!(
+            references <= super::MAX_REFERENCES + 1,
+            "{references} references"
+        );
+        let used = crate::redact::work::take_used();
+        let limit = u64::try_from(body.len()).expect("len") * crate::redact::work::WORK_PER_BYTE
+            + crate::redact::work::WORK_BASE;
+        assert!(used <= limit, "{used} units past {limit}");
     }
     // A legacy name is found by its prefix, whatever the run's length.
     assert_eq!(
@@ -629,13 +638,12 @@ fn the_growth_bound_holds_for_custom_names_and_patterns() {
 
 /// Runs `body` under `ct` through `r`, and checks the budget: the steps
 /// over both reads stay at their caps (one charge past, at most), the
-/// writers and every temporary they held stay in their bound, and the call
-/// is quick. The output.
+/// writers and every temporary they held stay in their bound, and the work
+/// meter stayed within its limit (the deterministic bound on the time; no
+/// wall clock, which races a slow runner, bn-1lfi8). The output.
 fn bounded(r: &Redactor, ct: &str, body: &str) -> Vec<u8> {
     let _ = super::take_peak();
-    let start = std::time::Instant::now();
     let out = r.body_bytes(&typed(ct), body.as_bytes());
-    let took = start.elapsed();
     let peak = super::take_peak();
     let references = super::take_steps();
     let used = crate::redact::work::take_used();
@@ -649,10 +657,6 @@ fn bounded(r: &Redactor, ct: &str, body: &str) -> Vec<u8> {
     assert!(used <= limit, "{what}: {used} units of work past {limit}");
     let bound = (2 * body.len() + 64).max(2 * out.len() + 64) + super::HOLD_SLACK;
     assert!(peak <= bound, "{what}: peak {peak} > {bound}");
-    assert!(
-        took < std::time::Duration::from_secs(30),
-        "{what}: {took:?}"
-    );
     assert!(
         !out.windows(S.len()).any(|w| w == S.as_bytes()),
         "{what}: the canary is kept"
@@ -754,22 +758,20 @@ fn the_reviewers_resource_cases_stay_in_the_budget() {
 }
 
 /// Runs `f`, and checks the work meter stayed within its limit for `len`
-/// bytes and the call was quick. Its output.
+/// bytes. Its output.
+///
+/// The meter is the bound on the time: every inner loop charges it before
+/// its work, so the work is linear in `len` whatever the runner's speed. A
+/// wall-clock bound here raced slow CI runners (bn-1lfi8) and is gone.
 fn metered<T>(what: &str, len: usize, f: impl FnOnce() -> T) -> T {
     use crate::redact::work;
     let _ = work::take_used();
-    let start = std::time::Instant::now();
     let out = f();
-    let took = start.elapsed();
     let used = work::take_used();
     let limit = u64::try_from(len).expect("len") * work::WORK_PER_BYTE + work::WORK_BASE;
     assert!(
         used > 0 && used <= limit,
         "{what}: {used} units, limit {limit}"
-    );
-    assert!(
-        took < std::time::Duration::from_secs(20),
-        "{what}: {took:?}"
     );
     out
 }

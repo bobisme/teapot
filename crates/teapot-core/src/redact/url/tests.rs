@@ -245,3 +245,53 @@ fn text_that_is_not_a_url_fails_closed() {
         assert!(!got.contains("SECR"), "{input:?}: {got}");
     }
 }
+
+/// bn-1lfi8: a query whose pairs cannot all be paid for is masked whole at
+/// once, before any pair's pipeline runs; the URL grammar once read pairs
+/// until the meter ran out, and masked whole then.
+#[test]
+fn a_query_past_the_meter_is_masked_before_its_pairs_are_read() {
+    let r = Redactor::standard();
+    let url = format!("https://h.test/x?{}token=SECRET1", "a=x&".repeat(256 << 10));
+    let _ = crate::redact::work::take_charges();
+    let out = r.url(url.as_bytes());
+    let charges = crate::redact::work::take_charges();
+    assert_eq!(out, b"[REDACTED]");
+    assert!(charges < 100, "{charges} charges");
+}
+
+/// bn-1lfi8: the pre-pass masks exactly what the pairs' loop masks. For
+/// each shape of pair, the largest query kept is the same with the pre-pass
+/// and without it, and so is every output around it.
+#[test]
+fn the_query_pre_pass_masks_what_the_loop_masks() {
+    let r = Redactor::standard();
+    let url = |unit: &str, n: usize| format!("https://h.test/x?{}token=SECRET1", unit.repeat(n));
+    let read = |text: &str, pre: bool| {
+        super::PRE_PASS.with(|p| p.set(pre));
+        let out = r.url(text.as_bytes());
+        super::PRE_PASS.with(|p| p.set(true));
+        out
+    };
+    // Shapes whose pairs cost more than the meter gives their bytes, so a
+    // long enough query is masked: plain, encoded, bare names, longer
+    // pairs, and sensitive pairs (no pipeline) among them.
+    for unit in ["a=x&", "a=%41&", "a&", "ab=xy&", "a=x&a=x&a=x&pin=y&"] {
+        // The largest count kept without the pre-pass.
+        const MOST: usize = 12_000;
+        let (mut lo, mut hi) = (0_usize, MOST);
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if read(&url(unit, mid), false) == b"[REDACTED]" {
+                hi = mid - 1;
+            } else {
+                lo = mid;
+            }
+        }
+        assert!(lo < MOST, "{unit}: never masked, no boundary");
+        for n in lo.saturating_sub(2)..=lo + 2 {
+            let text = url(unit, n);
+            assert_eq!(read(&text, true), read(&text, false), "{unit} x {n}");
+        }
+    }
+}

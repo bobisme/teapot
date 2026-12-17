@@ -44,6 +44,20 @@ thread_local! {
     static USED: Cell<u64> = const { Cell::new(0) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The charges made on this thread since the last [`take_charges`].
+    static CHARGES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The charges made on this thread since the last call: how many pieces of
+/// inner work a call began.
+#[cfg(test)]
+#[must_use]
+pub fn take_charges() -> u64 {
+    CHARGES.with(|c| c.replace(0))
+}
+
 /// The units the last metered entry of this thread used (its limit when it
 /// ran out).
 #[cfg(test)]
@@ -82,11 +96,19 @@ pub fn metered<T>(len: usize, f: impl FnOnce() -> T) -> Option<T> {
     (left > 0).then_some(out)
 }
 
+/// The units left to this thread's meter; `None` outside one.
+#[must_use]
+pub fn left() -> Option<u64> {
+    LEFT.with(Cell::get)
+}
+
 /// Charges `n` units before the work they pay for: `false` once the meter
 /// has run out (and from then on), so the caller stops with a mask. Always
 /// `true` outside a meter.
 #[must_use]
 pub fn charge(n: usize) -> bool {
+    #[cfg(test)]
+    CHARGES.with(|c| c.set(c.get() + 1));
     LEFT.with(|l| {
         l.get().is_none_or(|left| {
             let n = u64::try_from(n).unwrap_or(u64::MAX);

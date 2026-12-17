@@ -254,6 +254,9 @@ impl Redactor {
     /// it encodes ([`Redactor::nested`]), then its `;name=value` pieces by
     /// name, then the pair by the name rule on its own.
     fn url_pairs(&self, text: &[u8], depth: u8) -> Vec<u8> {
+        if !self.pairs_affordable(text) {
+            return MASK.to_vec();
+        }
         let mut out = Vec::with_capacity(text.len());
         for (i, pair) in text.split(|&b| b == b'&').enumerate() {
             if i > 0 {
@@ -294,6 +297,47 @@ impl Redactor {
         }
         out
     }
+
+    /// Whether the meter can pay for [`Redactor::url_pairs`] over `text`
+    /// (bn-1lfi8). It sums a lower bound of the charges the loop makes,
+    /// each pair's own part and, for a pair not under a sensitive name, the
+    /// pipeline of its value ([`Redactor::nested`]) and its first piece. When
+    /// the sum reaches what is left, the loop would run the meter out
+    /// anyway, after reading the pairs before: the meter is run out now, so
+    /// the entry masks the whole value as it would have, without that work.
+    fn pairs_affordable(&self, text: &[u8]) -> bool {
+        #[cfg(test)]
+        if !PRE_PASS.with(std::cell::Cell::get) {
+            return true;
+        }
+        let Some(left) = work::left() else {
+            return true;
+        };
+        let mut need: u64 = 0;
+        for pair in text.split(|&b| b == b'&') {
+            let mut part = work::PART + pair.len();
+            if self.sensitive_pair(pair).is_none() {
+                let value = pair
+                    .iter()
+                    .position(|&b| b == b'=')
+                    .map_or(pair, |eq| &pair[eq + 1..]);
+                part += work::PIPELINE + value.len() + work::PART;
+            }
+            need = need.saturating_add(u64::try_from(part).unwrap_or(u64::MAX));
+            if need >= left {
+                // A charge of what is left fails, and runs the meter out.
+                return work::charge(usize::try_from(left).unwrap_or(usize::MAX));
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether [`Redactor::pairs_affordable`] reads ahead; a test turns it
+    /// off to compare the outputs.
+    static PRE_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 #[cfg(test)]
