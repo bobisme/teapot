@@ -810,8 +810,8 @@ fn graphql_introspection_imports_the_schema_of_the_endpoint() {
     let dir = tempfile::tempdir().expect("tempdir");
     let other = Fixture::start(|_| ok_json(INTROSPECTION.as_bytes()));
     let other_port = other.port();
-    let api = Fixture::start(
-        move |seen| match (seen.method.as_str(), seen.path.as_str()) {
+    let api = Fixture::start(move |seen| {
+        match (seen.method.as_str(), seen.path.as_str()) {
             ("POST", "/graphql") => ok_json(INTROSPECTION.as_bytes()),
             ("POST", "/moved") => redirect("307 Temporary Redirect", "/graphql"),
             ("POST", "/elsewhere") => redirect(
@@ -819,9 +819,12 @@ fn graphql_introspection_imports_the_schema_of_the_endpoint() {
                 &format!("http://127.0.0.1:{other_port}/graphql"),
             ),
             ("POST", "/off") => ok_json(br#"{"errors": [{"message": "introspection is off"}]}"#),
+            ("POST", "/partial") => ok_json(
+                br#"{"data":{"__schema":{"queryType":{"name":"Q"},"types":[{"name":"Q","fields":[{"name":"onlyPartial","args":[]}]}]}},"errors":[{"message":"introspection field failed"}]}"#,
+            ),
             _ => not_found(),
-        },
-    );
+        }
+    });
     let engine = Running::start(
         dir.path(),
         &[api.port(), other.port()],
@@ -897,6 +900,22 @@ fn graphql_introspection_imports_the_schema_of_the_endpoint() {
         error.message()
     );
     assert_eq!(engine.documents(), before);
+
+    // A 200 with a partial schema and `errors` is no complete schema: refused,
+    // the stored operations stay.
+    let operations = engine.operations(id(&asked));
+    let error = engine.import_err(&json!({
+        "file": format!("http://127.0.0.1:{}/partial", api.port()),
+        "graphql": true,
+    }));
+    assert_eq!(error.reason(), "api-doc-malformed", "{}", error.message());
+    assert!(
+        error.message().contains("introspection field failed"),
+        "{}",
+        error.message()
+    );
+    assert_eq!(engine.documents(), before);
+    assert_eq!(engine.operations(id(&asked)), operations);
 
     // Arguments are checked before anything is sent.
     let sent = api.count();

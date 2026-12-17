@@ -1430,6 +1430,66 @@ fn two_graphql_operations_at_one_path_are_two_nodes_each_with_its_operation() {
     );
 }
 
+/// bn-2nui7: a node keeps the root fields its requests selected, the union
+/// over its flows, whatever the operation is called.
+#[test]
+fn a_graphql_node_keeps_the_root_fields_its_requests_selected() {
+    let (_tmp, dir, acquired) = project();
+    let writer = start_writer(&dir, &acquired);
+    let tx = writer.sender();
+    let gql = |body: &[u8]| {
+        flow(
+            request(
+                "POST",
+                "/graphql",
+                &[
+                    ("Host", b"shop.example"),
+                    ("Content-Type", b"application/json"),
+                ],
+                Some(body.to_vec()),
+            ),
+            Some(response(200, "application/json")),
+        )
+    };
+    // The operation is named `user`; it selects `health`.
+    store(
+        &tx,
+        &gql(br#"{"operationName":"user","query":"query user { health }"}"#),
+    );
+    // The same operation name, another selection: the node's list grows.
+    store(
+        &tx,
+        &gql(br#"{"operationName":"user","query":"query user { status }"}"#),
+    );
+    // Anonymous requests: one node with no operation name.
+    store(&tx, &gql(br#"{"query":"{ user }"}"#));
+    store(&tx, &gql(br#"{"query":"mutation { user }"}"#));
+    store(&tx, &get("/plain", 200));
+    let follower = start_follower(&dir, &acquired, &writer, fast());
+    drain(&writer, &follower);
+    follower.shutdown();
+    writer.shutdown().expect("writer");
+    let conn = open_read(&dir).expect("read");
+    let stored: Vec<(Option<String>, Option<String>)> = conn
+        .prepare("SELECT operation, graphql_fields FROM sitemap_nodes ORDER BY id")
+        .expect("prepare")
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    assert_eq!(
+        stored,
+        [
+            (
+                Some("user".to_owned()),
+                Some(r#"["query health","query status"]"#.to_owned())
+            ),
+            (None, Some(r#"["mutation user","query user"]"#.to_owned())),
+            (None, None),
+        ]
+    );
+}
+
 #[test]
 fn a_busy_job_slot_is_waited_for() {
     let (_tmp, dir, acquired) = project();

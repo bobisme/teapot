@@ -68,7 +68,11 @@
 //! the map. A node matches an operation when it has the same scheme, host,
 //! port and method and the same path segments, a placeholder of the
 //! description standing for any one segment; a GraphQL field matches a node
-//! of its endpoint whose operation has the field's name. The rows are read
+//! of its endpoint whose requests selected that field at the root (`query
+//! user`, `mutation login`; bn-2nui7): the operation's name is the client's
+//! own label and does not count. A node captured before schema version 25
+//! lists no fields, so its imported fields show as unseen until a request
+//! is captured again. The rows are read
 //! at show time: the map itself holds only what was seen.
 //!
 //! `--host` and `--path` apply to them; `--depth` and folding do not (they

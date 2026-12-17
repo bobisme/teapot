@@ -149,7 +149,16 @@ impl<'de> Visitor<'de> for Node<'_> {
         let mut object = Map::new();
         while let Some(key) = map.next_key_seed(Key(self))? {
             let value = map.next_value_seed(self.below())?;
-            object.insert(key, value);
+            // A repeated name is ambiguous: a reader that keeps the last one
+            // would show later checks (a GraphQL result's `errors`) a
+            // different document than the first reading. YAML refuses it
+            // too (bn-33ahf, review cr-1mvq7y th-26uzrq).
+            if object.insert(key, value).is_some() {
+                self.charge(Err(DocError::Syntax {
+                    syntax: "JSON",
+                    detail: "an object repeats a member name".to_owned(),
+                }))?;
+            }
         }
         Ok(Value::Object(object))
     }

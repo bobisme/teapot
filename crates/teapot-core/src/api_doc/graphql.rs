@@ -28,8 +28,38 @@ const MAX_TYPE_WRAPPING: usize = 16;
 /// The path used when the endpoint is not known or has none.
 const DEFAULT_PATH: &str = "/graphql";
 
+/// A response with `errors` next to `data` is a partial result: the schema
+/// it carries may miss types or fields, so it is no complete description to
+/// replace a stored one with.
+fn refuse_execution_errors(root: &Value) -> Result<(), DocError> {
+    if let Some(errors) = root
+        .get("errors")
+        .filter(|e| !e.is_null() && e.as_array().is_none_or(|list| !list.is_empty()))
+    {
+        let first = errors
+            .as_array()
+            .and_then(|list| list.first())
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .map(|m| crate::redact::cut_for_message(m, 120));
+        return Err(DocError::Malformed(first.map_or_else(
+            || {
+                "the introspection result carries GraphQL errors, so its schema may be partial"
+                    .to_owned()
+            },
+            |message| {
+                format!(
+                    "the introspection result carries GraphQL errors (\"{message}\"), so its schema may be partial"
+                )
+            },
+        )));
+    }
+    Ok(())
+}
+
 /// Reads an introspection result, charging `budget` as it goes.
 pub(super) fn read(root: &Value, options: &Options, budget: &Budget) -> Result<ApiDoc, DocError> {
+    refuse_execution_errors(root)?;
     let schema = root
         .get("__schema")
         .or_else(|| root.get("data").and_then(|d| d.get("__schema")))

@@ -82,6 +82,11 @@
 //! again from its blob in the same transaction, after checking the disk
 //! budget ([`Context::space`]); until that transaction commits, the database
 //! stays at version 23 with its old index.
+//! Version 25 is `sql/v25_graphql_fields.sql` (bn-2nui7):
+//! `sitemap_nodes.graphql_fields`, the root fields (`query user`) a GraphQL
+//! node's requests selected, so an imported field is seen by the field a
+//! request selected and not by its operation's name. A node stored before
+//! it keeps NULL.
 //!
 //! Migrations run only under the engine lock (plan 5.1): see
 //! [`crate::project::ProjectDir::acquire`]. Every connection checks the result
@@ -339,6 +344,13 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 24,
         sql: &[include_str!("../sql/v24_body_text_full.sql")],
         rebuild: Some(crate::index::rebuild_body_text),
+    },
+    // bn-2nui7: sitemap_nodes.graphql_fields, the root fields a GraphQL
+    // node's requests selected (tests/schema_v25.rs).
+    Migration {
+        version: 25,
+        sql: &[include_str!("../sql/v25_graphql_fields.sql")],
+        rebuild: None,
     },
 ];
 

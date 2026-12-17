@@ -194,3 +194,63 @@ fn replacing_the_evidence_of_a_missing_lead_is_refused_and_writes_nothing() {
         .expect_err("no such lead");
     assert!(matches!(err, leads::LeadError::NotFound(99)));
 }
+
+static STATEMENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "the signature rusqlite's trace callback has"
+)]
+fn count_statement(event: rusqlite::trace::TraceEvent<'_>) {
+    if matches!(event, rusqlite::trace::TraceEvent::Stmt(..)) {
+        STATEMENTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// bn-2tw3j: a group with many retained leads, all dismissed, is read in
+/// a bounded number of statements and rows: one page of leads, whole counts
+/// from the database, "observed" from one query.
+#[test]
+fn a_group_with_many_dismissed_leads_is_read_by_page_not_by_lead() {
+    let mut conn = conn();
+    let total = 30;
+    for i in 0..total {
+        let shape = format!("s1-{i:032x}");
+        let id = raise(
+            &mut conn,
+            &discovery(
+                &shape,
+                "debug",
+                4,
+                &[1 + i % 3],
+                i64::try_from(i).expect("minute"),
+            ),
+        );
+        let row = leads::get(&conn, id).expect("get").expect("row");
+        let dismissal = leads::Dismissal::of_lead(&row, DismissScope::Lead, "no", T0);
+        leads::dismiss(&mut conn, &dismissal).expect("dismiss");
+    }
+    // Only the oldest lead's endpoint carries the name.
+    node(&conn, &format!("s1-{:032x}", 0), Some("debug"));
+    STATEMENTS.store(0, std::sync::atomic::Ordering::SeqCst);
+    conn.trace_v2(
+        rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+        Some(count_statement),
+    )
+    .expect("trace");
+    let found = marks(&conn, &[("query", "debug")], None).expect("marks");
+    conn.trace_v2(
+        rusqlite::trace::TraceEventCodes::empty(),
+        None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+    )
+    .expect("untrace");
+    let statements = STATEMENTS.load(std::sync::atomic::Ordering::SeqCst);
+    let found = found[0].as_ref().expect("marked");
+    assert_eq!(found.leads.len(), MAX_LEADS_SHOWN);
+    assert_eq!(found.leads_total, total, "the whole count stays whole");
+    assert!(found.observed, "the oldest lead's node carries it");
+    assert!(
+        statements <= 8,
+        "{statements} statements for one group of {total} leads"
+    );
+}

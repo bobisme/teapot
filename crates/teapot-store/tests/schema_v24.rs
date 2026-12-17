@@ -388,6 +388,9 @@ fn v23_project(fillers: usize) -> Fixture {
     let mut conn = raw(&dir);
     let tx = conn.transaction().expect("tx");
     tx.execute_batch(V23_BODY_TEXT).expect("v23 body_text");
+    // Version 25 came after: the fixture is a version 23 database.
+    tx.execute_batch("ALTER TABLE sitemap_nodes DROP COLUMN graphql_fields;")
+        .expect("v23 sitemap_nodes");
     // Each body row's text, by a flow that links to it.
     let rows: Vec<(i64, i64, String, String, i64)> = tx
         .prepare(

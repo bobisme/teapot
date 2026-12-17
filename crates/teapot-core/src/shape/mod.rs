@@ -738,6 +738,10 @@ pub struct Analysis {
     pub params: Vec<Param>,
     /// A limit cut the path, the parameters, the key names or the body.
     pub truncated: bool,
+    /// The root fields a GraphQL request selects, as `type name` (`query
+    /// user`): not part of the key, which holds the operation name only.
+    /// Empty for any other request, or when the text names none.
+    pub graphql_fields: Vec<String>,
 }
 
 /// What [`body_analysis`] found.
@@ -843,6 +847,7 @@ pub fn analyze(input: &Input<'_>) -> Analysis {
         params::headers(&mut out, headers);
     }
     let mut operation = None;
+    let mut graphql_fields = Vec::new();
     // bn-26rd (reviews th-370rrl, th-cvsov5): the one gate decides what the
     // body is; a type it doubts is cut, not guessed at.
     let contents = input.content_types();
@@ -850,8 +855,15 @@ pub fn analyze(input: &Input<'_>) -> Analysis {
         BodyKind::Form => params::pairs(&mut out, Location::Form, Part::Body, input.body, MAX_BODY),
         BodyKind::Json { graphql } => {
             operation = params::json(&mut out, input.body).or(graphql);
+            // A JSON body with no `query` key is no GraphQL request.
+            if input.body.windows(7).any(|w| w == b"\"query\"") {
+                graphql_fields = crate::sniff::graphql_root_fields(input.body);
+            }
         }
-        BodyKind::GraphQl(name) => operation = name,
+        BodyKind::GraphQl(name) => {
+            operation = name;
+            graphql_fields = crate::sniff::graphql_root_fields(input.body);
+        }
         BodyKind::Multipart { boundary, cut } => {
             params::multipart(&mut out, input.body, boundary.as_deref(), cut);
         }
@@ -904,6 +916,7 @@ pub fn analyze(input: &Input<'_>) -> Analysis {
         shape,
         params: out.params,
         truncated: out.truncated,
+        graphql_fields,
     }
 }
 

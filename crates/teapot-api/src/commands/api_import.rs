@@ -129,7 +129,8 @@ impl Command for ApiImport {
          limit, decoded under it (gzip, deflate, br, zstd), and the fetch is cut after \
          60 s. `--graphql URL` sends one POST of the standard introspection query to \
          that URL only, follows no redirect, and places the operations on it. Anything \
-         but a complete 2xx answer writes nothing. \
+         but a complete 2xx answer writes nothing, and so does a GraphQL result that \
+         carries `errors` (its schema may be partial; a saved one too). \
          The description is untrusted input and is read with limits: 16 MiB, 64 levels of \
          nesting, 1,000,000 values, 1 MiB for one string, 64 MiB of text made in all \
          (YAML aliases, variables and references counted), 100,000 `$ref` steps, \

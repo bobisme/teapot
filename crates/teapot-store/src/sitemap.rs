@@ -192,6 +192,10 @@ pub const MAX_SET: usize = 16;
 /// character boundary).
 pub const MAX_SET_ITEM: usize = 128;
 
+/// Most GraphQL root fields (`query user`) kept for a node: the smallest
+/// by text, as the sets above.
+pub const MAX_FIELDS: usize = 256;
+
 /// Most distinct status codes kept per node: the lowest ones.
 pub const MAX_STATUSES: usize = 32;
 
@@ -321,6 +325,8 @@ struct NodeDelta {
     content_types: BTreeSet<String>,
     origins: BTreeSet<String>,
     sessions: BTreeSet<String>,
+    /// The GraphQL root fields the node's requests selected (`query user`).
+    graphql_fields: BTreeSet<String>,
     in_scope: Option<bool>,
     params: Vec<ParamDelta>,
     param_index: HashMap<(&'static str, String), usize>,
@@ -537,6 +543,7 @@ struct StoredSets {
     content_types: String,
     origins: String,
     sessions: String,
+    graphql_fields: Option<String>,
 }
 
 fn apply_node(
@@ -546,7 +553,7 @@ fn apply_node(
 ) -> Result<(), ApplyError> {
     let stored: Option<StoredSets> = tx
         .prepare_cached(
-            "SELECT id, statuses, content_types, origins, sessions FROM sitemap_nodes \
+            "SELECT id, statuses, content_types, origins, sessions, graphql_fields FROM sitemap_nodes \
              WHERE shape_key = ?1",
         )?
         .query_row([&node.key], |r| {
@@ -556,6 +563,7 @@ fn apply_node(
                 content_types: r.get(2)?,
                 origins: r.get(3)?,
                 sessions: r.get(4)?,
+                graphql_fields: r.get(5)?,
             })
         })
         .optional()?;
@@ -578,10 +586,10 @@ fn insert_node(
             .prepare_cached(
                 "INSERT INTO sitemap_nodes (shape_key, scheme, host, port, method, template, \
                  first_flow, last_flow, first_at, last_at, count, refused, blocked, statuses, \
-                 content_types, origins, sessions, in_scope, operation) \
+                 content_types, origins, sessions, in_scope, operation, graphql_fields) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, (SELECT id FROM flows WHERE id = ?7), \
                  (SELECT id FROM flows WHERE id = ?8), ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
-                 ?17, ?18, ?19) RETURNING id",
+                 ?17, ?18, ?19, ?20) RETURNING id",
             )?
             .query_row(
                 params![
@@ -604,6 +612,7 @@ fn insert_node(
                     set_json(&node.sessions),
                     in_scope,
                     node.operation,
+                    fields_json(&node.graphql_fields),
                 ],
                 |r| r.get(0),
             )?;
@@ -641,10 +650,15 @@ fn update_node(
     let content_types = merged_set(&stored.content_types, &node.content_types);
     let origins = merged_set(&stored.origins, &node.origins);
     let sessions = merged_set(&stored.sessions, &node.sessions);
+    let mut graphql_fields = stored.graphql_fields.as_deref().map_or_default(parse_set);
+    for field in &node.graphql_fields {
+        fields_add(&mut graphql_fields, field);
+    }
     tx.prepare_cached(
         "UPDATE sitemap_nodes SET last_flow = (SELECT id FROM flows WHERE id = ?2), last_at = ?3, \
          count = count + ?4, refused = refused + ?5, blocked = blocked + ?6, statuses = ?7, \
-         content_types = ?8, origins = ?9, sessions = ?10, in_scope = ?11 WHERE id = ?1",
+         content_types = ?8, origins = ?9, sessions = ?10, in_scope = ?11, graphql_fields = ?12 \
+         WHERE id = ?1",
     )?
     .execute(params![
         stored.id,
@@ -658,6 +672,7 @@ fn update_node(
         set_json(&origins),
         set_json(&sessions),
         in_scope,
+        fields_json(&graphql_fields),
     ])?;
     applied.nodes_updated += 1;
     let mut find = tx.prepare_cached(
@@ -732,6 +747,19 @@ fn merge_statuses(into: &mut BTreeMap<u16, u64>, more: &BTreeMap<u16, u64>) {
 
 fn set_json(set: &BTreeSet<String>) -> String {
     serde_json::Value::from(set.iter().cloned().collect::<Vec<_>>()).to_string()
+}
+
+/// The stored list of a node's GraphQL root fields; NULL when none was read.
+fn fields_json(set: &BTreeSet<String>) -> Option<String> {
+    (!set.is_empty()).then(|| set_json(set))
+}
+
+/// Adds a root field, keeping the [`MAX_FIELDS`] smallest.
+fn fields_add(set: &mut BTreeSet<String>, value: &str) {
+    set.insert(cut(value, MAX_SET_ITEM + 16));
+    while set.len() > MAX_FIELDS {
+        set.pop_last();
+    }
 }
 
 fn parse_set(text: &str) -> BTreeSet<String> {
@@ -1118,6 +1146,7 @@ fn fold(batch: &mut SitemapBatch, row: &FlowRow, analysis: &shape::Analysis) {
             content_types: BTreeSet::new(),
             origins: BTreeSet::new(),
             sessions: BTreeSet::new(),
+            graphql_fields: BTreeSet::new(),
             in_scope: None,
             params: Vec::new(),
             param_index: HashMap::new(),
@@ -1144,6 +1173,9 @@ fn fold(batch: &mut SitemapBatch, row: &FlowRow, analysis: &shape::Analysis) {
         }
     }
     set_add(&mut node.origins, &row.origin);
+    for field in &analysis.graphql_fields {
+        fields_add(&mut node.graphql_fields, field);
+    }
     // bn-10kq: a comparison's own sends are not their session's traffic.
     if let Some(session) = row
         .session

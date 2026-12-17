@@ -661,3 +661,48 @@ mod php_cases {
         );
     }
 }
+
+#[test]
+fn graphql_root_fields_are_the_selected_fields_not_the_operation_name() {
+    use super::graphql_root_fields as fields;
+    // The operation name is independent of the selection.
+    assert_eq!(
+        fields(br#"{"operationName":"user","query":"query user { health }"}"#),
+        ["query health"]
+    );
+    // Shorthand, aliases, arguments (with objects and strings), directives,
+    // nested selections, fragment spreads and inline fragments.
+    assert_eq!(
+        fields(
+            br#"{"query":"{ me: user(id: \"}\", where: {a: 1}) @include(if: true) { name friends { id } } ...F ... on Query { hidden } health }"}"#
+        ),
+        ["query user", "query health"]
+    );
+    assert_eq!(
+        fields(b"mutation M($a: Int!) { login(a: $a) { ok } logout }"),
+        ["mutation login", "mutation logout"]
+    );
+    assert_eq!(fields(b"subscription { tick }"), ["subscription tick"]);
+    // `operationName` picks one of several operations; none picks the first.
+    let two =
+        br#"{"operationName":"B","query":"query A { a } fragment F on T { x } query B { b }"}"#;
+    assert_eq!(fields(two), ["query b"]);
+    assert_eq!(
+        fields(br#"{"query":"query A { a } query B { b }"}"#),
+        ["query a"]
+    );
+    // A batch reads its first request; a persisted query, a non-GraphQL JSON
+    // body and prose read none.
+    assert_eq!(
+        fields(br#"[{"query":"{ a }"},{"query":"{ b }"}]"#),
+        ["query a"]
+    );
+    let none: [&str; 0] = [];
+    assert_eq!(
+        fields(br#"{"operationName":"X","extensions":{"persistedQuery":{}}}"#),
+        none
+    );
+    assert_eq!(fields(br#"{"query":"what is this"}"#), none);
+    assert_eq!(fields(br#"{"a":1}"#), none);
+    assert_eq!(fields(b"query me please"), none);
+}

@@ -247,11 +247,21 @@ impl From<Ended> for Stop {
 /// The session options of every send of a run (module doc): one request
 /// and nothing around it, and `caller_set` (the probe's candidate names;
 /// none for a control) never given a session value.
+///
+/// A cookie probe (`slot` is [`Slot::Cookie`]) also keeps its names' values
+/// against a clearance record that went live after planning (bn-3bkdc): the
+/// send is refused rather than judged with the record's value in the
+/// marker's place.
 #[must_use]
-pub fn send_options(caller_set: &[String]) -> SendOptions {
-    SendOptions::default()
+pub fn send_options(caller_set: &[String], slot: Option<Slot>) -> SendOptions {
+    let options = SendOptions::default()
         .single_request()
-        .set_by_caller(caller_set.iter().cloned())
+        .set_by_caller(caller_set.iter().cloned());
+    if slot == Some(Slot::Cookie) {
+        options.keep_cookies(caller_set.iter().cloned())
+    } else {
+        options
+    }
 }
 
 /// One send of a run.
@@ -260,6 +270,8 @@ struct Outgoing<'a> {
     label: String,
     /// The candidate names it adds.
     names: &'a [String],
+    /// Where they go; `None` for a control.
+    slot: Option<Slot>,
 }
 
 /// One send through [`job_send::send`] (the path `token attack` shares).
@@ -276,6 +288,7 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
         message,
         label,
         names,
+        slot,
     } = outgoing;
     let one = JobSend {
         message,
@@ -286,7 +299,7 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
         origin: Origin::ParamsDiscover,
         tag: TAG,
         session: env.session.clone(),
-        options: send_options(names),
+        options: send_options(names, slot),
     };
     job_send::send(cx, env.sender, job, one, written)
         .await
@@ -434,6 +447,7 @@ async fn controls<R: Resolve + 'static, D: Dial>(
             message: original.clone(),
             label,
             names: &[],
+            slot: None,
         };
         match send_one(cx, env, job, target, outgoing, &mut out.sent).await {
             Ok(a) if a.blocked => {
@@ -534,6 +548,7 @@ async fn probes<R: Resolve + 'static, D: Dial>(
             message,
             label,
             names,
+            slot: Some(class.slot),
         };
         let reply = match send_one(cx, env, job, target, outgoing, &mut out.sent).await {
             Ok(a) => a,
@@ -612,14 +627,14 @@ mod tests {
     #[test]
     fn every_send_is_one_request_and_its_names_are_the_callers() {
         let names = vec!["csrf".to_owned(), "X-CSRF-Token".to_owned()];
-        let options = send_options(&names);
+        let options = send_options(&names, None);
         assert!(options.single_request);
         assert_eq!(
             options.set_by_caller.into_iter().collect::<Vec<_>>(),
             ["X-CSRF-Token", "csrf"]
         );
         assert!(!options.retry_unknown_once && !options.probe);
-        let control = send_options(&[]);
+        let control = send_options(&[], None);
         assert!(control.single_request && control.set_by_caller.is_empty());
     }
 

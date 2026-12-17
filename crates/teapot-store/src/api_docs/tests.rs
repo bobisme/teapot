@@ -256,11 +256,42 @@ fn a_literal_segment_must_match_exactly() {
     assert_eq!(glob_of("/a[b]/c?"), "/a[[]b]/c[?]");
 }
 
+fn graphql_node(conn: &Connection, operation: Option<&str>, fields: Option<&str>) {
+    conn.execute(
+        "INSERT INTO sitemap_nodes (shape_key, scheme, host, port, method, template, operation, \
+         graphql_fields) VALUES (?1, 'https', 'api.example.test', 443, 'POST', '/graphql', ?2, ?3)",
+        params![format!("s1-gql-{operation:?}"), operation, fields],
+    )
+    .expect("node");
+}
+
+/// The unseen operations with their GraphQL field.
+fn unseen_fields(conn: &Connection) -> Vec<String> {
+    let mut out = Vec::new();
+    visit_hosts(conn, None, &mut |host| {
+        visit_ops(conn, &host, &mut |op| {
+            if !is_seen(conn, &host, &op).expect("seen") {
+                out.push(op.graphql.unwrap_or_default());
+            }
+            true
+        })
+        .expect("ops");
+        true
+    })
+    .expect("hosts");
+    out.sort();
+    out
+}
+
+/// bn-2nui7: a field is seen when a request selected it, not when a request
+/// carries an operation of its name.
 #[test]
-fn a_graphql_field_is_seen_by_its_operation_name() {
+fn a_graphql_field_is_seen_by_the_fields_a_request_selected() {
     let mut conn = conn();
-    let text = r#"{"__schema": {"queryType": {"name": "Q"}, "types": [
-        {"name": "Q", "fields": [{"name": "user", "args": []}, {"name": "users", "args": []}]}]}}"#;
+    let text = r#"{"__schema": {"queryType": {"name": "Q"}, "mutationType": {"name": "M"}, "types": [
+        {"name": "Q", "fields": [{"name": "user", "args": []}, {"name": "users", "args": []},
+                                 {"name": "health", "args": []}]},
+        {"name": "M", "fields": [{"name": "user", "args": []}]}]}}"#;
     let parsed = api_doc::parse(
         text.as_bytes(),
         &Options {
@@ -272,9 +303,25 @@ fn a_graphql_field_is_seen_by_its_operation_name() {
     )
     .expect("parses");
     store(&mut conn, &parsed, &import("/x/schema.json")).expect("store");
-    assert_eq!(unseen(&conn).len(), 2);
-    node(&conn, "POST", "/graphql", Some("User"));
-    assert_eq!(unseen(&conn), ["POST /graphql"], "only `users` is left");
+    assert_eq!(unseen_fields(&conn).len(), 4);
+    // `query user { health }`: the operation is named `user`, the field
+    // selected is `health`.
+    graphql_node(&conn, Some("user"), Some(r#"["query health"]"#));
+    assert_eq!(
+        unseen_fields(&conn),
+        ["mutation user", "query user", "query users"],
+        "only `health` was selected"
+    );
+    // An anonymous `{ user }` has no operation name and still sees `user`;
+    // the mutation of the same name stays unseen.
+    graphql_node(&conn, None, Some(r#"["query user"]"#));
+    assert_eq!(unseen_fields(&conn), ["mutation user", "query users"]);
+    // A node that read no fields (stored before version 25, or a persisted
+    // query) sees nothing, whatever its operation name.
+    conn.execute("DELETE FROM sitemap_nodes", [])
+        .expect("clear");
+    graphql_node(&conn, Some("users"), None);
+    assert_eq!(unseen_fields(&conn).len(), 4);
 }
 
 #[test]

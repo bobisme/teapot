@@ -248,6 +248,13 @@ pub struct SendOptions {
     /// for them. The macro runner (bn-3v8u) puts here every name a step
     /// set from a macro variable, so its own extraction wins.
     pub set_by_caller: BTreeSet<String>,
+    /// bn-3bkdc: cookie names (exact) whose value in the request's `Cookie`
+    /// field the caller means to send as it set them. A live clearance
+    /// record replaces a cookie of its own name (`Clearances::apply`); when
+    /// it would change one of these, the send is refused before a byte is
+    /// written (`clearance-owns-cookies`), so the answer is never judged as
+    /// the caller's value's. `params discover --class cookie` sets it.
+    pub keep_cookies: BTreeSet<String>,
     /// bn-1143: the job the send belongs to, for the requests the send
     /// makes on its own (the CSRF source fetch): each is admitted through
     /// `JobRef::admit` first and settled as sent or refused. The caller must
@@ -277,6 +284,17 @@ impl SendOptions {
         S: Into<String>,
     {
         self.set_by_caller = names.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// With [`Self::keep_cookies`] as `names`.
+    #[must_use]
+    pub fn keep_cookies<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.keep_cookies = names.into_iter().map(Into::into).collect();
         self
     }
 
@@ -687,6 +705,38 @@ impl From<SessionSendError> for CommandError {
     }
 }
 
+#[cfg(test)]
+mod keep_cookies_tests;
+
+/// The `(name, value)` of every cookie in `headers`' `Cookie` fields whose
+/// name is in `names`, sorted.
+fn kept_cookies(
+    headers: &teapot_core::flow::Headers,
+    names: &BTreeSet<String>,
+) -> Vec<(String, Vec<u8>)> {
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for field in headers.get_all(b"cookie") {
+        for part in field.split(|b| *b == b';') {
+            let part = part.trim_ascii_start();
+            let mut halves = part.splitn(2, |b| *b == b'=');
+            let (Some(name), Some(value)) = (halves.next(), halves.next()) else {
+                continue;
+            };
+            let Ok(name) = std::str::from_utf8(name) else {
+                continue;
+            };
+            if names.contains(name) {
+                out.push((name.to_owned(), value.to_vec()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 /// The session of one send, as the replay client calls it for each hop.
 struct Applied {
     sessions: Sessions,
@@ -694,6 +744,8 @@ struct Applied {
     name: Option<String>,
     clearances: Option<crate::clearance::Clearances>,
     clearance_record: Option<teapot_core::session::ClearanceRecordId>,
+    /// [`SendOptions::keep_cookies`].
+    keep_cookies: BTreeSet<String>,
     clearance_used: Mutex<Option<crate::clearance::Applied>>,
     /// Names left off by the origin rule, over every hop.
     withheld: Mutex<BTreeSet<String>>,
@@ -750,6 +802,7 @@ impl Applied {
         request: &mut Request,
         destination: &Destination,
     ) -> Result<Option<crate::clearance::Applied>, HookRefusal> {
+        let kept = kept_cookies(&request.headers, &self.keep_cookies);
         let applied = self
             .clearances
             .as_ref()
@@ -760,6 +813,17 @@ impl Applied {
             .transpose()
             .map(Option::flatten)
             .map_err(|error| HookRefusal::new(error.code(), error.to_string()))?;
+        // bn-3bkdc: a record installed after the caller planned replaced a
+        // cookie the caller set; nothing is sent with the record's value.
+        if applied.is_some()
+            && !kept.is_empty()
+            && kept != kept_cookies(&request.headers, &self.keep_cookies)
+        {
+            return Err(HookRefusal::new(
+                crate::params_discover::probe::refusals::CLEARANCE_OWNS_COOKIES,
+                "a clearance record for the host replaced a cookie the request set itself; nothing was sent",
+            ));
+        }
         if let Some(applied) = &applied {
             *self
                 .clearance_used
@@ -1262,6 +1326,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             name: name.clone(),
             clearances: self.clearances.clone(),
             clearance_record: options.clearance_record,
+            keep_cookies: options.keep_cookies.clone(),
             clearance_used: Mutex::new(None),
             withheld: Mutex::default(),
             learned: Mutex::default(),

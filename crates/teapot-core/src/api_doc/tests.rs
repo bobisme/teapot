@@ -343,6 +343,46 @@ fn postman_collection_folders_variables_and_bodies() {
 }
 
 #[test]
+fn graphql_result_with_errors_is_refused_as_partial() {
+    let partial = r#"{"data": {"__schema": {"queryType": {"name": "Q"},
+      "types": [{"name": "Q", "fields": [{"name": "onlyPartial", "args": []}]}]}},
+      "errors": [{"message": "introspection field failed"}]}"#;
+    let error = refused(partial);
+    assert!(matches!(error, DocError::Malformed(_)), "{error}");
+    assert!(error.to_string().contains("introspection field failed"));
+    // Empty or null `errors` is a clean result.
+    for clean in [r#""errors": []"#, r#""errors": null"#] {
+        let text = format!(
+            r#"{{"data": {{"__schema": {{"queryType": {{"name": "Q"}}, "types": [
+              {{"name": "Q", "fields": [{{"name": "ok", "args": []}}]}}]}}}}, {clean}}}"#
+        );
+        assert_eq!(read(&text).operations.len(), 1, "{clean}");
+    }
+}
+
+#[test]
+fn graphql_errors_are_not_laundered_by_a_repeated_member_or_shown_cut_before_redaction() {
+    let schema = r#""data": {"__schema": {"queryType": {"name": "Q"},
+      "types": [{"name": "Q", "fields": [{"name": "onlyPartial", "args": []}]}]}}"#;
+    // The last `errors` would hide the first: the repeat is refused, either order.
+    for text in [
+        format!(r#"{{{schema}, "errors": [{{"message": "failed"}}], "errors": []}}"#),
+        format!(r#"{{{schema}, "errors": [], "errors": [{{"message": "failed"}}]}}"#),
+        format!(r#"{{"data": {{"__schema": {{}}, "__schema": {{}}}}, {schema}}}"#),
+    ] {
+        let error = refused(&text);
+        assert!(matches!(error, DocError::Syntax { .. }), "{error}: {text}");
+    }
+    // The server's message is never shown cut through its credentials.
+    let message = format!("{} https://alice:p4ss@host.test", "x".repeat(101));
+    let text = format!(r#"{{{schema}, "errors": [{{"message": "{message}"}}]}}"#);
+    let shown = refused(&text).to_string();
+    assert!(!shown.contains("alice"), "{shown}");
+    assert!(!shown.contains("p4ss"), "{shown}");
+    assert!(shown.contains("GraphQL errors"), "{shown}");
+}
+
+#[test]
 fn graphql_introspection_fields_are_operations() {
     let doc = read(
         r#"{"data": {"__schema": {

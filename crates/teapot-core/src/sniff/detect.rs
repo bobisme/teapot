@@ -947,6 +947,201 @@ fn graphql_operation(doc: &str) -> Option<(Option<String>, Option<String>)> {
     pending_type.map(|kind| (Some(kind.to_owned()), None))
 }
 
+/// Most root fields kept for one request.
+const MAX_ROOT_FIELDS: usize = 64;
+
+/// The root fields a GraphQL request body selects, each as `type name`
+/// (`query user`, `mutation login`), in order, no repeats.
+///
+/// The body is a JSON request (the first of a batch) or a bare GraphQL
+/// document. With several operations in the document, the one `operationName`
+/// names is read; with no name, the first. Aliases give the field's own name;
+/// fragment spreads at the root are not followed. Empty when the body is not
+/// a GraphQL request, the operation is not found or a persisted query sends
+/// no text.
+#[must_use]
+pub fn graphql_root_fields(body: &[u8]) -> Vec<String> {
+    if body.len() > SNIFF_WINDOW {
+        return Vec::new();
+    }
+    let Ok(text) = std::str::from_utf8(body) else {
+        return Vec::new();
+    };
+    let trimmed = text.trim_start();
+    if trimmed.starts_with(['{', '[']) {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            return Vec::new();
+        };
+        let first = match &value {
+            serde_json::Value::Array(items) => items.first(),
+            other => Some(other),
+        };
+        let Some(object) = first.and_then(serde_json::Value::as_object) else {
+            return Vec::new();
+        };
+        let Some(query) = object.get("query").and_then(serde_json::Value::as_str) else {
+            return Vec::new();
+        };
+        let named = object
+            .get("operationName")
+            .and_then(serde_json::Value::as_str)
+            .and_then(clean_name);
+        // A document that is not GraphQL at all (`graphql_operation` is
+        // `None`) selects no field.
+        if graphql_operation(query).is_none() {
+            return Vec::new();
+        }
+        return root_fields(query, named.as_deref());
+    }
+    if graphql_operation(trimmed).is_none() {
+        return Vec::new();
+    }
+    root_fields(trimmed, None)
+}
+
+/// The root fields of one operation of `doc`: the one called `want`, or the
+/// first when `want` is `None`.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one token scan of a GraphQL document; its state is shared by every arm"
+)]
+fn root_fields(doc: &str, want: Option<&str>) -> Vec<String> {
+    struct Op {
+        kind: &'static str,
+        name: Option<String>,
+        fields: Vec<String>,
+    }
+    let bytes = doc.as_bytes();
+    let mut ops: Vec<Op> = Vec::new();
+    let mut at = 0usize;
+    let mut depth = 0usize;
+    let mut parens = 0usize;
+    // A definition at depth 0: the operation's type word, its name, and
+    // whether it is a fragment definition (read for nothing).
+    let mut header: Option<&'static str> = None;
+    let mut header_name: Option<String> = None;
+    let mut fragment = false;
+    let mut after_at = false;
+    let mut spread = 0u8;
+    let mut pending: Option<String> = None;
+    let commit = |ops: &mut Vec<Op>, pending: &mut Option<String>| {
+        if let (Some(field), Some(op)) = (pending.take(), ops.last_mut()) {
+            let entry = format!("{} {field}", op.kind);
+            if op.fields.len() < MAX_ROOT_FIELDS && !op.fields.contains(&entry) {
+                op.fields.push(entry);
+            }
+        }
+    };
+    while at < bytes.len() {
+        match bytes[at] {
+            b'#' => {
+                at = bytes[at..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(bytes.len(), |p| at + p);
+            }
+            b'"' => {
+                let block = bytes[at..].starts_with(b"\"\"\"");
+                let (open, close): (usize, &[u8]) = if block { (3, b"\"\"\"") } else { (1, b"\"") };
+                let rest = &bytes[at + open..];
+                at = find(rest, close).map_or(bytes.len(), |p| at + open + p + close.len());
+            }
+            b'(' => {
+                parens += 1;
+                at += 1;
+            }
+            b')' => {
+                parens = parens.saturating_sub(1);
+                at += 1;
+            }
+            _ if parens > 0 => at += 1,
+            b'{' => {
+                if depth == 0 && !fragment {
+                    ops.push(Op {
+                        kind: header.unwrap_or("query"),
+                        name: header_name.take(),
+                        fields: Vec::new(),
+                    });
+                }
+                if depth == 1 {
+                    commit(&mut ops, &mut pending);
+                }
+                depth += 1;
+                at += 1;
+            }
+            b'}' => {
+                if depth == 1 {
+                    commit(&mut ops, &mut pending);
+                }
+                let Some(left) = depth.checked_sub(1) else {
+                    return Vec::new();
+                };
+                depth = left;
+                if depth == 0 {
+                    header = None;
+                    header_name = None;
+                    fragment = false;
+                }
+                at += 1;
+            }
+            b':' => {
+                // What came before was an alias.
+                pending = None;
+                at += 1;
+            }
+            b'@' => {
+                after_at = true;
+                at += 1;
+            }
+            b'.' => {
+                if bytes[at..].starts_with(b"...") {
+                    commit(&mut ops, &mut pending);
+                    spread = 1;
+                    at += 3;
+                } else {
+                    at += 1;
+                }
+            }
+            b'_' | b'a'..=b'z' | b'A'..=b'Z' => {
+                let end = bytes[at..]
+                    .iter()
+                    .position(|&b| !(b == b'_' || b.is_ascii_alphanumeric()))
+                    .map_or(bytes.len(), |p| at + p);
+                let word = &doc[at..end];
+                at = end;
+                if after_at {
+                    after_at = false;
+                } else if depth == 0 {
+                    match (header, word) {
+                        (_, "fragment") if header.is_none() => fragment = true,
+                        (None, "query") => header = Some("query"),
+                        (None, "mutation") => header = Some("mutation"),
+                        (None, "subscription") => header = Some("subscription"),
+                        (Some(_), _) if header_name.is_none() => {
+                            header_name = clean_name(word);
+                        }
+                        _ => {}
+                    }
+                } else if depth == 1 && !fragment {
+                    if spread > 0 {
+                        // `...Name`, or `... on Type`: not a field.
+                        spread = if spread == 1 && word == "on" { 2 } else { 0 };
+                    } else {
+                        commit(&mut ops, &mut pending);
+                        pending = Some(word.to_owned()).filter(|w| w.len() <= MAX_OPERATION_NAME);
+                    }
+                }
+            }
+            _ => at += 1,
+        }
+    }
+    let chosen = match want {
+        Some(name) => ops.into_iter().find(|o| o.name.as_deref() == Some(name)),
+        None => ops.into_iter().next(),
+    };
+    chosen.map_or_default(|o| o.fields)
+}
+
 // ---- markup -------------------------------------------------------------------
 
 /// The tags WHATWG MIME sniffing takes as HTML, plus a few common ones.

@@ -32,9 +32,12 @@
 //! [`is_seen`] asks whether the site map holds a node for an operation:
 //! the same scheme, host, port and method, and a template with the
 //! operation's segments, where a `{*}` segment of the operation matches any
-//! one segment. A GraphQL field is seen when a node of its endpoint carries
-//! an operation of the same name (no case); teapot does not parse captured
-//! queries for the fields they select.
+//! one segment. A GraphQL field is seen when a node of its endpoint lists
+//! it among the root fields its requests selected (`query user`, `mutation
+//! login`, exact text: bn-2nui7), which teapot reads from the captured query
+//! text. The operation name does not count: it is the client's own label.
+//! A node stored before schema version 25 lists none, so its fields show as
+//! unseen until they are captured again.
 //!
 //! # The crawl's read side (bn-35go)
 //!
@@ -767,15 +770,12 @@ pub fn glob_of(pattern: &str) -> String {
 /// SQLite errors.
 pub fn is_seen(conn: &Connection, origin: &ApiHost, op: &PlacedOp) -> rusqlite::Result<bool> {
     let slashes = i64::try_from(op.pattern.matches('/').count()).unwrap_or(i64::MAX);
-    let field = op
-        .graphql
-        .as_deref()
-        .map(|g| g.split_once(' ').map_or(g, |(_, name)| name));
+    let field = op.graphql.as_deref();
     let mut stmt = conn.prepare_cached(
         "SELECT EXISTS (SELECT 1 FROM sitemap_nodes \
          WHERE host = ?1 AND template GLOB ?2 AND method = ?3 AND port = ?4 AND scheme = ?5 \
            AND length(template) - length(replace(template, '/', '')) = ?6 \
-           AND (?7 IS NULL OR lower(operation) = lower(?7)))",
+           AND (?7 IS NULL OR EXISTS (SELECT 1 FROM json_each(graphql_fields) WHERE value = ?7)))",
     )?;
     stmt.query_row(
         params![

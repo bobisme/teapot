@@ -138,27 +138,34 @@ fn of_group(
     name: &str,
     host: Option<&str>,
 ) -> rusqlite::Result<Option<Discovery>> {
+    // bn-2tw3j: the work is bounded by a page, not by the leads kept: only
+    // the first page of leads is read into memory (the latest first), the
+    // whole count and "a node carries it" are each one query, and nothing
+    // runs per lead. Dismissed and promoted leads count like open ones.
+    let host = host.map(str::to_ascii_lowercase);
     let sql = format!(
         "{GROUPED} SELECT id, shape_key, host, port, method, template, last_at, \
          json_extract(detail, '$.job') FROM d \
          WHERE loc = ?2 AND nm = ?3 AND (?4 IS NULL OR host = ?4) \
-         ORDER BY last_at DESC, id DESC"
+         ORDER BY last_at DESC, id DESC LIMIT ?5"
     );
     let mut stmt = conn.prepare_cached(&sql)?;
-    let host = host.map(str::to_ascii_lowercase);
     let rows: Vec<LeadRow> = stmt
-        .query_map(params![DISCOVERED, location, name, host], |r| {
-            Ok(LeadRow {
-                id: r.get(0)?,
-                shape_key: r.get(1)?,
-                host: r.get(2)?,
-                port: r.get(3)?,
-                method: r.get(4)?,
-                template: r.get(5)?,
-                last_at: r.get(6)?,
-                job: r.get(7)?,
-            })
-        })?
+        .query_map(
+            params![DISCOVERED, location, name, host, limit_of(MAX_LEADS_SHOWN)],
+            |r| {
+                Ok(LeadRow {
+                    id: r.get(0)?,
+                    shape_key: r.get(1)?,
+                    host: r.get(2)?,
+                    port: r.get(3)?,
+                    method: r.get(4)?,
+                    template: r.get(5)?,
+                    last_at: r.get(6)?,
+                    job: r.get(7)?,
+                })
+            },
+        )?
         .collect::<rusqlite::Result<_>>()?;
     let Some(LeadRow {
         id: lead,
@@ -173,15 +180,24 @@ fn of_group(
     else {
         return Ok(None);
     };
-    let evidence = flows_of(conn, lead)?;
-    let evidence_total = evidence.len() as u64;
-    let mut observed = false;
-    for row in &rows {
-        if carries(conn, &row.shape_key, location, name)? {
-            observed = true;
-            break;
-        }
-    }
+    let leads_total: i64 = conn
+        .prepare_cached(&format!(
+            "{GROUPED} SELECT count(*) FROM d \
+             WHERE loc = ?2 AND nm = ?3 AND (?4 IS NULL OR host = ?4)"
+        ))?
+        .query_row(params![DISCOVERED, location, name, host], |r| r.get(0))?;
+    let (evidence, evidence_total) = flows_of(conn, lead)?;
+    let observed = conn
+        .prepare_cached(&format!(
+            "{GROUPED} SELECT EXISTS (SELECT 1 FROM d \
+             JOIN sitemap_nodes AS n ON n.shape_key = d.shape_key \
+             JOIN params AS p ON p.node = n.id \
+             WHERE d.loc = ?2 AND d.nm = ?3 AND (?4 IS NULL OR d.host = ?4) \
+             AND p.location = ?2 AND p.name = ?3)"
+        ))?
+        .query_row(params![DISCOVERED, location, name, host], |r| {
+            r.get::<_, bool>(0)
+        })?;
     let scheme = crate::leads::scheme_of(conn, lead)?;
     let node = conn
         .prepare_cached("SELECT id FROM sitemap_nodes WHERE shape_key = ?1")?
@@ -191,11 +207,11 @@ fn of_group(
         location: location.to_owned(),
         name: name.to_owned(),
         leads: rows.iter().map(|r| r.id).take(MAX_LEADS_SHOWN).collect(),
-        leads_total: rows.len() as u64,
+        leads_total: u64::try_from(leads_total).unwrap_or(0),
         observed,
         job: job.and_then(|j| u64::try_from(j).ok()),
         last_at: time_of(last_at),
-        evidence: evidence.into_iter().take(MAX_EVIDENCE_SHOWN).collect(),
+        evidence,
         evidence_total,
         example: Endpoint {
             lead,
@@ -210,34 +226,24 @@ fn of_group(
     }))
 }
 
-/// The flows of lead `lead`, by id.
-fn flows_of(conn: &Connection, lead: i64) -> rusqlite::Result<Vec<FlowId>> {
+/// The first [`MAX_EVIDENCE_SHOWN`] flows of lead `lead`, by id, and how
+/// many it has.
+fn flows_of(conn: &Connection, lead: i64) -> rusqlite::Result<(Vec<FlowId>, u64)> {
+    let total: i64 = conn
+        .prepare_cached("SELECT count(*) FROM lead_flows WHERE lead = ?1")?
+        .query_row([lead], |r| r.get(0))?;
     let mut stmt =
-        conn.prepare_cached("SELECT flow FROM lead_flows WHERE lead = ?1 ORDER BY flow")?;
-    let rows = stmt.query_map([lead], |r| r.get::<_, i64>(0))?;
+        conn.prepare_cached("SELECT flow FROM lead_flows WHERE lead = ?1 ORDER BY flow LIMIT ?2")?;
+    let rows = stmt.query_map(params![lead, limit_of(MAX_EVIDENCE_SHOWN)], |r| {
+        r.get::<_, i64>(0)
+    })?;
     let mut out = Vec::new();
     for row in rows {
         if let Some(flow) = FlowId::from_rowid(row?) {
             out.push(flow);
         }
     }
-    Ok(out)
-}
-
-/// Whether a node of `shape_key` carries `location` and `name`.
-fn carries(
-    conn: &Connection,
-    shape_key: &str,
-    location: &str,
-    name: &str,
-) -> rusqlite::Result<bool> {
-    conn.prepare_cached(
-        "SELECT 1 FROM params AS p JOIN sitemap_nodes AS n ON n.id = p.node \
-         WHERE n.shape_key = ?1 AND p.location = ?2 AND p.name = ?3 LIMIT 1",
-    )?
-    .query_row(params![shape_key, location, name], |_| Ok(()))
-    .optional()
-    .map(|found| found.is_some())
+    Ok((out, u64::try_from(total).unwrap_or(0)))
 }
 
 /// The discovery of each of `groups` (`(location, name)`), in the same
