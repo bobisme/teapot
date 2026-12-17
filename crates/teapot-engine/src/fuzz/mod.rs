@@ -44,7 +44,7 @@
 pub mod build;
 pub mod content;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -413,7 +413,7 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
     target: &Target,
     message: Message,
     label: String,
-    caller_set: &BTreeSet<String>,
+    caller_set: &teapot_core::session::csrf::CallerSet,
     raw_payload: bool,
     written: &mut u64,
 ) -> Result<Got, Stop> {
@@ -444,7 +444,7 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
     send.job = Some(job.id());
     let mut options = SendOptions::default().in_job(job.clone());
     if !caller_set.is_empty() {
-        options = options.set_by_caller(caller_set.iter().cloned());
+        options = options.caller_set(caller_set.clone());
     }
     let request = SessionRequest::new(send, env.session.clone()).with_options(options);
     // Boxed: a send's future is large (clippy large_futures).
@@ -728,7 +728,7 @@ pub async fn run<R: Resolve + 'static, D: Dial>(
                 target,
                 message,
                 label,
-                &BTreeSet::new(),
+                &teapot_core::session::csrf::CallerSet::default(),
                 false,
                 &mut out.sent,
             )
@@ -811,7 +811,7 @@ pub async fn run<R: Resolve + 'static, D: Dial>(
             target,
             message,
             label,
-            &BTreeSet::new(),
+            &teapot_core::session::csrf::CallerSet::default(),
             plan.raw_payloads,
             &mut out.sent,
         )

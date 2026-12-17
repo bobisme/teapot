@@ -38,7 +38,7 @@ fn applied(clearances: &crate::clearance::Clearances, keep: &[&str]) -> Applied 
         clearance_used: Mutex::new(None),
         withheld: Mutex::default(),
         learned: Mutex::default(),
-        csrf: csrf::PerSend::new(&BTreeSet::new()),
+        csrf: csrf::PerSend::new(&teapot_core::session::csrf::CallerSet::default()),
         stamp: None,
         judged: Mutex::default(),
     }

@@ -246,8 +246,10 @@ pub struct SendOptions {
     /// matched without case) whose value the caller set itself in this
     /// send: CSRF tracking neither replaces them nor fetches a source page
     /// for them. The macro runner (bn-3v8u) puts here every name a step
-    /// set from a macro variable, so its own extraction wins.
-    pub set_by_caller: BTreeSet<String>,
+    /// set from a macro variable, so its own extraction wins. bn-2maao: a
+    /// numbered edit or substitution (`form#2:csrf`) covers that one field,
+    /// so the other fields of the name are still refreshed.
+    pub set_by_caller: teapot_core::session::csrf::CallerSet,
     /// bn-3bkdc: cookie names (exact) whose value in the request's `Cookie`
     /// field the caller means to send as it set them. A live clearance
     /// record replaces a cookie of its own name (`Clearances::apply`); when
@@ -281,9 +283,17 @@ impl SendOptions {
     pub fn set_by_caller<I, S>(mut self, names: I) -> Self
     where
         I: IntoIterator<Item = S>,
-        S: Into<String>,
+        S: AsRef<str>,
     {
-        self.set_by_caller = names.into_iter().map(Into::into).collect();
+        self.set_by_caller = names.into_iter().collect();
+        self
+    }
+
+    /// bn-2maao: with [`Self::set_by_caller`] as `fields`: names and single
+    /// occurrences.
+    #[must_use]
+    pub fn caller_set(mut self, fields: teapot_core::session::csrf::CallerSet) -> Self {
+        self.set_by_caller = fields;
         self
     }
 

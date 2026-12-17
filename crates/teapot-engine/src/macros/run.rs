@@ -817,6 +817,16 @@ fn substituted_name(at: &str) -> String {
     path.rsplit('.').next().unwrap_or(path).to_owned()
 }
 
+/// The names a step's URL and text body give a value with a reference.
+fn referenced_names(step: &Step) -> teapot_core::session::csrf::CallerSet {
+    let mut referenced = BTreeSet::new();
+    names_with_references(step.request.url.as_str(), &mut referenced);
+    if let Some(MacroBody::Text(text)) = &step.request.body {
+        names_with_references(text.as_str(), &mut referenced);
+    }
+    referenced.iter().collect()
+}
+
 /// Adds the names in `text` (a URL or a text body, as written in the file)
 /// whose value has a reference: `name={{x}}` in a query or form, and
 /// `"name": "{{x}}"` in JSON.
@@ -863,7 +873,7 @@ pub(crate) struct Built {
     /// The body, when the step sends one.
     pub(crate) body: Option<Vec<u8>>,
     /// The names the step set itself (`SendOptions::set_by_caller`).
-    pub(crate) caller_set: BTreeSet<String>,
+    pub(crate) caller_set: teapot_core::session::csrf::CallerSet,
     /// The step's substitutions, by location, which the request has applied.
     pub(crate) substitutions: Vec<SubAt>,
 }
@@ -951,14 +961,10 @@ pub(crate) fn build(
             request.headers.remove_all(name);
         }
     }
-    let mut caller_set = BTreeSet::new();
-    names_with_references(step.request.url.as_str(), &mut caller_set);
-    if let Some(MacroBody::Text(text)) = &step.request.body {
-        names_with_references(text.as_str(), &mut caller_set);
-    }
+    let mut caller_set = referenced_names(step);
     for (line, (name, value)) in step.request.headers.iter().zip(rendered.headers) {
         if line.1.has_references() {
-            caller_set.insert(name.clone());
+            caller_set.insert_name(name.as_str());
         }
         request.headers.push(name.as_str(), value);
     }
@@ -978,10 +984,14 @@ pub(crate) fn build(
             let edit = sub.to_edit(&value, current).map_err(|e| {
                 CommandError::system("substitute-failed", format!("{}: {e}", words()))
             })?;
+            // bn-2maao: a numbered substitution (`form#2:csrf`) is the
+            // caller's for that one field only.
+            if !caller_set.insert_edit(&edit) {
+                caller_set.insert_name(&substituted_name(sub.at.as_str()));
+            }
             edits.push(edit).map_err(|_| {
                 CommandError::system("substitute-failed", format!("{}: too many edits", site()))
             })?;
-            caller_set.insert(substituted_name(sub.at.as_str()));
         }
         let edited = edits
             .apply(&request, None, &ApplyOptions::default())
@@ -1393,7 +1403,7 @@ async fn run_step<R: NameResolve + 'static, D: Dial>(
     // and a source page the tracker fetches for this step is admitted in
     // this job.
     let mut options = SendOptions::default()
-        .set_by_caller(built.caller_set)
+        .caller_set(built.caller_set)
         .in_job(job.clone());
     if matches!(units, UnitSource::Reserved(_)) {
         // The race command's planned units are exactly one per prep step

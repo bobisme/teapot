@@ -546,6 +546,167 @@ pub struct Carried {
     pub location: TokenLocation,
 }
 
+/// bn-2maao: the request fields a caller wrote itself, which CSRF tracking
+/// and a history refresh leave alone.
+///
+/// A name (matched without case) covers every occurrence of it, wherever it
+/// sits. An occurrence covers one field only: a location, the name as the
+/// request writes it, and which occurrence of that name at that location it
+/// is, from 0 ([`history::RequestField::index`]). A numbered edit
+/// (`form#2:csrf=C`) writes one occurrence, so the other fields of the name
+/// are still refreshed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CallerSet {
+    names: BTreeSet<String>,
+    occurrences: BTreeSet<(TokenLocation, String, usize)>,
+}
+
+impl CallerSet {
+    /// Covers every occurrence of `name`.
+    pub fn insert_name(&mut self, name: &str) {
+        self.names.insert(name.to_ascii_lowercase());
+    }
+
+    /// Covers the `index`th occurrence (from 0) of `name` at `location`.
+    pub fn insert_occurrence(&mut self, location: TokenLocation, name: &str, index: usize) {
+        self.occurrences.insert((location, name.to_owned(), index));
+    }
+
+    /// Covers what `edit` writes: one occurrence for a numbered form or
+    /// query edit, else the name it writes (`json:a.b` is `b`). False when
+    /// it writes no named field (the path, the whole body).
+    pub fn insert_edit(&mut self, edit: &crate::edit::Edit) -> bool {
+        use crate::edit::Edit;
+        match edit {
+            Edit::FormNth { name, nth, .. } => {
+                self.insert_occurrence(TokenLocation::Form, name, nth_index(*nth));
+            }
+            Edit::QueryNth { name, nth, .. } => {
+                self.insert_occurrence(TokenLocation::Query, name, nth_index(*nth));
+            }
+            Edit::Json { path, .. } | Edit::JsonAdd { path, .. } | Edit::JsonRemove { path } => {
+                let Some(key) = path
+                    .segments()
+                    .iter()
+                    .rev()
+                    .find_map(|segment| match segment {
+                        Segment::Key(key) => Some(key.as_str()),
+                        Segment::Index(_) => None,
+                    })
+                else {
+                    return false;
+                };
+                self.insert_name(key);
+            }
+            Edit::Form { name, .. }
+            | Edit::FormRemove { name }
+            | Edit::Query { name, .. }
+            | Edit::QueryRemove { name }
+            | Edit::Cookie { name, .. }
+            | Edit::CookieRemove { name }
+            | Edit::Header { name, .. } => self.insert_name(name),
+            _ => return false,
+        }
+        true
+    }
+
+    /// [`Self::insert_edit`] for every edit of `edits`.
+    #[must_use]
+    pub fn of_edits<'a>(edits: impl IntoIterator<Item = &'a crate::edit::Edit>) -> Self {
+        let mut out = Self::default();
+        for edit in edits {
+            out.insert_edit(edit);
+        }
+        out
+    }
+
+    /// Adds everything `other` covers.
+    pub fn extend(&mut self, other: &Self) {
+        self.names.extend(other.names.iter().cloned());
+        self.occurrences.extend(other.occurrences.iter().cloned());
+    }
+
+    /// True when every occurrence of `name` is the caller's (a cookie, a
+    /// whole header, or a field written by name).
+    #[must_use]
+    pub fn writes_name(&self, name: &str) -> bool {
+        self.names.contains(&name.to_ascii_lowercase())
+    }
+
+    /// True when the `index`th occurrence (from 0) of `carried`'s name at
+    /// its location is the caller's.
+    #[must_use]
+    pub fn skips(&self, carried: &Carried, index: usize) -> bool {
+        self.writes_name(&carried.name)
+            || self
+                .occurrences
+                .contains(&(carried.location, carried.name.clone(), index))
+    }
+
+    /// True when it covers nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty() && self.occurrences.is_empty()
+    }
+
+    /// The names it covers whole (lower case).
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.names.iter().map(String::as_str)
+    }
+}
+
+impl<S: AsRef<str>> FromIterator<S> for CallerSet {
+    /// Names, each covering every occurrence.
+    fn from_iter<I: IntoIterator<Item = S>>(names: I) -> Self {
+        let mut out = Self::default();
+        for name in names {
+            out.insert_name(name.as_ref());
+        }
+        out
+    }
+}
+
+/// A numbered edit's `nth` (from 1) as an occurrence index (from 0).
+fn nth_index(nth: std::num::NonZeroU32) -> usize {
+    usize::try_from(nth.get() - 1).unwrap_or(usize::MAX)
+}
+
+/// Each occurrence of `carried` with its index: which occurrence of its name
+/// at its location it is, from 0, in request order.
+#[must_use]
+pub fn indexed(carried: Vec<Carried>) -> Vec<(Carried, usize)> {
+    let mut counts: std::collections::BTreeMap<(String, TokenLocation), usize> =
+        std::collections::BTreeMap::new();
+    carried
+        .into_iter()
+        .map(|c| {
+            let seen = counts.entry((c.name.clone(), c.location)).or_insert(0);
+            let index = *seen;
+            *seen += 1;
+            (c, index)
+        })
+        .collect()
+}
+
+/// [`substitute`], where `value_for` is also given which occurrence of its
+/// name at its location each field is ([`indexed`]).
+pub fn substitute_indexed(
+    request: &mut Request,
+    body: &mut Option<Vec<u8>>,
+    mut value_for: impl FnMut(&Carried, usize, &Secret) -> Option<Secret>,
+) -> Vec<Replaced> {
+    let mut counts: std::collections::BTreeMap<(String, TokenLocation), usize> =
+        std::collections::BTreeMap::new();
+    substitute(request, body, |carried, current| {
+        let seen = counts
+            .entry((carried.name.clone(), carried.location))
+            .or_insert(0);
+        let index = *seen;
+        *seen += 1;
+        value_for(carried, index, current)
+    })
+}
+
 /// A token [`substitute`] replaced: names, never the value.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Replaced {

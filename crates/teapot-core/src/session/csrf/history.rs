@@ -459,7 +459,7 @@ pub fn substitute_fields(
     request: &mut Request,
     body: &mut Option<Vec<u8>>,
     rotations: &[Rotation],
-    skip: &BTreeSet<String>,
+    skip: &super::CallerSet,
 ) -> Vec<Replaced> {
     let names: BTreeSet<&str> = rotations.iter().map(|r| r.name.as_str()).collect();
     let accept = |name: &str, _: TokenLocation| names.contains(name);
@@ -479,7 +479,7 @@ pub fn substitute_fields(
             .or_insert(0);
         let index = *seen;
         *seen += 1;
-        if skip.contains(&carried.name.to_ascii_lowercase()) {
+        if skip.skips(carried, index) {
             return None;
         }
         rotations

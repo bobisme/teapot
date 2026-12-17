@@ -151,7 +151,7 @@
 //!
 //! Owner: bn-1143 (M4, notes/m4-layout.md).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -239,8 +239,8 @@ pub struct CsrfReport {
 
 /// The CSRF part of one send's session hook.
 pub(super) struct PerSend {
-    /// Names the caller set (lower case): left alone.
-    skip: BTreeSet<String>,
+    /// The fields the caller set: left alone.
+    skip: core::CallerSet,
     /// `(ours, theirs)`: each value this send put in, with what the request
     /// had there, to put back on a hop outside the origins.
     handed: Mutex<Vec<(Secret, Secret)>>,
@@ -248,19 +248,27 @@ pub(super) struct PerSend {
 }
 
 impl PerSend {
-    pub(super) fn new(set_by_caller: &BTreeSet<String>) -> Self {
+    pub(super) fn new(set_by_caller: &core::CallerSet) -> Self {
         Self {
-            skip: set_by_caller
-                .iter()
-                .map(|n| n.to_ascii_lowercase())
-                .collect(),
+            skip: set_by_caller.clone(),
             handed: Mutex::default(),
             report: Mutex::default(),
         }
     }
 
-    fn skips(&self, carried: &Carried) -> bool {
-        self.skip.contains(&carried.name.to_ascii_lowercase())
+    /// bn-2maao: `index` is which occurrence of its name at its location
+    /// `carried` is ([`core::indexed`]).
+    fn skips(&self, carried: &Carried, index: usize) -> bool {
+        self.skip.skips(carried, index)
+    }
+
+    /// The occurrences of `request` and `body` the caller did not set.
+    fn tracked(&self, request: &Request, body: Option<&[u8]>) -> Vec<Carried> {
+        core::indexed(core::carried(request, body))
+            .into_iter()
+            .filter(|(c, index)| !self.skips(c, *index))
+            .map(|(c, _)| c)
+            .collect()
     }
 
     /// Counts `stored` tokens learned.
@@ -305,10 +313,7 @@ pub(super) fn apply(
     destination: &Destination,
     withheld: &mut Vec<String>,
 ) -> Vec<String> {
-    let carried: Vec<Carried> = core::carried(request, body.as_deref())
-        .into_iter()
-        .filter(|c| !per.skips(c))
-        .collect();
+    let carried: Vec<Carried> = per.tracked(request, body.as_deref());
     if carried.is_empty() {
         return Vec::new();
     }
@@ -320,8 +325,8 @@ pub(super) fn apply(
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         if !handed.is_empty() {
-            core::substitute(request, body, |c, current| {
-                if per.skips(c) {
+            core::substitute_indexed(request, body, |c, index, current| {
+                if per.skips(c, index) {
                     return None;
                 }
                 handed
@@ -347,8 +352,8 @@ pub(super) fn apply(
         return Vec::new();
     }
     let mut handed = Vec::new();
-    let replaced = core::substitute(request, body, |c, current| {
-        if per.skips(c) {
+    let replaced = core::substitute_indexed(request, body, |c, index, current| {
+        if per.skips(c, index) {
             return None;
         }
         let value = values.get(&c.key)?;
@@ -786,10 +791,7 @@ fn carried<'a>(
         return None;
     };
     let per = PerSend::new(&request.options.set_by_caller);
-    let carried: Vec<Carried> = core::carried(req, body.as_deref())
-        .into_iter()
-        .filter(|c| !per.skips(c))
-        .collect();
+    let carried: Vec<Carried> = per.tracked(req, body.as_deref());
     if carried.is_empty() || !allowed(sessions, name, &request.send.destination) {
         return None;
     }
@@ -1078,5 +1080,91 @@ mod single_request_tests {
         // bn-3bhm: a read-back's helpers are off by the same rule.
         request.send.wire_check = crate::replay::WireCheck::PlainGet;
         assert!(!allows_source_fetch(&request));
+    }
+}
+
+/// bn-2maao: the caller's fields as the session's CSRF tracking leaves them.
+#[cfg(test)]
+mod caller_set_tests {
+    use super::*;
+    use teapot_core::flow::{HttpVersion, RequestLine, Timing, WireBytes};
+    use teapot_core::session::OriginPattern;
+    use teapot_core::session::Session;
+
+    const AT: &str = "http://app.example.test/app/form";
+
+    fn sessions() -> (Sessions, SessionName) {
+        let name = SessionName::new("alice").expect("name");
+        let now = time::macros::datetime!(2026-12-01 12:00 UTC);
+        let mut session = Session::new(name.clone(), now);
+        session
+            .set_origins(vec![
+                OriginPattern::parse("http://app.example.test").expect("origin"),
+            ])
+            .expect("origins");
+        let url = Url::parse(AT).expect("url");
+        let mut page = Headers::default();
+        page.push("Content-Type", "text/html");
+        let found = core::discover(
+            &url,
+            &page,
+            b"<form><input type=hidden name=csrf value=fresh-0002></form>",
+        );
+        session.csrf.learn(&found, &url, now);
+        let sessions = Sessions::new(crate::clock::SystemClock::shared());
+        sessions.load(vec![session]);
+        (sessions, name)
+    }
+
+    fn post(body: &str) -> (Request, Option<Vec<u8>>) {
+        let mut headers = Headers::default();
+        headers.push("Content-Type", "application/x-www-form-urlencoded");
+        let request = Request {
+            line: Some(RequestLine {
+                method: WireBytes::from("POST"),
+                target: WireBytes::from("/app/form"),
+                version: HttpVersion::Http11,
+            }),
+            headers,
+            body: None,
+            trailers: None,
+            raw_head: WireBytes(Vec::new()),
+            anomalies: Vec::new(),
+            timing: Timing::starting(time::macros::datetime!(2026-12-01 12:00 UTC)),
+        };
+        (request, Some(body.as_bytes().to_vec()))
+    }
+
+    fn applied(skip: &core::CallerSet) -> String {
+        let (sessions, name) = sessions();
+        let (mut request, mut body) = post("csrf=stale-0001&csrf=caller-0009&qty=1");
+        let destination = Destination {
+            scheme: teapot_core::flow::Scheme::Http,
+            host: "app.example.test".to_owned(),
+            port: 80,
+        };
+        let per = PerSend::new(skip);
+        let mut withheld = Vec::new();
+        apply(
+            &sessions,
+            &name,
+            &per,
+            &mut request,
+            &mut body,
+            &destination,
+            &mut withheld,
+        );
+        String::from_utf8(body.expect("body")).expect("text")
+    }
+
+    /// `form#2:csrf=...` is the caller's second `csrf` only: the first is
+    /// still given the session's fresh value. `form:csrf=...` covers both.
+    #[test]
+    fn a_numbered_caller_field_leaves_the_others_of_its_name_tracked() {
+        let mut second = core::CallerSet::default();
+        second.insert_occurrence(core::TokenLocation::Form, "csrf", 1);
+        assert_eq!(applied(&second), "csrf=fresh-0002&csrf=caller-0009&qty=1");
+        let whole: core::CallerSet = std::iter::once("csrf").collect();
+        assert_eq!(applied(&whole), "csrf=stale-0001&csrf=caller-0009&qty=1");
     }
 }

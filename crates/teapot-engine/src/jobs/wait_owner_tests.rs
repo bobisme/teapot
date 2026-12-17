@@ -25,6 +25,7 @@ struct FixedClock;
 
 struct JobsCommandCtx {
     jobs: Jobs,
+    backends: crate::upstream::backend::BackendChoice,
 }
 
 impl crate::commands::projects::ProjectCtx for JobsCommandCtx {
@@ -39,6 +40,7 @@ impl crate::commands::jobs::JobsCtx for JobsCommandCtx {
             jobs: &self.jobs,
             stop: &self.jobs.inner.parts.stop,
             clock: &self.jobs.inner.parts.clock,
+            backends: &self.backends,
         })
     }
 
@@ -497,7 +499,10 @@ fn challenge_notice_bound_preserves_a_dropped_switch_and_error_undo() {
         assert_eq!(live.dropped, 1);
         assert!(live.dropped_switched);
 
-        let ctx = JobsCommandCtx { jobs: jobs.clone() };
+        let ctx = JobsCommandCtx {
+            jobs: jobs.clone(),
+            backends: crate::upstream::backend::BackendChoice::default(),
+        };
         let reply =
             crate::commands::jobs::challenge_advice(&ctx, id, teapot_api::registry::Reply::new(()));
         let overflow = reply.advice.last().expect("overflow envelope advice");
@@ -582,5 +587,68 @@ fn a_solve_error_is_masked_and_bounded_when_the_job_keeps_it() {
         );
         let errors = jobs.challenge_solve_errors(id);
         assert!(!errors[2].1.contains("TopSecret123"), "{}", errors[2].1);
+    });
+}
+
+/// bn-1bws5: a job's automatic switch offers `upstream override clear` only
+/// while the running engine still has that override; once it is gone (an
+/// operator cleared it, or the notice outlived the engine that set it) the
+/// advice says so and offers the persistent command instead.
+#[test]
+fn switch_advice_offers_the_clear_only_while_the_override_is_in_effect() {
+    Lab::new("switch advice follows the live override").run(0, |cx| async move {
+        let (jobs, _records) = jobs();
+        let job = jobs
+            .start(&cx, JobSpec::new("scan", json!({})))
+            .await
+            .expect("job");
+        let id = job.id().0;
+        job.job_ref()
+            .record_challenge_notice(crate::challenge::SwitchNotice {
+                host: "app.example.test".to_owned(),
+                vendor: "cloudflare".to_owned(),
+                outcome: crate::challenge::SwitchOutcome::Switched,
+                undo: Some(crate::challenge::override_clear_command("app.example.test")),
+                flow: Some(9),
+            });
+        let ctx = JobsCommandCtx {
+            jobs: jobs.clone(),
+            backends: crate::upstream::backend::BackendChoice::default(),
+        };
+        let host = teapot_core::names::canonical::canonicalize_server_name(b"app.example.test")
+            .expect("host");
+        ctx.backends.set_override(
+            host.clone(),
+            Some(teapot_core::flow::connection::UpstreamBackend::Impersonate),
+        );
+        let advice = |ctx: &JobsCommandCtx| {
+            crate::commands::jobs::challenge_advice(ctx, id, teapot_api::registry::Reply::new(()))
+                .advice
+                .into_iter()
+                .find(|advice| advice.kind == "challenge-backend")
+                .expect("switch advice")
+        };
+        let active = advice(&ctx);
+        assert_eq!(
+            active.command.as_deref(),
+            Some("teapot upstream override clear app.example.test")
+        );
+
+        ctx.backends
+            .clear_override(&host, time::macros::datetime!(2026-12-01 12:00 UTC))
+            .expect("cleared");
+        let ended = advice(&ctx);
+        assert_eq!(
+            ended.command.as_deref(),
+            Some("teapot upstream backend set app.example.test impersonate")
+        );
+        assert!(!ended.message.contains("override clear"), "{ended:?}");
+        assert!(
+            ended
+                .message
+                .contains("the running engine has no runtime override for it now"),
+            "{ended:?}"
+        );
+        drop(job.finish(json!({})));
     });
 }

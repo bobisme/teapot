@@ -2296,6 +2296,68 @@ fn session_job_logged_out_head_at_response_barrier_is_never_retried() {
     drop(backend_hold);
 }
 
+/// bn-38p6y: a challenge whose body the alternate transport cut is an
+/// unknown outcome with an unknown physical count, so it is terminal
+/// (nothing is sent again, no solve); the job still lists the host as
+/// challenged and not cleared, with why.
+#[test]
+fn a_wire_unknown_challenge_is_reported_as_not_cleared() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let challenge = b"HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge\r\nContent-Length: 100\r\nConnection: close\r\n\r\ncut short".to_vec();
+    let (requests_rx, peer) = serve_responses_and_count(listener, vec![challenge]);
+
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let backend = ImpersonateBackend::spawn("chrome-149", &[]).expect("impersonate backend");
+    let replay = replay_client(clock.clone(), &gate, backend_choice(), backend, address);
+    let jobs = retry_jobs(&clock, &gate);
+    let sender = SessionSend::new(replay, Sessions::new(clock));
+    let (sent, not_cleared) = on_runtime(move |cx| async move {
+        let handle = jobs
+            .start(&cx, JobSpec::new("scan", json!({})).max_requests(4))
+            .await
+            .expect("job starts");
+        let job = handle.job_ref();
+        let mut request = replay_request(address, Scheme::Http);
+        request.kind = WorkKind::Job;
+        request.job = Some(job.id());
+        let sent = sender
+            .send(
+                &cx,
+                SessionRequest::new(request, None).with_options(
+                    SendOptions::default()
+                        .in_job(job.clone())
+                        .retry_unknown_once(),
+                ),
+            )
+            .await
+            .expect("challenge head is an outcome");
+        let (not_cleared, _) = job.challenged_not_cleared();
+        drop(job);
+        let _ = handle.finish(json!({}));
+        jobs.shutdown("wire-unknown challenge test complete");
+        (sent, not_cleared)
+    });
+    let requests = requests_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("peer request count");
+    peer.join().expect("peer");
+
+    assert_eq!(requests.len(), 1, "nothing is sent again");
+    let hop = sent.replayed.hops.first().expect("one replay hop");
+    assert!(matches!(hop.outcome, Outcome::Unknown { .. }), "{hop:?}");
+    assert!(!hop.sent_bytes_known, "{hop:?}");
+    assert!(sent.blocked().is_some(), "the head was judged: {hop:?}");
+    assert!(sent.unknown_retry.is_none(), "{sent:?}");
+    assert_eq!(not_cleared.len(), 1, "{not_cleared:?}");
+    assert_eq!(not_cleared[0].host, HOST);
+    assert_eq!(
+        not_cleared[0].reason,
+        "the challenged request may already have acted (its transport did not say what was sent), so no solve ran and it was not sent again"
+    );
+}
+
 #[test]
 fn response_head_evidence_survives_a_pass_revoke_before_engine_read() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");

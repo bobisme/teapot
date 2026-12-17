@@ -184,7 +184,7 @@ pub struct ActiveTarget {
     pub parent: Option<FlowId>,
     /// The names the request sets itself (a macro step's own headers and
     /// cookies, `SendOptions::set_by_caller`); empty for a flow of history.
-    pub set_by_caller: BTreeSet<String>,
+    pub set_by_caller: teapot_core::session::csrf::CallerSet,
     /// bn-3w0b: the macro step this endpoint is (`scan start --macro`): every
     /// send builds the request with the current values first
     /// (`crate::scan::fresh`). `None` for a flow of history.
@@ -253,7 +253,7 @@ impl ActiveTarget {
             destination,
             endpoint,
             parent,
-            set_by_caller: BTreeSet::new(),
+            set_by_caller: teapot_core::session::csrf::CallerSet::default(),
             macro_link: None,
         })
     }
@@ -284,7 +284,7 @@ impl ActiveTarget {
             destination,
             endpoint,
             parent: None,
-            set_by_caller: BTreeSet::new(),
+            set_by_caller: teapot_core::session::csrf::CallerSet::default(),
             macro_link: None,
         })
     }
@@ -1913,7 +1913,7 @@ async fn send_message(
     send.written.clone_from(&written);
     let mut options = SendOptions::default().in_job(job.clone());
     if !target.set_by_caller.is_empty() {
-        options = options.set_by_caller(target.set_by_caller.iter().cloned());
+        options = options.caller_set(target.set_by_caller.clone());
     }
     let request = SessionRequest::new(send, run.session.clone()).with_options(options);
     // bn-3h1n: a timing probe's admission holds its host closed (even once

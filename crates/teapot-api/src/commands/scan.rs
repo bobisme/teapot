@@ -1097,7 +1097,9 @@ pub struct ScanReport {
     /// bn-dmw5: hosts that answered with a challenge and were not cleared,
     /// with the reason: a contained solve failed (it timed out, the
     /// browser failed, or the retry after it was challenged again), or no
-    /// solve ran (no Chromium, `--no-solve`). One solve at most runs per
+    /// solve ran (no Chromium, `--no-solve`, a challenge on a redirect hop,
+    /// a timing probe, a request that may already have acted, a host
+    /// stopped for blocked answers in a row; bn-38p6y). One solve at most runs per
     /// host in a scan; after it fails the host's later work is skipped.
     /// The first [`LISTED`]; omitted when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

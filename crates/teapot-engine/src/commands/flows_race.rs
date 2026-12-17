@@ -934,7 +934,7 @@ async fn macro_sends(
         None,
     );
     send.tags = vec![TAG.to_owned(), format!("{TAG_PREFIX}{}", plan.mac.name)];
-    let options = SendOptions::default().set_by_caller(built.caller_set);
+    let options = SendOptions::default().caller_set(built.caller_set);
     let request = SessionRequest::new(send, session.cloned()).with_options(options);
     Ok((vec![request; p.times as usize], endpoint))
 }

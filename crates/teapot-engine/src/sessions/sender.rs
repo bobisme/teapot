@@ -179,6 +179,77 @@ fn confirmed_direct_challenge(sent: &SessionSent) -> bool {
             .is_some_and(|hop| hop.outcome.is_complete())
 }
 
+/// bn-38p6y: why a challenged job send ended with no solve, on a path the
+/// solve never reaches. Each is reported in the job's
+/// `challenged_not_cleared` as the solve path reports its own outcomes, so
+/// a host challenged on any send path is listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoSolve {
+    /// The sender has a deadline (a check's timing probe): no follow-up.
+    Deadline,
+    /// The transport may have acted on the request (its sent bytes are
+    /// unknown): nothing may be resent.
+    WireUnknown,
+    /// The challenge came on a redirect hop: resending the request could
+    /// repeat the completed hops before it.
+    LaterHop,
+    /// The challenged answer did not complete.
+    Incomplete,
+    /// The job stopped the host for blocked answers in a row before a solve.
+    HostStopped,
+    /// The answer to one of the sender's own retries was challenged.
+    Retry,
+}
+
+impl NoSolve {
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::Deadline => {
+                "the challenge answered a timing probe, which runs no follow-up, so no solve ran"
+            }
+            Self::WireUnknown => {
+                "the challenged request may already have acted (its transport did not say what was sent), so no solve ran and it was not sent again"
+            }
+            Self::LaterHop => {
+                "the challenge answered a redirect hop, and sending the request again could repeat the hops before it, so no solve ran"
+            }
+            Self::Incomplete => "the challenged answer did not complete, so no solve ran",
+            Self::HostStopped => {
+                "the job stopped the host after blocked answers in a row before a solve ran"
+            }
+            Self::Retry => {
+                "the answer to an automatic retry was a challenge, and a retry is not solved, so no solve ran"
+            }
+        }
+    }
+}
+
+/// The host of the first hop of `sent` that answered with a challenge.
+fn challenged_host(sent: &SessionSent) -> Option<&str> {
+    sent.replayed
+        .hops
+        .iter()
+        .find(|hop| {
+            matches!(
+                hop.blocked.as_ref(),
+                Some(crate::challenge::Blocked::Challenge { .. })
+            )
+        })
+        .map(|hop| hop.destination.host.as_str())
+}
+
+/// bn-38p6y: a challenged `sent` in a job that leaves [`SessionSend::after`]
+/// without reaching the solve is reported as not cleared, with `why`.
+/// Nothing is recorded outside a job or for an answer with no challenge.
+fn report_unsolved(sent: &SessionSent, again: &Again, why: NoSolve) {
+    let Some(job) = again.request.options.job.as_ref() else {
+        return;
+    };
+    if let Some(host) = challenged_host(sent) {
+        job.0.record_challenge_not_cleared(host, why.reason());
+    }
+}
+
 fn ended_unknown(sent: &SessionSent) -> bool {
     sent.replayed
         .hops
@@ -820,6 +891,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             {
                 self.logins.good(&self.sessions, name, again.generation);
             }
+            report_unsolved(&first, &again, NoSolve::Deadline);
             return first;
         }
         // A transport whose physical dispatch is unknown is terminal before
@@ -827,6 +899,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         // challenge response head does not make a possibly acted request
         // safe to resend, including for state-changing methods.
         if !automatic_followup(&first.replayed).allowed() {
+            report_unsolved(&first, &again, NoSolve::WireUnknown);
             return first;
         }
         // bn-cke4: an answer challenged while its job's solve for the same
@@ -837,6 +910,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             return Box::pin(self.clearance_solve(cx, first, &again, Some(attached))).await;
         }
         if Self::account_direct_challenge(&mut first, &again) {
+            report_unsolved(&first, &again, NoSolve::HostStopped);
             return first;
         }
         if let Some(notice) = self.challenge_action(&mut first, &again).await
@@ -849,12 +923,16 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             // terminal transport safety before a still-challenged alternate
             // result can enter the browser solve/resend path.
             if !automatic_followup(&first.replayed).allowed() {
+                report_unsolved(&first, &again, NoSolve::WireUnknown);
                 return first;
             }
             if !direct_challenge(&first) {
+                // Cleared by the switch, or challenged on a redirect hop.
+                report_unsolved(&first, &again, NoSolve::LaterHop);
                 return first;
             }
             if Self::account_direct_challenge(&mut first, &again) {
+                report_unsolved(&first, &again, NoSolve::HostStopped);
                 return first;
             }
         }
@@ -864,10 +942,19 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         // A later-hop challenge is terminal for every automatic follow-up
         // rule: replaying the original chain could repeat completed work.
         if first.blocked().is_some() {
+            let why = if direct_challenge(&first) {
+                NoSolve::Incomplete
+            } else {
+                NoSolve::LaterHop
+            };
+            report_unsolved(&first, &again, why);
             return first;
         }
         let (mut sent, sent_generation, retried) =
             Box::pin(self.unknown_retry(cx, first, &again)).await;
+        if retried {
+            report_unsolved(&sent, &again, NoSolve::Retry);
+        }
         if !automatic_followup(&sent.replayed).allowed() {
             return sent;
         }
@@ -922,6 +1009,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         };
         used.retried = true;
         used.retry_flow = first_flow(&second).map(|f| f.0);
+        report_unsolved(&second, &again, NoSolve::Retry);
         if !automatic_followup(&second.replayed).allowed() {
             second.relogin = Some(used);
             second.unknown_retry = sent.unknown_retry.take();

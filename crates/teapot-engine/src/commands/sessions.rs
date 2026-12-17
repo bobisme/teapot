@@ -707,6 +707,28 @@ fn fill_jar(
 
 // ---- create ---------------------------------------------------------------------------
 
+/// bn-2t84m: the declaration of `name` once a create's `keys` are written
+/// (`None`: it has none), from `config.toml` loaded and checked whole.
+///
+/// It is loaded on every create, so no session is made in a project whose
+/// configuration is invalid. With keys, the same edit the write makes is
+/// applied to a copy first: a refusal or a bad declaration is the answer of
+/// a dry run too.
+fn planned_declaration(
+    ctx: &impl SessionHost,
+    name: &SessionName,
+    keys: Option<&DeclareKeys>,
+) -> Result<Option<teapot_store::config::sessions::Resolved>, CommandError> {
+    let mut planned = load_config(ctx)?;
+    if let Some(keys) = keys {
+        declare_keys(&mut planned, name, keys).map_err(|e| declare_refusal(&e))?;
+    }
+    Ok(declared(&planned)?
+        .resolve()
+        .map_err(|e| session_error(&e))?
+        .remove(name))
+}
+
 async fn create(
     ctx: &impl SessionHost,
     args: &SessionsCreateArgs,
@@ -778,14 +800,14 @@ async fn create(
         }),
     };
     let has_declaration = keys != DeclareKeys::default();
-    if has_declaration {
-        // The same edit the write makes, on a copy: a refusal or a bad
-        // declaration is the answer of a dry run too.
-        let mut planned = load_config(ctx)?;
-        declare_keys(&mut planned, &name, &keys).map_err(|e| declare_refusal(&e))?;
-        declared(&planned)?
-            .resolve()
-            .map_err(|e| session_error(&e))?;
+    let effective = planned_declaration(ctx, &name, has_declaration.then_some(&keys))?;
+    // The reply says what the session is once written: the declaration's
+    // login and logged-out rule, including the keys an existing table
+    // keeps that this command did not give.
+    let mut shown = session.clone();
+    if let Some(effective) = effective {
+        shown.login = effective.login;
+        shown.logged_out = effective.logged_out;
     }
     let secret_names: Vec<SecretName> = secrets.keys().cloned().collect();
 
@@ -819,9 +841,10 @@ async fn create(
         .await?;
     }
     Ok(
-        Reply::new(written(&session, &secret_names, !args.dry_run)).next(
-            CommandLine::with_classed("teapot sessions show {}", &[(ArgClass::Filter, &name)]),
-        ),
+        Reply::new(written(&shown, &secret_names, !args.dry_run)).next(CommandLine::with_classed(
+            "teapot sessions show {}",
+            &[(ArgClass::Filter, &name)],
+        )),
     )
 }
 

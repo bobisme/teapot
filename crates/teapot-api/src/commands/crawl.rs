@@ -347,7 +347,8 @@ pub struct BackendRefused {
     /// The first few.
     pub requests: Vec<BackendRefusedRequest>,
     /// The first refusal's own message: the backend, the host, why, and the
-    /// way back to native; the send path's text.
+    /// way back to native; the send path's text. Read back once the runtime
+    /// override it names has ended, it says so (bn-1bws5).
     pub message: String,
     /// The command that returns the host to native (`teapot upstream
     /// override clear HOST` for a runtime override, `teapot upstream

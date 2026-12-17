@@ -83,6 +83,9 @@ pub struct Live<'a> {
     pub stop: &'a StopController,
     /// The engine clock (elapsed time of a running job).
     pub clock: &'a SharedClock,
+    /// bn-1bws5: the engine's backend choice, whose runtime overrides say
+    /// whether a job's automatic switch is still in effect.
+    pub backends: &'a crate::upstream::backend::BackendChoice,
 }
 
 /// What the `jobs` handlers need from the context they run in.
@@ -113,6 +116,7 @@ impl JobsCtx for EngineCtx {
             jobs: &self.jobs,
             stop: &self.stop,
             clock: &self.clock,
+            backends: &self.backends,
         })
     }
 
@@ -161,7 +165,8 @@ pub fn challenge_result<T>(
 }
 
 fn challenge_advices(ctx: &impl JobsCtx, id: u64) -> Vec<Advice> {
-    let summary = ctx.live().map_or_else(
+    let live = ctx.live();
+    let summary = live.as_ref().map_or_else(
         || stored_challenge_summary(ctx, id),
         |live| {
             let live = live.jobs.challenge_notice_summary(id);
@@ -172,12 +177,27 @@ fn challenge_advices(ctx: &impl JobsCtx, id: u64) -> Vec<Advice> {
             }
         },
     );
+    // bn-1bws5: a switch is a runtime override, which ends with the engine
+    // that set it (or at `upstream override clear`). Its undo is offered
+    // only while the running engine still has it; otherwise the advice says
+    // it ended, whether the notice was kept in memory or read from the
+    // stored result.
+    let backends = live.as_ref().map(|live| live.backends);
     let mut advice: Vec<Advice> = summary
         .notices
         .iter()
-        .map(crate::challenge::switch_advice)
+        .map(
+            |notice| match crate::challenge::OverrideNow::of(backends, &notice.host) {
+                Some(now) if notice.switched() => {
+                    crate::challenge::ended_switch_advice(notice, now)
+                }
+                _ => crate::challenge::switch_advice(notice),
+            },
+        )
         .collect();
-    if let Some(overflow) = challenge_overflow_advice(summary.dropped, summary.dropped_switched) {
+    if let Some(overflow) =
+        challenge_overflow_advice(summary.dropped, summary.dropped_switched, live.is_some())
+    {
         advice.push(overflow);
     }
     let solve_errors = ctx.live().map_or_else(
@@ -244,11 +264,21 @@ fn stored_challenge_summary(ctx: &impl JobsCtx, id: u64) -> ChallengeNotices {
     }
 }
 
-fn challenge_overflow_advice(dropped: u64, dropped_switched: bool) -> Option<Advice> {
+fn challenge_overflow_advice(
+    dropped: u64,
+    dropped_switched: bool,
+    engine_running: bool,
+) -> Option<Advice> {
     (dropped > 0).then(|| {
-        let message = if dropped_switched {
+        let message = if dropped_switched && engine_running {
+            // bn-1bws5: the list shows only overrides still in effect.
             format!(
-                "{dropped} additional challenge backend decision(s) were omitted from this bounded result; at least one omitted decision switched a backend and every successful switch remains in the audit log. `teapot upstream override list` shows every switched host and `teapot upstream override clear HOST` returns one to native. Undo all automatic fingerprint changes: `{}`, then restart the engine",
+                "{dropped} additional challenge backend decision(s) were omitted from this bounded result; at least one omitted decision switched a backend and every successful switch remains in the audit log. `teapot upstream override list` shows the switched hosts whose runtime override is still in effect (an override ends when the engine that set it stops), and `teapot upstream override clear HOST` returns one to native. Undo all automatic fingerprint changes: `{}`, then restart the engine",
+                crate::challenge::AUTO_IMPERSONATE_OFF
+            )
+        } else if dropped_switched {
+            format!(
+                "{dropped} additional challenge backend decision(s) were omitted from this bounded result; at least one omitted decision switched a backend and every successful switch remains in the audit log. No engine is running, so those runtime overrides ended with the engine that set them and every host uses its configured backend. Turn automatic fingerprint changes off before the next run: `{}`",
                 crate::challenge::AUTO_IMPERSONATE_OFF
             )
         } else {
@@ -1504,16 +1534,17 @@ mod challenge_tests {
 
     #[test]
     fn overflow_advice_is_explicit_and_keeps_the_exact_undo() {
-        assert!(challenge_overflow_advice(0, false).is_none());
-        let no_switch = challenge_overflow_advice(7, false).expect("overflow advice");
+        assert!(challenge_overflow_advice(0, false, true).is_none());
+        let no_switch = challenge_overflow_advice(7, false, true).expect("overflow advice");
         assert!(no_switch.command.is_none());
         assert!(
             no_switch
                 .message
                 .contains("none of the omitted decisions switched")
         );
-        let advice = challenge_overflow_advice(7, true).expect("overflow advice");
+        let advice = challenge_overflow_advice(7, true, true).expect("overflow advice");
         assert_eq!(advice.kind, "challenge-backend-truncated");
+        assert!(advice.message.contains("still in effect"));
         assert!(advice.message.contains("7 additional"));
         assert!(
             advice
@@ -1562,6 +1593,13 @@ mod challenge_tests {
                 ended_at: fixed_time,
                 reason: None,
                 result: serde_json::json!({
+                    "challenge_notices": [{
+                        "host": "app.example",
+                        "vendor": "cloudflare",
+                        "outcome": "switched",
+                        "undo": "teapot upstream override clear app.example",
+                        "flow": 7,
+                    }],
                     "challenge_notices_dropped": 1,
                     "challenge_notices_dropped_switched": true,
                     "challenge_notices_dropped_undo": crate::challenge::AUTO_IMPERSONATE_OFF,
@@ -1586,6 +1624,29 @@ mod challenge_tests {
             advice.command.as_deref(),
             Some(crate::challenge::AUTO_IMPERSONATE_OFF)
         );
+        // bn-1bws5: no engine, so no runtime override is left to clear.
+        assert!(
+            advice.message.contains("No engine is running"),
+            "{advice:?}"
+        );
+        assert!(!advice.message.contains("override list"), "{advice:?}");
+        let switch = reply
+            .advice
+            .iter()
+            .find(|advice| advice.kind == "challenge-backend")
+            .expect("persisted switch advice");
+        assert_eq!(
+            switch.command.as_deref(),
+            Some("teapot upstream backend set app.example impersonate")
+        );
+        assert!(!switch.message.contains("override clear"), "{switch:?}");
+        assert!(
+            switch.message.contains(
+                "that runtime override ended when the engine that set it stopped, and no engine is running"
+            ),
+            "{switch:?}"
+        );
+        assert!(switch.message.contains("(flow 7, tag `challenge`)"));
         let solve = reply
             .advice
             .iter()

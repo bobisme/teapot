@@ -696,7 +696,7 @@ expression: pretty(schema)
             "type": "string"
           },
           "message": {
-            "description": "The first refusal's own message: the backend, the host, why, and the\nway back to native; the send path's text.",
+            "description": "The first refusal's own message: the backend, the host, why, and the\nway back to native; the send path's text. Read back once the runtime\noverride it names has ended, it says so (bn-1bws5).",
             "type": "string"
           },
           "reason": {

@@ -583,7 +583,7 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
     if let Some(t) = to
         && !t.set_by_caller.is_empty()
     {
-        options = options.set_by_caller(t.set_by_caller.iter().cloned());
+        options = options.caller_set(t.set_by_caller.clone());
     }
     let request = SessionRequest::new(send, env.session.clone()).with_options(options);
     // Boxed: a send's future is large (clippy large_futures).

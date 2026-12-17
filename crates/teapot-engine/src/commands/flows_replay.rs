@@ -250,8 +250,8 @@ pub(crate) struct Built {
     source_body: Option<Completeness>,
     operator_edited: bool,
     notes: Vec<String>,
-    /// Names (lower case) the operator's own edits write: never refreshed.
-    written: std::collections::BTreeSet<String>,
+    /// The fields the operator's own edits write: never refreshed.
+    written: teapot_core::session::csrf::CallerSet,
 }
 
 pub(crate) fn incomplete(completeness: Completeness) -> CommandError {
@@ -300,7 +300,7 @@ fn raw_stored(reader: &FlowReader, id: FlowId, flow: &Flow) -> Result<Built, Com
         source_body,
         operator_edited: false,
         notes: Vec::new(),
-        written: std::collections::BTreeSet::new(),
+        written: teapot_core::session::csrf::CallerSet::default(),
     })
 }
 
@@ -450,7 +450,7 @@ pub(crate) fn build(
             source_body: None,
             operator_edited: false,
             notes: Vec::new(),
-            written: std::collections::BTreeSet::new(),
+            written: teapot_core::session::csrf::CallerSet::default(),
         });
     }
     if args.as_sent {

@@ -25,7 +25,10 @@ host and skips its later work. When no Chromium is found, no solve runs, and
 the host is stopped after its blocked answers as usual. A plain `http://`
 host gets no solve either: teapot stores a clearance only for an HTTPS host,
 so it refuses the solve before any browser starts, with the reason
-`plain HTTP: a clearance cannot be stored`. A scan lists every
+`plain HTTP: a clearance cannot be stored`. No solve runs either for a
+challenge on a redirect hop, for a check's timing probe, for an answer
+whose request may already have acted, or when the host is stopped for
+blocked answers before a solve. A scan lists every
 challenged host that it did not clear in `challenged_not_cleared`, with the
 reason; `teapot scan status` shows the same list.
 
@@ -175,6 +178,14 @@ message and the command that returns the host to native, and the crawl's advice
 `--forms all` crawl refuses its POST form, never sends it, and advises
 `teapot upstream override clear app.example.test`; clear the host and crawl
 again to submit the form natively.
+
+A runtime override lasts only as long as the engine that set it. A job's
+stored result keeps the switch as evidence: read later, after the override
+was cleared, after a restart or with no engine running, the job's advice and
+a crawl's `backend_refused` message say the override has ended and offer no
+`upstream override clear`, which would fail. The advice offers
+`teapot upstream backend set HOST impersonate` instead, the persistent way to
+present the fingerprint again.
 
 After a clear, automatic switching stays off for that host until the engine
 stops. A later challenge from the host is reported, once, and recorded as

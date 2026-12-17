@@ -45,7 +45,6 @@
 //! result names the session and its source, and the header names the origin
 //! rule kept off step N (`withheld`, names only).
 
-use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use teapot_api::registry::{ArgClass, CommandLine};
 
@@ -192,27 +191,6 @@ fn replaces(edit: &Edit, at: &SubAt) -> bool {
     }
 }
 
-/// The name an edit writes, as `SendOptions::set_by_caller` takes it
-/// (`json:a.b` is `b`): the session's CSRF tracking leaves it alone.
-fn written_name(edit: &Edit) -> Option<String> {
-    match edit {
-        Edit::Json { path, .. } | Edit::JsonAdd { path, .. } | Edit::JsonRemove { path } => {
-            let text = path.to_string();
-            Some(text.rsplit('.').next().unwrap_or(&text).to_owned())
-        }
-        Edit::Form { name, .. }
-        | Edit::FormRemove { name }
-        | Edit::FormNth { name, .. }
-        | Edit::Query { name, .. }
-        | Edit::QueryRemove { name }
-        | Edit::QueryNth { name, .. }
-        | Edit::Cookie { name, .. }
-        | Edit::CookieRemove { name }
-        | Edit::Header { name, .. } => Some(name.clone()),
-        _ => None,
-    }
-}
-
 /// The substitutions of `locations` some edit of `list` replaces, once each.
 fn replaced_by(list: &EditList, locations: &[SubAt]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -280,9 +258,7 @@ fn apply_edits(
     applied.replaced = replaced_by(list, &built.substitutions);
     applied.notes = edited.notes.iter().map(ToString::to_string).collect();
     for edit in list {
-        if let Some(name) = written_name(edit) {
-            built.caller_set.insert(name);
-        }
+        built.caller_set.insert_edit(edit);
     }
     built.body = edited.body().map(<[u8]>::to_vec);
     built.request = edited.request;
@@ -679,11 +655,7 @@ pub(super) async fn replay_macro(
     };
     let mut find = move |built: &Built| {
         let reader = reader.as_ref()?;
-        let skip: BTreeSet<String> = built
-            .caller_set
-            .iter()
-            .map(|n| n.to_ascii_lowercase())
-            .collect();
+        let skip = built.caller_set.clone();
         let message = Message::Request {
             request: Box::new(built.request.clone()),
             body: built.body.clone(),
@@ -821,9 +793,27 @@ mod tests {
 
     #[test]
     fn the_names_an_edit_writes_are_the_last_segment() {
-        assert_eq!(written_name(&edit("json:a.b=1")).as_deref(), Some("b"));
-        assert_eq!(written_name(&edit("form:csrf=x")).as_deref(), Some("csrf"));
-        assert_eq!(written_name(&edit("path:=/x")), None);
+        use teapot_core::session::csrf::{CallerSet, Carried, TokenLocation};
+        let written = |text: &str| {
+            let mut set = CallerSet::default();
+            let named = set.insert_edit(&edit(text));
+            (named, set)
+        };
+        let csrf = |location| Carried {
+            name: "csrf".to_owned(),
+            key: "csrf".to_owned(),
+            location,
+        };
+        assert!(written("json:a.b=1").1.writes_name("b"));
+        assert!(written("form:csrf=x").1.writes_name("CSRF"));
+        assert!(!written("path:=/x").0);
+        // bn-2maao: a numbered edit writes its one field.
+        let (named, second) = written("form#2:csrf=x");
+        assert!(named);
+        assert!(!second.writes_name("csrf"));
+        assert!(second.skips(&csrf(TokenLocation::Form), 1));
+        assert!(!second.skips(&csrf(TokenLocation::Form), 0));
+        assert!(!second.skips(&csrf(TokenLocation::Query), 1));
     }
 
     #[test]

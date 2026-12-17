@@ -54,7 +54,6 @@
 //! `--request` of `flows replay`) are never refreshed, and a name an edit
 //! (`--set`, `--header`) or a macro substitution writes is left alone.
 
-use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use asupersync::Cx;
@@ -65,13 +64,12 @@ use teapot_core::codec::head::TargetForm;
 use teapot_core::cookie::request_jar::{Refusal, RequestJar};
 use teapot_core::cookie::{CookieRequest, MAX_COOKIE_HEADER_LEN};
 use teapot_core::decode::{Limits as DecodeLimits, Status, decode_body};
-use teapot_core::edit::json_path::Segment;
-use teapot_core::edit::{Edit, EditList};
+use teapot_core::edit::EditList;
 use teapot_core::filter::Filter;
 use teapot_core::flow::{Completeness, Destination, FlowId, Headers, Origin, Request};
 use teapot_core::html::Url;
 use teapot_core::session::csrf::history::{self, PageField, RequestField};
-use teapot_core::session::csrf::{BodyMedia, MAX_SCAN_BYTES, Replaced, body_media};
+use teapot_core::session::csrf::{BodyMedia, CallerSet, MAX_SCAN_BYTES, Replaced, body_media};
 use teapot_store::query::{BodyRead, FlowReader, ListOptions, Order, SortKey};
 use teapot_store::record::MessageKind;
 
@@ -229,39 +227,15 @@ pub fn same_origin(
         && logical_origin(candidate, candidate_at.unwrap_or(physical)).as_ref() == Some(&want)
 }
 
-/// Names (lower case) the operator's own edits write: left alone. Read from
-/// the parsed edits the replay applies, never from the raw text, so a
-/// quoted JSON key (`["a.b/c=d"]`) is the key itself.
+/// The fields the operator's own edits write: left alone.
+///
+/// Read from the parsed edits the replay applies, never from the raw text, so a quoted
+/// JSON key (`["a.b/c=d"]`) is the key itself. bn-2maao: a numbered edit
+/// (`form#2:csrf=C`) writes that one field, so the other fields of the
+/// name are still refreshed.
 #[must_use]
-pub fn written_names(edits: &EditList) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    for edit in edits {
-        let name = match edit {
-            Edit::Json { path, .. } | Edit::JsonAdd { path, .. } | Edit::JsonRemove { path } => {
-                path.segments()
-                    .iter()
-                    .rev()
-                    .find_map(|segment| match segment {
-                        Segment::Key(key) => Some(key.as_str()),
-                        Segment::Index(_) => None,
-                    })
-            }
-            Edit::Form { name, .. }
-            | Edit::FormRemove { name }
-            | Edit::FormNth { name, .. }
-            | Edit::Query { name, .. }
-            | Edit::QueryRemove { name }
-            | Edit::QueryNth { name, .. }
-            | Edit::Cookie { name, .. }
-            | Edit::CookieRemove { name }
-            | Edit::Header { name, .. } => Some(name.as_str()),
-            _ => None,
-        };
-        if let Some(name) = name {
-            out.insert(name.to_ascii_lowercase());
-        }
-    }
-    out
+pub fn written_names(edits: &EditList) -> CallerSet {
+    CallerSet::of_edits(edits)
 }
 
 /// Whether a replay may be refreshed from history at all.
@@ -280,14 +254,14 @@ pub fn find(
     reader: &FlowReader,
     destination: &Destination,
     message: &Message,
-    skip: &BTreeSet<String>,
+    skip: &CallerSet,
 ) -> Option<Found> {
     let Message::Request { request, body } = message else {
         return None;
     };
     let wanted: Vec<RequestField> = history::request_fields(request, body.as_deref())
         .into_iter()
-        .filter(|f| !skip.contains(&f.carried.name.to_ascii_lowercase()))
+        .filter(|f| !skip.skips(&f.carried, f.index))
         .collect();
     if wanted.is_empty() {
         return None;
@@ -405,8 +379,8 @@ pub struct Charge<'a> {
 /// page, fetched again before each copy that needs it.
 pub struct Refresh {
     found: Found,
-    /// Names (lower case) the caller wrote itself: left alone.
-    skip: BTreeSet<String>,
+    /// The fields the caller wrote itself: left alone.
+    skip: CallerSet,
     /// The flow the `GET`s are linked to (the replayed flow), if any.
     parent: Option<FlowId>,
     /// Copies prepared so far.
@@ -423,7 +397,7 @@ impl Refresh {
     /// The refresh of `found`, leaving `skip` alone; the `GET`s are linked to
     /// `parent`.
     #[must_use]
-    pub fn new(found: Found, skip: BTreeSet<String>, parent: Option<FlowId>) -> Self {
+    pub fn new(found: Found, skip: CallerSet, parent: Option<FlowId>) -> Self {
         let used = found.used(found.mismatch.then_some(ORIGIN_MISMATCH), None);
         Self {
             found,
@@ -584,7 +558,7 @@ impl Refresh {
         let carried = history::request_fields(request, body.as_deref());
         let wanted: Vec<RequestField> = history::holds(&fresh, &carried)
             .into_iter()
-            .filter(|f| !self.skip.contains(&f.carried.name.to_ascii_lowercase()))
+            .filter(|f| !self.skip.skips(&f.carried, f.index))
             .cloned()
             .collect();
         if self.rotated && !wanted.is_empty() {
@@ -945,10 +919,10 @@ impl CopyCookies {
         (url, at): (&Url, &Destination),
         copy: &mut Request,
         response: &Headers,
-        skip: &BTreeSet<String>,
+        skip: &CallerSet,
         now: time::OffsetDateTime,
     ) -> Result<Vec<String>, String> {
-        if skip.contains("cookie") {
+        if skip.writes_name("cookie") {
             return Ok(Vec::new());
         }
         let Some((from, to)) = same_origin_requests((url, at), copy) else {
@@ -957,7 +931,7 @@ impl CopyCookies {
         let jar = self
             .jar
             .get_or_insert_with(|| RequestJar::from_headers(&copy.headers, &to, now));
-        let mine = |name: &str| skip.contains(&name.to_ascii_lowercase());
+        let mine = |name: &str| skip.writes_name(name);
         let taken = jar
             .learn(response, &from, &to, &mine, now)
             .map_err(|r| refusal_text(&r))?;
@@ -1216,7 +1190,7 @@ mod tests {
         skip: &[&str],
     ) -> Result<Vec<String>, String> {
         let page = Url::parse(page).expect("url");
-        let skip: BTreeSet<String> = skip.iter().map(|s| (*s).to_owned()).collect();
+        let skip: CallerSet = skip.iter().collect();
         CopyCookies::default().take((&page, at), copy, &set_cookies(lines), &skip, NOW)
     }
 
@@ -1359,7 +1333,7 @@ mod tests {
     fn the_copies_keep_one_jar() {
         let same = at("app.test", 80);
         let page = Url::parse("http://app.test/app/form").expect("url");
-        let none = BTreeSet::new();
+        let none = CallerSet::default();
         let mut cookies = CopyCookies::default();
         for n in 1..=2 {
             let mut copy = post("a=1; sid=wide");
@@ -1426,7 +1400,7 @@ mod tests {
         use teapot_core::cookie::MAX_COOKIE_HEADER_LEN;
         let same = at("app.test", 80);
         let page = Url::parse("http://app.test/app/form").expect("url");
-        let skip: BTreeSet<String> = ["sid".to_owned()].into();
+        let skip: CallerSet = std::iter::once("sid").collect();
         let mut copy = post("sid=operator");
         let mut cookies = CopyCookies::default();
         let value = "v".repeat(3000);
@@ -1607,7 +1581,8 @@ mod tests {
             &mut |_: &teapot_core::edit::Source| Err("no files".to_owned()),
         )
         .expect("parses");
-        let names: Vec<String> = written_names(&edits).into_iter().collect();
+        let written = written_names(&edits);
+        let names: Vec<&str> = written.names().collect();
         assert_eq!(
             names,
             [

@@ -384,6 +384,17 @@ impl BackendChoice {
             .collect()
     }
 
+    /// bn-1bws5: whether `host` has a runtime override in this engine now
+    /// (one `teapot upstream override clear` can remove).
+    #[must_use]
+    pub fn has_runtime_override(&self, host: &WireHost) -> bool {
+        self.overrides
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .live
+            .contains_key(&exact(host))
+    }
+
     /// bn-2zg9: whether an operator cleared `host`, so automatic switching is
     /// off for it.
     #[must_use]

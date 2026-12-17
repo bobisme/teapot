@@ -630,8 +630,8 @@ mod tests {
         let options = send_options(&names, None);
         assert!(options.single_request);
         assert_eq!(
-            options.set_by_caller.into_iter().collect::<Vec<_>>(),
-            ["X-CSRF-Token", "csrf"]
+            options.set_by_caller.names().collect::<Vec<_>>(),
+            ["csrf", "x-csrf-token"]
         );
         assert!(!options.retry_unknown_once && !options.probe);
         let control = send_options(&[], None);

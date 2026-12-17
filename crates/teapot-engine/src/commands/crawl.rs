@@ -1509,6 +1509,28 @@ fn shown(row: &JobRow, live_jobs: Option<&LiveJobs<'_>>, known: &Known) -> Crawl
             .fix
             .take()
             .and_then(|fix| fix.runnable_known(known).0);
+        // bn-1bws5: a runtime override's clear is live-only. Once the
+        // override is gone (no engine, a restart, a clear) it is not offered,
+        // and the kept message, which names it, says the override ended.
+        let clear = crate::challenge::override_clear_command(&refused.host);
+        let clears_override = refused.message.contains(clear.as_str())
+            || refused
+                .fix
+                .as_ref()
+                .is_some_and(|fix| fix.as_str() == clear.as_str());
+        if clears_override
+            && let Some(now) = crate::challenge::OverrideNow::of(
+                live_jobs.map(|live| live.backends),
+                &refused.host,
+            )
+        {
+            refused.fix = None;
+            refused.message = format!(
+                "{}. Since then {}, so the host uses its configured backend",
+                refused.message.trim_end_matches('.'),
+                now.why()
+            );
+        }
     }
     // bn-1fva: the sitemap line is made again from the recorded seeds, not
     // taken from the row (a stored line is unverified until checked).
@@ -1897,5 +1919,79 @@ mod tests {
             Err("bad-seed".to_owned())
         );
         assert!(seed_url("not a url").is_err());
+    }
+
+    /// bn-1bws5: a stored refusal whose way back to native was a runtime
+    /// override's clear says, read with no engine, that the override ended,
+    /// and offers no clear that would fail.
+    #[test]
+    fn a_stored_override_refusal_read_with_no_engine_says_the_override_ended() {
+        let message = "the impersonate backend carries no request body; profile.example.test uses the impersonate backend on every port because a challenge switched it for this engine. To send it with native, run `teapot upstream override clear profile.example.test`; nothing falls back to native on its own";
+        let mut report = crate::crawl::http::blank(
+            SessionUsed {
+                name: None,
+                source: teapot_api::commands::sessions::SessionSource::Flag,
+            },
+            vec!["https://profile.example.test/".to_owned()],
+            CrawlSettings {
+                mode: "http".to_owned(),
+                max_requests: 50,
+                max_time_secs: 600,
+                depth: 5,
+                max_pages: 100,
+                rate: None,
+                forms: "all".to_owned(),
+                robots: "list".to_owned(),
+                include_destructive: false,
+            },
+            sitemap_command(&["https://profile.example.test/".to_owned()]),
+        );
+        report
+            .backend_refused
+            .push(teapot_api::commands::crawl::BackendRefused {
+                host: "profile.example.test".to_owned(),
+                reason: "backend-refused".to_owned(),
+                count: 1,
+                requests: Vec::new(),
+                message: message.to_owned(),
+                fix: Some(crate::challenge::override_clear_command(
+                    "profile.example.test",
+                )),
+            });
+        let row = JobRow {
+            id: 3,
+            kind: "crawl".to_owned(),
+            state: JobState::Completed.as_str().to_owned(),
+            instance: "previous-engine".to_owned(),
+            started_at_ns: 0,
+            ended_at_ns: Some(1),
+            session: None,
+            scope: serde_json::json!([]),
+            settings: serde_json::json!({}),
+            pass: None,
+            max_requests: None,
+            max_time_ns: None,
+            counters: teapot_store::jobs::JobCounters::default(),
+            end_reason: None,
+            result: Some(serde_json::to_value(&report).expect("report")),
+            reference: None,
+            run: None,
+            accounting: None,
+            pass_path: None,
+            charges: Vec::new(),
+            charge_next: 0,
+        };
+        let shown = shown(&row, None, &Known::EMPTY);
+        let refused = shown.backend_refused.first().expect("kept refusal");
+        assert_eq!(refused.fix, None);
+        assert!(refused.message.starts_with(&message[..40]), "{refused:?}");
+        assert!(
+            refused.message.ends_with(
+                "Since then that runtime override ended when the engine that set it stopped, and no engine is running, so the host uses its configured backend"
+            ),
+            "{refused:?}"
+        );
+        let advice = crate::challenge::backend_refusal_advice(refused);
+        assert_eq!(advice.command, None);
     }
 }

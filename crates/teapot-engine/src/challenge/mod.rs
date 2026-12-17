@@ -274,6 +274,68 @@ pub fn switch_advice(notice: &SwitchNotice) -> Advice {
     advice
 }
 
+/// bn-1bws5: why a job's switch has no runtime override to clear now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverrideNow {
+    /// No engine is running: every runtime override ended with its engine.
+    NoEngine,
+    /// The running engine has no override for the host: it was cleared, or
+    /// the engine that set it stopped.
+    Ended,
+}
+
+impl OverrideNow {
+    /// Why the override is not in effect, as a clause.
+    #[must_use]
+    pub const fn why(self) -> &'static str {
+        match self {
+            Self::NoEngine => {
+                "that runtime override ended when the engine that set it stopped, and no engine is running"
+            }
+            Self::Ended => {
+                "the running engine has no runtime override for it now (it was cleared, or the engine that set it stopped)"
+            }
+        }
+    }
+
+    /// Of `backends`, the running engine's (`None`: no engine), for the
+    /// canonical `host`: `None` while it has a runtime override for it.
+    #[must_use]
+    pub fn of(
+        backends: Option<&crate::upstream::backend::BackendChoice>,
+        host: &str,
+    ) -> Option<Self> {
+        let Some(backends) = backends else {
+            return Some(Self::NoEngine);
+        };
+        let active = teapot_core::names::canonical::canonicalize_server_name(host.as_bytes())
+            .is_ok_and(|host| backends.has_runtime_override(&host));
+        (!active).then_some(Self::Ended)
+    }
+}
+
+/// bn-1bws5: the advice for a job's automatic switch whose runtime override
+/// is no longer in effect.
+///
+/// It is evidence of what the job did, not a live
+/// state, so it offers no `upstream override clear` (that would fail); the
+/// command is the persistent way to present the fingerprint again.
+#[must_use]
+pub fn ended_switch_advice(notice: &SwitchNotice, now: OverrideNow) -> Advice {
+    let why = now.why();
+    let message = format!(
+        "{} is behind {} bot protection; this job switched it to the impersonate backend{}, but {why}, so the host uses its configured backend. To present a browser fingerprint for this host again, run `{}` and restart the engine",
+        notice.host,
+        notice.vendor,
+        notice
+            .flow
+            .map_or_else(String::new, |id| format!(" (flow {id}, tag `challenge`)")),
+        impersonate_command(&notice.host),
+    );
+    Advice::new(AdviceLevel::Warn, "challenge-backend", message)
+        .with_command(impersonate_command(&notice.host))
+}
+
 /// bn-zpj2: the advice for the requests of one host that the selected
 /// upstream backend refused before sending.
 ///

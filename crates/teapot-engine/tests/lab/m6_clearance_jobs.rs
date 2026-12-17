@@ -808,7 +808,7 @@ fn original_challenge_reaching_host_limit_is_counted_before_and_prevents_solve_t
     sender.attach_clearance_solver(browser.clone());
     let jobs = retry_jobs_with_host_limit(&clock, &gate, 1);
 
-    let (stopped, counters) = on_runtime(move |cx| async move {
+    let (stopped, counters, not_cleared) = on_runtime(move |cx| async move {
         let handle = jobs
             .start(&cx, JobSpec::new("scan", json!({})).max_requests(4).solve())
             .await
@@ -836,7 +836,11 @@ fn original_challenge_reaching_host_limit_is_counted_before_and_prevents_solve_t
         admission.sent();
         assert!(sent.blocked().is_some());
         assert!(sent.job_block_accounted());
-        let result = (job.host_stopped(HOST), job.counters());
+        let result = (
+            job.host_stopped(HOST),
+            job.counters(),
+            job.challenged_not_cleared().0,
+        );
         drop(job);
         let _ = handle.finish(json!({}));
         jobs.shutdown("host-limit-before-solve test complete");
@@ -844,6 +848,14 @@ fn original_challenge_reaching_host_limit_is_counted_before_and_prevents_solve_t
     });
 
     assert!(stopped);
+    // bn-38p6y: the host stopped before any solve is still reported.
+    assert_eq!(not_cleared.len(), 1, "{not_cleared:?}");
+    assert_eq!(not_cleared[0].host, HOST);
+    assert_eq!(
+        not_cleared[0].reason,
+        "the job stopped the host after blocked answers in a row before a solve ran"
+    );
+    assert!(!not_cleared[0].failed_solve);
     assert_eq!(counters.sent, 1);
     assert_eq!(counters.blocked, 1, "the original challenge counts once");
     assert_eq!(
@@ -2399,4 +2411,139 @@ fn a_terminal_stop_after_a_count_stop_refuses_the_cleared_retry() {
         let _ = handle.finish(json!({}));
         jobs.shutdown("bn-cke4 terminal after count test complete");
     });
+}
+
+/// bn-38p6y: one plain-HTTP job request that follows `follow` redirects,
+/// sent by a sender with a solver attached (and a far deadline when
+/// `deadline`), in a scan that may solve. Returns the send, the hosts the
+/// job reports as challenged and not cleared, the browser's call count and
+/// the requests the peer saw.
+fn unsolved_challenge_send(
+    answers: Vec<Vec<u8>>,
+    listener: TcpListener,
+    follow: u8,
+    deadline: bool,
+) -> (
+    teapot_engine::sessions::SessionSent,
+    Vec<teapot_engine::clearance::jobs::NotClearedHost>,
+    u64,
+    Vec<Vec<u8>>,
+) {
+    let address = listener.local_addr().expect("peer address");
+    let (requests_rx, peer) = serve_responses_and_count(listener, answers);
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let replay = tcp_replay_client(
+        clock.clone(),
+        &gate,
+        Arc::new(BackendChoice::default()),
+        ImpersonateBackend::spawn("chrome-149", &[]).expect("impersonate backend"),
+        address,
+    );
+    let clearances = Clearances::memory(clock.clone());
+    let browser = Arc::new(FakeBrowser::new(clearances.clone()));
+    let sender = SessionSend::new(replay, Sessions::new(clock.clone())).with_clearances(clearances);
+    sender.attach_clearance_solver(browser.clone());
+    let jobs = retry_jobs(&clock, &gate);
+
+    let (sent, not_cleared) = on_runtime(move |cx| async move {
+        let handle = jobs
+            .start(&cx, JobSpec::new("scan", json!({})).max_requests(4).solve())
+            .await
+            .expect("job starts");
+        let job = handle.job_ref();
+        let mut request = replay_request(address, Scheme::Http);
+        request.kind = WorkKind::Job;
+        request.job = Some(job.id());
+        request.follow = follow;
+        let admission = job
+            .admit(
+                &cx,
+                "bn-38p6y challenged request",
+                &RequestTarget::new("http", HOST, address.port()),
+            )
+            .await
+            .expect("request admitted");
+        let sender = if deadline {
+            sender.with_deadline(cx.now() + Duration::from_secs(60), "the probe's deadline")
+        } else {
+            sender
+        };
+        let sent = sender
+            .send(
+                &cx,
+                SessionRequest::new(request, None)
+                    .with_options(SendOptions::default().in_job(job.clone())),
+            )
+            .await
+            .expect("challenged request is returned");
+        admission.sent();
+        if !sent.job_block_accounted() {
+            job.record_block(HOST, sent.blocked());
+        }
+        let (not_cleared, _) = job.challenged_not_cleared();
+        drop(job);
+        let _ = handle.finish(json!({}));
+        jobs.shutdown("bn-38p6y test complete");
+        (sent, not_cleared)
+    });
+    let requests = requests_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("peer request count");
+    peer.join().expect("peer");
+    (
+        sent,
+        not_cleared,
+        browser.calls.load(Ordering::Acquire),
+        requests,
+    )
+}
+
+const CHALLENGE: &[u8] = b"HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+/// bn-38p6y: a challenge on a redirect hop is never solved (resending the
+/// request could repeat the hop before it), and the scan still lists the
+/// host as challenged and not cleared, with why.
+#[test]
+fn a_challenge_on_a_redirect_hop_is_reported_as_not_cleared() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let redirect = format!(
+        "HTTP/1.1 302 Found\r\nLocation: http://{HOST}:{}/challenged\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        address.port()
+    )
+    .into_bytes();
+    let (sent, not_cleared, calls, requests) =
+        unsolved_challenge_send(vec![redirect, CHALLENGE.to_vec()], listener, 1, false);
+
+    assert_eq!(requests.len(), 2, "the chain is not sent again");
+    assert_eq!(sent.replayed.hops.len(), 2);
+    assert!(sent.blocked().is_some());
+    assert_eq!(calls, 0, "no solve for a redirect hop's challenge");
+    assert_eq!(not_cleared.len(), 1, "{not_cleared:?}");
+    assert_eq!(not_cleared[0].host, HOST);
+    assert_eq!(
+        not_cleared[0].reason,
+        "the challenge answered a redirect hop, and sending the request again could repeat the hops before it, so no solve ran"
+    );
+    assert!(!not_cleared[0].failed_solve);
+}
+
+/// bn-38p6y: a challenged send with a deadline (a check's timing probe)
+/// runs no follow-up, and the scan still lists the host, with why.
+#[test]
+fn a_challenged_deadline_send_is_reported_as_not_cleared() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let (sent, not_cleared, calls, requests) =
+        unsolved_challenge_send(vec![CHALLENGE.to_vec()], listener, 0, true);
+
+    assert_eq!(requests.len(), 1, "nothing is sent again");
+    assert!(sent.blocked().is_some());
+    assert_eq!(calls, 0, "a timing probe starts no solve");
+    assert_eq!(not_cleared.len(), 1, "{not_cleared:?}");
+    assert_eq!(not_cleared[0].host, HOST);
+    assert_eq!(
+        not_cleared[0].reason,
+        "the challenge answered a timing probe, which runs no follow-up, so no solve ran"
+    );
 }

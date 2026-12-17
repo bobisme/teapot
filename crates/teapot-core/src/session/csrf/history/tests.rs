@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::flow::{HttpVersion, RequestLine, Timing, WireBytes};
+use crate::session::csrf::CallerSet;
 use time::macros::datetime;
 
 fn url() -> Url {
@@ -178,7 +179,7 @@ fn substitution_changes_only_the_rotated_fields_in_place() {
         &page("chk-0001", "csrf-0001"),
         &page("chk-0002", "csrf-0002"),
     );
-    let replaced = substitute_fields(&mut request, &mut body, &rotations, &BTreeSet::new());
+    let replaced = substitute_fields(&mut request, &mut body, &rotations, &CallerSet::default());
     assert_eq!(replaced.len(), 2);
     assert_eq!(
         String::from_utf8(body.expect("body")).expect("text"),
@@ -197,7 +198,7 @@ fn a_skipped_name_is_left_alone() {
         &page("chk-0001", "csrf-0001"),
         &page("chk-0002", "csrf-0002"),
     );
-    let skip: BTreeSet<String> = ["checkout_token".to_owned()].into();
+    let skip: CallerSet = std::iter::once("Checkout_Token").collect();
     let replaced = substitute_fields(&mut request, &mut body, &rotations, &skip);
     assert_eq!(replaced.len(), 1);
     assert!(
@@ -321,7 +322,12 @@ fn run(
 ) -> (String, String, Plan) {
     let wanted = request_fields(&request, body.as_deref());
     let plan = plan(&wanted, &page_with(recorded), &page_with(fresh));
-    substitute_fields(&mut request, &mut body, &plan.rotations, &BTreeSet::new());
+    substitute_fields(
+        &mut request,
+        &mut body,
+        &plan.rotations,
+        &CallerSet::default(),
+    );
     let target = request.line.as_ref().map_or_else(String::new, |l| {
         String::from_utf8_lossy(l.target.as_bytes()).into_owned()
     });
@@ -453,7 +459,12 @@ fn a_second_form_token_is_a_source_slot_too() {
     let mut body = body;
     let wanted = request_fields(&request, body.as_deref());
     let made = plan(&wanted, &recorded, &fresh);
-    substitute_fields(&mut request, &mut body, &made.rotations, &BTreeSet::new());
+    substitute_fields(
+        &mut request,
+        &mut body,
+        &made.rotations,
+        &CallerSet::default(),
+    );
     assert_eq!(
         String::from_utf8_lossy(body.as_deref().unwrap_or_default()),
         "csrf_token=new-form-2&qty=1"
@@ -465,4 +476,53 @@ fn a_second_form_token_is_a_source_slot_too() {
     let made = plan(&wanted, &recorded, &one);
     assert_eq!(made.rotations, Vec::new());
     assert_eq!(made.ambiguous, ["csrf_token"]);
+}
+
+/// bn-2maao: a numbered edit (`form#2:csrf_token=...`) is the caller's for
+/// that one field: the other field of the name is still refreshed. A name
+/// written whole leaves every field of it alone.
+#[test]
+fn a_caller_occurrence_leaves_the_other_fields_of_its_name_refreshed() {
+    let two = |a: &str, b: &str| {
+        format!(
+            "<form><input type=hidden name=csrf_token value={a}></form>\
+             <form><input type=hidden name=csrf_token value={b}></form>"
+        )
+    };
+    let recorded = page_fields(&url(), &html(), two("old-form-1", "old-form-2").as_bytes());
+    let fresh = page_fields(&url(), &html(), two("new-form-1", "new-form-2").as_bytes());
+    let sent = "csrf_token=old-form-1&csrf_token=caller-0009&qty=1";
+    let edit = |text: &str| {
+        let sets = [text.to_owned()];
+        crate::edit::parse_edits(
+            &crate::edit::EditArgs {
+                sets: &sets,
+                headers: &[],
+                body: None,
+            },
+            &mut crate::edit::NoSources,
+        )
+        .expect("edit")
+    };
+    let refreshed = |skip: &CallerSet| {
+        let (mut request, mut body) = form_post(sent);
+        let wanted: Vec<RequestField> = request_fields(&request, body.as_deref())
+            .into_iter()
+            .filter(|f| !skip.skips(&f.carried, f.index))
+            .collect();
+        let made = plan(&wanted, &recorded, &fresh);
+        substitute_fields(&mut request, &mut body, &made.rotations, skip);
+        String::from_utf8_lossy(body.as_deref().unwrap_or_default()).into_owned()
+    };
+    let second = CallerSet::of_edits(&edit("form#2:csrf_token=caller-0009"));
+    assert_eq!(
+        refreshed(&second),
+        "csrf_token=new-form-1&csrf_token=caller-0009&qty=1"
+    );
+    let whole = CallerSet::of_edits(&edit("form:csrf_token=caller-0009"));
+    assert_eq!(
+        refreshed(&whole),
+        sent,
+        "a name written whole is left alone"
+    );
 }

@@ -1162,6 +1162,67 @@ fn create_over_a_table_keeps_the_probe_the_principal_and_the_comments() {
     );
 }
 
+/// bn-2t84m: a create with no declaration key (no login, logged-out rule
+/// or header) still loads and checks `config.toml`: an invalid declaration
+/// of another session refuses it, and no row is made.
+#[test]
+fn create_without_declaration_keys_refuses_an_invalid_config() {
+    let (_tmp, root) = lab();
+    write(
+        &root,
+        ".teapot/config.toml",
+        "[sessions.alice]\nprobe = \"ftp://bad.example\"\n",
+    );
+    let out = run(
+        &root,
+        &[
+            "sessions",
+            "create",
+            "bob",
+            "--domain",
+            "app.example.test",
+            "--cookie",
+            "theme=dark",
+            "--json",
+        ],
+    );
+    assert!(!out.status.success(), "{out:?}");
+    // With the config made valid, bob was never created.
+    write(&root, ".teapot/config.toml", "");
+    let shown = run(&root, &["sessions", "show", "bob", "--json"]);
+    assert!(!shown.status.success(), "{shown:?}");
+    assert!(spoken(&shown).contains("no-such-session"), "{shown:?}");
+}
+
+/// bn-2t84m: the reply of a create, dry run or not, is the effective
+/// declaration: a login or logged-out rule the table keeps and the command
+/// did not give is in it, as `sessions show` then says.
+#[test]
+fn create_replies_with_the_keys_the_table_keeps() {
+    let (_tmp, root) = lab();
+    write(
+        &root,
+        ".teapot/config.toml",
+        "[sessions.alice]\nlogin = \"login-alice\"\n\n[sessions.bob]\nlogged-out = \"status:403\"\n",
+    );
+    for dry in [true, false] {
+        let mut args = vec!["sessions", "create", "alice", "--logged-out", "status:401"];
+        if dry {
+            args.push("--dry-run");
+        }
+        let created = json(&root, &args, 0);
+        assert_eq!(created["session"]["login"], "login-alice", "{created}");
+        assert_eq!(created["session"]["logged_out"], "status:401", "{created}");
+    }
+    let created = json(
+        &root,
+        &["sessions", "create", "bob", "--login", "login-bob"],
+        0,
+    );
+    assert_eq!(created["session"]["login"], "login-bob", "{created}");
+    assert_eq!(created["session"]["logged_out"], "status:403", "{created}");
+}
+
 /// The `[sessions]` section of the project's `config.toml`, as the loader
 /// reads it.
 fn declared_sessions(root: &Path) -> teapot_store::config::sessions::Sessions {

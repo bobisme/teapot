@@ -15,12 +15,12 @@
 //! The flow's origin is `replay` and it has no parent; its work kind on the
 //! stop path is `send`.
 
-use std::collections::BTreeSet;
 use std::future::Future;
 use std::io::Read as _;
 use std::path::Path;
 use std::time::Duration;
 use teapot_api::registry::{ArgClass, CommandLine};
+use teapot_core::session::csrf::CallerSet;
 
 use asupersync::Cx;
 use teapot_api::commands::flows::RequestRepresentation;
@@ -701,9 +701,9 @@ impl Handler<EngineCtx> for RequestsSend {
                     &reader,
                     &built.destination,
                     &built.message,
-                    &BTreeSet::new(),
+                    &CallerSet::default(),
                 )
-                .map(|found| refresh::Refresh::new(found, BTreeSet::new(), None))
+                .map(|found| refresh::Refresh::new(found, CallerSet::default(), None))
             } else {
                 None
             };

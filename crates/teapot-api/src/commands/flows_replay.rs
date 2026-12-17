@@ -453,7 +453,9 @@ impl Command for FlowsReplay {
              with Path=/ and is never dropped; a page cookie keeps its real Domain \
              and Path, so the same name on another path is another cookie and both \
              are sent, the longer path first, and a set or deletion changes only the \
-             cookie of the same identity. Names you wrote are never touched. A name \
+             cookie of the same identity. Names you wrote are never touched; a numbered \
+             edit (form#2:, query#2:) writes that one field, so the others of the \
+             name are still refreshed. A name \
              the request carries twice stays as written, and a page cookie of that \
              name that would be sent to the request's URL, or a header over the \
              cap, fails closed (one on another path is kept apart and sent \

@@ -1485,7 +1485,7 @@ expression: pretty(schema)
             "type": "array"
           },
           "challenged_not_cleared": {
-            "description": "bn-dmw5: hosts that answered with a challenge and were not cleared,\nwith the reason: a contained solve failed (it timed out, the\nbrowser failed, or the retry after it was challenged again), or no\nsolve ran (no Chromium, `--no-solve`). One solve at most runs per\nhost in a scan; after it fails the host's later work is skipped.\nThe first [`LISTED`]; omitted when none.",
+            "description": "bn-dmw5: hosts that answered with a challenge and were not cleared,\nwith the reason: a contained solve failed (it timed out, the\nbrowser failed, or the retry after it was challenged again), or no\nsolve ran (no Chromium, `--no-solve`, a challenge on a redirect hop,\na timing probe, a request that may already have acted, a host\nstopped for blocked answers in a row; bn-38p6y). One solve at most runs per\nhost in a scan; after it fails the host's later work is skipped.\nThe first [`LISTED`]; omitted when none.",
             "items": {
               "$ref": "#/$defs/ScanNotCleared"
             },

@@ -226,7 +226,7 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
     message: Message,
     label: String,
     written: &mut u64,
-    caller_set: Option<&std::collections::BTreeSet<String>>,
+    caller_set: Option<&teapot_core::session::csrf::CallerSet>,
 ) -> Result<Answer, Stop> {
     let destination = &target.destination;
     let request_target = RequestTarget::new(
@@ -253,8 +253,8 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
     send.tags = vec![TAG.to_owned()];
     send.job = Some(job.id());
     let mut options = SendOptions::default().in_job(job.clone());
-    if let Some(names) = caller_set {
-        options = options.set_by_caller(names.iter().cloned());
+    if let Some(fields) = caller_set {
+        options = options.caller_set(fields.clone());
     }
     let request = SessionRequest::new(send, env.session.clone()).with_options(options);
     // Boxed: a send's future is large (clippy large_futures).
