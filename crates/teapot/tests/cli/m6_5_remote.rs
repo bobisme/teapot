@@ -1406,6 +1406,96 @@ fn an_attach_names_its_first_sessions_project_root_in_every_later_session() {
     world.stop();
 }
 
+/// bn-2w3gf: the project's real directory holds a character the remote
+/// shell cannot be given (`#`), and `--project` names it by a link that
+/// passes. The attach is refused, naming the directory and the character;
+/// it does not go on bound to the link, which a later repoint would send to
+/// another project. No ssh of the attach is left.
+#[test]
+fn an_attach_whose_project_root_cannot_be_named_is_refused() {
+    let world = World::new();
+    let Some(sshd) = needs(Facility::Sshd, Sshd::start(&world)) else {
+        return;
+    };
+    let real = world.root().join("real#1");
+    fs::create_dir_all(&real).expect("made");
+    let real = fs::canonicalize(&real).expect("the project");
+    let real_text = real.to_str().expect("utf-8").to_owned();
+    let started = world
+        .command(&[
+            "proxy",
+            "start",
+            "--detach",
+            "--listen",
+            "127.0.0.1:0",
+            "--project",
+            &real_text,
+            "--json",
+        ])
+        .output()
+        .expect("teapot runs");
+    assert_eq!(code(&started), 0, "{}", stderr(&started));
+    let links = world.root().join("links");
+    fs::create_dir_all(&links).expect("made");
+    let link = links.join("my proj");
+    std::os::unix::fs::symlink(&real, &link).expect("a link");
+    let mut tui = Tui::open_with(&world, &sshd, &[("TEAPOT_TEST_TUI_PROJECT", Some(&link))]);
+    let exit = tui.wait_exit();
+    let seen = plain(&tui.seen());
+    assert_eq!(exit, Some(1), "{seen}");
+    assert!(seen.contains("real#1"), "{seen}");
+    assert!(seen.contains("remote-project-path"), "{seen}");
+    // `plain` drops the blanks.
+    assert!(seen.contains("cannotattach"), "{seen}");
+    teapot_test_support::procs::wait_none_left(world.tui_tmp.path(), GUARD)
+        .expect("no ssh of the attach is left");
+    let stopped = world
+        .command(&["proxy", "stop", "--timeout", "10", "--project", &real_text])
+        .output()
+        .expect("teapot runs");
+    assert_eq!(code(&stopped), 0, "{}", stderr(&stopped));
+}
+
+/// bn-2w3gf (th-3of95h): the project's real directory has a byte that is
+/// not UTF-8, so the pipe cannot name it in its welcome. `--project` is an
+/// ASCII link to it. The attach is refused all the same, and does not go on
+/// bound to the link. No ssh of the attach is left.
+#[test]
+fn an_attach_whose_project_root_is_not_utf8_is_refused() {
+    use std::os::unix::ffi::OsStringExt as _;
+    let world = World::new();
+    let Some(sshd) = needs(Facility::Sshd, Sshd::start(&world)) else {
+        return;
+    };
+    let real = world.root().join(std::ffi::OsString::from_vec(vec![
+        b'r', b'e', b'a', b'l', 0xff,
+    ]));
+    fs::create_dir_all(&real).expect("made");
+    let links = world.root().join("links");
+    fs::create_dir_all(&links).expect("made");
+    let link = links.join("my proj");
+    std::os::unix::fs::symlink(&real, &link).expect("a link");
+    let project = |args: &[&str]| {
+        let mut cmd = world.command(args);
+        cmd.arg("--project").arg(&link).arg("--json");
+        cmd.output().expect("teapot runs")
+    };
+    let started = project(&["proxy", "start", "--detach", "--listen", "127.0.0.1:0"]);
+    assert_eq!(code(&started), 0, "{}", stderr(&started));
+    let mut tui = Tui::open_with(&world, &sshd, &[("TEAPOT_TEST_TUI_PROJECT", Some(&link))]);
+    let exit = tui.wait_exit();
+    let seen = plain(&tui.seen());
+    assert_eq!(exit, Some(1), "{seen}");
+    assert!(seen.contains("remote-project-path"), "{seen}");
+    // `plain` drops the blanks.
+    assert!(seen.contains("cannotattach"), "{seen}");
+    assert!(seen.contains("notUTF-8"), "{seen}");
+    teapot_test_support::procs::wait_none_left(world.tui_tmp.path(), GUARD)
+        .expect("no ssh of the attach is left");
+    let stopped = project(&["proxy", "stop", "--timeout", "10"]);
+    assert_eq!(code(&stopped), 0, "{}", stderr(&stopped));
+}
+
 /// bn-w1ky2: the engine at the attach's project root changes: it stops
 /// and a new one starts there. The kept sessions end with the old engine;
 /// each new session names the same root and reaches the new engine, whose

@@ -813,12 +813,14 @@ impl Remote {
         // bn-w1ky2: the attach is bound to the canonical project root its
         // first session found; every later session names it absolutely, so
         // a new session and a kept one name the same project.
-        if let Some(root) = conn
-            .pipe_project_root()
-            .and_then(|root| remote_dir(Path::new(&root)).ok())
-        {
-            shared.remote.dir = Some(root);
-        }
+        // bn-2w3gf: a root `remote_dir` refuses cannot be named to the
+        // remote shell, and keeping `--project` instead would let a link
+        // that is repointed later send the later sessions to another
+        // project. So the attach is refused, not left half bound (`shared`
+        // and `conn` end the master and the session as they drop).
+        // A welcome with no root (a real directory whose path is not UTF-8,
+        // or an older teapot on the remote) is refused the same way.
+        shared.remote.dir = Some(attach_root(conn.pipe_project_root().as_deref())?);
         check_attach_dir(&shared.dir).map_err(|e| e.command())?;
         match socket_file(&shared.socket) {
             Ok(SocketFile::Socket { .. }) if master_answers(&shared.socket) => Ok((shared, conn)),
@@ -1756,9 +1758,32 @@ fn control_error(e: &SocketDirError) -> CommandError {
     }
 }
 
+/// bn-2w3gf: the canonical project root an attach's first session found,
+/// for the remote shell, or the refusal that names it and what is wrong
+/// with it (or that there is none).
+fn attach_root(root: Option<&str>) -> Result<String, CommandError> {
+    let Some(root) = root else {
+        return Err(CommandError::usage(
+            reason::PROJECT_PATH,
+            "the remote teapot named no real directory for the project: its path is not UTF-8, or that teapot is older than this one; a TUI attach names the real directory in every later session, so it cannot attach to this project; make --project name a directory whose real path is ASCII letters, digits, blanks and / . _ - + @ % , : = only, and keep both teapots the same version".to_owned(),
+        ));
+    };
+    dir_fault(Path::new(root))
+        .map(|()| root.to_owned())
+        .map_err(|why| {
+            CommandError::usage(
+                reason::PROJECT_PATH,
+                format!(
+                    "the project's real directory on the remote host is {root:?}, and {why}, so the TUI cannot name it in its later sessions and cannot attach to this project; make --project name a directory whose real path uses only ASCII letters, digits, blanks and {} (symbolic links are resolved)",
+                    DIR_CHARS.trim_start()
+                ),
+            )
+        })
+}
+
 /// `dir` for the remote shell: absolute, and in [`DIR_CHARS`].
 fn remote_dir(dir: &Path) -> Result<String, CommandError> {
-    let refused = |why: &str| {
+    dir_fault(dir).map_err(|why| {
         CommandError::usage(
             reason::PROJECT_PATH,
             format!(
@@ -1766,23 +1791,26 @@ fn remote_dir(dir: &Path) -> Result<String, CommandError> {
                 DIR_CHARS.trim_start()
             ),
         )
-    };
-    let text = dir
-        .to_str()
-        .ok_or_else(|| refused("this one is not UTF-8"))?;
+    })?;
+    Ok(dir.to_str().unwrap_or_default().to_owned())
+}
+
+/// What is wrong with `dir` as a remote directory, if anything.
+fn dir_fault(dir: &Path) -> Result<(), String> {
+    let text = dir.to_str().ok_or("this one is not UTF-8")?;
     if !text.starts_with('/') {
-        return Err(refused("this one is not absolute"));
+        return Err("this one is not absolute".to_owned());
     }
     if let Some(c) = text
         .chars()
         .find(|c| !c.is_ascii_alphanumeric() && !DIR_CHARS.contains(*c))
     {
-        return Err(refused(&format!(
+        return Err(format!(
             "this one holds {}, which no quoting carries safely through every remote shell",
             c.escape_default()
-        )));
+        ));
     }
-    Ok(text.to_owned())
+    Ok(())
 }
 
 /// bn-1n7m: the inputs that name a file this process reads and sends as
