@@ -584,12 +584,15 @@ for this backend (`bn-3v5y`) moved from release 1.1 to M7. See
   and all of them are masked. A body with more than 16 key labels is
   masked whole. The markup between its lines is kept; tag and
   attribute names are written as they are (`bn-207fy`). The same closing
-  rule holds in free text, headers and JSON strings, where a key with no
-  whole `END` line runs to the next quote or the end of the text, so a
-  mask never crosses a quote. Other formats are still read one node at a time:
-  a secret split across nodes by markup is not matched. A PGP private key
-  block and the SSH2 and PuTTY key files are not secret formats the
-  redactor knows.
+  rule holds in free text, headers, JSON strings and form values, where a
+  key with no whole `END` line runs to the end of the text, whatever quote
+  stands after it (`bn-g2eoi`). The same rule reads a PGP private key
+  block (`BEGIN PGP PRIVATE KEY BLOCK`), an SSH2 key file (`---- BEGIN SSH2
+  [ENCRYPTED] PRIVATE KEY ----`) and a PuTTY key file (from its
+  `PuTTY-User-Key-File-N:` line to the end of its `Private-MAC:` or
+  `Private-Hash:` line), each closing at its own kind's line only
+  (`bn-1lrko`). Other formats are still read one node at a time:
+  a secret split across nodes by markup is not matched.
   See [Capture](capture.md) and [M5 exit §9](../notes/m5-exit.md#9-decisions-and-deviations-of-m5).
 - TUI updates are scheduled around input and render ticks. The flow table
   displays up to the newest 100,000 matches for the current filter. Initial

@@ -36,13 +36,14 @@
 //! attribute name holding a secret format masks the body whole, since a
 //! name is written back as it is.
 //!
-//! A PEM private key is read across parts too (bn-207fy, review
-//! cr-1pv26f): a read before the one that writes collects the text of every
+//! A private key (PEM, PGP armor, SSH2 or `PuTTY` file, bn-1lrko) is read
+//! across parts too (bn-207fy, review cr-1pv26f): a read before the one that writes collects the text of every
 //! text node, CDATA section, raw text, comment, PI and attribute value, in
 //! document order ([`Redactor::across_nodes`]), and the read that writes
 //! masks what a key found there covers in each of them ([`Out::node`]). A
-//! key runs from its opening line to a whole closing line of its label, or
-//! to the end of the body. So a key whose lines markup splits keeps no
+//! key runs from its opening line to a whole closing line of its own kind
+//! (a `PuTTY` file's to the end of its `Private-MAC:` value), or to the end
+//! of the body, quotes included. So a key whose lines markup splits keeps no
 //! line, wherever it opens or closes, and the markup between them is kept.
 //!
 //! Both readers are one pass with a token cap and one body-wide [`Budget`],
@@ -165,7 +166,7 @@ impl Redactor {
 }
 
 impl Redactor {
-    /// Where a PEM private key stands across the parts of `bytes`
+    /// Where a private key (PEM, PGP, SSH2 or `PuTTY`) stands across the parts of `bytes`
     /// (bn-207fy, review cr-1pv26f), in the places of the text of every part
     /// end to end ([`Out::node`]: text nodes, CDATA sections, raw text,
     /// comments, PIs and attribute values, in document order, decoded as
@@ -180,9 +181,11 @@ impl Redactor {
     /// stands among every part). Where each key closes is judged once, in
     /// the view of every part, by the one rule of [`super::pem_spans`]:
     /// every opening line starts its own key, inside another or not, which
-    /// runs to the first whole closing line of its own label after it, in
-    /// any part, or with none to `usize::MAX`, past the last part; the
-    /// union is masked. Past [`super::MAX_PEM_LABELS`] labels, `None`.
+    /// runs to the first whole closing line of its own kind after it (the
+    /// same armor name; the same SSH2 name; a `PuTTY` file's
+    /// `Private-MAC:` or `Private-Hash:` line and its value), in any part,
+    /// or with none to `usize::MAX`, past the last part; the union is
+    /// masked. Past [`super::MAX_PEM_LABELS`] kinds of key, `None`.
     fn across_nodes(&self, bytes: &[u8], kind: Markup) -> Option<Vec<Range<usize>>> {
         let budget = Budget::default();
         let limit = bytes.len().checked_mul(2)?.checked_add(64)?;
@@ -208,9 +211,9 @@ impl Redactor {
         heads.extend(
             super::pem_openings(&c.text)
                 .into_iter()
-                .map(|(r, label)| (place(r.start)..place(r.end - 1) + 1, label)),
+                .map(|(r, end)| (place(r.start)..place(r.end - 1) + 1, end)),
         );
-        super::pem_spans(&c.all, &c.all_bounds, &heads, None)
+        super::pem_spans(&c.all, &c.all_bounds, &heads)
     }
 
     /// One read of a declared markup body, as the first read of

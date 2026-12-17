@@ -1915,3 +1915,221 @@ mod pem_keys_model {
         }
     }
 }
+
+/// bn-1lrko: a PGP, SSH2 or `PuTTY` key whose lines markup splits into
+/// separate nodes is masked from its opening line to its closing line (to
+/// the end of the text with none), in HTML and in XML, and the text after
+/// a closing line is kept.
+#[test]
+fn a_pgp_ssh2_or_putty_key_split_into_nodes_keeps_no_line() {
+    let [a, b, c] = KEY_LINES;
+    let keys: Vec<(&str, Vec<String>, &str)> = vec![
+        (
+            "pgp",
+            vec![
+                "-----BEGIN PGP PRIVATE KEY BLOCK-----".into(),
+                "Version: x".into(),
+                a.into(),
+                b.into(),
+                c.into(),
+            ],
+            "-----END PGP PRIVATE KEY BLOCK-----",
+        ),
+        (
+            "ssh2",
+            vec![
+                "---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----".into(),
+                "Comment: \"k\"".into(),
+                a.into(),
+                b.into(),
+                c.into(),
+            ],
+            "---- END SSH2 ENCRYPTED PRIVATE KEY ----",
+        ),
+        (
+            "putty",
+            vec![
+                "PuTTY-User-Key-File-3: ssh-ed25519".into(),
+                "Encryption: none".into(),
+                a.into(),
+                "Private-Lines: 2".into(),
+                b.into(),
+                c.into(),
+            ],
+            "Private-MAC: 0123abcd",
+        ),
+    ];
+    for (ct, sep, before, after) in [
+        (
+            "text/html",
+            "<br>",
+            "<html><body><p>",
+            "</p><p>keep</p></body></html>",
+        ),
+        (
+            "text/html",
+            "</p>\n<p>",
+            "<html><body><p>",
+            "</p><p>keep</p></body></html>",
+        ),
+        (
+            "text/html",
+            "<!-- x -->",
+            "<html><body><p>",
+            "</p><p>keep</p></body></html>",
+        ),
+        ("text/xml", "</l><l>", "<doc><l>", "</l><t>keep</t></doc>"),
+        (
+            "text/xml",
+            "<![CDATA[\n]]>",
+            "<doc><l>",
+            "</l><t>keep</t></doc>",
+        ),
+    ] {
+        for (name, lines, close) in &keys {
+            for end in [true, false] {
+                let mut all = lines.clone();
+                if end {
+                    all.push((*close).to_owned());
+                }
+                let body = format!("{before}{}{after}", all.join(sep));
+                let out = run(&Redactor::standard(), ct, &body);
+                assert!(!whole(&out), "{ct} {name} {sep:?} {end}: read: {out}");
+                assert_eq!(
+                    key_piece(&out, &KEY_LINES),
+                    None,
+                    "{ct} {name} {sep:?}, closing line {end}: {out}"
+                );
+                assert!(!out.contains("0123abcd") || !end, "{ct} {name}: {out}");
+                if end {
+                    assert!(out.contains("keep"), "{ct} {name} {sep:?}: {out}");
+                }
+            }
+        }
+    }
+}
+
+/// bn-1lrko, review th-3u8gwg: the value of a `PuTTY` `Private-MAC:` or
+/// `Private-Hash:` line is masked with the key when markup puts it in the
+/// next node: a span, a comment, CDATA, an element of its own.
+#[test]
+fn a_putty_mac_value_in_the_next_node_is_masked() {
+    let [a, b, _] = KEY_LINES;
+    for marker in ["Private-MAC:", "Private-Hash:"] {
+        let head = |br: &str| {
+            format!("PuTTY-User-Key-File-3: ssh-rsa{br}Private-Lines: 1{br}{a}{br}{b}{br}")
+        };
+        let (h, x) = (head("<br>"), head("<br/>"));
+        for (ct, body) in [
+            (
+                "text/html",
+                format!(
+                    "<html><body><p>{h}{marker} <span>0123abcd</span></p><p>keep</p></body></html>"
+                ),
+            ),
+            (
+                "text/html",
+                format!("<p>{h}{marker} <!--0123abcd--><b>4567</b></p><p>keep</p>"),
+            ),
+            (
+                "text/html",
+                format!("<p>{h}{marker}<i> 01</i><i>23ab</i><i>cd</i></p><p>keep</p>"),
+            ),
+            (
+                "text/xml",
+                format!("<doc><l>{x}{marker} <s>0123abcd</s></l><t>keep</t></doc>"),
+            ),
+            (
+                "text/xml",
+                format!("<doc><l>{x}{marker} <![CDATA[0123abcd]]></l><t>keep</t></doc>"),
+            ),
+        ] {
+            let out = run(&Redactor::standard(), ct, &body);
+            assert!(!whole(&out), "{ct} {marker}: read: {out}");
+            assert_eq!(key_piece(&out, &KEY_LINES), None, "{ct} {marker}: {out}");
+            for piece in ["0123", "abcd", "4567", "23ab"] {
+                assert!(!out.contains(piece), "{ct} {marker} {piece}: {out}");
+            }
+            assert!(out.contains("keep"), "{ct} {marker}: {out}");
+        }
+    }
+}
+
+/// bn-1lrko, review th-3u8gwg rounds 2 and 3: the value is the whole run of
+/// spaces, tabs and hex digits after the marker, whatever its length, across
+/// nodes; the first other byte ends it.
+#[test]
+fn a_putty_mac_value_of_any_length_after_any_space_run_is_masked() {
+    let [a, b, _] = KEY_LINES;
+    for marker in ["Private-MAC:", "Private-Hash:"] {
+        for (spaces, digits) in [(0, 64), (1, 100), (128, 64), (129, 100), (1000, 300)] {
+            let sp = " ".repeat(spaces);
+            let f = "f".repeat(digits);
+            for (ct, body) in [
+                (
+                    "text/html",
+                    format!(
+                        "<p>PuTTY-User-Key-File-3: ssh-rsa<br>Private-Lines: 1<br>{a}<br>{b}<br>{marker}<span>{sp}{f}</span></p><p>zz keep</p>"
+                    ),
+                ),
+                (
+                    "text/xml",
+                    format!(
+                        "<doc><l>PuTTY-User-Key-File-3: ssh-rsa<br/>Private-Lines: 1<br/>{a}<br/>{b}<br/>{marker}<s>{sp}</s><s>{f}</s></l><t>zz keep</t></doc>"
+                    ),
+                ),
+            ] {
+                let out = run(&Redactor::standard(), ct, &body);
+                let what = format!("{ct} {marker} {spaces} {digits}");
+                assert!(!whole(&out), "{what}: read");
+                assert!(!out.contains("ff"), "{what}: {out}");
+                assert_eq!(key_piece(&out, &KEY_LINES), None, "{what}");
+                // A byte that is not hex ends the value: the text is kept.
+                assert!(out.contains("zz keep"), "{what}: {out}");
+            }
+        }
+    }
+}
+
+/// bn-1lrko, review th-36btc5: a `PuTTY` opening followed by very many
+/// adjacent `Private-MAC:` nodes (no line break between them) costs work
+/// linear in the body: eight times the nodes, about eight times the work,
+/// counted by the meter, not by the clock.
+#[test]
+fn many_putty_closing_markers_are_read_in_linear_work() {
+    use crate::redact::work;
+    const MASK_STR: &str = "[REDACTED]";
+    let r = Redactor::standard();
+    for (ct, open, close, node) in [
+        (
+            "text/html",
+            "<p>PuTTY-User-Key-File-3: ssh-rsa",
+            "</p>",
+            "<span>Private-MAC: 00</span>",
+        ),
+        (
+            "text/xml",
+            "<doc>PuTTY-User-Key-File-3: ssh-rsa",
+            "</doc>",
+            "<s>Private-Hash: 00</s>",
+        ),
+        // Each marker followed by a long run of spaces and a long hex run.
+        (
+            "text/html",
+            "<p>PuTTY-User-Key-File-3: ssh-rsa",
+            "</p>",
+            "<span>Private-MAC:                                                                                                                                                                                                                                                                   ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff</span>",
+        ),
+    ] {
+        let mut used = Vec::new();
+        for n in [2000, 16000] {
+            let body = format!("{open}{}{close}", node.repeat(n));
+            let out = r.body_bytes(&typed(ct), body.as_bytes());
+            let out = String::from_utf8(out).expect("utf8");
+            // The key closes at its first marker; the first node is masked.
+            assert!(out.contains(MASK_STR), "{ct} {n}");
+            used.push(work::take_used());
+        }
+        assert!(used[1] < 12 * used[0], "{ct}: {used:?}");
+    }
+}

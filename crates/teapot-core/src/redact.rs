@@ -55,9 +55,12 @@
 //!
 //! The mask is the text `[REDACTED]`, everywhere, so a value is recognisably
 //! redacted in every format. Masks never contain a quote, a backslash or a
-//! delimiter of the structure they sit in, and pattern matches never cross a
-//! quote, so a redacted JSON body is still JSON and a redacted HAR is still a
-//! valid HAR. Redaction is idempotent.
+//! delimiter of the structure they sit in, and the secret format patterns
+//! never cross a quote, so a redacted JSON body is still JSON and a redacted
+//! HAR is still a valid HAR. The one exception is a private key (PEM, PGP,
+//! SSH2 or `PuTTY`, [`pem_spans`]): with no closing line it runs to the end of
+//! the text, past quotes, and what it masks is the mask alone, which holds no
+//! quote. Redaction is idempotent.
 //!
 //! This is a list of what is known, not a proof that no secret is left: a
 //! credential in an arbitrary field of an arbitrary body with no known format
@@ -556,124 +559,165 @@ const FORMATS: &[&str] = &[
     r"\bxox[abprs]-[A-Za-z0-9-]{10,}",
     r"\b(?:[sr]k|whsec)_(?:live_|test_)?[A-Za-z0-9]{16,}",
     r"\bAIza[0-9A-Za-z_-]{35,}",
-    r#"-----BEGIN [A-Z ]*PRIVATE KEY-----[^"]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)"#,
+    // PEM and PGP armor (`-----BEGIN PGP PRIVATE KEY BLOCK-----`), SSH2
+    // (`---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----`) and `PuTTY` files
+    // (`PuTTY-User-Key-File-3: ..` to its `Private-MAC:` line): bn-1lrko.
+    // The pattern is the cut-body rule's view of the key ([`cut`]); where a
+    // key really ends is [`pem_spans`]'s rule.
+    r#"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----[^"]*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|\z)"#,
+    r#"---- BEGIN SSH2 (?:ENCRYPTED )?PRIVATE KEY ----[^"]*?(?:---- END SSH2 (?:ENCRYPTED )?PRIVATE KEY ----|\z)"#,
+    r#"PuTTY-User-Key-File-[0-9]+:[^"]*?(?:Private-(?:MAC|Hash):|\z)"#,
 ];
 
-/// The opening line of a PEM private key, its label (`RSA `, `EC `, empty)
-/// captured: the one format of [`FORMATS`] that runs over lines, as the
-/// markup readers look for it across the parts of a body (bn-207fy, review
-/// cr-1pv26f, [`markup`]). There a key runs from this line to the first
-/// whole closing line of the same label, in any part, whatever markup or
-/// quote stands between, or to the end of the body when it has none.
-const KEY_BEGIN: &str = r"-----BEGIN ([A-Z ]*)PRIVATE KEY-----";
+/// The opening line of a private key, as the markup readers look for it
+/// across the parts of a body (bn-207fy, review cr-1pv26f, [`markup`]): a
+/// PEM or PGP armor line (`-----BEGIN RSA PRIVATE KEY-----`,
+/// `-----BEGIN PGP PRIVATE KEY BLOCK-----`, the name captured), an SSH2 line
+/// (`---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----`, the name captured), or the
+/// first line of a `PuTTY` file (`PuTTY-User-Key-File-3:`, bn-1lrko). There
+/// a key runs from this line to the first whole closing line of its own
+/// kind, in any part, whatever markup or quote stands between, or to the end
+/// of the body when it has none.
+const KEY_BEGIN: &str = r"-----BEGIN ([A-Z ]*PRIVATE KEY(?: BLOCK)?)-----|---- BEGIN (SSH2 (?:ENCRYPTED )?PRIVATE KEY) ----|PuTTY-User-Key-File-[0-9]+:";
 
-/// Every opening line of a PEM private key in `text` ([`KEY_BEGIN`]) and
-/// its label (`RSA `, `EC `, empty), wherever it stands and whatever is
-/// attached to it: liberal, an opening line starts masking (bn-207fy).
-/// Overlapping ones too: the next search starts at the last five dashes of
-/// a match, the only place inside one another opening line can start (a
-/// label holds no dash), so every search moves on and the whole is linear.
-fn pem_openings(text: &[u8]) -> Vec<(std::ops::Range<usize>, Vec<u8>)> {
+/// What closes a private key ([`pem_spans`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum KeyEnd {
+    /// A whole line of exactly these bytes (`-----END RSA PRIVATE KEY-----`).
+    Line(Vec<u8>),
+    /// A `PuTTY` file's `Private-MAC:` or `Private-Hash:` line, to its end.
+    Putty,
+}
+
+type KeyHead = (std::ops::Range<usize>, KeyEnd);
+
+/// Every opening line of a private key in `text` ([`KEY_BEGIN`]) and what
+/// closes it, wherever it stands and whatever is attached to it: liberal, an
+/// opening line starts masking (bn-207fy).
+/// Overlapping ones too: the next search starts at the last five bytes of a
+/// match, the only place inside one another opening line can start (a name
+/// holds no dash and the other openings start with a letter or five dashes),
+/// so every search moves on and the whole is linear.
+fn pem_openings(text: &[u8]) -> Vec<KeyHead> {
     let mut heads = Vec::new();
     let mut from = 0;
     while let Some(c) = PATTERNS.across.captures_at(text, from) {
-        let (Some(head), Some(label)) = (c.get(0), c.get(1)) else {
+        let Some(head) = c.get(0) else {
             break;
         };
-        heads.push((head.range(), label.as_bytes().to_vec()));
+        let end = match (c.get(1), c.get(2)) {
+            (Some(name), _) => [b"-----END ", name.as_bytes(), b"-----"].concat(),
+            (None, Some(name)) => [b"---- END ", name.as_bytes(), b" ----"].concat(),
+            (None, None) => Vec::new(),
+        };
+        let end = if end.is_empty() {
+            KeyEnd::Putty
+        } else {
+            KeyEnd::Line(end)
+        };
+        heads.push((head.range(), end));
         from = head.end() - 5;
     }
     heads
 }
 
-/// Most distinct labels [`pem_spans`] reads in one text; past it the text
-/// is masked whole (every label costs one pass over the text).
+/// Most distinct kinds of key [`pem_spans`] reads in one text; past it the
+/// text is masked whole (every kind costs one pass over the text).
 pub(super) const MAX_PEM_LABELS: usize = 16;
 
-/// The places of every PEM private key in `text`, whose parts meet at
-/// `bounds` (bn-207fy, review cr-1pv26f): the one rule of where a key is,
-/// of the markup readers' view of every part and of the secret formats in
-/// free text ([`Redactor::formats`]).
+/// The places of every private key in `text` (PEM, PGP armor, SSH2,
+/// `PuTTY`), whose parts meet at `bounds` (bn-207fy, review cr-1pv26f; bn-1lrko):
+/// the one rule of where a key is, of the markup readers' view of every part
+/// and of the secret formats in free text ([`Redactor::formats`]).
 ///
 /// Order-independent (round 3): every opening line of `heads` (as places
-/// in `text`, with its label) starts its own key, whatever stands before
-/// it, inside another key or not, of the same label or not. Each key runs
-/// to the end of the first whole closing line of its own label that
+/// in `text`, with what closes it) starts its own key, whatever stands
+/// before it, inside another key or not, of the same kind or not. Each key
+/// runs to the end of the first whole closing line of its own kind that
 /// starts after its opening line ([`pem_closing_line`]:
 /// `-----BEGIN RSA PRIVATE KEY-----` closes at `-----END RSA PRIVATE
-/// KEY-----` alone on its line, or alone in its part); a part of a line,
-/// another label's line, or a line with anything attached ends nothing.
-/// What is masked is the union of all keys, merged and in order.
+/// KEY-----` alone on its line, or alone in its part; a `PuTTY` file at the
+/// end of its `Private-MAC:` line); a part of a line, another kind's line,
+/// or a line with anything attached ends nothing. What is masked is the
+/// union of all keys, merged and in order.
 ///
-/// With `stop` (free text: a quote), a key never runs past the first
-/// `stop` byte after its opening line, so a mask never crosses a quote; a
-/// key with no closing line before it runs to it, or to the end of the
-/// text. With none (markup), a key with no closing line runs to
-/// `usize::MAX`, past the last part.
+/// A key with no closing line runs to `usize::MAX`, past the last part and
+/// the end of the text, whatever quote stands after it (bn-g2eoi: a quote
+/// in a key's body, such as an SSH2 `Comment: "..."` line, ends nothing,
+/// and a text is masked from the key to its end, as a body in markup is).
 ///
-/// The closing lines of each label are found once (one pass over the text
-/// a label, every marker, overlapping ones too), and each opening line
-/// finds its own by a binary search. `None` past [`MAX_PEM_LABELS`] labels
-/// or the work meter: the caller masks the text whole.
+/// The closing lines of each kind are found once (one pass over the text a
+/// kind, every marker, overlapping ones too), and each opening line finds
+/// its own by a binary search. `None` past [`MAX_PEM_LABELS`] kinds or the
+/// work meter: the caller masks the text whole.
 fn pem_spans(
     text: &[u8],
     bounds: &[usize],
-    heads: &[(std::ops::Range<usize>, Vec<u8>)],
-    stop: Option<u8>,
+    heads: &[KeyHead],
 ) -> Option<Vec<std::ops::Range<usize>>> {
     use std::collections::BTreeMap;
     if heads.is_empty() {
         return Some(Vec::new());
     }
-    // Where each label's whole closing lines start, and their length.
-    let mut closings: BTreeMap<Vec<u8>, (Vec<usize>, usize)> = BTreeMap::new();
-    for (_, label) in heads {
-        if closings.contains_key(label) {
+    // Where each kind's whole closing lines start and end, in order.
+    let mut closings: BTreeMap<&KeyEnd, Vec<(usize, usize)>> = BTreeMap::new();
+    for (_, kind) in heads {
+        if closings.contains_key(kind) {
             continue;
         }
         if closings.len() >= MAX_PEM_LABELS || !work::charge(work::SCAN + 2 * text.len()) {
             return None;
         }
-        let end = [b"-----END ", label.as_slice(), b"PRIVATE KEY-----"].concat();
-        let finder = memchr::memmem::Finder::new(&end);
+        let markers: Vec<&[u8]> = match kind {
+            KeyEnd::Line(end) => vec![end.as_slice()],
+            KeyEnd::Putty => vec![b"Private-MAC:".as_slice(), b"Private-Hash:".as_slice()],
+        };
         let mut whole = Vec::new();
-        let mut look = 0;
-        // Every place the marker stands, overlapping ones too: a marker
-        // that is no closing line may share bytes with one that is.
-        while let Some(p) = finder.find(&text[look..]) {
-            let at = look + p;
-            if pem_closing_line(text, bounds, at..at + end.len()) {
-                whole.push(at);
+        for marker in markers {
+            let finder = memchr::memmem::Finder::new(marker);
+            let mut look = 0;
+            // Every place the marker stands, overlapping ones too: a marker
+            // that is no closing line may share bytes with one that is.
+            while let Some(p) = finder.find(&text[look..]) {
+                let at = look + p;
+                let range = at..at + marker.len();
+                if pem_closing_line(text, bounds, range.clone(), *kind == KeyEnd::Putty) {
+                    let end = if *kind == KeyEnd::Putty {
+                        let end = putty_value_end(text, range.end);
+                        // What the value scan read, charged as it ends
+                        // (bn-1lrko review th-36btc5): the run of spaces,
+                        // tabs and hex digits after the marker, which no
+                        // other marker's scan reads ([`putty_value_end`]):
+                        // linear in the text.
+                        if !work::charge(work::PART + (end - range.end)) {
+                            return None;
+                        }
+                        end
+                    } else {
+                        range.end
+                    };
+                    whole.push((at, end));
+                }
+                look = at + 1;
             }
-            look = at + 1;
         }
-        closings.insert(label.clone(), (whole, end.len()));
+        whole.sort_unstable();
+        closings.insert(kind, whole);
     }
-    let stops: Vec<usize> = stop.map_or_else(Vec::new, |q| memchr::memchr_iter(q, text).collect());
     if !work::charge(work::PART * heads.len()) {
         return None;
     }
     let mut spans: Vec<std::ops::Range<usize>> = Vec::with_capacity(heads.len());
-    for (head, label) in heads {
+    for (head, kind) in heads {
         let after = head.end.min(text.len());
-        let (whole, len) = &closings[label];
-        let close = whole
-            .get(whole.partition_point(|&at| at < after))
-            .map(|&at| at + len);
-        let end = match stop {
-            Some(_) => {
-                let quote = stops
-                    .get(stops.partition_point(|&q| q < after))
-                    .copied()
-                    .unwrap_or(text.len());
-                close.filter(|&c| c <= quote).unwrap_or(quote)
-            }
-            None => close.unwrap_or(usize::MAX),
-        };
+        let whole = &closings[kind];
+        let end = whole
+            .get(whole.partition_point(|&(at, _)| at < after))
+            .map_or(usize::MAX, |&(_, end)| end);
         spans.push(head.start..end);
     }
     spans.sort_by_key(|r| r.start);
-    let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(spans.len());
+    let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(heads.len());
     for r in spans {
         match merged.last_mut() {
             Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
@@ -683,6 +727,27 @@ fn pem_spans(
     Some(merged)
 }
 
+/// The end of the value of the `PuTTY` `Private-MAC:` or `Private-Hash:`
+/// line whose marker ends at `from` (bn-1lrko, reviews th-3u8gwg,
+/// th-17yx8z): the whole run of hex digits, spaces and tabs after it, with
+/// no length cap (fail closed), read in the text of every part end to end,
+/// so a value that markup puts in the next node
+/// (`Private-MAC: <span>0123abcd</span>`), a comment or a CDATA section is
+/// masked with the line. A line break, or the first byte that is neither
+/// white space nor a hex digit, ends it. A hex run right after the value
+/// is masked with it: over-masking, accepted.
+///
+/// Linear: a scan stops at the first byte that is no space, tab or hex
+/// digit, and every marker starts with `P`, so it never reads a byte past
+/// the next marker, nor one an earlier marker's scan passed: each byte is
+/// read by at most one scan per marker kind. Charged by the caller.
+fn putty_value_end(text: &[u8], from: usize) -> usize {
+    from + text[from..]
+        .iter()
+        .take_while(|b| b.is_ascii_hexdigit() || matches!(b, b' ' | b'\t'))
+        .count()
+}
+
 /// Whether the closing marker at `marker` in `text` is a whole line
 /// (bn-207fy, review cr-1pv26f): before it only white space back to the
 /// start of the text, a line break or a part boundary (`bounds`); after it
@@ -690,7 +755,14 @@ fn pem_spans(
 /// boundary. A letter, digit, base64 character, dash, quote or any other
 /// byte attached on either side makes it no closing line, and so does a
 /// part boundary inside it (a marker made of two parts is no line).
-fn pem_closing_line(text: &[u8], bounds: &[usize], marker: std::ops::Range<usize>) -> bool {
+/// With `open_after` (a `PuTTY` `Private-MAC:` line, whose value follows
+/// the marker) only the start of the line is judged.
+fn pem_closing_line(
+    text: &[u8],
+    bounds: &[usize],
+    marker: std::ops::Range<usize>,
+    open_after: bool,
+) -> bool {
     let bound = |i: usize| bounds.binary_search(&i).is_ok();
     let first_after = bounds.partition_point(|&b| b <= marker.start);
     if bounds.get(first_after).is_some_and(|&b| b < marker.end) {
@@ -708,16 +780,17 @@ fn pem_closing_line(text: &[u8], bounds: &[usize], marker: std::ops::Range<usize
         }
     };
     let mut j = marker.end;
-    let after = loop {
-        if j == text.len() || bound(j) {
-            break true;
-        }
-        match text[j] {
-            b'\n' | b'\r' => break true,
-            b' ' | b'\t' => j += 1,
-            _ => break false,
-        }
-    };
+    let after = open_after
+        || loop {
+            if j == text.len() || bound(j) {
+                break true;
+            }
+            match text[j] {
+                b'\n' | b'\r' => break true,
+                b' ' | b'\t' => j += 1,
+                _ => break false,
+            }
+        };
     before && after
 }
 
@@ -727,8 +800,9 @@ fn pem_closing_line(text: &[u8], bounds: &[usize], marker: std::ops::Range<usize
 /// Each built-in format, and the `Bearer`/`Basic` rule, is a fixed head and
 /// an open run (or a run that may end at the end of the text, as a PEM key
 /// does), so the bytes of a match before a cut are themselves matched once
-/// they are as long as the format's shortest match. The longest is a PEM
-/// key's head and the closing line it may have, 52 bytes; next is a Google
+/// they are as long as the format's shortest match. The longest is an SSH2
+/// key's head and the closing line it may have, 62 bytes (a PEM key's, 52);
+/// next is a Google
 /// API key (`AIza` and 35 more, 39 bytes). The floor is that, rounded up to
 /// 64; the test `cut_window_covers_every_format` reads each pattern's
 /// syntax. It is only a floor: what covers a secret of any length, in any
@@ -1065,16 +1139,20 @@ impl Redactor {
                 .filter(|m| !m.is_empty())
                 .map(|m| m.range()),
         );
-        // bn-207fy (review cr-1pv26f): a PEM key closes only at a whole
-        // closing line of its label; the format's pattern closes at any
+        // bn-207fy (review cr-1pv26f): a private key closes only at a whole
+        // closing line of its kind; the format's pattern closes at any
         // `-----END ... PRIVATE KEY-----` and, with no closing line and a
-        // quote after it, matches nothing. The one closing rule, never past
-        // a quote, masked with the pattern's matches as one union.
-        if memchr::memmem::find(text, b"-----BEGIN ").is_some() {
-            let Some(keys) = pem_spans(text, &[], &pem_openings(text), Some(b'"')) else {
+        // quote after it, matches nothing. The one closing rule, with no
+        // stop at a quote (bn-g2eoi), masked with the pattern's matches as
+        // one union.
+        if memchr::memmem::find(text, b" BEGIN ").is_some()
+            || memchr::memmem::find(text, b"-BEGIN ").is_some()
+            || memchr::memmem::find(text, b"PuTTY-User-Key-File-").is_some()
+        {
+            let Some(keys) = pem_spans(text, &[], &pem_openings(text)) else {
                 return MASK.to_vec();
             };
-            spans.extend(keys);
+            spans.extend(keys.into_iter().map(|k| k.start..k.end.min(text.len())));
         }
         let cur = crate::token::select::masked(text, &spans, MASK);
         if !spans.is_empty() && crate::token::select::record_holds(&cur) {
@@ -3126,7 +3204,7 @@ mod tests {
                 most = most.max(n);
             }
             // The bound's own documentation says what the longest is.
-            assert_eq!(most, 52, "update CUT_WINDOW's documentation");
+            assert_eq!(most, 62, "update CUT_WINDOW's documentation");
         }
 
         /// `text` as an HTML body cut at capture: the HTML reader reads a
@@ -3483,11 +3561,10 @@ mod pem_closing_tests {
             let out = scrub(&text);
             assert!(!survives(&out), "{text:?}: {out:?}");
         }
-        // No closing line, then a quote: masked to the quote (the pattern
-        // alone matched nothing here).
+        // No closing line, then a quote: masked to the end, as in markup
+        // (bn-g2eoi; the pattern alone matched nothing here).
         let out = scrub(&format!("{BEGIN}\n{A}\n{B} he said \"hi\""));
-        assert!(!survives(&out), "{out:?}");
-        assert!(out.ends_with("\"hi\""), "{out:?}");
+        assert_eq!(out, "[REDACTED]");
         // A whole closing line ends the key; what follows is kept.
         for text in [
             format!("{BEGIN}\n{A}\n{END}\nkeep the tail"),
@@ -3513,5 +3590,154 @@ mod pem_closing_tests {
         assert!(!survives(&out), "{out}");
         let parsed: serde_json::Value = serde_json::from_str(&out).expect("still JSON");
         assert_eq!(parsed["other"], "keep me");
+    }
+}
+
+/// bn-1lrko and bn-g2eoi: the private-key formats beyond PEM (PGP armor,
+/// SSH2 and `PuTTY` files), and a key with no closing line in free text,
+/// JSON strings and form values: every one read by the one rule of
+/// [`pem_spans`].
+#[cfg(test)]
+mod key_format_tests {
+    use super::{Headers, Redactor};
+    use std::fmt::Write as _;
+
+    const A: &str = "QXZJVKqxzjvkQXZJ+/qxzjvkVKQX";
+    const B: &str = "zjvkQXZJVKqx/+ZJVKqxzjvkQXZJ";
+
+    fn scrub(text: &str) -> String {
+        String::from_utf8(Redactor::standard().scrub(text.as_bytes())).expect("utf8")
+    }
+
+    fn survives(out: &str) -> bool {
+        [A, B]
+            .iter()
+            .flat_map(|l| l.as_bytes().windows(4))
+            .any(|w| out.as_bytes().windows(4).any(|o| o == w))
+    }
+
+    /// Each non-PEM format: its opening line, its closing text, and a
+    /// body in the file's own shape (the SSH2 and `PuTTY` comments hold
+    /// double quotes).
+    fn formats() -> Vec<(&'static str, String, &'static str)> {
+        vec![
+            (
+                "pgp",
+                format!("-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: x\n\n{A}\n{B}\n"),
+                "-----END PGP PRIVATE KEY BLOCK-----",
+            ),
+            (
+                "ssh2",
+                format!("---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----\nComment: \"k\"\n{A}\n{B}\n"),
+                "---- END SSH2 ENCRYPTED PRIVATE KEY ----",
+            ),
+            (
+                "ssh2 plain",
+                format!("---- BEGIN SSH2 PRIVATE KEY ----\nComment: \"k\"\n{A}\n{B}\n"),
+                "---- END SSH2 PRIVATE KEY ----",
+            ),
+            (
+                "putty",
+                format!(
+                    "PuTTY-User-Key-File-3: ssh-ed25519\nEncryption: none\nComment: \"k\"\nPublic-Lines: 1\n{A}\nPrivate-Lines: 1\n{B}\n"
+                ),
+                "Private-MAC: 0123abcd",
+            ),
+            (
+                "putty v1",
+                format!(
+                    "PuTTY-User-Key-File-1: ssh-rsa\nEncryption: none\nComment: \"k\"\nPublic-Lines: 1\n{A}\nPrivate-Lines: 1\n{B}\n"
+                ),
+                "Private-Hash: 0123abcd",
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_pgp_ssh2_or_putty_key_is_masked_whole_and_what_follows_is_kept() {
+        for (name, body, close) in formats() {
+            let out = scrub(&format!("note:\n{body}{close}\nkeep the tail"));
+            assert!(!survives(&out), "{name}: {out:?}");
+            assert!(out.ends_with("\nkeep the tail"), "{name}: {out:?}");
+            assert!(!out.contains("0123abcd"), "{name}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn a_pgp_ssh2_or_putty_key_with_no_closing_line_runs_to_the_end() {
+        for (name, body, _) in formats() {
+            for text in [
+                format!("x\n{body}"),
+                format!("x\n{body}and \"quoted\" more {A}"),
+            ] {
+                let out = scrub(&text);
+                assert!(!survives(&out), "{name}: {out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_closing_marker_of_another_format_or_with_anything_attached_closes_nothing() {
+        let pgp = format!("-----BEGIN PGP PRIVATE KEY BLOCK-----\n{A}\n");
+        // A PEM closing line does not close a PGP block, nor the reverse.
+        for text in [
+            format!("{pgp}-----END PRIVATE KEY-----\n{B}"),
+            format!("{pgp}-----END PGP PRIVATE KEY BLOCK-----x\n{B}"),
+            format!("{pgp}-----END PGP PRIVATE KEY-----\n{B}"),
+        ] {
+            let out = scrub(&text);
+            assert!(!survives(&out), "{out:?}");
+        }
+        let putty = format!("PuTTY-User-Key-File-2: ssh-rsa\n{A}\n");
+        let out = scrub(&format!("{putty}x Private-MAC: 00\n{B}"));
+        assert!(!survives(&out), "{out:?}");
+    }
+
+    #[test]
+    fn a_putty_key_in_a_log_line_or_a_text_with_other_content_is_found() {
+        let (_, body, close) = formats().remove(3);
+        let out = scrub(&format!("before {body}{close}\nafter"));
+        assert!(!survives(&out), "{out:?}");
+        assert!(out.starts_with("before "), "{out:?}");
+        assert!(out.ends_with("\nafter"), "{out:?}");
+    }
+
+    #[test]
+    fn a_key_with_no_closing_line_and_a_quote_later_is_masked_in_free_text() {
+        const BEGIN: &str = "-----BEGIN RSA PRIVATE KEY-----";
+        for text in [
+            format!("{BEGIN}\n{A}\n{B} he said \"hi\" {A}"),
+            format!("{BEGIN}\n{A}\n\"{B}\""),
+            format!("log: {BEGIN} \"{A}\" {B}"),
+        ] {
+            let out = scrub(&text);
+            assert!(!survives(&out), "{text:?}: {out:?}");
+            assert!(!out.contains("BEGIN"), "{text:?}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn a_key_with_no_closing_line_and_a_quote_later_is_masked_in_json_and_forms() {
+        const BEGIN: &str = "-----BEGIN RSA PRIVATE KEY-----";
+        let key = format!("{BEGIN}\n{A}\n{B} \"quoted\" {A}");
+        let mut json = Headers::new();
+        json.push("Content-Type", "application/json");
+        let body = serde_json::json!({ "note": key, "other": "keep me" }).to_string();
+        let out = Redactor::standard().body_bytes(&json, body.as_bytes());
+        let out = String::from_utf8(out).expect("utf8");
+        assert!(!survives(&out), "{out}");
+        assert!(!out.contains("BEGIN"), "{out}");
+
+        let mut form = Headers::new();
+        form.push("Content-Type", "application/x-www-form-urlencoded");
+        let enc = key.bytes().fold(String::new(), |mut s, b| {
+            let _ = write!(s, "%{b:02X}");
+            s
+        });
+        let body = format!("note={enc}&other=keep");
+        let out = Redactor::standard().body_bytes(&form, body.as_bytes());
+        let out = String::from_utf8(out).expect("utf8");
+        assert!(!survives(&out), "{out}");
+        assert!(!out.contains("BEGIN"), "{out}");
     }
 }
