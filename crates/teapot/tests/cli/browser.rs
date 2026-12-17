@@ -15,6 +15,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
+use teapot_test_support::facility::{Facility, has};
 use teapot_test_support::pipe::{read_all, read_all_within};
 
 use serde_json::Value;
@@ -721,7 +722,7 @@ fn run_sets_the_variables_for_the_child_only_and_passes_its_exit_status() {
     let dump = world.root().join("child.env");
     let script = format!("env > {}; echo out; exit 7", dump.display());
     let out = world
-        .command(&["run", "--json", "--", "/bin/sh", "-c", &script])
+        .command(&["run", "--json", "--", "/bin/sh", "-c", &script]) // skip-guard: test data: a path given to the code under test, never looked up here
         .env("NO_PROXY", "example.com")
         .env("no_proxy", "example.com")
         .output()
@@ -772,6 +773,7 @@ fn run_sets_the_variables_for_the_child_only_and_passes_its_exit_status() {
 #[test]
 fn run_reports_signals_as_128_plus_and_passes_sigterm_on() {
     let world = World::new();
+    // skip-guard: test data: a path given to the code under test, never looked up here
     let out = world.run(&["run", "--", "/bin/sh", "-c", "kill -TERM $$"]);
     assert_eq!(code(&out), 143, "{}", stderr(&out));
 
@@ -779,7 +781,7 @@ fn run_reports_signals_as_128_plus_and_passes_sigterm_on() {
     let marker = world.root().join("started");
     let script = format!("touch {}; exec sleep 30", marker.display());
     let mut child = world
-        .command(&["run", "--json", "--", "/bin/sh", "-c", &script])
+        .command(&["run", "--json", "--", "/bin/sh", "-c", &script]) // skip-guard: test data: a path given to the code under test, never looked up here
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -808,8 +810,7 @@ fn run_reports_signals_as_128_plus_and_passes_sigterm_on() {
 
 #[test]
 fn run_curl_over_https_is_captured() {
-    if Command::new("curl").arg("--version").output().is_err() {
-        eprintln!("curl is not installed; skipped");
+    if !has(Facility::Curl) {
         return;
     }
     let world = World::new();
@@ -963,10 +964,6 @@ done
 exit 0
 "#;
 
-fn curl_missing() -> bool {
-    Command::new("curl").arg("--version").output().is_err()
-}
-
 impl World {
     fn fake_own_browser(&self) {
         let path = self.root().join("bin/chromium");
@@ -1050,8 +1047,7 @@ fn read(run: &Path, name: &str) -> String {
 #[test]
 #[allow(clippy::too_many_lines, reason = "one session, checked step by step")]
 fn the_browser_listener_refuses_its_own_calls_and_only_there() {
-    if curl_missing() {
-        eprintln!("curl is not installed; skipped");
+    if !has(Facility::Curl) {
         return;
     }
     let world = World::new();
@@ -1222,8 +1218,7 @@ fn the_browser_listener_refuses_its_own_calls_and_only_there() {
 /// traffic.
 #[test]
 fn an_own_path_between_page_requests_inside_interception_never_reaches_the_origin() {
-    if curl_missing() {
-        eprintln!("curl is not installed; skipped");
+    if !has(Facility::Curl) {
         return;
     }
     let world = World::new();
@@ -1310,8 +1305,7 @@ fn an_own_path_between_page_requests_inside_interception_never_reaches_the_origi
 /// the table off.
 #[test]
 fn a_table_host_the_pass_lists_is_relayed_and_the_table_can_be_turned_off() {
-    if curl_missing() {
-        eprintln!("curl is not installed; skipped");
+    if !has(Facility::Curl) {
         return;
     }
     let world = World::new();
@@ -1476,8 +1470,7 @@ exit 0
 #[test]
 #[allow(clippy::too_many_lines, reason = "one session, checked step by step")]
 fn an_unknown_own_call_is_refused_and_page_traffic_is_relayed() {
-    if curl_missing() {
-        eprintln!("curl is not installed; skipped");
+    if !has(Facility::Curl) {
         return;
     }
     let world = World::new();

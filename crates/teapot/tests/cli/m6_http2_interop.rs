@@ -1,10 +1,13 @@
 //! Real HTTP/2 clients through the process proxy (bn-3t5d).
 //!
-//! Installed clients are optional: each missing client is reported as a
-//! `SKIP`. Every supported client present must negotiate HTTP/2 on both
-//! sides and leave a complete flow in the store. Set
-//! `TEAPOT_HTTP2_INTEROP_REQUIRE_ALL=1` to require curl with HTTP/2, Python
-//! with `httpx` and `h2`, and Node with `node:http2`. Real Chromium runs in the
+//! A qualification suite: each client is a facility of the host (bn-1ct1r,
+//! `teapot_test_support::facility::needs_for_qualification`). A missing one
+//! skips its case in an ordinary local run, and fails the test under
+//! `TEAPOT_REQUIRE_ALL_TESTS=1` (CI installs curl with HTTP/2, Python with
+//! `httpx` and `h2`, and Node) or `TEAPOT_HTTP2_INTEROP_REQUIRE_ALL=1` (the
+//! switch of the qualification run, which keeps its meaning); CI's allow list
+//! never applies. Every client present must negotiate HTTP/2 on both sides and
+//! leave a complete flow in the store, and a qualification run must count 3/3. Real Chromium runs in the
 //! ignored, sandboxed interop lab so the existing `chromium.sh` recipe covers
 //! it without downloading a browser.
 
@@ -14,6 +17,18 @@ use std::process::{Command, Stdio};
 
 use teapot_testbed::server::{Options, Testbed};
 use teapot_testbed::tls::KeyAlg;
+
+use teapot_test_support::facility::{Facility, needs_for_qualification, probe, qualifying};
+
+/// The qualification switch of this suite (bn-3t5d): set, every client is
+/// required (an alias of `TEAPOT_REQUIRE_ALL_TESTS` for this suite).
+const REQUIRE_ALL_ENV: &str = "TEAPOT_HTTP2_INTEROP_REQUIRE_ALL";
+
+/// [`needs_for_qualification`] for this suite.
+#[track_caller]
+fn needs<T>(facility: Facility, probe: Result<T, String>) -> Option<T> {
+    needs_for_qualification(REQUIRE_ALL_ENV, facility, probe)
+}
 
 use crate::exit_codes::{code, stderr, stdout};
 use crate::interop::{World, json_lines};
@@ -104,38 +119,21 @@ socket.on('data', function connectReply(chunk) {
 });
 ";
 
-fn probe(program: &str, args: &[&str]) -> Result<String, String> {
+/// The first line `program args` prints, once its facility said it is here:
+/// a failure now is a failure of the test.
+fn version(program: &str, args: &[&str]) -> String {
     let output = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .output()
-        .map_err(|error| format!("{program} is not installed ({error})"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "{program} {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout)
+        .expect("its facility found it, so it runs");
+    assert!(output.status.success(), "{program} {args:?}: {output:?}");
+    String::from_utf8_lossy(&output.stdout)
         .lines()
         .next()
         .unwrap_or("")
         .trim()
-        .to_owned())
-}
-
-fn curl_available() -> Result<String, String> {
-    let output = Command::new("curl")
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("curl is not installed ({error})"))?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    if !output.status.success() || !text.lines().any(|line| line.contains("HTTP2")) {
-        return Err("curl is installed without HTTP/2 support".to_owned());
-    }
-    Ok(text.lines().next().unwrap_or("curl").to_owned())
+        .to_owned()
 }
 
 fn assert_h2_flow(world: &World, port: u16, query: &str) {
@@ -246,62 +244,48 @@ fn installed_h2_clients_are_captured_and_h2c_is_refused() {
     let addr = testbed.https_addr();
 
     let mut queries = Vec::new();
-    let curl = match curl_available() {
-        Ok(version) => {
-            eprintln!("interop h2: curl ({version})");
-            let query = "client=curl";
-            assert_client(&world, "curl", CURL_ARGS, addr, query);
-            queries.push(query);
-            true
-        }
-        Err(why) => {
-            eprintln!("SKIP curl --http2: {why}");
-            false
-        }
-    };
+    let curl = needs(Facility::CurlHttp2, probe(Facility::CurlHttp2)).is_some_and(|_| {
+        let version = version("curl", &["--version"]);
+        eprintln!("interop h2: curl ({version})");
+        let query = "client=curl";
+        assert_client(&world, "curl", CURL_ARGS, addr, query);
+        queries.push(query);
+        true
+    });
 
-    match probe(
-        "python3",
-        &[
-            "-I",
-            "-c",
-            "import httpx,h2; print('Python '+__import__('platform').python_version()+' httpx '+httpx.__version__)",
-        ],
-    ) {
-        Ok(version) => {
-            eprintln!("interop h2: httpx ({version})");
-            let query = "client=httpx";
-            assert_client(&world, "python3", &["-I", "-c", PYTHON_HTTPX], addr, query);
-            queries.push(query);
-        }
-        Err(why) => eprintln!("SKIP Python httpx: {why}"),
+    let httpx = probe(Facility::PythonHttpx).map(|_| {
+        version(
+            "python3",
+            &[
+                "-I",
+                "-c",
+                "import httpx,h2; print('Python '+__import__('platform').python_version()+' httpx '+httpx.__version__)",
+            ],
+        )
+    });
+    if let Some(version) = needs(Facility::PythonHttpx, httpx) {
+        eprintln!("interop h2: httpx ({version})");
+        let query = "client=httpx";
+        assert_client(&world, "python3", &["-I", "-c", PYTHON_HTTPX], addr, query);
+        queries.push(query);
     }
 
-    match probe(
-        "node",
-        &["-e", "require('node:http2'); console.log(process.version)"],
-    ) {
-        Ok(version) => {
-            eprintln!("interop h2: node:http2 ({version})");
-            let query = "client=node";
-            assert_client(&world, "node", &["-e", NODE_HTTP2], addr, query);
-            queries.push(query);
-        }
-        Err(why) => eprintln!("SKIP Node http2: {why}"),
+    let node = probe(Facility::Node).map(|_| version("node", &["--version"]));
+    if let Some(version) = needs(Facility::Node, node) {
+        eprintln!("interop h2: node:http2 ({version})");
+        let query = "client=node";
+        assert_client(&world, "node", &["-e", NODE_HTTP2], addr, query);
+        queries.push(query);
     }
 
+    // The h2c refusal needs curl with HTTP/2, which was asked for above.
     if curl {
         let proxy = engine["listener"].as_str().expect("listener");
         assert_h2c_refused(&world, &testbed, proxy);
-    } else {
-        eprintln!("SKIP h2c refusal: curl with HTTP/2 support is unavailable");
     }
 
     world.stop_engine();
     let connections = testbed.recorder().connections();
-    if queries.is_empty() {
-        eprintln!("SKIP all HTTP/2 client cases: no supported client is installed");
-    }
     let qualified = queries.len();
     for query in queries {
         assert_h2_flow(&world, addr.port(), query);
@@ -316,10 +300,11 @@ fn installed_h2_clients_are_captured_and_h2c_is_refused() {
     testbed.shutdown();
     world.assert_no_leftovers();
     eprintln!("HTTP/2 interop qualification: {qualified}/3 client cases passed");
-    if std::env::var_os("TEAPOT_HTTP2_INTEROP_REQUIRE_ALL").is_some() {
+    if qualifying(REQUIRE_ALL_ENV) {
         assert_eq!(
             qualified, 3,
-            "all HTTP/2 clients are required; see SKIP lines"
+            "all HTTP/2 clients are required; see the SKIPPED-ENV lines"
         );
+        assert!(curl, "the h2c refusal needs curl with HTTP/2");
     }
 }

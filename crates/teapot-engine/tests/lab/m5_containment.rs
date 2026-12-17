@@ -455,7 +455,7 @@ fn a_metered_lab_uses_its_own_witness_and_leaves_home_empty() {
 #[ignore = "run by the home guard test in a child process"]
 fn metered_lab_child() {
     let Some(guard_home) = std::env::var_os(GUARD_HOME_VAR) else {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     };
     teapot_test_support::exit_with_parent();
     assert_eq!(std::env::var_os("HOME"), Some(guard_home));

@@ -831,7 +831,7 @@ fn an_export_cut_off_partway_leaves_the_last_whole_file() {
         &w.project(),
         &["baselines", "export", "large", "--output", &output],
     );
-    let mut sh = Command::new("/bin/sh");
+    let mut sh = Command::new("/bin/sh"); // skip-guard: a fixture program, run with expect: the test fails without it
     sh.args(["-c", "ulimit -c 0; ulimit -f 128; exec \"$0\" \"$@\""])
         .arg(cut.get_program())
         .args(cut.get_args())

@@ -1431,7 +1431,7 @@ fn index_results_equal_the_evaluator() {
             )),
         ),
         flow(
-            request("/bin", &[], None),
+            request("/bin", &[], None), // skip-guard: test data: a path given to the code under test, never looked up here
             Some(response(
                 &[],
                 Some(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR binary-only-word".to_vec()),

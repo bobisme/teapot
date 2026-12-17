@@ -666,7 +666,7 @@ const FINDINGS_PTY_CHILD: &str = "TEAPOT_TUI_FINDINGS_PTY_CHILD";
 #[test]
 fn pty_findings_child() {
     if std::env::var_os(FINDINGS_PTY_CHILD).is_none() {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     }
     teapot_test_support::exit_with_parent();
     let fake = Fake::default();

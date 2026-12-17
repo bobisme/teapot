@@ -20,6 +20,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::exit_codes::{code, stderr, stdout};
+use teapot_test_support::facility::{Facility, has};
 use teapot_test_support::sock::bounded_within;
 
 /// Hang guard for one wait.
@@ -195,9 +196,13 @@ fn flows(dir: &ProjectDir) -> Vec<Row> {
     .collect()
 }
 
-/// curl, when installed: `GET http://<listener>/hello` with a `Host` of
-/// another name, straight to the listener (no proxy).
+/// curl, when installed (a facility of the host: required under
+/// `TEAPOT_REQUIRE_ALL_TESTS=1`, bn-1ct1r): `GET http://<listener>/hello`
+/// with a `Host` of another name, straight to the listener (no proxy).
 fn curl(listener: &str) -> Option<String> {
+    if !has(Facility::Curl) {
+        return None;
+    }
     let out = Command::new("curl")
         .args([
             "-sS",
@@ -215,21 +220,14 @@ fn curl(listener: &str) -> Option<String> {
         .env_remove("all_proxy")
         .env_remove("ALL_PROXY")
         .stdin(Stdio::null())
-        .output();
-    match out {
-        Ok(out) => {
-            assert!(
-                out.status.success(),
-                "curl failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            Some(String::from_utf8_lossy(&out.stdout).into_owned())
-        }
-        Err(e) => {
-            eprintln!("curl is not installed ({e}); the request is sent by the test instead");
-            None
-        }
-    }
+        .output()
+        .expect("curl was found and runs");
+    assert!(
+        out.status.success(),
+        "curl failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[test]

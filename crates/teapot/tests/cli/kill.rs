@@ -455,7 +455,7 @@ pub fn assert_still_whole(dir: &ProjectDir, before: &BTreeMap<i64, (String, Vec<
 #[ignore = "a role of the kill tests, run by them"]
 fn role_engine() {
     let Some(scratch) = Scratch::of_role() else {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     };
     let mut options = EngineOptions::new(scratch.project(), scratch.env());
     // Like a foreground `proxy start`: what the engine says on a signal goes
@@ -495,7 +495,7 @@ pub fn start_engine(scratch: &Scratch) -> (Child, SocketAddr) {
 #[ignore = "a role of a_role_ends_when_its_parent_is_killed"]
 fn role_parent() {
     let Some(scratch) = Scratch::of_role() else {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     };
     let mut engine = scratch.spawn_role("kill::role_engine", None);
     let ready = scratch.wait_file("ready", &mut engine);
@@ -935,7 +935,7 @@ fn a_streamed_body_is_readable_live_and_survives_a_sigkill() {
 #[ignore = "a role of a_full_disk_stops_capture_and_the_proxy_keeps_relaying"]
 fn role_full_disk() {
     let Some(scratch) = Scratch::of_role() else {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     };
     let mut options = EngineOptions::new(scratch.project(), scratch.env());
     options.handle_signals = false;

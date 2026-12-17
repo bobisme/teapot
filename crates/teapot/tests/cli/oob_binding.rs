@@ -1666,7 +1666,7 @@ fn a_callback_past_the_capture_limits_is_polled_whole() {
                 let raw_len = got["raw_len"].as_u64().expect("raw_len");
                 assert!(raw_len <= teapot_oob::wire::MAX_RAW as u64, "{got:#}");
             }
-            break;
+            break; // skip-guard: a wait that ends after its checks
         }
         assert!(std::time::Instant::now() < deadline, "{polled:#}");
         std::thread::sleep(Duration::from_millis(100));

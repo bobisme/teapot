@@ -37,6 +37,7 @@ use serde_json::Value;
 use teapot_api::shell;
 use teapot_store::lock::EngineLock;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::facility::{self, Facility, has, needs};
 use teapot_test_support::pipe::PipeReader;
 
 use crate::exit_codes::{code, stderr, stdout};
@@ -595,16 +596,8 @@ impl Sshd {
 
     /// [`Sshd::start_with`], with `extra` at the end of sshd's config.
     fn start_config(world: &World, passphrase: Option<&str>, extra: &str) -> Result<Self, String> {
-        for tool in [
-            "/usr/bin/sshd",
-            "/usr/bin/ssh",
-            "/usr/bin/ssh-keygen",
-            "/usr/bin/script",
-        ] {
-            if !Path::new(tool).exists() {
-                return Err(format!("{tool} is not installed"));
-            }
-        }
+        // sshd is in /usr/sbin on Debian and Ubuntu (CI), /usr/bin on Arch.
+        let sshd = facility::probe(Facility::Sshd)?.expect("the probe names sshd");
         let dir = world.root().join("sshd");
         let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("no socket: {e}"))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
@@ -612,11 +605,12 @@ impl Sshd {
         let config = dir.join("sshd_config");
         // The config and the host key are read per connection: say now when
         // sshd cannot run here, as a skip, not as a failed login later.
-        let check = Command::new("/usr/bin/sshd")
+        let check = Command::new(&sshd)
             .arg("-t")
             .arg("-f")
             .arg(&config)
             .output()
+            // skip-guard: the fixture's config check; its failure is needs(Facility::Sshd)'s reason
             .map_err(|e| format!("sshd does not start: {e}"))?;
         if !check.status.success() {
             return Err(format!(
@@ -638,7 +632,7 @@ impl Sshd {
                     };
                     stream.set_nonblocking(false).expect("blocking");
                     let socket = std::os::fd::OwnedFd::from(stream);
-                    let spawned = Command::new("/usr/bin/sshd")
+                    let spawned = Command::new(&sshd)
                         .args(["-i", "-e", "-f"])
                         .arg(&config)
                         .stdin(Stdio::from(socket.try_clone().expect("dup socket")))
@@ -755,7 +749,7 @@ impl Sshd {
     }
 
     fn ssh(&self) -> Command {
-        let mut cmd = Command::new("/usr/bin/ssh");
+        let mut cmd = Command::new("/usr/bin/ssh"); // skip-guard: a fixture program, run with expect: the test fails without it
         cmd.arg("-F").arg(self.dir.join("ssh_config"));
         cmd.stdin(Stdio::null());
         cmd
@@ -862,7 +856,7 @@ fn keygen(path: &Path) {
 }
 
 fn keygen_with(path: &Path, passphrase: &str) {
-    let out = Command::new("/usr/bin/ssh-keygen")
+    let out = Command::new("/usr/bin/ssh-keygen") // skip-guard: a fixture program, run with expect: the test fails without it
         .args([
             "-q",
             "-t",
@@ -901,12 +895,12 @@ impl Tui {
     /// unset.
     fn open_with(world: &World, sshd: &Sshd, env: &[(&str, Option<&Path>)]) -> Self {
         let inner = "stty cols 120 rows 30\nexec \"$TEAPOT_TEST_TUI_BIN\" --remote fixture --project \"$TEAPOT_TEST_TUI_PROJECT\"\n";
-        let mut cmd = Command::new("/usr/bin/script");
+        let mut cmd = Command::new("/usr/bin/script"); // skip-guard: a fixture program, run with expect: the test fails without it
         cmd.args(["-qec", inner, "/dev/null"]);
         world.environment(&mut cmd);
         cmd.env("PATH", sshd.path())
             .env("TERM", "xterm")
-            .env("SHELL", "/bin/sh")
+            .env("SHELL", "/bin/sh") // skip-guard: test data: a path given to the code under test, never looked up here
             .env("TEAPOT_TEST_TUI_BIN", env!("CARGO_BIN_EXE_teapot"))
             .env("TEAPOT_TEST_TUI_PROJECT", world.project())
             .env("XDG_RUNTIME_DIR", world.tui_run())
@@ -1053,12 +1047,8 @@ fn origin() -> String {
 #[test]
 fn a_real_ssh_session_attaches_the_cli_and_the_tui() {
     let world = World::new();
-    let sshd = match Sshd::start(&world) {
-        Ok(sshd) => sshd,
-        Err(why) => {
-            println!("SKIPPED a_real_ssh_session_attaches_the_cli_and_the_tui: {why}");
-            return;
-        }
+    let Some(sshd) = needs(Facility::Sshd, Sshd::start(&world)) else {
+        return;
     };
     let listener = world.start();
     let holder = world.holder().expect("an engine");
@@ -1183,12 +1173,8 @@ fn attached(world: &World, sshd: &Sshd, tui: &Tui, polls: usize) -> PathBuf {
 #[test]
 fn a_tui_attach_logs_in_once_for_all_its_connections() {
     let world = World::new();
-    let sshd = match Sshd::start(&world) {
-        Ok(sshd) => sshd,
-        Err(why) => {
-            println!("SKIPPED a_tui_attach_logs_in_once_for_all_its_connections: {why}");
-            return;
-        }
+    let Some(sshd) = needs(Facility::Sshd, Sshd::start(&world)) else {
+        return;
     };
     world.start();
     sshd.count_requests();
@@ -1235,15 +1221,10 @@ const TUI_SESSIONS: usize = 8;
 #[test]
 fn a_tui_attach_keeps_within_sshds_default_max_sessions() {
     let world = World::new();
-    let sshd = match Sshd::start(&world) {
-        Ok(sshd) => sshd,
-        Err(why) => {
-            println!("SKIPPED a_tui_attach_keeps_within_sshds_default_max_sessions: {why}");
-            return;
-        }
+    let Some(sshd) = needs(Facility::Sshd, Sshd::start(&world)) else {
+        return;
     };
-    if !Path::new("/usr/bin/flock").exists() {
-        println!("SKIPPED a_tui_attach_keeps_within_sshds_default_max_sessions: no /usr/bin/flock");
+    if !has(Facility::Flock) {
         return;
     }
     sshd.count_requests();
@@ -1278,12 +1259,8 @@ fn a_tui_attach_keeps_within_sshds_default_max_sessions() {
 #[test]
 fn a_session_sshd_refuses_is_said_once_and_no_more_are_opened() {
     let world = World::new();
-    let sshd = match Sshd::start_max_sessions(&world, 4) {
-        Ok(sshd) => sshd,
-        Err(why) => {
-            println!("SKIPPED a_session_sshd_refuses_is_said_once_and_no_more_are_opened: {why}");
-            return;
-        }
+    let Some(sshd) = needs(Facility::Sshd, Sshd::start_max_sessions(&world, 4)) else {
+        return;
     };
     world.start();
     let mut tui = Tui::open(&world, &sshd);
@@ -1316,14 +1293,8 @@ fn a_session_sshd_refuses_is_said_once_and_no_more_are_opened() {
 #[test]
 fn short_calls_reuse_kept_sessions_and_no_ssh_is_left_after_quit() {
     let world = World::new();
-    let sshd = match Sshd::start(&world) {
-        Ok(sshd) => sshd,
-        Err(why) => {
-            println!(
-                "SKIPPED short_calls_reuse_kept_sessions_and_no_ssh_is_left_after_quit: {why}"
-            );
-            return;
-        }
+    let Some(sshd) = needs(Facility::Sshd, Sshd::start(&world)) else {
+        return;
     };
     sshd.count_requests();
     world.start();
@@ -1370,14 +1341,8 @@ fn short_calls_reuse_kept_sessions_and_no_ssh_is_left_after_quit() {
 #[test]
 fn an_attach_names_its_first_sessions_project_root_in_every_later_session() {
     let world = World::new();
-    let sshd = match Sshd::start(&world) {
-        Ok(sshd) => sshd,
-        Err(why) => {
-            println!(
-                "SKIPPED an_attach_names_its_first_sessions_project_root_in_every_later_session: {why}"
-            );
-            return;
-        }
+    let Some(sshd) = needs(Facility::Sshd, Sshd::start(&world)) else {
+        return;
     };
     // Every ssh the TUI runs, its arguments on a line.
     let runs = sshd.dir.join("runs");
@@ -1451,12 +1416,8 @@ fn an_attach_names_its_first_sessions_project_root_in_every_later_session() {
 #[test]
 fn a_new_engine_at_the_attached_root_is_refused() {
     let world = World::new();
-    let sshd = match Sshd::start(&world) {
-        Ok(sshd) => sshd,
-        Err(why) => {
-            println!("SKIPPED a_new_engine_at_the_attached_root_is_refused: {why}");
-            return;
-        }
+    let Some(sshd) = needs(Facility::Sshd, Sshd::start(&world)) else {
+        return;
     };
     world.start();
     sshd.count_requests();
@@ -1519,14 +1480,8 @@ fn proc_pipe() -> (
 #[test]
 fn ssh_logs_a_refused_session_to_teapots_pipe_not_standard_error() {
     let world = World::new();
-    let sshd = match Sshd::start_max_sessions(&world, 1) {
-        Ok(sshd) => sshd,
-        Err(why) => {
-            println!(
-                "SKIPPED ssh_logs_a_refused_session_to_teapots_pipe_not_standard_error: {why}"
-            );
-            return;
-        }
+    let Some(sshd) = needs(Facility::Sshd, Sshd::start_max_sessions(&world, 1)) else {
+        return;
     };
     let socket = world.tui_run().join("m");
     let control = format!("ControlPath={}", socket.display());
@@ -1587,12 +1542,8 @@ fn ssh_logs_a_refused_session_to_teapots_pipe_not_standard_error() {
 #[test]
 fn a_users_debug3_cannot_raise_what_ssh_logs() {
     let world = World::new();
-    let sshd = match Sshd::start(&world) {
-        Ok(sshd) => sshd,
-        Err(why) => {
-            println!("SKIPPED a_users_debug3_cannot_raise_what_ssh_logs: {why}");
-            return;
-        }
+    let Some(sshd) = needs(Facility::Sshd, Sshd::start(&world)) else {
+        return;
     };
     sshd.client_config("  LogLevel DEBUG3\n");
     let bytes = 20_000_000_usize;
@@ -1635,12 +1586,8 @@ fn a_users_debug3_cannot_raise_what_ssh_logs() {
 #[expect(clippy::too_many_lines, reason = "one attach, checked in full")]
 fn a_tui_attach_under_debug3_logs_to_pipes_only() {
     let world = World::new();
-    let sshd = match Sshd::start(&world) {
-        Ok(sshd) => sshd,
-        Err(why) => {
-            println!("SKIPPED a_tui_attach_under_debug3_logs_to_pipes_only: {why}");
-            return;
-        }
+    let Some(sshd) = needs(Facility::Sshd, Sshd::start(&world)) else {
+        return;
     };
     sshd.client_config("  LogLevel DEBUG3\n");
     // Every ssh the TUI runs, its arguments on a line.
@@ -1692,6 +1639,7 @@ fn a_tui_attach_under_debug3_logs_to_pipes_only() {
             words.starts_with(&["-E"])
                 && words
                     .get(1)
+                    // skip-guard: test data: a path given to the code under test, never looked up here
                     .is_some_and(|log| log.starts_with("/proc/") && log.contains("/fd/"))
                 && words.windows(2).any(|w| w == ["-o", "LogLevel=ERROR"]),
             "{run}"
@@ -1729,7 +1677,7 @@ fn a_tui_attach_under_debug3_logs_to_pipes_only() {
                 .and_then(|i| args.get(i + 1))
                 .unwrap_or_else(|| panic!("{pid}: no -E in {args:?}"));
             assert!(
-                log.starts_with("/proc/") && log.contains("/fd/"),
+                log.starts_with("/proc/") && log.contains("/fd/"), // skip-guard: test data: a path given to the code under test, never looked up here
                 "{pid}: {log}"
             );
         }
@@ -1742,6 +1690,7 @@ fn a_tui_attach_under_debug3_logs_to_pipes_only() {
             };
             let to = to.to_string_lossy().into_owned();
             assert!(
+                // skip-guard: classifies a descriptor ssh holds; no probe of the host
                 !to.starts_with('/') || to.starts_with("/dev/"),
                 "ssh {pid} holds {to} open"
             );
@@ -1789,12 +1738,8 @@ fn holders(path: &Path) -> Vec<u32> {
 #[test]
 fn no_ssh_master_or_engine_keeps_a_descriptor_teapot_inherited() {
     let world = World::new();
-    let sshd = match Sshd::start(&world) {
-        Ok(sshd) => sshd,
-        Err(why) => {
-            println!("SKIPPED no_ssh_master_or_engine_keeps_a_descriptor_teapot_inherited: {why}");
-            return;
-        }
+    let Some(sshd) = needs(Facility::Sshd, Sshd::start(&world)) else {
+        return;
     };
     let marker = world.root().join("inherited.marker");
     fs::write(&marker, "").expect("made");
@@ -1897,12 +1842,8 @@ fn processes_with(arg: &str) -> Vec<u32> {
 #[test]
 fn a_refusal_the_remote_side_writes_is_not_one() {
     let world = World::new();
-    let sshd = match Sshd::start(&world) {
-        Ok(sshd) => sshd,
-        Err(why) => {
-            println!("SKIPPED a_refusal_the_remote_side_writes_is_not_one: {why}");
-            return;
-        }
+    let Some(sshd) = needs(Facility::Sshd, Sshd::start(&world)) else {
+        return;
     };
     world.start();
     sshd.count_requests();
@@ -1955,12 +1896,8 @@ fn a_refusal_the_remote_side_writes_is_not_one() {
 #[test]
 fn a_key_passphrase_is_asked_for_once() {
     let world = World::new();
-    let sshd = match Sshd::start_with(&world, Some("tea-secret")) {
-        Ok(sshd) => sshd,
-        Err(why) => {
-            println!("SKIPPED a_key_passphrase_is_asked_for_once: {why}");
-            return;
-        }
+    let Some(sshd) = needs(Facility::Sshd, Sshd::start_with(&world, Some("tea-secret"))) else {
+        return;
     };
     world.start();
     let asked = world.root().join("askpass.log");
@@ -1998,12 +1935,8 @@ fn a_key_passphrase_is_asked_for_once() {
 #[test]
 fn a_tui_whose_shared_ssh_ends_never_logs_in_again() {
     let world = World::new();
-    let sshd = match Sshd::start(&world) {
-        Ok(sshd) => sshd,
-        Err(why) => {
-            println!("SKIPPED a_tui_whose_shared_ssh_ends_never_logs_in_again: {why}");
-            return;
-        }
+    let Some(sshd) = needs(Facility::Sshd, Sshd::start(&world)) else {
+        return;
     };
     world.start();
     sshd.count_requests();
@@ -2055,12 +1988,8 @@ fn a_tui_whose_shared_ssh_ends_never_logs_in_again() {
 #[test]
 fn a_hostile_control_directory_is_refused_before_ssh() {
     let world = World::new();
-    let sshd = match Sshd::start(&world) {
-        Ok(sshd) => sshd,
-        Err(why) => {
-            println!("SKIPPED a_hostile_control_directory_is_refused_before_ssh: {why}");
-            return;
-        }
+    let Some(sshd) = needs(Facility::Sshd, Sshd::start(&world)) else {
+        return;
     };
     let runtime = world.tui_run().join("teapot");
     fs::create_dir(&runtime).expect("dir");
@@ -2143,7 +2072,7 @@ fn a_destination_or_directory_with_shell_syntax_is_refused_before_ssh() {
     cases.extend(METACHARACTERS.iter().map(|c| {
         (
             DEST.to_owned(),
-            format!("/srv/p{c}x"),
+            format!("/srv/p{c}x"), // skip-guard: test data: a path given to the code under test, never looked up here
             "remote-project-path",
         )
     }));

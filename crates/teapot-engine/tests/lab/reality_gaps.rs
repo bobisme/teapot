@@ -290,6 +290,7 @@ fn each_traversal_fixture_is_found_by_its_own_form_within_the_ceiling() {
     }
     // The finding keeps no file text and no payload.
     let stored = lab.text("SELECT group_concat(detail || title || description, ' ') FROM findings");
+    // skip-guard: test data: a path given to the code under test, never looked up here
     for leaked in ["root:x:0:0:", "/bin/bash", "etc/passwd", "..;/"] {
         assert!(!stored.contains(leaked), "{leaked}: {stored}");
     }

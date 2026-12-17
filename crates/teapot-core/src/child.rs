@@ -179,7 +179,7 @@ echo "stdin=$(readlink /proc/$$/fd/0)""#;
                 let fd: u32 = left.rsplit(' ').next()?.parse().ok()?;
                 Some((fd, to.to_owned()))
             })
-            .filter(|(fd, to)| *fd > 2 && !to.starts_with("/proc/"))
+            .filter(|(fd, to)| *fd > 2 && !to.starts_with("/proc/")) // skip-guard: test data: a path given to the code under test, never looked up here
             .collect()
     }
 

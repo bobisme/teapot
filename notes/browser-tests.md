@@ -48,8 +48,9 @@ Playwright's install when present).
   run exits 1, unless `BROWSER_TESTS_ALLOW_UNSUPPORTED=1`. The two cases: the private-network lab
   needs unprivileged user, network, PID and mount namespaces; `real_chromium_under_playpen`
   needs a working playpen (`TEAPOT_PLAYPEN`, else `playpen` in `PATH`; `doctor` must pass). The
-  recipe also sets `TEAPOT_BROWSER_TESTS=1`, under which the two lab tests fail instead of
-  printing `SKIP` and passing.
+  recipe also sets `TEAPOT_BROWSER_TESTS=1`, under which a test whose facility of the host is
+  missing fails instead of skipping (`teapot_test_support::facility`, bn-1ct1r). A headed test
+  with no `DISPLAY` or `WAYLAND_DISPLAY` is reported `cannot run here` the same way.
 - It needs: Chromium (Playwright's `~/.cache/ms-playwright`, or on `PATH`), cargo-nextest,
   `unshare` and `ip` (util-linux, iproute2), `curl`.
 - **Which Chromium (bn-3lki).** Teapot's discovery (`crates/teapot-engine/src/browser/discover.rs`)

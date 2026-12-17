@@ -29,6 +29,11 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use teapot_store::lock::EngineLock;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::facility::{Facility, needs_for_qualification, probe, qualifying};
+
+/// No switch of its own before bn-1ct1r: `TEAPOT_REQUIRE_ALL_TESTS` (CI)
+/// requires every client; this one does the same for this suite alone.
+const REQUIRE_ALL_ENV: &str = "TEAPOT_INTEROP_REQUIRE_ALL";
 use teapot_test_support::pipe::LineReader;
 use teapot_test_support::procs;
 use teapot_testbed::endpoints::plain::HELLO;
@@ -151,6 +156,7 @@ impl World {
         let path = format!(
             "{}:{}",
             self.root().join("bin").display(),
+            // skip-guard: test data: a path given to the code under test, never looked up here
             std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned())
         );
         cmd.arg("--project")
@@ -269,6 +275,8 @@ struct Client {
     args: &'static [&'static str],
     /// A command that must succeed for the client to count as installed.
     probe: &'static [&'static str],
+    /// What a missing client is reported as (bn-1ct1r).
+    facility: Facility,
 }
 
 /// Node's and Bun's fetch: prints the body, exits 1 on an error.
@@ -277,12 +285,14 @@ const FETCH_JS: &str = "fetch(process.argv[process.argv.length-1]).then(r=>r.tex
 const CLIENTS: &[Client] = &[
     Client {
         name: "curl",
+        facility: Facility::Curl,
         program: "curl",
         args: &["-sS", "--fail", "--max-time", "30"],
         probe: &["--version"],
     },
     Client {
         name: "python-urllib",
+        facility: Facility::Python3,
         program: "python3",
         args: &[
             "-I",
@@ -297,6 +307,7 @@ const CLIENTS: &[Client] = &[
     },
     Client {
         name: "python-requests",
+        facility: Facility::PythonRequests,
         program: "python3",
         args: &[
             "-I",
@@ -311,32 +322,35 @@ const CLIENTS: &[Client] = &[
     },
     Client {
         name: "node-fetch",
+        facility: Facility::Node,
         program: "node",
         args: &["-e", FETCH_JS],
         probe: &["--version"],
     },
     Client {
         name: "bun-fetch",
+        facility: Facility::Bun,
         program: "bun",
         args: &["-e", FETCH_JS],
         probe: &["--version"],
     },
 ];
 
+/// The client's version, once its facility said it is here (bn-1ct1r): a
+/// failure now is a failure of the test.
 fn installed(client: &Client) -> Result<String, String> {
+    probe(client.facility)?;
     let out = Command::new(client.program)
         .args(client.probe)
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("{} is not installed ({e})", client.program))?;
-    if !out.status.success() {
-        return Err(format!(
-            "{} {:?} failed: {}",
-            client.program,
-            client.probe,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
+        .expect("its facility found it, so it runs");
+    assert!(
+        out.status.success(),
+        "{} {:?}: {out:?}",
+        client.program,
+        client.probe
+    );
     let version = String::from_utf8_lossy(&out.stdout);
     Ok(version.lines().next().unwrap_or("").trim().to_owned())
 }
@@ -374,12 +388,9 @@ fn curl_python_node_and_bun_through_teapot_run_plain_and_tls_are_captured() {
     let (http, https) = (testbed.http_addr(), testbed.https_addr());
     let mut ran = Vec::new();
     for client in CLIENTS {
-        let version = match installed(client) {
-            Ok(v) => v,
-            Err(why) => {
-                eprintln!("SKIP {}: {why}", client.name);
-                continue;
-            }
+        let found = installed(client);
+        let Some(version) = needs_for_qualification(REQUIRE_ALL_ENV, client.facility, found) else {
+            continue;
         };
         eprintln!("interop: {} ({version})", client.name);
         for (scheme, addr) in [("http", http), ("https", https)] {
@@ -407,6 +418,10 @@ fn curl_python_node_and_bun_through_teapot_run_plain_and_tls_are_captured() {
         }
     }
     world.stop_engine();
+    if qualifying(REQUIRE_ALL_ENV) {
+        // Each client ran plain and TLS: a qualification counts every one.
+        assert_eq!(ran.len(), 2 * CLIENTS.len(), "{ran:?}");
+    }
     testbed.shutdown_and_check(&world, &ran);
     world.assert_no_leftovers();
 }

@@ -341,6 +341,7 @@ fn a_symlinked_or_foreign_directory_fails() {
     assert!(outcome.detail.contains("symbolic link"), "{outcome:?}");
 
     // An owner other than this process's: ask for a different uid.
+    // skip-guard: test data: this user's uid, to name another
     let me = rustix::process::getuid().as_raw();
     let found = directory("data", &real, me.wrapping_add(1), Privacy::Shared);
     assert_status(&found, CheckStatus::Fail);

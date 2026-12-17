@@ -610,7 +610,7 @@ fn a_final_burst_reports_its_gap_while_the_stream_remains_open() {
             ServerFrame::Gap { dropped, .. } => {
                 assert!(dropped > 0);
                 assert_eq!(items + dropped, 100_000);
-                break;
+                break; // skip-guard: the stream ends at its checked gap
             }
             other => panic!("unexpected frame before gap: {other:?}"),
         }
@@ -1199,7 +1199,7 @@ const PLAYPEN_CHILD_ENV: &str = "TEAPOT_TEST_SOCKET_RUNTIME";
 #[ignore = "a role of real_playpen_a_host_client_completes_the_handshake, run by it"]
 fn playpen_child_engine() {
     let Some(runtime) = std::env::var_os(PLAYPEN_CHILD_ENV) else {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     };
     let paths = SocketPaths::new(Path::new(&runtime), &key(PROJECT)).expect("paths");
     let engine = Engine::start(&paths, PROJECT, "sandboxed", ServerConfig::default());
@@ -1218,6 +1218,7 @@ fn playpen_child_engine() {
 #[ignore = "needs a real playpen and an XDG_RUNTIME_DIR; run by just enforce-tests"]
 fn real_playpen_a_host_client_completes_the_handshake() {
     let playpen = std::env::var_os("TEAPOT_PLAYPEN").expect("TEAPOT_PLAYPEN");
+    // skip-guard: required: the test fails without it (an enforce lab test)
     let xdg = std::env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR");
     let runtime = Path::new(&xdg).join(format!("teapot-bn2rt-test-{}", std::process::id()));
     let paths = SocketPaths::new(&runtime, &key(PROJECT)).expect("paths");
@@ -1294,6 +1295,7 @@ fn real_playpen_a_host_client_completes_the_handshake() {
     );
     assert_eq!(echo.expect("echo").value, json!("through the sandbox"));
     assert_eq!(mode, Some(0o600));
+    // skip-guard: this process's own state
     let host_netns = std::fs::read_link("/proc/self/ns/net").expect("own network namespace");
     assert_ne!(
         peer_netns.expect("the serving process's network namespace"),

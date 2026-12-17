@@ -1,11 +1,13 @@
 #!/bin/sh
 # Interoperability runs with a real headless Chromium (bn-3mn, plan 14).
 #
-# `just check` runs the interop and m6_http2_interop CLI tests. They report
-# unavailable clients as SKIP. To require every HTTP/2 client case, install
-# curl built with HTTP/2, Python with httpx and h2, and Node with node:http2,
-# then run:
+# `just check` runs the interop and m6_http2_interop CLI tests. A client that
+# is not installed skips its case with a SKIPPED-ENV line (bn-1ct1r). The
+# HTTP/2 qualification requires every client case (3/3): install curl built
+# with HTTP/2, Python with httpx and h2, and Node with node:http2, then run:
 #   TEAPOT_HTTP2_INTEROP_REQUIRE_ALL=1 cargo test -p teapot --test cli --locked m6_http2_interop -- --nocapture
+# (TEAPOT_REQUIRE_ALL_TESTS=1, as in CI, requires them too, and the five
+# HTTP/1.1 clients of `interop`, Bun included.)
 # The Chromium runs cover both legs with HTTP/1.1 in the WebSocket lab and
 # with HTTP/2 in the focused lab. They require:
 #   - a Chromium: Playwright's Chrome for Testing (~/.cache/ms-playwright, or

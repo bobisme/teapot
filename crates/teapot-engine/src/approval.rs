@@ -544,7 +544,7 @@ mod tests {
     }
 
     fn d(rule: &str) -> String {
-        map_local_digest(rule, Path::new("/etc/hostname"))
+        map_local_digest(rule, Path::new("/etc/hostname")) // skip-guard: test data: a path given to the code under test, never looked up here
     }
 
     fn unlocked() -> PolicyLock {
@@ -582,11 +582,14 @@ mod tests {
     #[test]
     fn changing_the_rule_or_the_path_lapses_the_approval() {
         let (_t, s) = store();
+        // skip-guard: test data: a path given to the code under test, never looked up here
         let old = map_local_digest("map-local /a -> /srv/a", Path::new("/srv/a"));
         s.approve(&unlocked(), "p", Kind::MapLocal, &old)
             .expect("approve");
         assert!(s.is_approved("p", Kind::MapLocal, &old));
+        // skip-guard: test data: a path given to the code under test, never looked up here
         let other_rule = map_local_digest("map-local /b -> /srv/a", Path::new("/srv/a"));
+        // skip-guard: test data: a path given to the code under test, never looked up here
         let other_path = map_local_digest("map-local /a -> /srv/a", Path::new("/etc/shadow"));
         assert!(!s.is_approved("p", Kind::MapLocal, &other_rule));
         assert!(!s.is_approved("p", Kind::MapLocal, &other_path));
@@ -764,7 +767,7 @@ mod tests {
     fn an_approval_at_a_path_is_kept_per_path_and_lists_and_revokes() {
         let (_t, s) = store();
         let (a, b) = (d("a"), d("b"));
-        let here = "/home/me/shop/.teapot/scripts/sign.lua";
+        let here = "/home/me/shop/.teapot/scripts/sign.lua"; // skip-guard: test data: a path given to the code under test, never looked up here
         let copy = "/tmp/shop-copy/.teapot/scripts/sign.lua";
         s.approve_at(&unlocked(), "p", Kind::Script, here, &a)
             .expect("approve");

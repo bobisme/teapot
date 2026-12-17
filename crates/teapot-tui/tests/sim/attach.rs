@@ -766,6 +766,7 @@ fn release_attach_one_hundred_thousand_persisted_flows() {
     assert!((1..=100_000).all(|id| ids.contains(&id)));
     let stats = bridge.stats();
     assert!(stats.max_snapshot_frame <= MAX_SERVER_FRAME as u64);
+    // skip-guard: a measurement printed beside the result
     let memory = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let rss = memory
         .lines()

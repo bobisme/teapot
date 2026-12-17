@@ -1252,7 +1252,7 @@ const CHILD_VAR: &str = "TEAPOT_JOBS_CRASH_CHILD";
 #[ignore = "run by the kill -9 test in a child process"]
 fn jobs_crash_child() {
     let Some(dir) = std::env::var_os(CHILD_VAR) else {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     };
     teapot_test_support::exit_with_parent();
     let dir = PathBuf::from(dir);

@@ -53,7 +53,7 @@ fn stream_bytes(len: usize) -> Vec<u8> {
 #[ignore = "child process of the live body tests"]
 fn child_stream() {
     let Some(root) = std::env::var_os(CHILD_DIR) else {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     };
     teapot_test_support::exit_with_parent();
     let chunks: usize = std::env::var(CHILD_SEED)

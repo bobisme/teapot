@@ -86,6 +86,15 @@
 //! directory (bn-e09fy): [`procs::mentioning`], [`procs::kill_mentioning`]
 //! and [`procs::wait_none_left`], which waits on the pids the scan saw.
 //!
+//! # A test that needs something of the host (bn-1ct1r)
+//!
+//! A test that needs a real `sshd`, user namespaces, `curl`, a
+//! pseudo-terminal or another facility of the host asks [`facility::has`]
+//! or [`facility::needs`]: a local run without it skips with one
+//! `SKIPPED-ENV` line, and with `TEAPOT_REQUIRE_ALL_TESTS=1` (CI) the test
+//! fails. No test prints its own skip line or returns early after a probe
+//! of its own (`tests/skip_guard.rs`). See the module docs.
+//!
 //! # A port that refuses
 //!
 //! [`refused::RefusedPort`]: a loopback port nothing listens on and nothing
@@ -132,6 +141,7 @@
 //!   it by name uses [`shadow::tcp_v4_shadowed`]. See the module docs of
 //!   [`shadow`].
 
+pub mod facility;
 pub mod pair;
 pub mod pipe;
 pub mod printed;

@@ -553,7 +553,9 @@ regex = true
         let (path, own) = engine_log_path(&plain, "abc").expect("path");
         assert_eq!(own, None);
         assert_eq!(path, PathBuf::from("/s/teapot/logs/abc.log"));
+        // skip-guard: test data: a path given to the code under test, never looked up here
         for bad in ["../x.log", "abc.log", "/etc/passwd", ""] {
+            // skip-guard: test data: a path given to the code under test, never looked up here
             let env = plain.clone().with(ENGINE_LOG_ENV, bad);
             assert!(
                 matches!(

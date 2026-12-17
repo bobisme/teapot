@@ -265,7 +265,7 @@ fn page_and_login(
         body,
         302,
         &[
-            ("Location", "/home"),
+            ("Location", "/home"), // skip-guard: test data: a path given to the code under test, never looked up here
             ("Set-Cookie", "sid=sess-0001-9b8c7d6e; Path=/; HttpOnly"),
         ],
         "",

@@ -97,12 +97,19 @@ if [ -n "$playpen_why" ]; then
     unsupported+=("real_chromium_under_playpen|$playpen_why")
 fi
 
+# bn-1ct1r: the headed-browser test needs a display; without one it is
+# reported here, not skipped (the test itself fails under TEAPOT_BROWSER_TESTS).
+if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+    unsupported+=("real_chromium_headed_session_passes_the_sandbox_gate_before_its_first_request|no DISPLAY or WAYLAND_DISPLAY for a headed browser")
+fi
+
 filter="test(/$RULE/)"
 for u in "${unsupported[@]+"${unsupported[@]}"}"; do
     filter="$filter and not test(~${u%%|*})"
 done
 
-# A test that finds its machine unfit must fail, not print SKIP and pass.
+# A test that finds its machine unfit must fail, not print SKIP and pass
+# (teapot_test_support::facility reads it as TEAPOT_REQUIRE_ALL_TESTS).
 export TEAPOT_BROWSER_TESTS=1
 
 mkdir -p target/browser-tests

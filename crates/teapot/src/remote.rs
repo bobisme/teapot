@@ -2152,6 +2152,7 @@ impl Drain {
 mod tests {
     use std::os::unix::process::ExitStatusExt as _;
     use std::sync::mpsc;
+    use teapot_test_support::facility::{Facility, find};
 
     use super::*;
 
@@ -2219,7 +2220,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            remote(Some("/srv/a b/p")).ssh_args(),
+            remote(Some("/srv/a b/p")).ssh_args(), // skip-guard: test data: a path given to the code under test, never looked up here
             [
                 "-o",
                 "LogLevel=ERROR",
@@ -2234,6 +2235,7 @@ mod tests {
             ]
         );
         assert_eq!(
+            // skip-guard: test data: a path given to the code under test, never looked up here
             remote(Some("/srv/p")).by_hand(&["proxy", "start", "--detach"]),
             "ssh me@jump.test teapot proxy start --detach --project /srv/p"
         );
@@ -2256,14 +2258,18 @@ mod tests {
         dir
     }
 
+    /// The shells besides sh, each a facility of the host (bn-1ct1r).
+    const SHELLS: [(&str, Facility); 3] = [
+        ("bash", Facility::Bash),
+        ("zsh", Facility::Zsh),
+        ("fish", Facility::Fish),
+    ];
+
     /// The shells here: sh always, and bash, zsh and fish when installed.
     fn shells() -> Vec<String> {
-        let mut shells = vec!["/bin/sh".to_owned()];
-        for name in ["bash", "zsh", "fish"] {
-            match which(name) {
-                Some(path) => shells.push(path),
-                None => println!("skipped {name}: not installed here"),
-            }
+        let mut shells = vec!["/bin/sh".to_owned()]; // skip-guard: test data: a path given to the code under test, never looked up here
+        for (_, facility) in SHELLS {
+            shells.extend(find(facility).map(|p| p.display().to_string()));
         }
         shells
     }
@@ -2312,7 +2318,7 @@ mod tests {
         let shells = shells();
         for dest in ["me@jump.test", "me@[::1]", "fe80::1%eth0"] {
             for dir in [
-                "/srv/p",
+                "/srv/p", // skip-guard: test data: a path given to the code under test, never looked up here
                 "/my proj",
                 "/a=b,c:d@e+f%g",
                 "/  two  blanks /",
@@ -2391,7 +2397,7 @@ mod tests {
     /// in the message as escaped data.
     #[test]
     fn a_remote_fix_with_shell_syntax_is_not_taken() {
-        let r = remote(Some("/srv/p"));
+        let r = remote(Some("/srv/p")); // skip-guard: test data: a path given to the code under test, never looked up here
         for stderr in [
             "Error: bad (socket-unsafe)\nFix: teapot proxy status;id>/tmp/pwn;#\n",
             "Error: bad (socket-unsafe)\nFix: teapot proxy status $(id) `id`\n",
@@ -2473,18 +2479,15 @@ mod tests {
     #[test]
     fn the_quoted_project_reaches_each_shell_unchanged() {
         let dirs = [
-            "/srv/a b/p",
+            "/srv/a b/p", // skip-guard: test data: a path given to the code under test, never looked up here
             "/x/A-Z_0.9+@%,:=",
             "/  two  blanks /",
             "/%s %d",
             "/a=b,c:d@e+f%g",
         ];
-        let mut shells = vec![("sh", "/bin/sh".to_owned())];
-        for name in ["bash", "zsh", "fish"] {
-            match which(name) {
-                Some(path) => shells.push((name, path)),
-                None => println!("skipped {name}: not installed here"),
-            }
+        let mut shells = vec![("sh", "/bin/sh".to_owned())]; // skip-guard: test data: a path given to the code under test, never looked up here
+        for (name, facility) in SHELLS {
+            shells.extend(find(facility).map(|p| (name, p.display().to_string())));
         }
         for dir in dirs {
             let word = shell::word(&remote_dir(Path::new(dir)).expect("allowed"));
@@ -2497,14 +2500,6 @@ mod tests {
                 assert_eq!(String::from_utf8_lossy(&out.stdout), dir, "{name} {word}");
             }
         }
-    }
-
-    fn which(name: &str) -> Option<String> {
-        let path = std::env::var_os("PATH")?;
-        std::env::split_paths(&path)
-            .map(|d| d.join(name))
-            .find(|p| p.is_file())
-            .map(|p| p.display().to_string())
     }
 
     /// th-3q7vr1: every input that names a file (a value name with `FILE`,
@@ -2603,7 +2598,7 @@ mod tests {
         reason = "one table of every failure and its reason"
     )]
     fn each_failure_has_its_own_reason() {
-        let r = remote(Some("/srv/p"));
+        let r = remote(Some("/srv/p")); // skip-guard: test data: a path given to the code under test, never looked up here
         let cases: &[(Option<ExitStatus>, &str, &str)] = &[
             (
                 exit(255),
@@ -2730,7 +2725,8 @@ mod tests {
     /// over the user's ssh config. The CLI's connection has none.
     #[test]
     fn a_tui_connection_shares_the_master_and_a_later_one_cannot_log_in() {
-        let r = remote(Some("/srv/p"));
+        let r = remote(Some("/srv/p")); // skip-guard: test data: a path given to the code under test, never looked up here
+        // skip-guard: test data: a path given to the code under test, never looked up here
         let socket = Path::new("/run/user/1000/teapot/ssh-0a1b2c3d/m");
         let tail = [
             "-T",
@@ -2740,7 +2736,7 @@ mod tests {
             "engine",
             "pipe",
             "--project",
-            "/srv/p",
+            "/srv/p", // skip-guard: test data: a path given to the code under test, never looked up here
         ];
         let mut start = vec![
             "-o",
@@ -2788,7 +2784,7 @@ mod tests {
 
     const ME: u32 = 1000;
     const OTHER: u32 = 1001;
-    const ATTACH: &str = "/run/user/1000/teapot/ssh-0a1b2c3d";
+    const ATTACH: &str = "/run/user/1000/teapot/ssh-0a1b2c3d"; // skip-guard: test data: a path given to the code under test, never looked up here
 
     /// A file system of directories, `(path, owner, mode)`, a mode with
     /// `0o120000` set making that one a link.
@@ -2821,10 +2817,11 @@ mod tests {
     fn run_user(change: (&str, u32, u32)) -> impl Fn(&Path) -> io::Result<Entry> + use<> {
         let mut entries = vec![
             ("/", 0, 0o755),
-            ("/run", 0, 0o755),
+            ("/run", 0, 0o755), // skip-guard: test data: a path given to the code under test, never looked up here
+            // skip-guard: test data: a path given to the code under test, never looked up here
             ("/run/user", 0, 0o755),
-            ("/run/user/1000", ME, 0o700),
-            ("/run/user/1000/teapot", ME, 0o700),
+            ("/run/user/1000", ME, 0o700), // skip-guard: test data: a path given to the code under test, never looked up here
+            ("/run/user/1000/teapot", ME, 0o700), // skip-guard: test data: a path given to the code under test, never looked up here
             (ATTACH, ME, 0o700),
         ];
         for entry in &mut entries {
@@ -2870,13 +2867,15 @@ mod tests {
         };
         // Group-writable, other-writable and not sticky, a link, another
         // user's: each ancestor.
-        refused(&run_user(("/run", 0, 0o775)), "/run", true);
+        refused(&run_user(("/run", 0, 0o775)), "/run", true); // skip-guard: test data: a path given to the code under test, never looked up here
+        // skip-guard: test data: a path given to the code under test, never looked up here
         refused(&run_user(("/run/user", 0, 0o757)), "/run/user", true);
+        // skip-guard: test data: a path given to the code under test, never looked up here
         refused(&run_user(("/run/user", 0, 0o120_777)), "/run/user", true);
-        refused(&run_user(("/run", OTHER, 0o755)), "/run", true);
+        refused(&run_user(("/run", OTHER, 0o755)), "/run", true); // skip-guard: test data: a path given to the code under test, never looked up here
         refused(
-            &run_user(("/run/user/1000", OTHER, 0o700)),
-            "/run/user/1000",
+            &run_user(("/run/user/1000", OTHER, 0o700)), // skip-guard: test data: a path given to the code under test, never looked up here
+            "/run/user/1000", // skip-guard: test data: a path given to the code under test, never looked up here
             true,
         );
         // A sticky one whose next component is not ours: root's, or another
@@ -2899,12 +2898,12 @@ mod tests {
         }
         // The runtime and attach directories keep their stricter checks.
         refused(
-            &run_user(("/run/user/1000/teapot", ME, 0o770)),
+            &run_user(("/run/user/1000/teapot", ME, 0o770)), // skip-guard: test data: a path given to the code under test, never looked up here
             "teapot",
             false,
         );
         refused(
-            &run_user(("/run/user/1000/teapot", 0, 0o700)),
+            &run_user(("/run/user/1000/teapot", 0, 0o700)), // skip-guard: test data: a path given to the code under test, never looked up here
             "teapot",
             false,
         );
@@ -2912,10 +2911,11 @@ mod tests {
         // A missing ancestor is unsafe; a missing attach directory is gone.
         let gone = tree(&[
             ("/", 0, 0o755),
-            ("/run", 0, 0o755),
+            ("/run", 0, 0o755), // skip-guard: test data: a path given to the code under test, never looked up here
+            // skip-guard: test data: a path given to the code under test, never looked up here
             ("/run/user", 0, 0o755),
-            ("/run/user/1000", ME, 0o700),
-            ("/run/user/1000/teapot", ME, 0o700),
+            ("/run/user/1000", ME, 0o700), // skip-guard: test data: a path given to the code under test, never looked up here
+            ("/run/user/1000/teapot", ME, 0o700), // skip-guard: test data: a path given to the code under test, never looked up here
         ]);
         assert!(check(&gone).expect_err("gone").gone());
         let e = check(&tree(&[("/", 0, 0o755)])).expect_err("no /run");
@@ -3200,7 +3200,7 @@ mod tests {
         let sessions = Budget::default();
         let r = Remote {
             sessions: Some(sessions.clone()),
-            ..shared(&remote(Some("/srv/p")), Share::Join, &socket)
+            ..shared(&remote(Some("/srv/p")), Share::Join, &socket) // skip-guard: test data: a path given to the code under test, never looked up here
         };
         let held = sessions.take(&r, Duration::ZERO).expect("a place");
         let line =

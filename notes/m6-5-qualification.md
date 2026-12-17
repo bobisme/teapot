@@ -134,10 +134,16 @@ Limits:
   waits). They are Linux only.
 - `m6_5_proxy_setup.rs` and `m6_5_proxy_qr.rs` serve a non-loopback
   address in a private network namespace (`unshare`). Where unprivileged
-  user namespaces are refused they skip with a note. The walk here uses
-  loopback for the LAN address.
-- The real `sshd` tests of `m6_5_remote.rs` skip when `sshd` is not
-  installed. The suites here use the fake ssh only.
+  user namespaces are refused they skip with a `SKIPPED-ENV` line, counted
+  at the end of `just check`. The walk here uses loopback for the LAN
+  address.
+- The real `sshd` tests of `m6_5_remote.rs` skip the same way when `sshd`
+  is not installed. The suites here use the fake ssh only.
+- bn-1ct1r: before 2026-12-16 those tests looked for `/usr/bin/sshd` only,
+  so on CI (Ubuntu keeps it in `/usr/sbin`) they skipped on every run and
+  passed. Now CI installs `sshd` and lifts the user-namespace restriction
+  (`scripts/ci-test-host.sh`), and `TEAPOT_REQUIRE_ALL_TESTS=1` there makes
+  a test whose facility is missing fail.
 - The browser suites (`bot-protection`, Chromium) are not part of this
   qualification.
 

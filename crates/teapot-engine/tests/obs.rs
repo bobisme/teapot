@@ -442,7 +442,7 @@ fn thread_names() -> Vec<String> {
 #[test]
 #[ignore = "run in a child process by a_start_up_failure_after_the_supervisor_started_leaves_nothing_behind"]
 fn child_start_up_failure() {
-    let Some(dir) = child_dir() else { return };
+    let Some(dir) = child_dir() else { return }; // skip-guard: a role: runs only when its test sets its variable
     let taken = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = taken.local_addr().expect("addr").port();
     let scratch = Scratch::at(&dir, &format!("[proxy]\nport = {port}\n"));
@@ -528,7 +528,7 @@ fn child_lua_threads() {
     use teapot_engine::lua::Lua;
     use teapot_store::config::lua::LuaConfig;
     if child_dir().is_none() {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     }
     // What `engine::run` does on a failure after `Lua::start`: `stop`.
     let lua = Lua::start(&LuaConfig::default());
@@ -575,7 +575,7 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 #[test]
 #[ignore = "run in a child process by process_numbers_follow_parked_connections"]
 fn child_process_numbers() {
-    let Some(dir) = child_dir() else { return };
+    let Some(dir) = child_dir() else { return }; // skip-guard: a role: runs only when its test sets its variable
     let scratch = Scratch::at(&dir, "[proxy]\nport = 0\nworkers = 2\n");
     let running = Running::start(scratch.options(None));
     let engine = Arc::clone(&running.started.engine);
@@ -675,7 +675,7 @@ fn process_numbers_follow_parked_connections() {
 #[test]
 #[ignore = "run in a child process by the_log_carries_no_secret_and_no_control_byte_and_stays_under_its_cap"]
 fn child_hostile_session() {
-    let Some(dir) = child_dir() else { return };
+    let Some(dir) = child_dir() else { return }; // skip-guard: a role: runs only when its test sets its variable
     let scratch = Scratch::at(
         &dir,
         "[proxy]\nport = 0\n[log]\nlevel = \"trace\"\nmax-file-kib = 16\nkeep-files = 2\n",

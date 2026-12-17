@@ -461,7 +461,7 @@ const CHILD_HOLD_AT: &str = "TEAPOT_SITEMAP_CHILD_HOLD_AT";
 #[ignore = "run by the crash tests as a child process"]
 fn child_fold() {
     let Ok(root) = std::env::var(CHILD_DIR) else {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     };
     teapot_test_support::exit_with_parent();
     let root = Path::new(&root);
@@ -480,7 +480,7 @@ fn child_fold() {
     loop {
         let (batch, _) = builder.build(None, limits).expect("build");
         if batch.is_empty() {
-            break;
+            break; // skip-guard: the fold ends when no batch is left
         }
         n += 1;
         let held = root.join("held");

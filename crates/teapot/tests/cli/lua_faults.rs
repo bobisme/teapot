@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use teapot_store::project::ProjectDir;
+use teapot_test_support::facility::{Facility, has};
 
 use crate::exit_codes::{code, stderr, stdout};
 
@@ -159,21 +160,6 @@ fn signal(pid: u32, name: &str) {
     assert!(status.success(), "kill -{name} {pid}");
 }
 
-/// Whether this process ignores SIGINT (signal 2: bit 1 of `SigIgn`), as a
-/// background job of a shell without job control does. A spawned client
-/// inherits that, so a test that sends it SIGINT would wait for nothing.
-fn sigint_is_ignored() -> bool {
-    fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|status| {
-            status
-                .lines()
-                .find_map(|line| line.strip_prefix("SigIgn:"))
-                .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
-        })
-        .is_some_and(|mask| mask & 0b10 != 0)
-}
-
 fn gone(pid: u32) -> bool {
     !Path::new(&format!("/proc/{pid}")).exists()
 }
@@ -252,10 +238,9 @@ fn a_scripts_run_job_ends_when_its_client_is_interrupted_or_killed() {
     let engine = w.start();
 
     for (signal_name, file) in [("INT", "turns-int"), ("KILL", "turns-kill")] {
-        if signal_name == "INT" && sigint_is_ignored() {
-            // A shell gives its background jobs an ignored SIGINT and a
-            // child inherits it: the client would never see the signal.
-            eprintln!("skipped the SIGINT half: SIGINT is ignored in this process");
+        // A shell gives its background jobs an ignored SIGINT and a child
+        // inherits it: the client would never see the signal.
+        if signal_name == "INT" && !has(Facility::Sigint) {
             continue;
         }
         let path = w.work(file);

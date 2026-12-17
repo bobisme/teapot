@@ -217,12 +217,13 @@ fn set_mode(path: &Path, mode: u32) {
 
 #[test]
 fn the_default_location_is_the_data_directory() {
-    let env = Env::new().with("HOME", "/home/u");
+    let env = Env::new().with("HOME", "/home/u"); // skip-guard: test data: a path given to the code under test, never looked up here
     let store = CaStore::default_location(&env).expect("store");
+    // skip-guard: test data: a path given to the code under test, never looked up here
     assert_eq!(store.dir(), Path::new("/home/u/.local/share/teapot/ca"));
     assert_eq!(
         store.key_path(),
-        Path::new("/home/u/.local/share/teapot/ca/teapot-ca.key")
+        Path::new("/home/u/.local/share/teapot/ca/teapot-ca.key") // skip-guard: test data: a path given to the code under test, never looked up here
     );
     let env = env.with("XDG_DATA_HOME", "/xdg");
     let store = CaStore::default_location(&env).expect("store");

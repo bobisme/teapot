@@ -1186,7 +1186,7 @@ fn db_numbers(project: &Path) -> (u64, u64, u64, u64) {
 #[ignore = "run by the kill -9 test in a child process"]
 fn passive_kill_child() {
     let Some(dir) = std::env::var_os(KILL_CHILD_VAR) else {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     };
     teapot_test_support::exit_with_parent();
     let root = PathBuf::from(dir);

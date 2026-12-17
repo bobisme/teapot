@@ -72,9 +72,20 @@ lint-crates:
 # bn-1nnn: every recipe that runs tests runs them under scripts/test-tmp.sh:
 # TMPDIR on disk in target/tmp (through a short symlink, for the sockets'
 # path limit), not on the RAM of /tmp.
+# bn-1ct1r: a test that needs a facility this machine lacks (sshd, user
+# namespaces, ...) skips and writes a line to target/test-skips.log; the last
+# line counts them (scripts/test-skips.sh). CI sets TEAPOT_REQUIRE_ALL_TESTS=1,
+# where such a test fails instead.
 test: _nextest
-    scripts/test-tmp.sh cargo nextest run --workspace --locked
-    scripts/test-tmp.sh cargo test --workspace --locked --doc
+    #!/usr/bin/env bash
+    set -uo pipefail
+    export TEAPOT_SKIP_LOG="$PWD/target/test-skips.log"
+    rm -f "$TEAPOT_SKIP_LOG"
+    scripts/test-tmp.sh cargo nextest run --workspace --locked &&
+        scripts/test-tmp.sh cargo test --workspace --locked --doc
+    rc=$?
+    scripts/test-skips.sh report
+    exit $rc
 
 # bn-28v3: the tests of the binary users install. The release archive and
 # `just install` build with `--features impersonate`; `check` builds with no
@@ -92,7 +103,14 @@ check-impersonate: _nextest
 # The default-filter suite over the whole workspace with the impersonate
 # feature (CI's "impersonate tests" job runs this).
 test-impersonate:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    export TEAPOT_SKIP_LOG="$PWD/target/test-skips.log"
+    rm -f "$TEAPOT_SKIP_LOG"
     scripts/test-tmp.sh cargo nextest run --workspace --locked --features teapot/impersonate
+    rc=$?
+    scripts/test-skips.sh report
+    exit $rc
 
 # bn-1sxt: one slice of `test` for CI, which runs the slices side by side (one
 # job each). `slice` is `N/M`: the tests whose name hashes to N of M, so the M

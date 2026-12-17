@@ -59,7 +59,7 @@ const PLAN_FLOWS: u64 = 5_000;
 #[ignore = "child process of the crash tests"]
 fn child_capture() {
     let Some(root) = std::env::var_os(CHILD_DIR) else {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     };
     teapot_test_support::exit_with_parent();
     let seed = std::env::var(CHILD_SEED)
@@ -323,7 +323,7 @@ fn a_crash_at_every_step_of_a_commit_loses_that_batch_only() {
 #[ignore = "child process of a_crash_during_recovery_is_survived"]
 fn child_recover() {
     let Some(root) = std::env::var_os(CHILD_DIR) else {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     };
     teapot_test_support::exit_with_parent();
     let dir = ProjectDir::new(PathBuf::from(root));

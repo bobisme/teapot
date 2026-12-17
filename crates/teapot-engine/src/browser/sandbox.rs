@@ -349,7 +349,7 @@ mod tests {
 
     #[test]
     fn descendants_of_a_real_process_tree() {
-        let mut child = Command::new("/bin/sh")
+        let mut child = Command::new("/bin/sh") // skip-guard: a fixture program, run with expect: the test fails without it
             .args(["-c", "sleep 30 & wait"])
             .stdin(Stdio::null())
             .spawn()
@@ -509,6 +509,7 @@ mod tests {
         let got = run(p, true, |n| {
             if n == 2 {
                 // Pid 102 is now a program with no renderer flag, mode 0.
+                // skip-guard: test data: a path given to the code under test, never looked up here
                 put(p, 102, BROWSER, "/usr/bin/other --type=gpu-process", 0);
             }
         });

@@ -1043,6 +1043,7 @@ mod health_tests {
             id: ScriptId {
                 name: "noisy".to_owned(),
                 source: Source::User,
+                // skip-guard: test data: a path given to the code under test, never looked up here
                 path: Some(PathBuf::from("/home/u/.config/teapot/scripts/noisy.lua")),
             },
             status: ScriptStatus::Loaded,
@@ -1093,7 +1094,7 @@ mod health_tests {
         assert_eq!(row.p95_us, Some(40));
         assert_eq!(
             row.error.as_deref(),
-            Some("/home/u/.config/teapot/scripts/noisy.lua:12: boom")
+            Some("/home/u/.config/teapot/scripts/noisy.lua:12: boom") // skip-guard: test data: a path given to the code under test, never looked up here
         );
         assert_eq!(row.error_line, Some(12));
         let note = row.note.as_deref().expect("note");

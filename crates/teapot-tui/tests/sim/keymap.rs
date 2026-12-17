@@ -273,9 +273,10 @@ fn no_file_is_not_a_problem_and_a_huge_file_is_refused_unread() {
 fn the_user_file_is_found_under_xdg_config_home_then_home() {
     use teapot_core::dirs::Env;
     use teapot_tui::app::keymap::user_path;
-    let home = Env::new().with("HOME", "/home/u");
+    let home = Env::new().with("HOME", "/home/u"); // skip-guard: test data: a path given to the code under test, never looked up here
     assert_eq!(
         user_path(&home).as_deref(),
+        // skip-guard: test data: a path given to the code under test, never looked up here
         Some(std::path::Path::new("/home/u/.config/teapot/keymap.toml"))
     );
     let xdg = home.clone().with("XDG_CONFIG_HOME", "/x");
@@ -284,6 +285,7 @@ fn the_user_file_is_found_under_xdg_config_home_then_home() {
         Some(std::path::Path::new("/x/teapot/keymap.toml"))
     );
     let relative = home.with("XDG_CONFIG_HOME", "rel");
+    // skip-guard: test data: a path given to the code under test, never looked up here
     assert!(user_path(&relative).is_some_and(|p| p.starts_with("/home/u")));
     assert_eq!(user_path(&Env::new()), None);
 }

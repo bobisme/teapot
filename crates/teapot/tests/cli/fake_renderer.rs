@@ -27,7 +27,7 @@ pub fn exe() -> std::path::PathBuf {
 #[ignore = "a role of the fake browsers: a renderer under a seccomp filter"]
 fn role_fake_renderer() {
     if std::env::var_os("FAKE_RENDERER_ROLE").is_none() {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     }
     // Ends this process when the fake browser does.
     teapot_test_support::exit_with_parent();

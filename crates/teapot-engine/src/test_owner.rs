@@ -357,7 +357,22 @@ fn end() {
 
 #[cfg(test)]
 mod tests {
+    use teapot_test_support::facility::{Facility, needs};
+
     use super::*;
+
+    /// Whether a pidfd opens here: a facility of the host (bn-1ct1r).
+    fn pidfd_here() -> bool {
+        let found = if pidfd_supported() {
+            Ok(())
+        } else {
+            Err(
+                "pidfd_open is unavailable here (Linux 5.3+, not blocked by seccomp, needed)"
+                    .to_owned(),
+            )
+        };
+        needs(Facility::Pidfd, found).is_some()
+    }
 
     fn with_owner(value: &str) -> Env {
         Env::new().with(TEST_OWNER_ENV, value)
@@ -492,10 +507,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn an_unreadable_stat_of_a_live_owner_is_watched_not_ended() {
-        if !pidfd_supported() {
-            eprintln!(
-                "skipped: pidfd_open is unavailable here (Linux 5.3+, not blocked by seccomp, needed)"
-            );
+        if !pidfd_here() {
             return;
         }
         let mut child = sleeper();
@@ -515,10 +527,7 @@ mod tests {
     #[test]
     fn the_reuse_guard_around_the_open() {
         type Read = std::io::Result<Vec<u8>>;
-        if !pidfd_supported() {
-            eprintln!(
-                "skipped: pidfd_open is unavailable here (Linux 5.3+, not blocked by seccomp, needed)"
-            );
+        if !pidfd_here() {
             return;
         }
         let mut child = sleeper();
@@ -563,10 +572,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_real_zombie_owner_is_gone() {
-        if !pidfd_supported() {
-            eprintln!(
-                "skipped: pidfd_open is unavailable here (Linux 5.3+, not blocked by seccomp, needed)"
-            );
+        if !pidfd_here() {
             return;
         }
         let mut child = sleeper();

@@ -33,7 +33,7 @@ impl Home {
         Command::new(env!("CARGO_BIN_EXE_teapot"))
             .args(args)
             .env_clear()
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", "/usr/bin:/bin") // skip-guard: test data: a path given to the code under test, never looked up here
             .env("HOME", self.path())
             .env("XDG_DATA_HOME", self.path().join("data"))
             .env("XDG_STATE_HOME", self.path().join("state"))

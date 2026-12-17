@@ -164,7 +164,6 @@ fn the_plan_8_1_script_unmodified_hooks_tags_and_answers_its_command() {
     // A project script: a person trusts it at a terminal.
     let Some(out) = w.at_terminal(&["scripts", "trust", "add-debug-header"], "scripts trust")
     else {
-        eprintln!("skipped: no `script` program for a pseudo-terminal");
         return;
     };
     assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));

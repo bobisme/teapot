@@ -1385,7 +1385,7 @@ mod tests {
         fn good() -> Self {
             Self {
                 linux: true,
-                found: Some(PathBuf::from("/opt/playpen")),
+                found: Some(PathBuf::from("/opt/playpen")), // skip-guard: test data: a path given to the code under test, never looked up here
                 version: Ok("playpen 0.1.0\n".into()),
                 version_json: serde_json::json!({
                     "capabilities": [super::super::broker::PROTOCOL],
@@ -1435,7 +1435,7 @@ mod tests {
 
     fn on() -> Decision {
         Decision::Enforce(Playpen {
-            program: PathBuf::from("/opt/playpen"),
+            program: PathBuf::from("/opt/playpen"), // skip-guard: test data: a path given to the code under test, never looked up here
             version: MIN_VERSION,
         })
     }
@@ -1609,6 +1609,7 @@ mod tests {
 
     #[test]
     fn inside_the_sandbox_the_engine_runs_here() {
+        // skip-guard: test data: a path given to the code under test, never looked up here
         let env = Env::new().with(ENFORCED_ENV, "/run/user/1000/teapot/x");
         let mut missing = Fake::good();
         missing.found = None;
@@ -1768,6 +1769,7 @@ mod tests {
         let project = Path::new("/w/my project");
         assert_eq!(
             no_enforce_command(
+                // skip-guard: test data: a path given to the code under test, never looked up here
                 &argv(&["/usr/bin/teapot", "proxy", "start", "--detach", "--enforce"]),
                 project
             ),
@@ -1861,6 +1863,7 @@ mod tests {
         std::fs::set_permissions(&pass, std::fs::Permissions::from_mode(0o600)).expect("chmod");
         let project = ProjectDir::new(tmp.path().join("p"));
         let env = Env::new().with("XDG_RUNTIME_DIR", tmp.path().join("run"));
+        // skip-guard: test data: a path given to the code under test, never looked up here
         let command: Vec<OsString> = vec!["/bin/teapot".into(), "proxy".into(), "start".into()];
         let spec = LaunchSpec {
             project: &project,
@@ -1931,9 +1934,10 @@ mod tests {
             Path::new("/p/lab.pass.toml"),
             &["origin".to_owned()],
             &pins,
-            Path::new("/run/user/1000/teapot/abc"),
+            Path::new("/run/user/1000/teapot/abc"), // skip-guard: test data: a path given to the code under test, never looked up here
             Path::new("/p/.teapot/playpen-run.json"),
             false,
+            // skip-guard: test data: a path given to the code under test, never looked up here
             &["/usr/bin/teapot".into(), "proxy".into(), "start".into()],
         );
         let args: Vec<&str> = args.iter().map(|a| a.to_str().expect("utf-8")).collect();
@@ -1949,11 +1953,11 @@ mod tests {
                 "--host",
                 "origin.lab.test=10.99.1.1",
                 "--expose",
-                "/run/user/1000/teapot/abc",
+                "/run/user/1000/teapot/abc", // skip-guard: test data: a path given to the code under test, never looked up here
                 "--report",
                 "/p/.teapot/playpen-run.json",
                 "--",
-                "/usr/bin/teapot",
+                "/usr/bin/teapot", // skip-guard: test data: a path given to the code under test, never looked up here
                 "proxy",
                 "start",
             ]

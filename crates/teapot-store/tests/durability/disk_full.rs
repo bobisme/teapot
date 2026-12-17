@@ -148,7 +148,7 @@ fn file_len(path: &Path) -> u64 {
 #[test]
 #[ignore = "child process of a_full_disk_stops_capture_cleanly_and_resume_captures_again"]
 fn child_full_disk() {
-    let Some(root) = child_dir() else { return };
+    let Some(root) = child_dir() else { return }; // skip-guard: a role: runs only when its test sets its variable
     teapot_test_support::exit_with_parent();
     println!();
     let dir = ProjectDir::new(root);
@@ -317,7 +317,7 @@ fn har(dir: &ProjectDir) -> Vec<u8> {
 #[test]
 #[ignore = "child process of backup_and_export_to_a_full_destination_fail_cleanly"]
 fn child_full_destination() {
-    let Some(root) = child_dir() else { return };
+    let Some(root) = child_dir() else { return }; // skip-guard: a role: runs only when its test sets its variable
     teapot_test_support::exit_with_parent();
     let dir = ProjectDir::new(root.join("p"));
     let out = root.join("out");

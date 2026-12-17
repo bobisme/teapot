@@ -655,7 +655,7 @@ impl Lab {
             .args(["--format", format])
             .args(args)
             .env("HOME", self.root().join("home"))
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", "/usr/bin:/bin") // skip-guard: test data: a path given to the code under test, never looked up here
             .env("XDG_RUNTIME_DIR", self.root().join("run"))
             .env("XDG_DATA_HOME", self.root().join("data"))
             .env("XDG_STATE_HOME", self.root().join("state"))
@@ -1260,11 +1260,12 @@ fn real_output_validates_against_the_published_schema() {
     seen.case(&lab, &["clearances", "drop", "app.example.test"], &[0]);
     // bn-3rgp: browser approve, refused for a digest the values do not have
     // (its message names theirs), then approved with it.
-    let set = lab.run(&["config", "set", "browser.path", "/bin/sh"]);
+    let set = lab.run(&["config", "set", "browser.path", "/bin/sh"]); // skip-guard: test data: a path given to the code under test, never looked up here
     assert_eq!(code(&set), 0, "{}", stderr(&set));
     let zeros = "0".repeat(64);
     let refused = seen.case(
         &lab,
+        // skip-guard: test data: a path given to the code under test, never looked up here
         &["browser", "approve", "/bin/sh", "--digest", &zeros, "--yes"],
         &[1],
     );
@@ -1278,6 +1279,7 @@ fn real_output_validates_against_the_published_schema() {
     seen.case(
         &lab,
         &[
+            // skip-guard: test data: a path given to the code under test, never looked up here
             "browser", "approve", "/bin/sh", "--digest", &digest, "--yes",
         ],
         &[0],

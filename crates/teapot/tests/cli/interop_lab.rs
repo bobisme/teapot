@@ -75,6 +75,7 @@ use teapot_engine::browser::gate::SANDBOX_UNVERIFIED;
 /// The tag of a flow whose request as sent is a lower bound: more than the
 /// record may have crossed (`relay::http1::sent::LOWER_BOUND_TAG`).
 const SENT_LOWER_BOUND: &str = "request-sent-lower-bound";
+use teapot_test_support::facility::{Facility, has, needs};
 use teapot_test_support::pipe::{Line, LineReader};
 use teapot_testbed::server::{Options, Testbed};
 
@@ -110,39 +111,12 @@ fn chromium() -> Option<PathBuf> {
     teapot_engine::browser::discover::discover(&env).map(|f| f.executable)
 }
 
-/// Why the lab cannot run here.
-pub fn unavailable() -> Option<String> {
-    if chromium().is_none() {
-        return Some("no Chromium found (PATH or Playwright's)".to_owned());
-    }
-    for tool in ["unshare", "ip"] {
-        if Command::new(tool)
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_err()
-        {
-            return Some(format!("{tool} is not installed"));
-        }
-    }
-    let ok = Command::new("unshare")
-        .args(["-Urnpm", "--fork", "--mount-proc", "true"])
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    (!ok).then(|| "unprivileged user, network, PID and mount namespaces are refused".to_owned())
-}
-
-/// A lab that cannot run here skips with a note, except under
-/// `just browser-tests` (`TEAPOT_BROWSER_TESTS` set), where a skip would pass
-/// for a run that checked nothing: there it fails.
-fn skip_or_fail(lab: &str, why: &str) {
-    assert!(
-        std::env::var_os("TEAPOT_BROWSER_TESTS").is_none(),
-        "{lab} cannot run here: {why}"
-    );
-    eprintln!("SKIP {lab}: {why}");
+/// Whether the lab can run here: a Chromium and unprivileged user, network,
+/// PID and mount namespaces. Missing ones skip, or fail under
+/// `TEAPOT_REQUIRE_ALL_TESTS=1` and `just browser-tests` (bn-1ct1r).
+fn lab_runs_here() -> bool {
+    let browser = chromium().ok_or_else(|| "no Chromium found (PATH or Playwright's)".to_owned());
+    needs(Facility::Chromium, browser).is_some() && has(Facility::PidNamespaces)
 }
 
 fn id_of(flag: &str) -> String {
@@ -612,7 +586,7 @@ fn own_calls_in(host: &str, targets: &[String]) -> Vec<String> {
 #[test]
 #[ignore = "a role of interop_lab::real_chromium_in_a_private_network, run by it"]
 fn role_browser_lab() {
-    let Some(dir) = role_dir() else { return };
+    let Some(dir) = role_dir() else { return }; // skip-guard: a role: runs only when its test sets its variable
     let result = std::panic::catch_unwind(|| lab_body(&dir));
     let value = match result {
         Ok(v) => v,
@@ -627,7 +601,7 @@ fn role_browser_lab() {
 #[test]
 #[ignore = "a role of interop_lab::real_chromium_http2_in_a_private_network"]
 fn role_http2_browser_lab() {
-    let Some(dir) = role_dir() else { return };
+    let Some(dir) = role_dir() else { return }; // skip-guard: a role: runs only when its test sets its variable
     let result = std::panic::catch_unwind(|| http2_lab_body(&dir));
     let value = match result {
         Ok(v) => v,
@@ -645,6 +619,7 @@ fn http2_lab_body(dir: &Path) -> Value {
         .expect("runtime dir");
     let world = World::at(dir).with_runtime(runtime.path());
     let chrome = chromium().expect("chromium");
+    // skip-guard: a version for the lab's report
     let version = Command::new(&chrome).arg("--version").output().map_or_else(
         |_| String::new(),
         |output| String::from_utf8_lossy(&output.stdout).trim().to_owned(),
@@ -717,6 +692,7 @@ fn lab_body(dir: &Path) -> Value {
     fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700)).expect("chmod");
     let world = World::at(dir).with_runtime(runtime.path());
     let chrome = chromium().expect("chromium");
+    // skip-guard: a version for the lab's report
     let version = Command::new(&chrome).arg("--version").output().map_or_else(
         |_| String::new(),
         |o| String::from_utf8_lossy(&o.stdout).trim().to_owned(),
@@ -907,6 +883,7 @@ fn lab_body(dir: &Path) -> Value {
     let killed = Command::new("kill")
         .args(["-KILL", &engine_pid.to_string()])
         .status()
+        // skip-guard: the kill is the test step; its result is reported
         .is_ok_and(|s| s.success());
     let _ = client.wait();
     let at_kill = testbed.recorder().request_count();
@@ -951,8 +928,10 @@ fn lab_body(dir: &Path) -> Value {
     } else {
         "closed"
     };
+    // skip-guard: the product's own profile directory
     let profile_left = profile.exists();
     let swept_run = browse(&world, &format!("https://{https}/interop/page"));
+    // skip-guard: the product's own profile directory
     let profile_after_next_launch = profile.exists();
     teapot_test_support::procs::kill_mentioning(&profile);
     world.engine_gone();
@@ -1027,8 +1006,7 @@ fn flows_where<'a>(result: &'a Value, f: impl Fn(&[Value]) -> bool + 'a) -> Vec<
     reason = "every check of one lab run, in the order of the module docs"
 )]
 fn real_chromium_in_a_private_network() {
-    if let Some(why) = unavailable() {
-        skip_or_fail("interop_lab", &why);
+    if !lab_runs_here() {
         return;
     }
     let dir = run_lab(
@@ -1418,7 +1396,7 @@ Connection: close
 #[test]
 #[ignore = "a role of interop_lab::real_chromium_under_playpen, run by it"]
 fn role_playpen_origin() {
-    let Some(dir) = role_dir() else { return };
+    let Some(dir) = role_dir() else { return }; // skip-guard: a role: runs only when its test sets its variable
     let listener = std::net::TcpListener::bind(LAB_ORIGIN).expect("bind the origin");
     fs::write(dir.join("origin.ready"), "").expect("ready");
     for conn in listener.incoming().flatten() {
@@ -1430,8 +1408,7 @@ fn role_playpen_origin() {
 #[test]
 #[ignore = "drives a real Chromium through HTTP/2 in a private network namespace"]
 fn real_chromium_http2_in_a_private_network() {
-    if let Some(why) = unavailable() {
-        skip_or_fail("interop_lab h2", &why);
+    if !lab_runs_here() {
         return;
     }
     let dir = run_lab(
@@ -1490,7 +1467,7 @@ fn real_chromium_http2_in_a_private_network() {
 #[test]
 #[ignore = "a role of interop_lab::real_chromium_under_playpen, run by it"]
 fn role_playpen_client() {
-    let Some(dir) = role_dir() else { return };
+    let Some(dir) = role_dir() else { return }; // skip-guard: a role: runs only when its test sets its variable
     let result = std::panic::catch_unwind(|| playpen_body(&dir));
     let value = match result {
         Ok(v) => v,
@@ -1607,6 +1584,7 @@ fn playpen_body(dir: &Path) -> Value {
     let playpen_version = Command::new(&playpen)
         .arg("--version")
         .output()
+        // skip-guard: a version for the lab's report
         .map_or_else(
             |_| String::new(),
             |o| String::from_utf8_lossy(&o.stdout).trim().to_owned(),
@@ -1615,22 +1593,6 @@ fn playpen_body(dir: &Path) -> Value {
 }
 
 /// Why the playpen lab cannot run here.
-fn playpen_unavailable() -> Option<String> {
-    if let Some(why) = unavailable() {
-        return Some(why);
-    }
-    let Some(program) = std::env::var_os("TEAPOT_PLAYPEN") else {
-        return Some("TEAPOT_PLAYPEN is not set".to_owned());
-    };
-    let ok = Command::new(&program)
-        .args(["doctor", "--format", "json"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    (!ok).then(|| format!("{} doctor fails", program.to_string_lossy()))
-}
-
 /// Real Chromium under the real playpen (the bn-1a5 hand-over): the WebRTC
 /// page gathers with a STUN server off the pass and playpen drops nothing;
 /// a clean page load drops nothing (background traffic included); an
@@ -1641,8 +1603,7 @@ fn playpen_unavailable() -> Option<String> {
 #[test]
 #[ignore = "drives a real Chromium under the real playpen"]
 fn real_chromium_under_playpen() {
-    if let Some(why) = playpen_unavailable() {
-        skip_or_fail("interop_lab playpen", &why);
+    if !lab_runs_here() || !has(Facility::Playpen) {
         return;
     }
     let dir = run_lab(

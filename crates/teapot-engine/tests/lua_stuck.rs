@@ -362,7 +362,7 @@ fn child_dir() -> Option<PathBuf> {
 #[test]
 #[ignore = "run in a child process by a_stuck_hook_state_is_replaced_three_times_then_lua_is_off"]
 fn child_stuck_hooks() {
-    let Some(dir) = child_dir() else { return };
+    let Some(dir) = child_dir() else { return }; // skip-guard: a role: runs only when its test sets its variable
     let scratch = Scratch::with_lua(&dir, "disable-after-failures = 3\n");
     scratch.script("a-mark", MARK);
     scratch.script("h-fail", FAILS);
@@ -507,7 +507,7 @@ end)
 #[test]
 #[ignore = "run in a child process by a_stuck_check_job_ends_queued_jobs_and_the_state_is_replaced"]
 fn child_stuck_job() {
-    let Some(dir) = child_dir() else { return };
+    let Some(dir) = child_dir() else { return }; // skip-guard: a role: runs only when its test sets its variable
     let scratch = Scratch::at(&dir);
     scratch.script("commands", COMMANDS);
     let fifo = dir.join("blocked-check.fifo");
@@ -614,7 +614,7 @@ end)
 #[test]
 #[ignore = "run in a child process by a_long_native_call_in_a_check_job_is_stuck_after_the_fixed_bound"]
 fn child_native_job() {
-    let Some(dir) = child_dir() else { return };
+    let Some(dir) = child_dir() else { return }; // skip-guard: a role: runs only when its test sets its variable
     let scratch = Scratch::with_lua(&dir, "check-stuck-after-ms = 1000\n");
     scratch.script("commands", COMMANDS);
     scratch.script("native", NATIVE);

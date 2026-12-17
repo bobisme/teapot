@@ -148,12 +148,12 @@ impl Drop for Trap {
 }
 
 /// A person trusts `args` at a terminal; false where no `script` program
-/// gives a pseudo-terminal (the caller skips).
+/// gives a pseudo-terminal (reported by the facility check; the caller
+/// returns, bn-1ct1r).
 fn person_trusts(w: &World, args: &[&str]) -> bool {
     let mut all = vec!["scripts", "trust"];
     all.extend_from_slice(args);
     let Some(out) = w.at_terminal(&all, "scripts trust") else {
-        eprintln!("skipped: no `script` program for a pseudo-terminal");
         return false;
     };
     assert_eq!(code(&out), 0, "{args:?}: {}{}", stdout(&out), stderr(&out));
@@ -275,14 +275,14 @@ fn confirm_quit(
 }
 
 fn tui_starts_and_stops(w: &World, project: &Path, loaded: &Path) -> bool {
-    let Some(script) = ["/usr/bin/script", "/bin/script"]
-        .into_iter()
-        .find(|p| Path::new(p).exists())
+    let Some(script) =
+        teapot_test_support::facility::find(teapot_test_support::facility::Facility::Pty)
     else {
         return false;
     };
-    let stty = ["/usr/bin/stty", "/bin/stty"]
+    let stty = ["/usr/bin/stty", "/bin/stty"] // skip-guard: test data: a path given to the code under test, never looked up here
         .into_iter()
+        // skip-guard: optional: sizes the terminal when stty is there
         .find(|p| Path::new(p).exists())
         .map_or_else(String::new, |s| format!("{s} cols 100 rows 30; "));
     let inner = format!(
@@ -1425,7 +1425,6 @@ fn a_pin_binds_each_name_to_its_own_digest() {
         &["scripts", "trust", "a", "b", "--digest", &da],
         "scripts trust",
     ) else {
-        eprintln!("skipped: no `script` program for a pseudo-terminal");
         return;
     };
     assert_ne!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));

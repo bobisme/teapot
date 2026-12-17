@@ -745,6 +745,7 @@ pub(crate) mod tests {
         let s = Scratch::new("discover-unreadable");
         s.file("user/common.lua", "-- user common");
         std::fs::create_dir_all(s.0.join("project")).expect("dir");
+        // skip-guard: test data: a path given to the code under test, never looked up here
         std::os::unix::fs::symlink("/etc/hostname", s.0.join("project/common.lua")).expect("link");
         let found = discover_trusted(&places(&s), &mut |_| true);
         assert!(

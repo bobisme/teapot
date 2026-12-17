@@ -372,7 +372,6 @@ fn a_trusted_project_check_with_a_bundled_id_replaces_it_end_to_end() {
     let file = w.scripts().join("my-headers.lua");
     fs::write(&file, PROJECT_CSP).expect("script");
     let Some(out) = w.at_terminal(&["scripts", "trust", "my-headers"], "scripts trust") else {
-        eprintln!("skipped: no `script` program for a pseudo-terminal");
         return;
     };
     assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));

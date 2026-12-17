@@ -16,3 +16,8 @@ rustix = { version = "1.1.6", default-features = false, features = ["std", "proc
 
 [dev-dependencies]
 tempfile.workspace = true
+# bn-1ct1r: tests/skip_guard.rs parses the test code (syn 2 is already in the
+# tree through the derive macros); span-locations gives its findings lines.
+proc-macro2 = { version = "1.0.107", default-features = false, features = ["span-locations"] }
+quote = { version = "1", default-features = false }
+syn = { version = "2.0.119", default-features = false, features = ["clone-impls", "full", "parsing", "visit", "printing"] }

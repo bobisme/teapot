@@ -333,6 +333,7 @@ mod tests {
         assert!(texts.kept("p1", "/k/hook.lua").is_none());
         // A link in its place.
         fs::remove_file(&path).expect("rm");
+        // skip-guard: test data: a path given to the code under test, never looked up here
         std::os::unix::fs::symlink("/etc/hostname", &path).expect("link");
         assert!(texts.kept("p1", "/k/hook.lua").is_none());
     }

@@ -200,7 +200,7 @@ fn payloads_file_count_is_an_upper_bound_from_the_size() {
 fn payloads_file_in_the_project_dir_is_refused_without_reading() {
     for text in [
         ".teapot/secrets.db",
-        "/home/x/proj/.teapot/session",
+        "/home/x/proj/.teapot/session", // skip-guard: test data: a path given to the code under test, never looked up here
         "a/../.teapot/x",
         "./.teapot",
     ] {

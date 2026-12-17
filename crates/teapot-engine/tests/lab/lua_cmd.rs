@@ -306,6 +306,7 @@ fn a_script_command_replays_a_flow_and_both_commands_are_audited() {
         // bn-3rgp: approving browser.path, level 2 for an agent, never a script.
         (
             "browser.approve",
+            // skip-guard: test data: a path given to the code under test, never looked up here
             json!({"path": "/usr/bin/chromium", "digest": "0".repeat(64), "yes": true}),
         ),
         // bn-2id7: the secret setup URL is for a person to scan.

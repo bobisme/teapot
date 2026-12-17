@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use teapot_engine::test_owner::{FAULT_ENV, PROCESS_GROUP, Stat, TEST_OWNER_ENV, pidfd_supported};
 
+use teapot_test_support::facility::{Facility, has, needs};
+
 use crate::kill::{GUARD, Scratch};
 
 /// How soon the engine must be gone after its owner is killed. The watch
@@ -127,14 +129,25 @@ fn engine_gone_cleanly(scratch: &Scratch, pid: u32) {
     );
 }
 
+/// Whether a pidfd opens here: teapot refuses a test owner it cannot
+/// watch. A facility of the host (bn-1ct1r).
+fn pidfd_here() -> bool {
+    let found = if pidfd_supported() {
+        Ok(())
+    } else {
+        Err(
+            "pidfd_open is unavailable here (Linux 5.3+, not blocked by seccomp, needed)"
+                .to_owned(),
+        )
+    };
+    needs(Facility::Pidfd, found).is_some()
+}
+
 /// The nextest case: `pgid` names the leader of the starting process's
 /// group, the parent shell; `SIGKILL` it and the engine ends.
 #[test]
 fn a_detached_engine_ends_when_its_sigkilled_owner_group_leader_does() {
-    if !pidfd_supported() {
-        eprintln!(
-            "skipped: pidfd_open is unavailable here (Linux 5.3+, not blocked by seccomp, needed); teapot refuses a test owner it cannot watch"
-        );
+    if !pidfd_here() {
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -150,10 +163,7 @@ fn a_detached_engine_ends_when_its_sigkilled_owner_group_leader_does() {
 /// TUI tests' case).
 #[test]
 fn a_detached_engine_ends_when_its_sigkilled_owner_pid_does() {
-    if !pidfd_supported() {
-        eprintln!(
-            "skipped: pidfd_open is unavailable here (Linux 5.3+, not blocked by seccomp, needed); teapot refuses a test owner it cannot watch"
-        );
+    if !pidfd_here() {
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -200,10 +210,7 @@ fn start_with(scratch: &Scratch, owner: &str, extra: &[(&str, &str)]) -> std::pr
 /// detached engine does (it exits before it answers).
 #[test]
 fn an_owner_that_cannot_be_resolved_or_watched_makes_teapot_refuse_to_run() {
-    if !pidfd_supported() {
-        eprintln!(
-            "skipped: pidfd_open is unavailable here (Linux 5.3+, not blocked by seccomp, needed); teapot refuses a test owner it cannot watch"
-        );
+    if !pidfd_here() {
         return;
     }
     let me = std::process::id().to_string();
@@ -276,7 +283,7 @@ fn without_an_owner_a_detached_engine_outlives_its_parent() {
 /// set the variable, a pidfd can be opened.
 #[test]
 fn under_nextest_each_test_leads_its_process_group_and_is_the_owner() {
-    if std::env::var_os("NEXTEST").is_none() {
+    if !has(Facility::Nextest) {
         return;
     }
     let stat = std::fs::read("/proc/self/stat").expect("stat");
@@ -299,7 +306,7 @@ fn under_nextest_each_test_leads_its_process_group_and_is_the_owner() {
         }
         Err(_) => eprintln!(
             "{TEST_OWNER_ENV} is unset (see the setup script's warning): owner watching is off, \
-             the owner tests skip on their own probe"
+             the owner tests check pidfd themselves"
         ),
     }
 }
@@ -314,7 +321,7 @@ fn setup_script(vars: &[(&str, &str)], path: &std::ffi::OsStr) -> (String, Strin
     let tmp = tempfile::tempdir().expect("tempdir");
     let env_file = tmp.path().join("env");
     std::fs::write(&env_file, "").expect("env file");
-    let out = Command::new("/bin/sh")
+    let out = Command::new("/bin/sh") // skip-guard: a fixture program, run with expect: the test fails without it
         .arg(script)
         .env_clear()
         .env("PATH", path)
@@ -348,7 +355,7 @@ fn the_setup_script_sets_an_owner_only_when_its_pidfd_probe_passes() {
     assert!(warned(&stderr, "forced"), "{stderr}");
     // The real probe agrees with this test's own pidfd_open, when perl is
     // there to run it.
-    if Command::new("perl").arg("-v").output().is_ok() {
+    if has(Facility::Perl) {
         let (written, stderr) = setup_script(&[], &path);
         if pidfd_supported() {
             assert_eq!((written.as_str(), stderr.as_str()), (OWNER_LINE, ""));
@@ -363,8 +370,9 @@ fn the_setup_script_sets_an_owner_only_when_its_pidfd_probe_passes() {
 #[test]
 fn the_setup_script_without_perl_warns_and_sets_no_owner() {
     let bin = tempfile::tempdir().expect("tempdir");
-    let uname = ["/usr/bin/uname", "/bin/uname"]
+    let uname = ["/usr/bin/uname", "/bin/uname"] // skip-guard: test data: a path given to the code under test, never looked up here
         .into_iter()
+        // skip-guard: a fixture tool: the test fails without it
         .find(|p| std::path::Path::new(p).exists())
         .expect("uname");
     std::os::unix::fs::symlink(uname, bin.path().join("uname")).expect("link");

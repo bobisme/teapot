@@ -734,7 +734,7 @@ fn a_short_or_weak_cookie_value_never_reaches_the_probe() {
     let world = World::new();
     let (site, served) = stand_in_site(
         2,
-        "/home".to_owned(),
+        "/home".to_owned(), // skip-guard: test data: a path given to the code under test, never looked up here
         vec![
             "sid=long-session-token-31; Path=/; HttpOnly".to_owned(),
             "auth=ab; Path=/".to_owned(),
@@ -843,6 +843,7 @@ fn two_step_login(
     let world = World::new();
     let mut cookies = vec!["sid=long-session-token-31; Path=/; HttpOnly".to_owned()];
     cookies.extend(set_cookies.iter().map(|c| (*c).to_owned()));
+    // skip-guard: test data: a path given to the code under test, never looked up here
     let (site, served) = stand_in_site(2, "/home".to_owned(), cookies, Some(CSRF.to_owned()));
     let engine = world.start();
     let listener = engine["listener"].as_str().expect("listener").to_owned();
@@ -1045,7 +1046,7 @@ fn a_short_plain_cookie_is_captured() {
     let (made, _) = world.json(&["sessions", "capture", "alice", "--from", "2"], 0);
     assert_eq!(made["capture"]["saved"], true, "{made}");
     let probe = made["capture"]["probe"].as_str().expect("a probe");
-    assert!(probe.ends_with("/home"), "{made}");
+    assert!(probe.ends_with("/home"), "{made}"); // skip-guard: test data: a path given to the code under test, never looked up here
     world.stop(&engine);
 }
 
@@ -1469,7 +1470,7 @@ fn a_login_method_that_is_not_standard_is_never_shown() {
     let world = World::new();
     let (site, served) = stand_in_site(
         1,
-        "/home".to_owned(),
+        "/home".to_owned(), // skip-guard: test data: a path given to the code under test, never looked up here
         vec!["sid=long-session-token-31; Path=/; HttpOnly".to_owned()],
         None,
     );
@@ -1522,7 +1523,7 @@ fn a_gap_field_name_a_captured_value_holds_is_not_shown() {
     let world = World::new();
     let (site, served) = stand_in_site(
         1,
-        "/home".to_owned(),
+        "/home".to_owned(), // skip-guard: test data: a path given to the code under test, never looked up here
         vec!["sid=long-session-token-31; Path=/; HttpOnly".to_owned()],
         None,
     );
@@ -1583,7 +1584,7 @@ fn the_not_a_login_hint_names_no_method_or_path_that_holds_a_value() {
     let world = World::new();
     let (site, served) = stand_in_site(
         2,
-        "/home".to_owned(),
+        "/home".to_owned(), // skip-guard: test data: a path given to the code under test, never looked up here
         vec!["sid=long-session-token-31; Path=/; HttpOnly".to_owned()],
         None,
     );
@@ -1600,6 +1601,7 @@ fn the_not_a_login_hint_names_no_method_or_path_that_holds_a_value() {
     );
     assert!(answer.starts_with("HTTP/1.1 302"), "{answer}");
     let session = [("cookie", "sid=long-session-token-31")];
+    // skip-guard: test data: a path given to the code under test, never looked up here
     let page = send(Some(&listener), site, "GET", "/home", &session, "");
     assert!(page.starts_with("HTTP/1.1 200"), "{page}");
     served.join().expect("the site");
@@ -1637,7 +1639,7 @@ fn a_login_whose_path_holds_the_password_is_refused_and_shows_no_value() {
     let world = World::new();
     let (site, served) = stand_in_site(
         1,
-        "/home".to_owned(),
+        "/home".to_owned(), // skip-guard: test data: a path given to the code under test, never looked up here
         vec!["sid=long-session-token-31; Path=/; HttpOnly".to_owned()],
         None,
     );

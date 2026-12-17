@@ -298,7 +298,7 @@ fn five_hundred_new_connections_cause_no_listen_overflow() {
 #[ignore = "run by the signal tests in a child process"]
 fn signal_child() {
     let Some(dir) = std::env::var_os(CHILD_VAR) else {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     };
     teapot_test_support::exit_with_parent();
     let dir = PathBuf::from(dir);

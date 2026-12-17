@@ -192,6 +192,7 @@ mod tests {
             Path::new("/p/proj/a/b.json")
         );
         assert_eq!(target_path("../x/y", root), Path::new("/p/x/y"));
+        // skip-guard: test data: a path given to the code under test, never looked up here
         assert_eq!(target_path("/etc/../srv/f", root), Path::new("/srv/f"));
         assert_eq!(target_path("/../../f", root), Path::new("/f"));
     }

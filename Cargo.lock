@@ -3757,7 +3757,10 @@ dependencies = [
 name = "teapot-test-support"
 version = "0.2.0"
 dependencies = [
+ "proc-macro2",
+ "quote",
  "rustix",
+ "syn 2.0.119",
  "tempfile",
 ]
 

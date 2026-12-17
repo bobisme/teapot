@@ -1226,7 +1226,7 @@ done"#;
             .and_then(|p| p.parse().ok())
         else {
             eprintln!("TEAPOT_CENSUS_ROOT is not set");
-            return;
+            return; // skip-guard: a measurement run by hand with TEAPOT_CENSUS_ROOT
         };
         let census = RendererCensus::new(RendererReader::proc(), root);
         let processes = classify_tree(Path::new("/proc"), root).len();

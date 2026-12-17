@@ -279,7 +279,7 @@ mod tests {
     #[test]
     fn grace_is_capped_so_the_exit_beats_sigkill() {
         let e = Enforced {
-            socket_dir: PathBuf::from("/run/user/1000/teapot/x"),
+            socket_dir: PathBuf::from("/run/user/1000/teapot/x"), // skip-guard: test data: a path given to the code under test, never looked up here
             valid_until: None,
             broker: None,
             start_digest: None,
@@ -302,6 +302,7 @@ mod tests {
             Enforced::inside(&env, None),
             Err(InsideError::EmptyMarker)
         ));
+        // skip-guard: test data: a path given to the code under test, never looked up here
         let env = Env::new().with(ENFORCED_ENV, "/run/user/1000/teapot/abc");
         assert!(matches!(
             Enforced::inside(&env, None),
@@ -312,12 +313,12 @@ mod tests {
         assert!(matches!(err, InsideError::Pass { .. }), "{err}");
 
         let e = Enforced {
-            socket_dir: PathBuf::from("/run/user/1000/teapot/abc"),
+            socket_dir: PathBuf::from("/run/user/1000/teapot/abc"), // skip-guard: test data: a path given to the code under test, never looked up here
             valid_until: None,
             broker: None,
             start_digest: None,
         };
-        e.check_socket_dir(Path::new("/run/user/1000/teapot/abc"))
+        e.check_socket_dir(Path::new("/run/user/1000/teapot/abc")) // skip-guard: test data: a path given to the code under test, never looked up here
             .expect("same");
         assert!(matches!(
             e.check_socket_dir(Path::new("/tmp/teapot/abc")),

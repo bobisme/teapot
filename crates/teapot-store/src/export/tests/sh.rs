@@ -12,6 +12,7 @@ use std::process::{Command, Stdio};
 
 use proptest::prelude::*;
 use teapot_core::flow::{Flow, Scheme};
+use teapot_test_support::facility::{Facility, has};
 
 use super::super::shell::{printf_command, quote};
 use super::super::{Bodies, ExportItem, ExportOptions, Format, render};
@@ -277,14 +278,6 @@ fn a_header_with_a_line_break_is_left_out_with_a_note() {
 
 // ---- real curl, loopback only -------------------------------------------
 
-fn curl_available() -> bool {
-    Command::new("curl")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
 /// Accepts one connection on loopback, reads one request, answers, and
 /// returns the bytes read. The 30 s read timeout is a hang guard only.
 fn serve_once(listener: TcpListener) -> std::thread::JoinHandle<Vec<u8>> {
@@ -352,8 +345,7 @@ fn with_host(port: u16) -> Vec<u8> {
 
 #[test]
 fn curl_reproduces_a_post_byte_for_byte() {
-    if !curl_available() {
-        eprintln!("curl is not installed: skipped");
+    if !has(Facility::Curl) {
         return;
     }
     let body = br#"{"k":"v'\"$(x)"}"#;
@@ -393,8 +385,7 @@ fn curl_reproduces_a_post_byte_for_byte() {
 
 #[test]
 fn curl_reproduces_binary_bodies_odd_targets_and_old_versions() {
-    if !curl_available() {
-        eprintln!("curl is not installed: skipped");
+    if !has(Facility::Curl) {
         return;
     }
     // A body with NUL and non-UTF-8 bytes, through printf and a pipe.

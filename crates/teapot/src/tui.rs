@@ -902,7 +902,7 @@ mod tests {
         assert_eq!(
             wants_tui(&os(&["teapot", "--remote", "me@jump", "--project=/srv/p"])),
             Some(TuiArgs {
-                project: Some("/srv/p".into()),
+                project: Some("/srv/p".into()), // skip-guard: test data: a path given to the code under test, never looked up here
                 remote: Some("me@jump".into()),
                 ..TuiArgs::default()
             })

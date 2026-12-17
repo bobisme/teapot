@@ -919,7 +919,7 @@ const CHILD_GUARD: Duration = Duration::from_secs(120);
 #[ignore = "child process of a_migration_killed_while_it_writes_leaves_version_23"]
 fn child_migrate() {
     let Some(root) = std::env::var_os(CHILD_DIR) else {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     };
     teapot_test_support::exit_with_parent();
     println!();

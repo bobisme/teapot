@@ -28,6 +28,7 @@ use teapot_engine::browser::launch::{
 use teapot_engine::browser::profile::Profile;
 use teapot_engine::browser::sandbox::SandboxGate;
 use teapot_engine::clock::SystemClock;
+use teapot_test_support::facility::{Facility, has};
 use teapot_test_support::sock::bounded;
 
 use crate::crawl_driver::real::disk_tempdir;
@@ -186,8 +187,7 @@ fn real_chromium_headless_session_passes_the_sandbox_gate_before_its_first_reque
 #[test]
 #[ignore = "needs Playwright's Chromium and a display; run with --ignored"]
 fn real_chromium_headed_session_passes_the_sandbox_gate_before_its_first_request() {
-    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
-        eprintln!("skipped: no DISPLAY or WAYLAND_DISPLAY for a headed browser");
+    if !has(Facility::Display) {
         return;
     }
     let cache = disk_tempdir();

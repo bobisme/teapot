@@ -467,7 +467,7 @@ fn a_proxy_that_is_teapots_own_listener_is_refused() {
         }
         assert_ne!(exit, 0, "{value:#}");
         assert_eq!(value["error"]["reason"], "upstream-proxy-loop", "{value:#}");
-        return;
+        return; // skip-guard: the test's own end, after its checks
     }
     panic!("another process took the port on each of {ATTEMPTS} tries: {lost:?}");
 }

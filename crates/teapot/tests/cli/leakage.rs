@@ -329,7 +329,7 @@ fn config(extra: &str) -> String {
 #[ignore = "a role of every_marker_stays_in_the_project"]
 fn role_leaky_session() {
     let Some(scratch) = Scratch::of_role() else {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     };
     let mut options = EngineOptions::new(scratch.project(), scratch.env());
     options.handle_signals = false;

@@ -2791,7 +2791,7 @@ fn the_remote_guide_walks_from_the_jump_box_engine_to_a_remote_export() {
         Prep {
             text: vec![
                 ("user@jumpbox", "me@jump.test".to_owned()),
-                ("/srv/shop", w.project().display().to_string()),
+                ("/srv/shop", w.project().display().to_string()), // skip-guard: test data: a path given to the code under test, never looked up here
             ],
             ..Prep::default()
         }

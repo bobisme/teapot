@@ -3043,7 +3043,7 @@ mod tests {
                 if bridge.loading().is_none()
                     && bridge.rows().iter().map(|row| row.id).collect::<Vec<_>>() == [id]
                 {
-                    break;
+                    break; // skip-guard: a wait that ends when the reload is seen
                 }
                 assert!(
                     started.elapsed() < Duration::from_secs(60),

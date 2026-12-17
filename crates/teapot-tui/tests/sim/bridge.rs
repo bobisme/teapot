@@ -394,6 +394,7 @@ mod rss {
     const LIMIT_KIB: u64 = 1024;
 
     fn rss_kib() -> u64 {
+        // skip-guard: this process's own state
         let status = std::fs::read_to_string("/proc/self/status").expect("proc status");
         status
             .lines()

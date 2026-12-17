@@ -115,6 +115,7 @@ pub fn prose_end(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use teapot_test_support::facility::{Facility, has};
 
     /// Every shell metacharacter, and the characters fish reads otherwise
     /// inside quotes.
@@ -127,21 +128,20 @@ mod tests {
     /// Each shell here reads the word back as it was.
     #[test]
     fn each_shell_reads_a_word_back_unchanged() {
-        let shells: Vec<&str> = ["/bin/sh", "bash", "zsh", "fish"]
-            .into_iter()
-            .filter(|s| {
-                std::process::Command::new(s)
-                    .args(["-c", "true"])
-                    .status()
-                    .is_ok_and(|st| st.success())
-            })
+        // bn-1ct1r: bash, zsh and fish are facilities of the host.
+        let others = [
+            ("bash", Facility::Bash),
+            ("zsh", Facility::Zsh),
+            ("fish", Facility::Fish),
+        ];
+        let shells: Vec<&str> = std::iter::once("/bin/sh") // skip-guard: test data: a path given to the code under test, never looked up here
+            .chain(
+                others
+                    .into_iter()
+                    .filter(|&(_, facility)| has(facility))
+                    .map(|(name, _)| name),
+            )
             .collect();
-        assert!(shells.contains(&"/bin/sh"));
-        for shell in ["bash", "zsh", "fish"] {
-            if !shells.contains(&shell) {
-                println!("skipped {shell}: not installed");
-            }
-        }
         for shell in shells {
             for text in HOSTILE
                 .iter()
@@ -178,7 +178,7 @@ mod tests {
     #[test]
     fn a_plain_word_stays_bare() {
         assert_eq!(word("me@jump.test"), "me@jump.test");
-        assert_eq!(word("/srv/shop"), "/srv/shop");
+        assert_eq!(word("/srv/shop"), "/srv/shop"); // skip-guard: test data: a path given to the code under test, never looked up here
         assert_eq!(word("me@[::1]"), "'me@[::1]'");
         assert_eq!(word("/my proj"), "'/my proj'");
         assert_eq!(word("a'b"), r"'a'\''b'");

@@ -62,6 +62,7 @@ fn env_u64(name: &str, default: u64) -> u64 {
 }
 
 fn load_average() -> String {
+    // skip-guard: a measurement printed beside the result
     std::fs::read_to_string("/proc/loadavg").map_or_else(
         |_| String::new(),
         |s| s.split_whitespace().take(3).collect::<Vec<_>>().join(" "),
@@ -73,6 +74,7 @@ fn load_average() -> String {
 /// (10 ms ticks). CPU per request is far steadier than requests per second
 /// on a loaded machine.
 fn process_cpu_us() -> f64 {
+    // skip-guard: a measurement printed beside the result
     let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
     // Fields after the command's closing parenthesis; utime and stime are
     // the 12th and 13th of them.

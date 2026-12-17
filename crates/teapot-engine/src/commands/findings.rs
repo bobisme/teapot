@@ -1842,7 +1842,7 @@ mod tests {
                 for n in 1.. {
                     let reason = vec![unit; n].join(sep);
                     if reason.len() > MAX_STATE_REASON {
-                        break;
+                        break; // skip-guard: the sizes end past the cap
                     }
                     let line = format!("fixed: {reason}");
                     for note in [None, Some(before)] {

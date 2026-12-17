@@ -493,13 +493,11 @@ async fn abort_and_join(cx: &Cx, tasks: Vec<TaskHandle<()>>) {
 #[cfg(test)]
 mod tests {
     use std::io::ErrorKind;
+
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
+    use teapot_test_support::facility::{Facility, has};
 
     use super::*;
-
-    fn has_ipv6_loopback() -> bool {
-        !hold_v6(&[0]).expect("a probe").is_empty()
-    }
 
     /// bn-yi2fj: while the testbed lives, `[::1]` at each of its `127.0.0.1`
     /// ports (plain and TLS) cannot be bound by another socket, and a connect
@@ -508,7 +506,7 @@ mod tests {
     /// tried again.
     #[test]
     fn a_testbed_holds_ipv6_localhost_for_its_life() {
-        if !has_ipv6_loopback() {
+        if !has(Facility::Ipv6Loopback) {
             return;
         }
         for _ in 0..16 {
@@ -531,7 +529,7 @@ mod tests {
                 .map(|&port| TcpListener::bind((Ipv6Addr::LOCALHOST, port)))
                 .collect();
             if freed.iter().all(Result::is_ok) {
-                return;
+                return; // skip-guard: every port is free again: the test passed
             }
             for e in freed.iter().filter_map(|r| r.as_ref().err()) {
                 assert_eq!(e.kind(), ErrorKind::AddrInUse, "{e}");
@@ -544,7 +542,7 @@ mod tests {
     /// "address in use": `pair::beside` takes another number.
     #[test]
     fn a_port_asked_for_that_ipv6_localhost_holds_is_in_use() {
-        if !has_ipv6_loopback() {
+        if !has(Facility::Ipv6Loopback) {
             return;
         }
         let blocker = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).expect("a [::1] listener");
@@ -559,7 +557,7 @@ mod tests {
     /// answer a client that dials the testbed as `localhost`.
     #[test]
     fn a_testbed_on_both_addresses_holds_ipv6_localhost_at_each_ipv4_port() {
-        if !has_ipv6_loopback() {
+        if !has(Facility::Ipv6Loopback) {
             return;
         }
         let testbed = Testbed::start_with(Options {
@@ -637,7 +635,7 @@ mod tests {
     /// The shipped binary's option set holds nothing.
     #[test]
     fn a_testbed_without_the_hold_leaves_ipv6_localhost_free() {
-        if !has_ipv6_loopback() {
+        if !has(Facility::Ipv6Loopback) {
             return;
         }
         let testbed = Testbed::start_with(Options {

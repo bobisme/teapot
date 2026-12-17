@@ -21,6 +21,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
+use teapot_test_support::facility::{self, Facility};
 use teapot_test_support::pipe::{DRAIN_BOUND, join_within};
 
 use serde_json::Value;
@@ -146,11 +147,10 @@ impl World {
     }
 
     /// A person at a terminal runs `teapot <args>` and types `answer` at its
-    /// prompt. `None` where no `script` program gives a pseudo-terminal.
+    /// prompt. `None` where no `script` program gives a pseudo-terminal: the
+    /// facility skip (or failure) is already reported (bn-1ct1r).
     pub fn at_terminal(&self, args: &[&str], answer: &str) -> Option<Output> {
-        let script = ["/usr/bin/script", "/bin/script"]
-            .into_iter()
-            .find(|p| Path::new(p).exists())?;
+        let script = facility::find(Facility::Pty)?;
         let mut line = teapot_api::shell::word(env!("CARGO_BIN_EXE_teapot"));
         for a in args.iter().copied().chain(["--project"]) {
             line.push(' ');
@@ -166,7 +166,7 @@ impl World {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .ok()?;
+            .expect("script runs");
         child
             .stdin
             .take()
@@ -189,9 +189,7 @@ impl World {
     ) -> Option<(String, std::process::ExitStatus)> {
         use std::io::Read as _;
         use std::sync::{Arc, Mutex};
-        let script = ["/usr/bin/script", "/bin/script"]
-            .into_iter()
-            .find(|p| Path::new(p).exists())?;
+        let script = facility::find(Facility::Pty)?;
         let mut line = teapot_api::shell::word(env!("CARGO_BIN_EXE_teapot"));
         for a in args.iter().copied().chain(["--project"]) {
             line.push(' ');
@@ -207,7 +205,7 @@ impl World {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .ok()?;
+            .expect("script runs");
         let seen = Arc::new(Mutex::new(String::new()));
         let mut out = child.stdout.take().expect("stdout");
         let reader = {
@@ -444,7 +442,6 @@ fn a_copied_project_with_a_hook_starts_an_engine_and_runs_nothing_of_it() {
         &["scripts", "trust", "hook", "--digest", &digest],
         "scripts trust",
     ) else {
-        eprintln!("skipped: no `script` program for a pseudo-terminal");
         return;
     };
     assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
@@ -486,7 +483,6 @@ fn a_one_byte_change_disables_a_running_script_and_untrust_works_while_running()
     let marker = w.marker("sign");
     write_project_script(&w, "sign", &marker);
     let Some(out) = w.at_terminal(&["scripts", "trust", "sign"], "scripts trust") else {
-        eprintln!("skipped: no `script` program for a pseudo-terminal");
         return;
     };
     assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
@@ -627,7 +623,6 @@ fn scripts_run_runs_a_trusted_project_script_and_refuses_it_once_changed() {
     );
 
     let Some(out) = w.at_terminal(&["scripts", "trust", "sum"], "scripts trust") else {
-        eprintln!("skipped: no `script` program for a pseudo-terminal");
         return;
     };
     assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
@@ -697,7 +692,6 @@ fn a_changed_script_is_re_trusted_at_level_two_only_with_its_whole_diff_pinned()
 
     // A person trusts it once, at a terminal.
     let Some(out) = w.at_terminal(&["scripts", "trust", "hook"], "scripts trust") else {
-        eprintln!("skipped: no `script` program for a pseudo-terminal");
         return;
     };
     assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
@@ -898,7 +892,6 @@ fn follow_loads_each_saved_change_until_the_engine_stops_and_only_by_a_person() 
     let second = w.marker("second");
     fs::write(&path, marking(&first)).expect("write");
     let Some(out) = w.at_terminal(&["scripts", "trust", "hook"], "scripts trust") else {
-        eprintln!("skipped: no `script` program for a pseudo-terminal");
         return;
     };
     assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
@@ -1002,7 +995,6 @@ fn follow_needs_a_running_engine() {
     write_project_script(&w, "hook", &w.marker("hook"));
     let Some(out) = w.at_terminal(&["scripts", "trust", "hook", "--follow"], "scripts trust")
     else {
-        eprintln!("skipped: no `script` program for a pseudo-terminal");
         return;
     };
     assert_eq!(code(&out), 2, "{}{}", stdout(&out), stderr(&out));
@@ -1032,7 +1024,6 @@ fn at_a_terminal_the_look_comes_before_the_phrase_and_pins_what_it_showed() {
         || {},
         "scripts trust",
     ) else {
-        eprintln!("skipped: no `script` program for a pseudo-terminal");
         return;
     };
     assert!(status.success(), "{text}");
@@ -1086,7 +1077,6 @@ fn a_file_swapped_after_the_look_and_before_the_phrase_is_refused() {
     let Some((text, status)) =
         w.at_terminal_after(&["scripts", "trust", "hook"], PHRASE, swap, "scripts trust")
     else {
-        eprintln!("skipped: no `script` program for a pseudo-terminal");
         return;
     };
     assert!(!status.success(), "{text}");

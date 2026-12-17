@@ -413,7 +413,7 @@ mod tests {
     #[test]
     fn a_zombie_owner_is_gone() {
         // A child that has exited and is not reaped yet.
-        let mut child = std::process::Command::new("/bin/true")
+        let mut child = std::process::Command::new("/bin/true") // skip-guard: a fixture program, run with expect: the test fails without it
             .spawn()
             .expect("spawn");
         let pid = child.id();

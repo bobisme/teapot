@@ -797,7 +797,7 @@ fn killed_after_wire_write_retains_intent_when_capture_cannot_commit() {
         "success cannot precede capture commit"
     );
     assert!(
-        Command::new("/usr/bin/kill")
+        Command::new("/usr/bin/kill") // skip-guard: a fixture program, run with expect: the test fails without it
             .args(["-KILL", &pid.to_string()])
             .status()
             .expect("kill owned test engine")

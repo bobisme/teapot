@@ -674,7 +674,7 @@ mod tests {
         assert_eq!(resolve("readme.txt"), "docs/readme.txt");
         assert_eq!(resolve("../etc/passwd"), "etc/passwd");
         assert_eq!(resolve("../../../../etc/passwd"), "etc/passwd");
-        assert_eq!(resolve("/etc/passwd"), "etc/passwd");
+        assert_eq!(resolve("/etc/passwd"), "etc/passwd"); // skip-guard: test data: a path given to the code under test, never looked up here
         assert_eq!(resolve("..\\..\\windows\\win.ini"), "windows/win.ini");
         assert_eq!(resolve("C:\\windows\\win.ini"), "windows/win.ini");
         assert_eq!(resolve("./a/./b/../readme.txt"), "docs/a/readme.txt");

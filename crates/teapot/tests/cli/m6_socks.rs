@@ -14,6 +14,7 @@ use teapot_testbed::server::Testbed;
 use crate::exit_codes::{code, stderr, stdout};
 use crate::interop::{World, json_lines};
 use crate::m6_surface::{Surface, guide_commands, run_line};
+use teapot_test_support::facility::{Facility, has};
 use teapot_test_support::sock::bounded_within;
 
 pub const SURFACE: Surface = Surface {
@@ -268,8 +269,7 @@ names = ["other.testbed.test"]
 
 #[test]
 fn curl_via_all_proxy_records_https_and_cannot_reach_a_port_outside_the_pass() {
-    if Command::new("curl").arg("--version").output().is_err() {
-        eprintln!("curl is not installed; skipped");
+    if !has(Facility::Curl) {
         return;
     }
     let world = World::new();
@@ -349,8 +349,7 @@ fn curl_via_all_proxy_records_https_and_cannot_reach_a_port_outside_the_pass() {
 
 #[test]
 fn socks_guide_runs_in_order_against_the_testbed() {
-    if Command::new("curl").arg("--version").output().is_err() {
-        eprintln!("curl is not installed; skipped");
+    if !has(Facility::Curl) {
         return;
     }
     let world = World::new();

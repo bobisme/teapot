@@ -49,6 +49,7 @@ use teapot_engine::relay::loop_guard::OwnListeners;
 use teapot_engine::runtime::{self, RuntimeSettings};
 use teapot_engine::setup_listener::{OpenRequest, SetupEnv, SetupListener};
 use teapot_store::project::ProjectDir;
+use teapot_test_support::facility::{Facility, has};
 use teapot_test_support::refused::RefusedPort;
 use teapot_test_support::sock::bounded_within;
 use time::OffsetDateTime;
@@ -212,10 +213,6 @@ fn refused_soon(addr: SocketAddr) -> bool {
         std::thread::sleep(Duration::from_millis(20));
     }
     false
-}
-
-fn ipv6_loopback() -> bool {
-    TcpListener::bind("[::1]:0").is_ok()
 }
 
 /// Every file under `dir`, read whole.
@@ -473,8 +470,7 @@ fn a_head_past_8_kib_is_closed_with_no_reply() {
 
 #[test]
 fn ipv6_is_served_on_a_bracketed_url() {
-    if !ipv6_loopback() {
-        eprintln!("SKIP ipv6_is_served_on_a_bracketed_url: no IPv6 loopback here");
+    if !has(Facility::Ipv6Loopback) {
         return;
     }
     let root = tempfile::tempdir().expect("tempdir");
@@ -822,20 +818,6 @@ fn proxy_qr_shows_the_open_session_and_the_policy_lock_lets_it_through() {
 /// The role's lab directory, when this process is the role.
 const QR_ROLE_DIR_ENV: &str = "TEAPOT_QR_ENFORCE_LAB_DIR";
 
-/// Why the namespace lab cannot run here.
-fn namespace_unavailable() -> Option<String> {
-    let ok = std::process::Command::new("unshare")
-        .args(["-Urn", "ip", "link", "add", "d0", "type", "dummy"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    (!ok).then(|| {
-        "unshare, ip, or unprivileged user and network namespaces with a dummy link are not available"
-            .to_owned()
-    })
-}
-
 /// The refusal holds for an explicitly chosen, otherwise reachable
 /// non-loopback address: in a private network namespace (nothing reaches the
 /// real network), an engine without enforcement serves the page on
@@ -843,10 +825,7 @@ fn namespace_unavailable() -> Option<String> {
 /// commands for that same address and port and binds nothing.
 #[test]
 fn proxy_qr_and_setup_are_refused_under_enforcement_for_a_reachable_lan_address() {
-    if let Some(why) = namespace_unavailable() {
-        eprintln!(
-            "SKIP proxy_qr_and_setup_are_refused_under_enforcement_for_a_reachable_lan_address: {why}"
-        );
+    if !has(Facility::NetNamespaces) {
         return;
     }
     let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("qr-enforce-lab");
@@ -896,7 +875,7 @@ fn proxy_qr_and_setup_are_refused_under_enforcement_for_a_reachable_lan_address(
 #[ignore = "a role of m6_5_setup::proxy_qr_and_setup_are_refused_under_enforcement_for_a_reachable_lan_address, run by it"]
 fn qr_enforce_netns_role() {
     let Some(dir) = std::env::var_os(QR_ROLE_DIR_ENV).map(PathBuf::from) else {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     };
     let lan = IpAddr::from([10, 77, 0, 2]);
     // Reachable: without enforcement the address serves (port 0: the

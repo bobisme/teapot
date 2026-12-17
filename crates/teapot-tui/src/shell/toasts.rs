@@ -311,12 +311,13 @@ mod tests {
 
     #[test]
     fn the_path_goes_last_and_is_cut_in_the_middle_keeping_the_file_name() {
+        // skip-guard: test data: a path given to the code under test, never looked up here
         let path = "/home/u/.local/share/teapot/projects/long-name/scripts/orders.lua";
         let lines = layout("script orders was disabled: boom", Some(path), 40);
         assert_eq!(lines[0], "script orders was disabled: boom");
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(display_cols(&lines[1]) <= 40, "{lines:?}");
-        assert!(lines[1].starts_with("/home/"), "{lines:?}");
+        assert!(lines[1].starts_with("/home/"), "{lines:?}"); // skip-guard: test data: a path given to the code under test, never looked up here
         assert!(lines[1].contains('…') && lines[1].ends_with("/orders.lua"));
         // Room for it all: the whole path, no ellipsis.
         let all = layout("boom", Some(path), 100);

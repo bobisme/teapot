@@ -528,7 +528,7 @@ fn a_redirect_a_parameter_drives_is_a_lead_and_is_not_also_a_url_lead() {
     // redirect, is not driven by it.
     let fixed = Case::get("/go?next=%2Fdashboard")
         .status(302)
-        .reply_header("Location", "/home");
+        .reply_header("Location", "/home"); // skip-guard: test data: a path given to the code under test, never looked up here
     assert!(of(&judge(&fixed), "lead.redirect-param").is_empty());
     let page = Case::get("/go?next=%2Fdashboard");
     assert!(of(&judge(&page), "lead.redirect-param").is_empty());

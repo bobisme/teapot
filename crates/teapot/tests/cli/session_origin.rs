@@ -223,7 +223,7 @@ fn a_login_capture_whose_host_holds_the_password_is_refused() {
             Some(&format!("username=alice&password={PASSWORD}")),
             302,
             &[
-                ("Location", "/home"),
+                ("Location", "/home"), // skip-guard: test data: a path given to the code under test, never looked up here
                 ("Set-Cookie", "sid=long-session-token-31; Path=/; HttpOnly"),
             ],
         )],

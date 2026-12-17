@@ -354,7 +354,7 @@ fn rule_arguments_and_run_words_never_reach_the_audit_log() {
     // `run -- <program> <words>`: the program kept, every later word a
     // reference.
     let flag = format!("--token={R7}");
-    let out = world.run(&["run", "--", "/bin/echo", R6, &flag]);
+    let out = world.run(&["run", "--", "/bin/echo", R6, &flag]); // skip-guard: test data: a path given to the code under test, never looked up here
     assert!(out.status.success(), "{out:?}");
     assert!(
         String::from_utf8_lossy(&out.stdout).contains(R6),
@@ -370,6 +370,7 @@ fn rule_arguments_and_run_words_never_reach_the_audit_log() {
     );
     assert_eq!(
         run[0]["command"],
+        // skip-guard: test data: a path given to the code under test, never looked up here
         serde_json::json!(["/bin/echo", reference(R6), reference(&flag)]),
         "{text}"
     );

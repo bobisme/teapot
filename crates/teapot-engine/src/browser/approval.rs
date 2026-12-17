@@ -100,7 +100,7 @@ mod tests {
     fn approval_matches_exact_values_and_lapses_on_change() {
         let tmp = tempfile::tempdir().expect("tmp");
         let mut browser = Browser {
-            path: Some("/opt/chrome/chrome".to_owned()),
+            path: Some("/opt/chrome/chrome".to_owned()), // skip-guard: test data: a path given to the code under test, never looked up here
             args: vec!["--lang=de".to_owned()],
             ..Browser::default()
         };
@@ -131,7 +131,7 @@ mod tests {
 
     fn browser() -> Browser {
         Browser {
-            path: Some("/opt/chrome/chrome".to_owned()),
+            path: Some("/opt/chrome/chrome".to_owned()), // skip-guard: test data: a path given to the code under test, never looked up here
             ..Browser::default()
         }
     }

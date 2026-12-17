@@ -26,7 +26,7 @@ fn script(name: &str, source: &str, state: &str) -> Value {
 
 fn running() -> Value {
     let mut s = script("orders", "user", "running");
-    s["file"] = json!("/home/u/.config/teapot/scripts/orders.lua");
+    s["file"] = json!("/home/u/.config/teapot/scripts/orders.lua"); // skip-guard: test data: a path given to the code under test, never looked up here
     s["hooks"] =
         json!([{"event": "response", "filter": null, "line": 4, "text": "response (line 4)"}]);
     s["commands"] = json!(["orders.dump"]);
@@ -43,7 +43,7 @@ fn untrusted() -> Value {
 
 fn failing() -> Value {
     let mut s = script("broken", "user", "error");
-    s["file"] = json!("/home/u/.config/teapot/scripts/broken.lua");
+    s["file"] = json!("/home/u/.config/teapot/scripts/broken.lua"); // skip-guard: test data: a path given to the code under test, never looked up here
     s["error"] = json!("broken.lua:7: attempt to call a nil value (field 'nope')");
     s["error_line"] = json!(7);
     s["error_kind"] = json!("runtime");
@@ -379,9 +379,10 @@ fn the_rows_own_fix_is_the_command_shown() {
 /// (bn-30oe): state `disabled`, with the error, the last failure and the fix.
 fn disabled() -> Value {
     let mut s = script("flaky", "user", "disabled");
-    s["file"] = json!("/home/u/.config/teapot/scripts/flaky.lua");
+    s["file"] = json!("/home/u/.config/teapot/scripts/flaky.lua"); // skip-guard: test data: a path given to the code under test, never looked up here
     s["hooks"] =
         json!([{"event": "request", "filter": null, "line": 2, "text": "request (line 2)"}]);
+    // skip-guard: test data: a path given to the code under test, never looked up here
     s["error"] = json!("/home/u/.config/teapot/scripts/flaky.lua:3: boom\u{1b}[31m");
     s["error_line"] = json!(3);
     s["error_kind"] = json!("error");
@@ -429,6 +430,7 @@ fn a_replaced_lua_state_shows_on_the_top_line_and_its_script_as_disabled() {
     let mut stuck = disabled();
     stuck["name"] = json!("sticky");
     stuck["error_kind"] = json!("stuck");
+    // skip-guard: test data: a path given to the code under test, never looked up here
     stuck["error"] = json!("/home/u/.config/teapot/scripts/sticky.lua: it ran more than 1200 ms");
     stuck["note"] = json!(
         "disabled: held the hook thread past its limits; state replaced (1 of 3); its hooks are not called"
@@ -467,6 +469,7 @@ fn a_replaced_lua_state_shows_on_the_top_line_and_its_script_as_disabled() {
 /// A file path longer than any toast line (the scratch directory of the M3
 /// exit run was this long).
 const LONG_FILE: &str =
+    // skip-guard: test data: a path given to the code under test, never looked up here
     "/home/u/.local/share/teapot/projects/a-rather-long-project-name/scripts/orders.lua";
 
 /// The watcher's toast: the file changed since it was trusted.
@@ -746,6 +749,7 @@ fn the_hooks_column_tells_a_bundled_check_from_a_verified_zero() {
     bundled["checks"] = json!([{"id": "check.sqli", "kind": "passive", "severity": "high",
         "line": 3, "state": "enabled"}]);
     let mut quiet = script("quiet", "user", "running");
+    // skip-guard: test data: a path given to the code under test, never looked up here
     quiet["file"] = json!("/home/u/.config/teapot/scripts/quiet.lua");
     let (mut sim, _) = rig(vec![running(), bundled, quiet, untrusted()], vec![]);
     sim.key(Key::char('2'));

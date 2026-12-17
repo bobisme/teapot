@@ -497,7 +497,7 @@ fn remove_refuses_a_path_a_link_and_a_directory() {
     for bad in [
         "../config",
         "../../p/.teapot/config",
-        "/etc/passwd",
+        "/etc/passwd", // skip-guard: test data: a path given to the code under test, never looked up here
         "a/b",
         "..",
     ] {

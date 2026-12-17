@@ -178,7 +178,7 @@ const CHILD_STAGE: &str = "TEAPOT_DURABILITY_STAGE";
 #[ignore = "child process of a_backup_killed_at_any_stage_never_passes_for_whole"]
 fn child_backup() {
     let Some(root) = std::env::var_os(CHILD_DIR) else {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     };
     teapot_test_support::exit_with_parent();
     println!();

@@ -16,6 +16,8 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+use crate::facility::{self, Facility};
+
 /// Values a captured or typed word may hold. Each shell metacharacter is in
 /// at least one value, in a form that would do harm if it were syntax.
 pub const HOSTILE: &[&str] = &[
@@ -63,8 +65,8 @@ pub struct Shell {
     pub posix: bool,
 }
 
-/// The shells to try: sh always; bash, zsh and fish when installed (one
-/// line says which were skipped).
+/// The shells to try: sh always; bash, zsh and fish when installed (each a
+/// [`Facility`]: a missing one skips, or fails where required; bn-1ct1r).
 ///
 /// # Panics
 ///
@@ -73,7 +75,7 @@ pub struct Shell {
 pub fn shells() -> Vec<Shell> {
     const ALL: [Shell; 4] = [
         Shell {
-            name: "/bin/sh",
+            name: "/bin/sh", // skip-guard: test data: a path given to the code under test, never looked up here
             quiet: &[],
             posix: true,
         },
@@ -95,23 +97,22 @@ pub fn shells() -> Vec<Shell> {
     ];
     let found: Vec<Shell> = ALL
         .into_iter()
-        .filter(|s| {
-            Command::new(s.name)
+        .filter(|s| match s.name {
+            "bash" => facility::has(Facility::Bash),
+            "zsh" => facility::has(Facility::Zsh),
+            "fish" => facility::has(Facility::Fish),
+            _ => Command::new(s.name)
                 .args(s.quiet)
                 .args(["-c", "true"])
                 .status()
-                .is_ok_and(|st| st.success())
+                // skip-guard: sh must run: asserted below
+                .is_ok_and(|st| st.success()),
         })
         .collect();
     assert!(
-        found.iter().any(|s| s.name == "/bin/sh"),
+        found.iter().any(|s| s.name == "/bin/sh"), // skip-guard: test data: a path given to the code under test, never looked up here
         "sh must be installed"
     );
-    for s in &ALL {
-        if !found.iter().any(|f| f.name == s.name) {
-            println!("skipped {}: not installed", s.name);
-        }
-    }
     found
 }
 

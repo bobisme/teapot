@@ -1608,7 +1608,7 @@ mod origin_tests {
     /// A stand-in engine on another host: `script` run by `/bin/sh`, its
     /// standard input and output the connection's.
     fn remote(script: &str) -> Result<Connection, ClientError> {
-        let child = Command::new("/bin/sh")
+        let child = Command::new("/bin/sh") // skip-guard: a fixture program, run with expect: the test fails without it
             .arg("-c")
             .arg(script)
             .stdin(Stdio::piped())
@@ -1782,7 +1782,7 @@ mod held_tests {
 
     /// `/bin/sh -c script`, its standard input and output piped.
     fn sh(script: &str) -> Child {
-        Command::new("/bin/sh")
+        Command::new("/bin/sh") // skip-guard: a fixture program, run with expect: the test fails without it
             .arg("-c")
             .arg(script)
             .stdin(Stdio::piped())

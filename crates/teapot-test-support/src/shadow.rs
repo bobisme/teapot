@@ -174,10 +174,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-
-    fn has_ipv6_loopback() -> bool {
-        RefusedPort::try_on(Ipv6Addr::LOCALHOST.into()).is_ok()
-    }
+    use crate::facility::{Facility, has};
 
     /// Dials the addresses in order and stops at the first that connects: the
     /// product's connector, for the answers of one name.
@@ -214,16 +211,17 @@ mod tests {
     /// that dials the name reaches the other process.
     #[test]
     fn without_a_shadow_another_process_answers_at_ipv6_localhost() {
-        if !has_ipv6_loopback() {
+        if !has(Facility::Ipv6Loopback) {
             return;
         }
         let ours = TcpListener::bind("127.0.0.1:0").expect("ours");
         let port = ours.local_addr().expect("addr").port();
         // The kernel keeps the two ports apart, so this bind works.
+        // skip-guard: a race of the moment, not the host (has(Ipv6Loopback) above)
         let Ok(other) = TcpListener::bind((Ipv6Addr::LOCALHOST, port)) else {
             // Something else holds [::1]:port: that is the race itself, and
             // this run cannot show it.
-            return;
+            return; // skip-guard: a race of the moment, not the host
         };
         let theirs = says(other, "another process");
         let mine = says(ours, "the test's server");
@@ -241,7 +239,7 @@ mod tests {
     /// answers.
     #[test]
     fn with_a_shadow_the_name_reaches_the_test_server() {
-        if !has_ipv6_loopback() {
+        if !has(Facility::Ipv6Loopback) {
             return;
         }
         let (ours, shadow) = tcp_v4_shadowed().into_parts();
@@ -264,7 +262,7 @@ mod tests {
     /// and started again, and the shadow covers the port it kept.
     #[test]
     fn a_taken_ipv6_port_starts_the_server_again() {
-        if !has_ipv6_loopback() {
+        if !has(Facility::Ipv6Loopback) {
             return;
         }
         let mut starts = 0;
@@ -281,6 +279,7 @@ mod tests {
                         return l;
                     }
                     let port = l.local_addr().expect("addr").port();
+                    // skip-guard: a race of the moment: another number is tried
                     match TcpListener::bind((Ipv6Addr::LOCALHOST, port)) {
                         Ok(b) => {
                             blocker = Some(b);
@@ -309,7 +308,7 @@ mod tests {
     /// at both.
     #[test]
     fn every_port_of_a_server_is_held() {
-        if !has_ipv6_loopback() {
+        if !has(Facility::Ipv6Loopback) {
             return;
         }
         let (pair, shadow) = shadow_v6(
@@ -343,7 +342,7 @@ mod tests {
     /// takes in the gap after the drop is not the helper's: the round is
     /// tried again with a new server.)
     fn holds_for_the_life_of_the_handle<T>(make: impl Fn() -> (T, Vec<u16>)) {
-        if !has_ipv6_loopback() {
+        if !has(Facility::Ipv6Loopback) {
             return;
         }
         for _ in 0..16 {
@@ -365,7 +364,7 @@ mod tests {
                 .map(|&port| TcpListener::bind((Ipv6Addr::LOCALHOST, port)))
                 .collect();
             if freed.iter().all(Result::is_ok) {
-                return;
+                return; // skip-guard: every port is free again: the test passed
             }
             for e in freed.iter().filter_map(|r| r.as_ref().err()) {
                 assert_eq!(e.kind(), ErrorKind::AddrInUse, "{e}");

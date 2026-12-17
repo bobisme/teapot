@@ -207,6 +207,7 @@ fn the_planted_parser_confirms_local_file_expansion_without_storing_file_bytes()
             .contains("root:")
     );
     let stored = lab.text("SELECT detail || title || description FROM findings");
+    // skip-guard: test data: a path given to the code under test, never looked up here
     for leaked in ["root:x:0:0:", "/bin/bash", "file:///etc/passwd"] {
         assert!(
             !stored.contains(leaked),

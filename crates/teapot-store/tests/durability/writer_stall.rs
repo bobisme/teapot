@@ -53,6 +53,7 @@ const SECONDS: u64 = 2;
 const BODY: usize = 16 * 1024;
 
 fn kib(field: &str) -> u64 {
+    // skip-guard: this process's own state
     let status = std::fs::read_to_string("/proc/self/status").expect("/proc/self/status");
     status
         .lines()
@@ -190,7 +191,7 @@ fn stop_while_stalled(
 #[ignore = "child process of a_stalled_writer_flooded_at_5000_a_second_stays_in_budget"]
 fn child_stall() {
     let Some(root) = std::env::var_os(CHILD_DIR) else {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     };
     teapot_test_support::exit_with_parent();
     let dir = ProjectDir::new(std::path::PathBuf::from(root));

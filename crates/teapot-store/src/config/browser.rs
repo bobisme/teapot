@@ -239,6 +239,7 @@ mod tests {
             "[browser]\npath = \"/opt/chrome/chrome\"\nargs = [\"--lang=de\", \"--disable-features=A,B\"]\n",
         )
         .expect("parse");
+        // skip-guard: test data: a path given to the code under test, never looked up here
         assert_eq!(browser.path.as_deref(), Some("/opt/chrome/chrome"));
         assert_eq!(browser.args, ["--lang=de", "--disable-features=A,B"]);
         assert!(browser.is_set());

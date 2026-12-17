@@ -606,13 +606,14 @@ fn offline_while_a_locked_engine_runs_policy_keys_are_refused() {
 #[test]
 fn offline_while_a_locked_engine_runs_browser_approve_is_refused() {
     let p = Project::new();
-    p.set("browser.path", "/usr/bin/chromium")
+    p.set("browser.path", "/usr/bin/chromium") // skip-guard: test data: a path given to the code under test, never looked up here
         .expect("before the engine");
     let (_lock, _marker) = p.engine("engine-b", &locked_policy());
     let err = assert_locked(
         call(
             &p.dir,
             "browser.approve",
+            // skip-guard: test data: a path given to the code under test, never looked up here
             json!({"path": "/usr/bin/chromium", "digest": "0".repeat(64)}),
         ),
         "browser approve",

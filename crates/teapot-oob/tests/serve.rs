@@ -855,7 +855,7 @@ fn connections_past_the_cap_are_closed_unread() {
         let reply = interact(http, sent.as_bytes(), OK_KEEP.len());
         if reply == OK_KEEP || Instant::now() > deadline {
             assert_eq!(reply, OK_KEEP);
-            break;
+            break; // skip-guard: a wait that ends after its check
         }
         std::thread::sleep(Duration::from_millis(50));
     }

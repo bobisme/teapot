@@ -266,7 +266,7 @@ mod tests {
     #[test]
     fn child_role() {
         let Some(how) = std::env::var_os(CHILD) else {
-            return;
+            return; // skip-guard: a role: runs only when its test sets its variable
         };
         teapot_test_support::exit_with_parent();
         let env = Env::new().with(super::super::log::ENGINE_LOG_ENV, "engine-1-0.log");

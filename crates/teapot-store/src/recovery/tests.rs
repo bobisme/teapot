@@ -397,7 +397,7 @@ const CHILD_COMMITS: usize = 20;
 #[test]
 fn kill_child_entry() {
     let Some(dir) = std::env::var_os(KILL_CHILD) else {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     };
     teapot_test_support::exit_with_parent();
     let dir = ProjectDir::new(PathBuf::from(dir));

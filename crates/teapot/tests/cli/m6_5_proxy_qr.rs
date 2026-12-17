@@ -31,7 +31,8 @@ use serde_json::Value;
 
 use crate::exit_codes::{code, stderr, stdout};
 use crate::m5_surface::Surface;
-use crate::m6_5_proxy_setup::{World, files_holding, namespace_unavailable, split_url};
+use crate::m6_5_proxy_setup::{World, files_holding, split_url};
+use teapot_test_support::facility::{Facility, has};
 
 /// The surface of `proxy qr` (`m6_surface.rs`).
 pub const SURFACE: Surface = Surface {
@@ -377,8 +378,7 @@ const ROLE_DIR_ENV: &str = "TEAPOT_QR_LAB_DIR";
 
 #[test]
 fn a_non_loopback_setup_url_decodes_and_serves_in_a_private_network() {
-    if let Some(why) = namespace_unavailable() {
-        eprintln!("SKIP a_non_loopback_setup_url_decodes_and_serves_in_a_private_network: {why}");
+    if !has(Facility::NetNamespaces) {
         return;
     }
     let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("qr-lab");
@@ -426,7 +426,7 @@ fn a_non_loopback_setup_url_decodes_and_serves_in_a_private_network() {
 #[ignore = "a role of m6_5_proxy_qr::a_non_loopback_setup_url_decodes_and_serves_in_a_private_network, run by it"]
 fn netns_role() {
     let Some(dir) = std::env::var_os(ROLE_DIR_ENV).map(PathBuf::from) else {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     };
     let w = World::listening(tempfile::tempdir().expect("tempdir"), None, "10.77.0.1:0");
     let setup = open_setup(&w, "10.77.0.1");

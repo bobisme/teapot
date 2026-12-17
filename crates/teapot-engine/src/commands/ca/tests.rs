@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration as StdDuration;
+use teapot_test_support::facility::{Facility, needs};
 
 use rustls::RootCertStore;
 use rustls::client::WebPkiServerVerifier;
@@ -996,9 +997,10 @@ fn other_root(_host: &TestHost) -> CertificateAuthority {
 }
 
 /// Whether the tools these trust-store tests run are installed. A missing tool
-/// FAILS the test, so a green run always exercised the real tools; only
-/// `TEAPOT_SKIP_TRUST_STORE_TESTS=1` skips them, with a SKIPPED line.
-fn tools_available(tools: &[&str]) -> bool {
+/// FAILS the test, so a green run always exercised the real tools (bn-2mxd);
+/// only `TEAPOT_SKIP_TRUST_STORE_TESTS=1` skips them, through the facility
+/// check (bn-1ct1r), which fails anyway under `TEAPOT_REQUIRE_ALL_TESTS=1`.
+fn trust_tools_here(tools: &[&str]) -> bool {
     let missing: Vec<&&str> = tools.iter().filter(|t| find_tool(t).is_none()).collect();
     if missing.is_empty() {
         return true;
@@ -1007,10 +1009,8 @@ fn tools_available(tools: &[&str]) -> bool {
         std::env::var("TEAPOT_SKIP_TRUST_STORE_TESTS").as_deref() == Ok("1"),
         "the trust-store tests need {missing:?}: install the NSS tools (libnss3-tools or nss-tools) and OpenSSL, or set TEAPOT_SKIP_TRUST_STORE_TESTS=1 to skip them"
     );
-    eprintln!(
-        "SKIPPED: trust-store test, {missing:?} not installed (TEAPOT_SKIP_TRUST_STORE_TESTS=1)"
-    );
-    false
+    let why = format!("{missing:?} not installed (TEAPOT_SKIP_TRUST_STORE_TESTS=1)");
+    needs(Facility::TrustStoreTools, Err::<(), _>(why)).is_some()
 }
 
 #[test]
@@ -1173,7 +1173,7 @@ fn removal_certificate_targets_the_given_fingerprint() {
 
 #[test]
 fn file_removal_acts_only_on_the_matching_certificate() {
-    if !tools_available(&["openssl", "bash"]) {
+    if !trust_tools_here(&["openssl", "bash"]) {
         return;
     }
     let host = TestHost::with_ca();
@@ -1222,7 +1222,7 @@ fn file_removal_acts_only_on_the_matching_certificate() {
 
 #[test]
 fn nss_removal_acts_only_on_the_matching_certificate_under_every_name() {
-    if !tools_available(&["openssl", "certutil", "bash"]) {
+    if !trust_tools_here(&["openssl", "certutil", "bash"]) {
         return;
     }
     let host = TestHost::with_ca();
@@ -1361,7 +1361,7 @@ fn run_sandboxed(
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let mut needed = real.to_vec();
     needed.push("bash");
-    if !tools_available(&needed) {
+    if !trust_tools_here(&needed) {
         return None;
     }
     let bin = host
@@ -1370,14 +1370,15 @@ fn run_sandboxed(
         .join(format!("sandbox-{}", NEXT.fetch_add(1, Ordering::SeqCst)));
     fs::create_dir_all(&bin).expect("bin");
     for tool in real {
-        std::os::unix::fs::symlink(find_tool(tool)?, bin.join(tool)).expect("link");
+        let real = find_tool(tool).expect("trust_tools_here found it");
+        std::os::unix::fs::symlink(real, bin.join(tool)).expect("link");
     }
     for (name, body) in stubs {
         let path = bin.join(name);
         fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("stub");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("mode");
     }
-    let out = std::process::Command::new(find_tool("bash")?)
+    let out = std::process::Command::new(find_tool("bash").expect("trust_tools_here found it"))
         .arg("-c")
         .arg(command)
         .env("PATH", &bin)
@@ -1664,7 +1665,7 @@ fn firefox_profiles_in_every_location_are_installed_removed_and_listed() {
     );
 
     // Profiles in all three places, each with our root under the current name.
-    if !tools_available(&["openssl", "certutil", "bash"]) {
+    if !trust_tools_here(&["openssl", "certutil", "bash"]) {
         return;
     }
     let home = host.dir.path().join("ffhome");
@@ -1813,7 +1814,7 @@ fn ca_removal_refuses_a_bundle_and_retire_writes_canonical_pem() {
 
 #[test]
 fn file_removal_never_deletes_a_file_with_several_certificates() {
-    if !tools_available(&["openssl", "bash", "grep", "cut"]) {
+    if !trust_tools_here(&["openssl", "bash", "grep", "cut"]) {
         return;
     }
     let host = TestHost::with_ca();
@@ -1882,7 +1883,7 @@ fn bash_with(
 
 #[test]
 fn the_file_gate_proves_exactly_one_certificate() {
-    if !tools_available(&["openssl", "bash", "cmp", "tr"]) {
+    if !trust_tools_here(&["openssl", "bash", "cmp", "tr"]) {
         return;
     }
     let host = TestHost::with_ca();
@@ -1978,7 +1979,7 @@ fn nss_pem(db: &std::path::Path, nick: &str) -> String {
 
 #[test]
 fn install_never_overwrites_another_certificate_in_nss() {
-    if !tools_available(&["openssl", "certutil", "bash", "cmp", "tr"]) {
+    if !trust_tools_here(&["openssl", "certutil", "bash", "cmp", "tr"]) {
         return;
     }
     let host = TestHost::with_ca();
@@ -2051,7 +2052,7 @@ fn install_never_overwrites_another_certificate_in_nss() {
 
 #[test]
 fn install_never_overwrites_an_anchor_file() {
-    if !tools_available(&["openssl", "bash", "cmp", "tr"]) {
+    if !trust_tools_here(&["openssl", "bash", "cmp", "tr"]) {
         return;
     }
     let host = TestHost::with_ca();
@@ -2101,7 +2102,7 @@ fn install_never_overwrites_an_anchor_file() {
 
 #[test]
 fn install_refuses_every_target_when_the_certificate_file_changed() {
-    if !tools_available(&["openssl", "certutil", "bash", "cmp", "tr"]) {
+    if !trust_tools_here(&["openssl", "certutil", "bash", "cmp", "tr"]) {
         return;
     }
     let host = TestHost::with_ca();
@@ -2207,7 +2208,7 @@ fn arch_and_macos_install_pin_the_source_and_check_afterwards() {
 
 #[test]
 fn removal_refuses_a_swapped_certificate_file_for_arch_and_macos() {
-    if !tools_available(&["openssl", "bash", "cmp", "tr"]) {
+    if !trust_tools_here(&["openssl", "bash", "cmp", "tr"]) {
         return;
     }
     let host = TestHost::with_ca();
@@ -2254,7 +2255,7 @@ fn removal_refuses_a_swapped_certificate_file_for_arch_and_macos() {
 
 #[test]
 fn fedora_bundle_check_uses_the_extracted_bundle_first() {
-    if !tools_available(&["openssl", "bash", "awk", "mktemp", "grep"]) {
+    if !trust_tools_here(&["openssl", "bash", "awk", "mktemp", "grep"]) {
         return;
     }
     let host = TestHost::with_ca();
@@ -2266,11 +2267,11 @@ fn fedora_bundle_check_uses_the_extracted_bundle_first() {
     let old = dir.join("ca-bundle.crt");
     let command = super::removal::fedora_bundle_check(&model, "STILL TRUSTED in", "removed from")
         .replace(
-            "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+            "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", // skip-guard: test data: a path given to the code under test, never looked up here
             &new.display().to_string(),
         )
         .replace(
-            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt", // skip-guard: test data: a path given to the code under test, never looked up here
             &old.display().to_string(),
         );
     let run = || bash_with(&command, "", &dir, None);
@@ -2299,7 +2300,7 @@ fn fedora_bundle_check_uses_the_extracted_bundle_first() {
 
 #[test]
 fn a_mutation_that_exits_zero_never_prints_removed_unless_the_reread_says_absent() {
-    if !tools_available(&["openssl", "bash", "cmp", "tr", "awk", "mktemp", "grep"]) {
+    if !trust_tools_here(&["openssl", "bash", "cmp", "tr", "awk", "mktemp", "grep"]) {
         return;
     }
     let host = TestHost::with_ca();
@@ -2336,7 +2337,7 @@ fn a_mutation_that_exits_zero_never_prints_removed_unless_the_reread_says_absent
     let arch = commands("linux", "system-arch");
     assert_eq!(arch.len(), 1, "one line for the store");
     let arch = arch[0].replace(
-        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/ssl/certs/ca-certificates.crt", // skip-guard: test data: a path given to the code under test, never looked up here
         &bundle.display().to_string(),
     );
     let out = run(&arch);

@@ -469,7 +469,7 @@ mod tests {
     #[ignore = "helper process for held_by_another_process"]
     fn child_holds_lock() {
         let Some(path) = std::env::var_os(CHILD_ENV) else {
-            return;
+            return; // skip-guard: a role: runs only when its test sets its variable
         };
         teapot_test_support::exit_with_parent();
         let _lock = EngineLock::acquire(Path::new(&path), "child").expect("child lock");
@@ -509,7 +509,7 @@ mod tests {
     #[ignore = "helper process for a_lock_holder_ends_when_its_launcher_is_killed"]
     fn launcher_of_a_holder() {
         let Some(path) = std::env::var_os(LAUNCHER_ENV) else {
-            return;
+            return; // skip-guard: a role: runs only when its test sets its variable
         };
         teapot_test_support::exit_with_parent();
         let mut holder = teapot_test_support::role_command("lock::tests::child_holds_lock")
@@ -566,7 +566,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(30);
         let lock = loop {
             match EngineLock::acquire(&path, "parent") {
-                Ok(lock) => break lock,
+                Ok(lock) => break lock, // skip-guard: the wait ends with the lock taken
                 Err(LockError::Held { .. }) => {}
                 Err(e) => panic!("{e}"),
             }

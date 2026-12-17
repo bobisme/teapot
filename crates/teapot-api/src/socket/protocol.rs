@@ -893,15 +893,19 @@ mod tests {
         let frame = &frame[..frame.len() - 1];
         assert!(!pipe_checks_each_request(frame));
         assert_eq!(pipe_project_root(frame), None);
+        // skip-guard: test data: a path given to the code under test, never looked up here
         let announced = pass_welcome_on(frame, Some("/srv/p"), true).expect("a welcome");
         assert!(pipe_checks_each_request(&announced));
+        // skip-guard: test data: a path given to the code under test, never looked up here
         assert_eq!(pipe_project_root(&announced).as_deref(), Some("/srv/p"));
         assert_eq!(
             decode::<ServerFrame>(&announced, MAX_SERVER_FRAME).expect("decodes"),
             ServerFrame::Welcome(welcome.clone())
         );
+        // skip-guard: test data: a path given to the code under test, never looked up here
         let unchecked = pass_welcome_on(frame, Some("/srv/p"), false).expect("a welcome");
         assert!(!pipe_checks_each_request(&unchecked));
+        // skip-guard: test data: a path given to the code under test, never looked up here
         assert_eq!(pipe_project_root(&unchecked).as_deref(), Some("/srv/p"));
         assert_eq!(
             decode::<ServerFrame>(&unchecked, MAX_SERVER_FRAME).expect("decodes"),

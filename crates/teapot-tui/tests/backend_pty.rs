@@ -69,7 +69,7 @@ impl Model for Smoke {
 #[test]
 fn pty_child_runs_app() {
     if std::env::var_os(CHILD_ENV).is_none() {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     }
     teapot_test_support::exit_with_parent();
     let result = App::new(Smoke).screen_mode(ScreenMode::AltScreen).run();
@@ -151,7 +151,7 @@ impl Model for ProbeKey {
 #[test]
 fn pty_probe_child_recovers_buffered_key() {
     if std::env::var_os(PROBE_CHILD_ENV).is_none() {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     }
     teapot_test_support::exit_with_parent();
     let result = App::new(ProbeKey::default())

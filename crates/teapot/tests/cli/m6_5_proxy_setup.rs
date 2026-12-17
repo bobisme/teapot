@@ -24,6 +24,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use serde_json::Value;
+use teapot_test_support::facility::{Facility, has};
 use teapot_test_support::refused::RefusedPort;
 
 use crate::authz_compare::teapot_command;
@@ -432,34 +433,9 @@ fn proxied_requests_for_the_setup_url_store_and_log_no_secret() {
 /// The role's lab directory, when this process is the role.
 const ROLE_DIR_ENV: &str = "TEAPOT_SETUP_LAB_DIR";
 
-/// Why the namespace lab cannot run here.
-pub fn namespace_unavailable() -> Option<String> {
-    for tool in ["unshare", "ip"] {
-        if Command::new(tool)
-            .arg("-V")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_err()
-        {
-            return Some(format!("{tool} is not installed"));
-        }
-    }
-    let ok = Command::new("unshare")
-        .args(["-Urn", "ip", "link", "add", "d0", "type", "dummy"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    (!ok).then(|| {
-        "unprivileged user and network namespaces with a dummy link are refused".to_owned()
-    })
-}
-
 #[test]
 fn a_non_loopback_address_serves_the_page_in_a_private_network() {
-    if let Some(why) = namespace_unavailable() {
-        eprintln!("SKIP a_non_loopback_address_serves_the_page_in_a_private_network: {why}");
+    if !has(Facility::NetNamespaces) {
         return;
     }
     let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("setup-lab");
@@ -526,7 +502,7 @@ fn a_non_loopback_address_serves_the_page_in_a_private_network() {
 #[ignore = "a role of m6_5_proxy_setup::a_non_loopback_address_serves_the_page_in_a_private_network, run by it"]
 fn netns_role() {
     let Some(dir) = std::env::var_os(ROLE_DIR_ENV).map(PathBuf::from) else {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     };
     // A short path: the control socket's must fit in 107 bytes.
     let w = World::in_dir(tempfile::tempdir().expect("tempdir"));

@@ -964,7 +964,7 @@ const CHILD_DIR: &str = "TEAPOT_FINDINGS_CHILD_DIR";
 #[ignore = "run by the crash test as a child process"]
 fn child_record() {
     let Ok(root) = std::env::var(CHILD_DIR) else {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     };
     teapot_test_support::exit_with_parent();
     let root = Path::new(&root);

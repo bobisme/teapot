@@ -825,7 +825,7 @@ fn a_short_plain_cookie_is_no_evidence_of_the_session() {
 #[test]
 fn a_login_with_only_short_plain_cookies_proposes_no_probe_from_them() {
     let login = signin_setting(&["lang=en; Path=/", "consent=1; Path=/"]);
-    let later = [page_with(4, "/home", "lang=en; consent=1", 200)];
+    let later = [page_with(4, "/home", "lang=en; consent=1", 200)]; // skip-guard: test data: a path given to the code under test, never looked up here
     let (marks, p) = proposal_with(&login, &[], &later);
     assert!(p.probe.is_none(), "{p:?}");
     assert!(marks.is_empty(), "{marks:?}");

@@ -72,6 +72,9 @@ case "$mode" in
   *) echo "TEAPOT_CHECK: parallel (the default) or serial"; exit 2 ;;
 esac
 
+# bn-1ct1r: what this machine did not cover (the test half wrote the log).
+echo "check: $(scripts/test-skips.sh report)"
+
 if [ "$rc" = 0 ] && [ -n "$t0" ] && [ "$t0" = "$(wt_tree)" ]; then
   printf '%s\n' "$t0" > "$stamp"
   echo "check: passed; stamp target/.check-ok = $t0"

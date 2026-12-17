@@ -377,7 +377,7 @@ impl Model for LogWhileRunning {
 #[test]
 fn pty_child_logs_while_running() {
     if std::env::var_os(CHILD_ENV).is_none() {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     }
     teapot_test_support::exit_with_parent();
     let stderr = std::env::var_os(STDERR_ENV).is_some();

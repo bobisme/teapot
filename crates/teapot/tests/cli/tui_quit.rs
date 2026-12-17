@@ -83,7 +83,7 @@ impl World {
             .env_remove("TEAPOT_ENFORCED")
             .env_remove("TEAPOT_DETACHED")
             .env_remove("TEAPOT_STARTED_BY_TUI")
-            .env("SHELL", "/bin/sh")
+            .env("SHELL", "/bin/sh") // skip-guard: test data: a path given to the code under test, never looked up here
             .env("TERM", "xterm")
             .env("NO_COLOR", "1")
             .current_dir(self.root());
@@ -1506,7 +1506,7 @@ exec unshare -U --map-user="$1" --map-group="$2" "$3" --exact tui_quit::enforced
 #[ignore = "a role of real_playpen_tui_accounting_and_host_withdrawal, run by it"]
 fn enforced_tui_role() {
     if std::env::var_os("TEAPOT_ENFORCED_TUI_ROLE").is_none() {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     }
     teapot_test_support::exit_with_parent();
 

@@ -1787,13 +1787,16 @@ mod tests {
     }
 
     /// Review th-3on0yf: a directory of another user (`/usr` is root's) is
-    /// refused by both opens, unchanged. Skipped as root, which owns it.
+    /// refused by both opens, unchanged. Not run as root, which owns it.
     #[test]
     fn a_store_of_another_user_is_refused_by_every_open() {
-        if rustix::process::getuid().is_root() {
+        use teapot_test_support::facility::{Facility, has};
+        if !has(Facility::NotRoot) {
             return;
         }
+        // skip-guard: test data: a path given to the code under test, never looked up here
         let usr = Path::new("/usr");
+        // skip-guard: test data: a directory of another user (has(NotRoot) above)
         let before = std::fs::metadata(usr).expect("meta").permissions().mode();
         assert!(matches!(
             Store::open_read_only(usr),
@@ -1808,6 +1811,7 @@ mod tests {
             Err(StoreError::NotOwned { .. })
         ));
         assert_eq!(
+            // skip-guard: test data: the same directory, unchanged
             std::fs::metadata(usr).expect("meta").permissions().mode(),
             before
         );

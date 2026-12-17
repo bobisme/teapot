@@ -25,6 +25,24 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
+  # bn-1ct1r: a test whose facility of the host is missing (sshd, user
+  # namespaces, a pseudo-terminal, curl, ...) FAILS here instead of skipping
+  # (teapot_test_support::facility). The jobs that run tests get every
+  # facility from scripts/ci-test-host.sh.
+  TEAPOT_REQUIRE_ALL_TESTS: "1"
+  # The facilities CI does not give, and may skip; each with its reason:
+  #   cargo: the test slices, the soak and the exit tests run from the
+  #     archive, with no Rust toolchain (`default_tree_is_tokio_free` runs in
+  #     the two impersonate jobs, which have cargo).
+  # The list never applies to a qualification suite's clients (the HTTP/1.1
+  # and HTTP/2 client matrices, review th-2a5mjo): curl, Python, Node and Bun
+  # are installed by scripts/ci-test-host.sh. The real-browser tests
+  # (Chromium, a display, playpen) are #[ignore]d and run only in
+  # browser-tests.yml.
+  TEAPOT_ALLOW_MISSING: "cargo"
+  # The HTTP/2 client qualification's own switch (bn-3t5d): every client
+  # required, 3/3. REQUIRE above already does it; set for the record.
+  TEAPOT_HTTP2_INTEROP_REQUIRE_ALL: "1"
 
 # bn-31ks (notes/build-speed.md): `just check` is split over jobs that run side
 # by side: `lint` (fmt, clippy, deny) and the tests, which `build` compiles
@@ -146,6 +164,11 @@ jobs:
       - name: install BoringSSL build prerequisites
         run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev
 
+      # bn-1ct1r: sshd, user namespaces, the NSS tools, shells and clients:
+      # every facility the tests need (TEAPOT_REQUIRE_ALL_TESTS above).
+      - name: host facilities for the tests
+        run: scripts/ci-test-host.sh
+
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: just,cargo-nextest
@@ -247,8 +270,10 @@ jobs:
 
       # The CA removal tests run the real NSS tools (certutil) and fail without
       # them; TEAPOT_SKIP_TRUST_STORE_TESTS must not be set here (bn-2mxd).
-      - name: install the NSS tools for the trust-store tests
-        run: sudo apt-get update && sudo apt-get install -y libnss3-tools
+      # bn-1ct1r: sshd, user namespaces, the NSS tools, shells and clients:
+      # every facility the tests need (TEAPOT_REQUIRE_ALL_TESTS above).
+      - name: host facilities for the tests
+        run: scripts/ci-test-host.sh
 
       # No Rust toolchain: `just test-slice` with an archive runs cargo-nextest
       # alone (checked: no cargo, rustc or rustdoc runs).
@@ -305,6 +330,11 @@ jobs:
         with:
           name: tests-archive
 
+      # bn-1ct1r: sshd, user namespaces, the NSS tools, shells and clients:
+      # every facility the tests need (TEAPOT_REQUIRE_ALL_TESTS above).
+      - name: host facilities for the tests
+        run: scripts/ci-test-host.sh
+
       - run: just soak 5 tests.tar.zst
         env:
           NEXTEST_PROFILE: ci
@@ -335,6 +365,11 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: tests-archive
+
+      # bn-1ct1r: sshd, user namespaces, the NSS tools, shells and clients:
+      # every facility the tests need (TEAPOT_REQUIRE_ALL_TESTS above).
+      - name: host facilities for the tests
+        run: scripts/ci-test-host.sh
 
       - run: just exit-tests tests.tar.zst
         env:

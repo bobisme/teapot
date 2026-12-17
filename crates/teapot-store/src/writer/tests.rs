@@ -1030,7 +1030,7 @@ impl BlobSink for AbortOnThirdCommit {
 #[test]
 fn crash_child() {
     let Some(path) = std::env::var_os(CRASH_CHILD) else {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     };
     teapot_test_support::exit_with_parent();
     let dir = ProjectDir::new(path);
@@ -1684,7 +1684,7 @@ const CHECKPOINT_CRASH_CHILD: &str = "TEAPOT_WRITER_CHECKPOINT_CRASH_CHILD";
 #[test]
 fn checkpoint_crash_child() {
     let Some(path) = std::env::var_os(CHECKPOINT_CRASH_CHILD) else {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     };
     teapot_test_support::exit_with_parent();
     let dir = ProjectDir::new(path);
@@ -2472,7 +2472,7 @@ const HURRY_CRASH_CHILD: &str = "TEAPOT_WRITER_HURRY_CRASH_CHILD";
 #[test]
 fn hurry_crash_child() {
     let Some(path) = std::env::var_os(HURRY_CRASH_CHILD) else {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     };
     teapot_test_support::exit_with_parent();
     let dir = ProjectDir::new(path);

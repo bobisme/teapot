@@ -642,7 +642,7 @@ fn demo_accepts_a_pass_and_the_gate_judges_the_loopback_practice_app() {
         "{note}"
     );
     if moved_and_said_so(&second, &url, new_url) {
-        return stop_and_wait(home, &second);
+        return stop_and_wait(home, &second); // skip-guard: the test's own end, after its checks
     }
     let status = run(
         home,

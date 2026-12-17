@@ -119,7 +119,7 @@ fn publish(dir: &Path, name: &str, text: &str) {
 #[ignore = "a role of the enforce lab tests, run by them"]
 fn role_origin() {
     let Some(dir) = role() else {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     };
     let listener = TcpListener::bind(ORIGIN).expect("bind the origin");
     publish(&dir, "origin.ready", "");
@@ -130,7 +130,7 @@ fn role_origin() {
         let mut buf = [0_u8; 1024];
         while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 16 * 1024 {
             match conn.read(&mut buf) {
-                Ok(0) | Err(_) => break,
+                Ok(0) | Err(_) => break, // skip-guard: the request head is read whole
                 Ok(n) => head.extend_from_slice(&buf[..n]),
             }
         }
@@ -146,7 +146,7 @@ fn role_origin() {
 #[ignore = "a role of the enforce lab tests, run by them"]
 fn role_launcher() {
     let Some(dir) = role() else {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     };
     publish(&dir, "launcher.pid", &std::process::id().to_string());
     let env = process_env();
@@ -216,7 +216,7 @@ fn launch(dir: &Path, env: &Env, playpen: &Playpen) -> Value {
 #[ignore = "a role of the enforce lab tests, run by them"]
 fn role_engine() {
     let Some(dir) = role() else {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     };
     let scenario = std::env::var(SCENARIO_ENV).unwrap_or_default();
     let env = process_env();
@@ -254,7 +254,7 @@ fn role_engine() {
     };
     publish(&dir, "engine.stopped", &text.to_string());
     // As `proxy start` will: 4 after the window-end self-stop.
-    std::process::exit(i32::from(exit.code()));
+    std::process::exit(i32::from(exit.code())); // skip-guard: the role's exit status is its result
 }
 
 /// What the engine role does from inside once its engine runs.
@@ -323,6 +323,7 @@ fn unavailable() -> Option<&'static str> {
         if !cfg!(target_os = "linux") {
             return Some("not Linux".to_owned());
         }
+        // skip-guard: the enforce lab fails, never skips, without it (require_lab)
         if std::env::var_os("XDG_RUNTIME_DIR").is_none_or(|d| !Path::new(&d).is_dir()) {
             return Some("XDG_RUNTIME_DIR is not set to a directory".to_owned());
         }

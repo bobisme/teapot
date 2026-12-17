@@ -842,6 +842,7 @@ fn hostile_file_names_get_the_canned_tree_never_the_real_one() {
         let b = body(&r);
         assert!(b == FAKE_PASSWD || b == "no such file\n", "{name}: {b}");
     }
+    // skip-guard: test data: the real file must never be served
     if let Ok(real) = std::fs::read_to_string("/etc/passwd") {
         let r = get("/app/vuln/files/read?name=%2Fetc%2Fpasswd");
         assert_ne!(body(&r), real, "a real file was read");

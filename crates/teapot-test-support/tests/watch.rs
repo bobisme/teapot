@@ -91,7 +91,7 @@ fn sigkill(child: &mut Child) {
 #[ignore = "a role of the watch tests, run by them"]
 fn role_sleeper() {
     if !is_role() {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     }
     println!("RAN {}", std::process::id());
     std::thread::sleep(Duration::from_secs(300));
@@ -104,7 +104,7 @@ fn role_sleeper() {
 #[ignore = "a role of the watch tests, run by them"]
 fn role_launcher() {
     if !is_role() {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     }
     let mut sleeper = if std::env::var_os("TEAPOT_SUPPORT_TEST_SHELL").is_some() {
         // `; true`: the shell cannot exec the role, so it stays between.

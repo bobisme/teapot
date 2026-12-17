@@ -1768,7 +1768,7 @@ impl teapot_tui::render_backend::Model for RacePty {
 #[test]
 fn race_pty_child() {
     if std::env::var_os("TEAPOT_RACE_PTY").is_none() {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     }
     teapot_test_support::exit_with_parent();
     let fake = Fake::default();

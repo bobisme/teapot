@@ -267,7 +267,8 @@ mod tests {
         any.assert_refusing();
         let err = TcpListener::bind(("127.0.0.1", any.port())).expect_err("in use");
         assert_eq!(err.kind(), ErrorKind::AddrInUse, "{err}");
-        if let Ok(v6) = RefusedPort::try_on(Ipv6Addr::LOCALHOST.into()) {
+        if crate::facility::has(crate::facility::Facility::Ipv6Loopback) {
+            let v6 = RefusedPort::try_on(Ipv6Addr::LOCALHOST.into()).expect("[::1] is here");
             assert!(v6.addr().is_ipv6());
             v6.assert_refusing();
             let err = TcpListener::bind(("::1", v6.port())).expect_err("in use");

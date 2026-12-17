@@ -53,7 +53,7 @@ impl Model for Probe {
 #[test]
 fn diff_pty_child() {
     if std::env::var_os(CHILD).is_none() {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     }
     teapot_test_support::exit_with_parent();
     let app = App::new(LogBuffer::default()).with_client(SharedClient::new(Engine));

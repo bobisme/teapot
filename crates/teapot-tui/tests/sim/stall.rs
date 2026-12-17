@@ -218,7 +218,7 @@ fn load(
 #[ignore = "child process of the stall tests (TEAPOT_STALL_DIR)"]
 fn engine_child() {
     let Some(root) = std::env::var_os(DIR_VAR).map(PathBuf::from) else {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     };
     teapot_test_support::exit_with_parent();
     let project = root.join("p");

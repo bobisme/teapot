@@ -184,24 +184,28 @@ mod tests {
     use super::*;
 
     fn home() -> Env {
-        Env::new().with("HOME", "/home/u")
+        Env::new().with("HOME", "/home/u") // skip-guard: test data: a path given to the code under test, never looked up here
     }
 
     #[test]
     fn fallbacks_under_home() {
         let env = home();
+        // skip-guard: test data: a path given to the code under test, never looked up here
         assert_eq!(data_dir(&env), Ok("/home/u/.local/share/teapot".into()));
+        // skip-guard: test data: a path given to the code under test, never looked up here
         assert_eq!(state_dir(&env), Ok("/home/u/.local/state/teapot".into()));
+        // skip-guard: test data: a path given to the code under test, never looked up here
         assert_eq!(cache_dir(&env), Ok("/home/u/.cache/teapot".into()));
+        // skip-guard: test data: a path given to the code under test, never looked up here
         assert_eq!(config_dir(&env), Ok("/home/u/.config/teapot".into()));
         assert_eq!(
             runtime_dir(&env),
-            Ok("/home/u/.local/state/teapot/run".into())
+            Ok("/home/u/.local/state/teapot/run".into()) // skip-guard: test data: a path given to the code under test, never looked up here
         );
         assert!(runtime_dir_is_fallback(&env));
         assert_eq!(
             default_project_dir(&env),
-            Ok("/home/u/.local/share/teapot/projects/default".into())
+            Ok("/home/u/.local/share/teapot/projects/default".into()) // skip-guard: test data: a path given to the code under test, never looked up here
         );
     }
 
@@ -212,11 +216,12 @@ mod tests {
             .with("XDG_STATE_HOME", "/s")
             .with("XDG_CACHE_HOME", "/c")
             .with("XDG_CONFIG_HOME", "/cf")
-            .with("XDG_RUNTIME_DIR", "/run/user/1000");
+            .with("XDG_RUNTIME_DIR", "/run/user/1000"); // skip-guard: test data: a path given to the code under test, never looked up here
         assert_eq!(config_dir(&env), Ok("/cf/teapot".into()));
         assert_eq!(data_dir(&env), Ok("/d/teapot".into()));
         assert_eq!(state_dir(&env), Ok("/s/teapot".into()));
         assert_eq!(cache_dir(&env), Ok("/c/teapot".into()));
+        // skip-guard: test data: a path given to the code under test, never looked up here
         assert_eq!(runtime_dir(&env), Ok("/run/user/1000/teapot".into()));
         assert!(!runtime_dir_is_fallback(&env));
         assert_eq!(
@@ -231,7 +236,9 @@ mod tests {
             .with("XDG_DATA_HOME", "")
             .with("XDG_STATE_HOME", "relative/state")
             .with("XDG_RUNTIME_DIR", "run");
+        // skip-guard: test data: a path given to the code under test, never looked up here
         assert_eq!(data_dir(&env), Ok("/home/u/.local/share/teapot".into()));
+        // skip-guard: test data: a path given to the code under test, never looked up here
         assert_eq!(state_dir(&env), Ok("/home/u/.local/state/teapot".into()));
         assert!(runtime_dir_is_fallback(&env));
     }
@@ -248,7 +255,8 @@ mod tests {
         );
         assert!(runtime_dir(&Env::new()).is_err());
         // The runtime directory alone needs no HOME.
-        let env = Env::new().with("XDG_RUNTIME_DIR", "/run/user/7");
+        let env = Env::new().with("XDG_RUNTIME_DIR", "/run/user/7"); // skip-guard: test data: a path given to the code under test, never looked up here
+        // skip-guard: test data: a path given to the code under test, never looked up here
         assert_eq!(runtime_dir(&env), Ok("/run/user/7/teapot".into()));
     }
 

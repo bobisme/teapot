@@ -581,6 +581,7 @@ fn browser_approve_refuses_values_the_caller_did_not_see() {
         .as_str()
         .expect("fix")
         .to_owned();
+    // skip-guard: test data: a path given to the code under test, never looked up here
     let other = words_of(&world, &fix.replace(&exe_text, "/usr/bin/true"));
     refused(&other, "browser-path-mismatch");
 

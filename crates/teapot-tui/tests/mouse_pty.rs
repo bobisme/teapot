@@ -91,7 +91,7 @@ impl Model for Probe {
 #[test]
 fn mouse_pty_child() {
     if std::env::var_os(CHILD_ENV).is_none() {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     }
     teapot_test_support::exit_with_parent();
     run(Probe::default()).expect("the probe runs on the pty");

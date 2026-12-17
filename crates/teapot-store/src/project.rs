@@ -1286,12 +1286,15 @@ mod tests {
 
     #[test]
     fn foreign_store_is_refused_when_found_upward() {
-        // The root owner can be an overflow UID in a user namespace.
-        let owner = fs::symlink_metadata("/").expect("root metadata").uid();
-        let me = rustix::process::getuid().as_raw();
-        if owner == me {
+        // `/` must be another user's: not so as root, or in a user namespace
+        // where the test user owns it (the facility's probe).
+        if !teapot_test_support::facility::has(teapot_test_support::facility::Facility::NotRoot) {
             return;
         }
+        // skip-guard: test data, after the facility check: the error names both owners
+        let owner = fs::symlink_metadata("/").expect("root metadata").uid();
+        // skip-guard: test data, after the facility check: the error names both owners
+        let me = rustix::process::getuid().as_raw();
         let err = check_owned(Path::new("/")).expect_err("not ours");
         assert!(
             matches!(err, ProjectError::NotOwned { owner: got, me: who, .. } if got == owner && who == me),

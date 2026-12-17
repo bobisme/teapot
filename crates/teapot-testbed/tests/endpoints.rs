@@ -20,6 +20,7 @@ use asupersync::net::tcp::{VirtualTcpListener, VirtualTcpStream};
 use asupersync::tls::{Certificate, TlsConnector};
 use teapot_lab::driver::{Lab, name_task};
 use teapot_lab::seed_loop::SeedLoop;
+use teapot_test_support::facility::{Facility, has};
 use teapot_test_support::sock::{Bounded, bounded_within};
 use teapot_testbed::endpoints::{chunked, malformed, orders, plain, slow, websocket};
 use teapot_testbed::routes::ROUTES;
@@ -815,21 +816,14 @@ fn binds_loopback_only() {
 
 #[test]
 fn ipv6_loopback_when_available() {
+    if !has(Facility::Ipv6Loopback) {
+        return;
+    }
     let options = Options {
         ips: server::LOOPBACKS.to_vec(),
         ..Options::default()
     };
-    let testbed = match Testbed::start_with(options) {
-        Ok(t) => t,
-        Err(StartError::Io {
-            what: "bind",
-            source,
-        }) if source.kind() == ErrorKind::AddrNotAvailable => {
-            eprintln!("no IPv6 loopback here; skipped");
-            return;
-        }
-        Err(e) => panic!("start: {e}"),
-    };
+    let testbed = Testbed::start_with(options).expect("start");
     let v6 = testbed
         .listeners()
         .iter()

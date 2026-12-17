@@ -204,7 +204,9 @@ fn the_planted_traversal_is_confirmed_by_shape_and_records_no_file_bytes() {
             .contains("root:")
     );
     let stored = lab.text("SELECT detail || title || description FROM findings");
+    // skip-guard: test data: a path given to the code under test, never looked up here
     for leaked in ["root:x:0:0:", "/bin/bash", "../../etc/passwd"] {
+        // skip-guard: test data: a path given to the code under test, never looked up here
         assert!(
             !stored.contains(leaked),
             "finding leaked {leaked}: {stored}"

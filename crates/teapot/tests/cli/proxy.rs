@@ -1274,7 +1274,7 @@ fn run_with_a_loopback_pass_is_refused_with_its_own_command_as_the_fix() {
         project.as_str(),
         "--json",
         "--",
-        "/bin/sh",
+        "/bin/sh", // skip-guard: test data: a path given to the code under test, never looked up here
         "-c",
         "exit 0",
         crate::markers::OPAQUE,

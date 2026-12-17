@@ -292,7 +292,7 @@ fn role_command(exe: &Path, entry: &str, dir: &Path) -> Vec<OsString> {
 #[ignore = "a role of the enforce spend lab test, run by it"]
 fn role_spend_launcher() {
     let Some(dir) = role() else {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     };
     let env = process_env();
     let probe = SystemProbe::new(env.clone());
@@ -345,7 +345,7 @@ impl ChargeLog for RecordCharges {
 #[ignore = "a role of the enforce spend lab test, run by it"]
 fn role_spend() {
     let Some(dir) = role() else {
-        return;
+        return; // skip-guard: a role: runs only when its test sets its variable
     };
     let clock: SharedClock = SystemClock::shared();
     let gate = Enforced::inside(&process_env(), Some(&dir.join("pass/lab.pass.toml")))
