@@ -1,0 +1,100 @@
+# Changelog
+
+Release notes for each published version of teapot. Releases target Linux
+x86_64 with glibc. Commands and file formats may change before 1.0.
+
+## 0.2.0
+
+The M6.5 milestone ("release 1.1"). The qualification record is
+[notes/m6-5-exit.md](notes/m6-5-exit.md).
+
+### Upgrading
+
+- The first engine start of 0.2.0 migrates a 0.1.0 project to schema 24,
+  one transaction per version. Migration is forward only: 0.1.0 refuses a
+  migrated project ("upgrade teapot"). Run `teapot projects backup` first
+  if you may go back.
+- A config file edited by 0.2.0 may not load in 0.1.0, which rejects
+  unknown keys.
+- The control protocol is still 2. A 0.1.0 client and a 0.2.0 engine can
+  talk, but a command new in 0.2.0 fails on a 0.1.0 engine with its
+  unknown-command error.
+- API descriptions are not migrated. Import them again.
+
+### New
+
+- **API import, inference and diff.** `api import` reads OpenAPI 3,
+  Swagger 2, Postman and GraphQL introspection from a file or a URL (the
+  URL fetch goes through scope and the pass). `api infer` writes an OpenAPI
+  3.1 description of a host's captured traffic. `api diff` compares the
+  imported operations with observed traffic. `crawl start --from-api`
+  queues the imported operations, safe methods by default.
+- **Hidden parameter discovery.** `params discover` finds query, body,
+  header and cookie parameters by batched probes with controls. Each
+  discovery is a `params.discovered` lead and is marked in `params list`.
+- **JWT workbench.** `token decode`, `edit`, `sign` (HS*, RS*, PS*,
+  ES256/384), `crack` (an HMAC secret against a word list, offline) and
+  `attack` (13 known verification mistakes against one endpoint). `token
+  edit --apply` and `token sign --apply` send the new token on a saved flow.
+- **CI baselines.** `baselines save|list|show|export|import|diff` keep a
+  finished scan as a portable baseline. `scan start --wait --baseline NAME
+  --fail-on new` exits 3 on new findings, an incomplete run or a run that
+  cannot be compared.
+- **Remote attach.** `teapot --remote DEST` runs the CLI or the TUI against
+  an engine on another host through `ssh DEST teapot engine pipe`. No
+  network control port is opened. A TUI attach logs in once.
+- **Phone setup.** `proxy setup --address ADDR` serves the setup page and
+  the CA certificate on one chosen address for at most an hour. `proxy qr`
+  prints its URL as a QR code.
+- **Out-of-band server and blind checks** (brought forward from M7).
+  `teapot oob serve` records HTTP, HTTPS and DNS interactions for minted
+  labels. `oob status|mint|poll|show|export` bind a project to it. The
+  blind checks `ssrf.oob`, `xxe.oob`, `cmdi.oob` and `ssti.oob` use it,
+  with a path-fetch control and a session drift check.
+- **Second-order scans.** `scan start --stored` plants inert markers and
+  reads back known history pages.
+- **Stale CSRF tokens.** A replay or send with a stale CSRF token refreshes
+  it from a fresh GET of its source page.
+- **Upstream backend commands.** `upstream backend set|unset|list` and
+  `upstream override list|clear` (recover a host from an automatic
+  impersonation switch).
+- **Body search.** The body text index is now FTS5 `detail=full`. A body
+  phrase is answered by the index. The upgrade rebuilds the index once.
+- **Engine log.** A detached engine writes one bounded, masked log file,
+  named by `proxy status`.
+
+### Fixed
+
+- Secrets are masked in more places: encoded forms (percent, HTML
+  references, `\u` escapes, base64), PEM keys inside HTML and XML bodies,
+  URL user information everywhere, cut bodies and notes, and a detached
+  engine's own output.
+- Every JWT read goes through one reader that refuses duplicate keys and
+  deep nesting. A refused token is never reported as clean.
+- Every command teapot prints is quoted for the shell word by word.
+- No program teapot starts inherits a descriptor teapot inherited.
+- Text output and the TUI measure columns by display width, so wide and
+  combining characters line up, and summaries fit 80 columns.
+- List pages (`sitemap show`, `leads`, `findings list`, `params list`) read
+  in one snapshot, so a page no longer contradicts itself.
+- A `flows tail` no longer loses a flow recorded while it subscribes.
+- A challenge never switches an address host to impersonate. A failed
+  clearance solve is remembered per host, and the scan report lists each
+  host that was not cleared and why.
+- A connect failure on any job path counts toward the target's stop.
+- Scan findings key by the original endpoint, so payload-mangled paths no
+  longer flood findings.
+- `sessions create` over an existing session edits it in place.
+- Repeated form and query fields each get their own substitution, and a
+  JSON body with a duplicate key is refused.
+
+### Known limits
+
+- The `impersonate` backend is unchanged from 0.1.0: GET and HEAD only, no
+  request bodies, HTTP/1 only, one request at a time. Bodies and HTTP/2
+  (bn-3v5y) moved to M7.
+- Linux x86_64 with glibc is the only qualified platform.
+
+## 0.1.0
+
+The first packaged release (M6). See [notes/m6-exit.md](notes/m6-exit.md).

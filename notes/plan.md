@@ -870,7 +870,7 @@ Adapted from `~/src/interloper` (`transport.rs`, `solver.rs`), which does this i
 **Upstream backends.** As in interloper, the wire sits behind one trait with more than one implementation:
 
 - `native`: asupersync and rustls with our HTTP/1 codec. Byte-exact, can send malformed requests. The default.
-- `impersonate` (feature, decision 1.4): `wreq` with a browser emulation profile, so the target sees a Chrome, Firefox or Safari TLS handshake. As built (2026-12-02, bn-2s4b) it is a reachability aid for bodyless reads, not a general transport: it sends GET and HEAD only, with no request bodies, and refuses `Content-Length`, `Transfer-Encoding`, duplicate header names and upgrades. It is HTTP/1 only (the ClientHello offers ALPN `http/1.1`, so it does not present the profile's HTTP/2 fingerprint and cannot reach HTTP/2-only targets). It runs one request at a time per engine, with a 10 s limit for the whole exchange. It rebuilds requests, so it cannot send malformed ones, and header order follows the profile. Bodies, HTTP/2, concurrency and streaming are release-1.1 work (bn-3v5y).
+- `impersonate` (feature, decision 1.4): `wreq` with a browser emulation profile, so the target sees a Chrome, Firefox or Safari TLS handshake. As built (2026-12-02, bn-2s4b) it is a reachability aid for bodyless reads, not a general transport: it sends GET and HEAD only, with no request bodies, and refuses `Content-Length`, `Transfer-Encoding`, duplicate header names and upgrades. It is HTTP/1 only (the ClientHello offers ALPN `http/1.1`, so it does not present the profile's HTTP/2 fingerprint and cannot reach HTTP/2-only targets). It runs one request at a time per engine, with a 10 s limit for the whole exchange. It rebuilds requests, so it cannot send malformed ones, and header order follows the profile. Bodies, HTTP/2, concurrency and streaming were planned for release 1.1 and moved to M7 (bn-3v5y, owner 2026-12-16); 0.2.0 ships the backend as described here.
 - Chosen per host. The profile is picked to match the client's `User-Agent`, so a Firefox user is not presented upstream as Chrome.
 
 **Challenge detection.** A response is classed as a challenge, not as content:
@@ -1364,7 +1364,8 @@ Two names for what ships: M1 and M2 together are the **capture preview** (HTTP/1
 
 **M7. Advanced attacks and ecosystem.** After 1.1, in this order unless you say otherwise.
 
-- Out-of-band interaction server and the blind checks that depend on it.
+- Out-of-band interaction server and the blind checks that depend on it. (Brought forward: built in bn-gwy8, bn-bze7, bn-a4rr and bn-283t, and shipped in 0.2.0.)
+- `impersonate` backend bodies, HTTP/2, concurrency and streaming (bn-3v5y, moved from release 1.1 by the owner on 2026-12-16).
 - Request smuggling toolkit. Cache poisoning probes.
 - Nuclei HTTP templates.
 - SAML and OAuth workbench.
@@ -1655,7 +1656,7 @@ These need the owner, and no review could settle them:
 - The TUI's engine is a detached process in M6: the TUI runs `proxy start --detach` and attaches, and quit then detaches (5.1, 9.5).
 - Platforms: Linux x86_64 is first-class. macOS is not supported in the first release (decided 2026-12-02, bn-3j72): no native run exists. Qualifying it needs a native aarch64 run of `just check`, `teapot doctor`, capture through `teapot run` and a browser smoke, plus a hosted macOS CI job. No Windows (12).
 - On the first challenge from an in-scope host, teapot switches that host to `impersonate`. This is on by default, announced and audited, and `[challenge] auto-impersonate = false` turns it off (9.4).
-- **Changed 2026-12-02 (bn-2s4b, lead decision, option B):** the line above no longer holds. `[challenge] auto-impersonate` defaults to `false`. The first challenge from a native host prints the exact command that switches that host to `impersonate`, and says the backend sends GET and HEAD only, with no request bodies, over HTTP/1, one request at a time per engine. Making the backend send bodies and HTTP/2 is a release-1.1 bone (bn-3v5y). (9.4).
+- **Changed 2026-12-02 (bn-2s4b, lead decision, option B):** the line above no longer holds. `[challenge] auto-impersonate` defaults to `false`. The first challenge from a native host prints the exact command that switches that host to `impersonate`, and says the backend sends GET and HEAD only, with no request bodies, over HTTP/1, one request at a time per engine. Making the backend send bodies and HTTP/2 (bn-3v5y) was planned for release 1.1 and moved to M7 (owner, 2026-12-16). (9.4).
 - Clearance solving in jobs is on when a Chromium is installed (one solve and one retry per host); `--no-solve` turns it off (9.4).
 - SOCKS5 has no authentication method and accepts `CONNECT` only (6.3).
 - The first release ships with the vendored hallpass snapshot, covered by the notices (1.5, 12).

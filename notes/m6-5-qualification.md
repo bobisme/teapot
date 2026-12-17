@@ -3,7 +3,7 @@
 The cross-feature suites of the 1.1 release (M6.5). Each feature has its own
 suite (`cli-tests/m6_5_*.rs`, `lab-tests/m6_5_*.rs`, `oob*.rs`). These run
 the features together in one project and check what no single suite can.
-bn-1844 folds this note into `notes/m6-5-exit.md`.
+The release exit, `notes/m6-5-exit.md` (bn-1844), links this note.
 
 ## Where the suites are
 
