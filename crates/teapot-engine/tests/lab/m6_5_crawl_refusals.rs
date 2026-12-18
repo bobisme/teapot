@@ -398,7 +398,7 @@ fn a_switched_crawl_lists_the_post_it_refused_with_the_clear_command() {
 }
 
 /// The retry after a switch is a request of the job like any other: when the
-/// backend refuses it (a duplicate header it cannot rebuild), the refusal is
+/// backend refuses it (a header value it cannot rebuild), the refusal is
 /// in the job's record, the same one the crawl's summary reads, not only in a
 /// log line and the job's total.
 #[test]
@@ -444,8 +444,7 @@ fn the_retry_after_a_switch_is_refused_and_recorded_with_the_clear_command() {
         let mut headers = Headers::default();
         headers.push("host", format!("{HOST}:{port}").as_bytes());
         headers.push("user-agent", "Mozilla/5.0 Firefox/151.0");
-        headers.push("x-twice", "one");
-        headers.push("x-twice", "two");
+        headers.push("x-raw", b"\xff\xfe".to_vec());
         let mut send = Replay::replay(
             Message::Request {
                 request: Box::new(Request {
@@ -506,11 +505,7 @@ fn the_retry_after_a_switch_is_refused_and_recorded_with_the_clear_command() {
     assert_eq!(group.host, HOST);
     assert_eq!(group.count, 1);
     assert_eq!(group.examples[0].method, "GET");
-    for needle in [
-        "duplicate headers cannot be rebuilt without changing their order",
-        "nothing was sent",
-        CLEAR,
-    ] {
+    for needle in ["a header value is not UTF-8", "nothing was sent", CLEAR] {
         assert!(
             group.message.contains(needle),
             "{needle:?} in {}",

@@ -5,7 +5,7 @@
 //! exact authorization scope. Its synthetic duplex stream lets the existing
 //! HTTP/1 request-write and response-read pipeline remain the wire owner.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -315,7 +315,6 @@ fn checked_scope(
         _ => return Err("the checked host form is unsupported"),
     };
     let mut headers = Vec::with_capacity(request.headers.len());
-    let mut names = BTreeSet::new();
     for header in &request.headers {
         if [
             b"host".as_slice(),
@@ -331,9 +330,6 @@ fn checked_scope(
         .any(|reserved| header.name().eq_ignore_ascii_case(reserved))
         {
             continue;
-        }
-        if !names.insert(header.name().to_ascii_lowercase()) {
-            return Err("duplicate headers cannot be rebuilt without changing their order");
         }
         let name = std::str::from_utf8(header.name())
             .map_err(|_| "a header name is not UTF-8")?

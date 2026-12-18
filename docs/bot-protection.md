@@ -121,7 +121,9 @@ authorized test source.
 
 The impersonate backend is a reachability aid. It sends GET and HEAD only, with
 no request bodies, over HTTP/1, one request at a time per engine. It rejects
-`Content-Length`, `Transfer-Encoding`, duplicate header names and upgrades, and
+`Content-Length`, `Transfer-Encoding` and upgrades. A header name that
+repeats (`Cookie`, a custom `X-A`) keeps every value in the order given; the
+profile places the name once, and its values stay together there. It
 limits one exchange to 10 seconds. Its TLS handshake follows the browser
 profile, but it does not speak HTTP/2. It carries a DNS name only: the name is
 the TLS server name, so a host that is an IP address (`127.0.0.1`,

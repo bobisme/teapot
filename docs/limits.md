@@ -26,7 +26,8 @@ The impersonate backend is a reachability aid with narrow limits: GET and HEAD
 only, no request bodies, HTTP/1 only (so it does not present the profile's
 HTTP/2 fingerprint and cannot reach HTTP/2-only targets), one request at a time
 per engine, and 10 seconds for a whole exchange. It refuses `Content-Length`,
-`Transfer-Encoding`, duplicate header names and upgrades. `[challenge]
+`Transfer-Encoding` and upgrades. A repeated header name (`Cookie`) keeps every
+value in order. `[challenge]
 auto-impersonate` is off by default, so a challenge does not switch a host. The
 first challenge prints the command that does. Bodies, HTTP/2 and concurrency
 for this backend (`bn-3v5y`) moved from release 1.1 to M7. See

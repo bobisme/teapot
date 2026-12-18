@@ -329,10 +329,22 @@ names = ["{HOST}"]
 }
 
 fn replay_request_with_method(address: SocketAddr, scheme: Scheme, method: &str) -> Replay {
+    replay_request_with_headers(address, scheme, method, &[])
+}
+
+fn replay_request_with_headers(
+    address: SocketAddr,
+    scheme: Scheme,
+    method: &str,
+    extra: &[(&str, &str)],
+) -> Replay {
     let authority = format!("{HOST}:{}", address.port());
     let mut headers = Headers::default();
     headers.push("host", authority.as_bytes());
     headers.push("user-agent", FIREFOX_UA);
+    for (name, value) in extra {
+        headers.push(*name, value.as_bytes());
+    }
     Replay::replay(
         Message::Request {
             request: Box::new(Request {
@@ -1208,71 +1220,6 @@ fn duplicate_content_length_is_refused_without_peer_bytes() {
             .expect_err("backend must not touch peer")
             .kind(),
         std::io::ErrorKind::WouldBlock
-    );
-}
-
-#[test]
-fn interleaved_duplicate_headers_are_refused_without_peer_bytes() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
-    listener.set_nonblocking(true).expect("nonblocking peer");
-    let peer_addr = listener.local_addr().expect("peer address");
-    let resolver = ScriptedResolver::new().script(HOST, [Step::answer([peer_addr.ip()])]);
-    let net = VirtualNet::new();
-    let inbound = net.listen("127.0.0.1:18082".parse().expect("virtual listener"));
-    let clock = LabClock::default().shared();
-    let gate = unbound(clock.clone());
-    let mut relay = RelayParts::new(Arc::clone(&gate), vec![inbound.addr()]);
-    relay.backends = backend_choice();
-    relay.impersonate = Some(ImpersonateBackend::spawn("chrome-149", &[]).expect("backend"));
-    let settings = ConnSettings::new(Duration::from_secs(5), Duration::from_secs(5));
-    let ctx = ConnContext::new(clock, Arc::new(resolver), Arc::new(net.clone()), settings)
-        .with_relay(relay);
-    let run_net = net;
-    on_runtime(move |cx| async move {
-        let peers = run_net.start(&cx).expect("virtual network");
-        let mut client = run_net.client(inbound.addr()).expect("virtual client");
-        let (server, _) = inbound.accept().await.expect("accept client");
-        let mut relay_task = cx
-            .spawn(move |cx| async move {
-                Box::pin(serve_http1(
-                    &cx,
-                    &ctx,
-                    server,
-                    ConnInfo {
-                        facts: ConnectionFacts::default(),
-                        role: ListenerRole::Main,
-                        first: Vec::new(),
-                        inside_tunnel: false,
-                    },
-                ))
-                .await
-            })
-            .expect("relay task");
-        let request = format!(
-            "GET http://{HOST}:{}/ HTTP/1.1\r\nHost: {HOST}:{}\r\nUser-Agent: {FIREFOX_UA}\r\nX-Order: one\r\nX-Between: two\r\nx-order: three\r\nConnection: close\r\n\r\n",
-            peer_addr.port(),
-            peer_addr.port(),
-        );
-        client
-            .write_all(request.as_bytes())
-            .await
-            .expect("write request");
-        let mut response = Vec::new();
-        client
-            .read_to_end(&mut response)
-            .await
-            .expect("read refusal");
-        relay_task.join(&cx).await.expect("relay ends");
-        peers.stop(&cx).await;
-        assert!(response.starts_with(b"HTTP/1.1 403"), "{response:?}");
-    });
-    thread::sleep(Duration::from_millis(25));
-    assert_eq!(
-        listener
-            .accept()
-            .expect_err("ambiguous header order must not touch peer")
-            .kind(),
-        io::ErrorKind::WouldBlock
     );
 }
 
@@ -2892,6 +2839,63 @@ fn delayed_response_head_is_unknown_without_invented_sent_bytes() {
     assert!(hop.tags.iter().any(|tag| tag == OUTCOME_UNKNOWN_TAG));
     release_tx.send(()).expect("release peer");
     peer.join().expect("delayed peer");
+}
+
+/// bn-11fnb: a repeated header name (two `Cookie`, two `X-A`) is sent as
+/// many lines as the client wrote, each name's values in the order given.
+/// The wire is what the peer read, not what the backend thinks it built.
+#[test]
+fn repeated_header_names_reach_the_peer_in_order() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let (request_rx, peer) = serve_peer(listener);
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let replay = replay_client(
+        clock,
+        &gate,
+        backend_choice(),
+        ImpersonateBackend::spawn("chrome-149", &[]).expect("backend"),
+        address,
+    );
+    let request = replay_request_with_headers(
+        address,
+        Scheme::Http,
+        "GET",
+        &[
+            ("Cookie", "a=1"),
+            ("X-A", "first"),
+            ("Cookie", "b=2"),
+            ("X-A", "second"),
+            ("x-a", "third"),
+        ],
+    );
+    let replayed = on_runtime(move |cx| async move {
+        replay
+            .send(&cx, &request)
+            .await
+            .expect("repeated headers are sent, not refused")
+    });
+    let wire = String::from_utf8(
+        request_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("peer request"),
+    )
+    .expect("ASCII request");
+    peer.join().expect("peer thread");
+    let lines: Vec<&str> = wire.split("\r\n").collect();
+    let values_of = |name: &str| -> Vec<&str> {
+        lines
+            .iter()
+            .filter_map(|line| {
+                let (head, value) = line.split_once(": ")?;
+                head.eq_ignore_ascii_case(name).then_some(value)
+            })
+            .collect()
+    };
+    assert_eq!(values_of("cookie"), ["a=1", "b=2"], "{wire}");
+    assert_eq!(values_of("x-a"), ["first", "second", "third"], "{wire}");
+    assert_eq!(replayed.hops.len(), 1, "{replayed:?}");
 }
 
 #[test]
