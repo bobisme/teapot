@@ -9,6 +9,9 @@ teapot guide crawl
 teapot guide sitemap
 ```
 
+To load one page as a user and see what its scripts call, rather than
+crawl, see [Browser visit](browser-visit.md).
+
 ## Links the crawl does not follow
 
 A crawl follows links, so it can log the session out or change the target

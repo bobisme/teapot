@@ -29,6 +29,7 @@ Commands:
   teapot baselines show             Show what a baseline holds: its run, endpoints and findings
   teapot browser                    Launch a browser that uses the proxy and trusts the CA
   teapot browser approve            Approve the project's browser.path by its exact path and digest
+  teapot browser visit              Load one page in a fresh browser as a session, act, and report script calls
   teapot ca export                  Export the CA certificate (and, level 3, its key)
   teapot ca install                 Print the steps that make browsers and the system trust the CA
   teapot ca regenerate              Replace the CA with a new one (does not revoke the old root)

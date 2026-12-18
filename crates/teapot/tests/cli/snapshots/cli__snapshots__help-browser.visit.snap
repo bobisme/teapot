@@ -1,0 +1,120 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Load one page in a fresh browser as a session, act, and report script calls
+
+Usage: teapot browser visit [OPTIONS] <URL>
+
+Arguments:
+  <URL>  The page to load first (`http` or `https`, in scope). Its origin is
+         the only one the browser may reach.
+
+Options:
+      --action <click=SEL|wait=MS|navigate=URL>
+          One action after the first navigation, in order, at most 8:
+          `click=SELECTOR` (CSS, at most 256 bytes), `wait=MS` (1 to 5000) or
+          `navigate=URL` (the same origin). Repeatable.
+      --binding <NAME>
+          The sentinel: a binding of this name (a JavaScript identifier, at
+          most 64 bytes) is installed before the first navigation, and every
+          call of it is reported with its calling context.
+      --call <ARG>
+          After the actions, call the binding once with this argument from the
+          visit's own isolated world (reported as world `verifier`). Needs
+          --binding.
+      --max-arg-bytes <N>
+          Bytes of a call's argument kept (1 to 8192, default 1024); a longer
+          one is cut and counted.
+      --max-calls <N>
+          Calls of the binding kept (1 to 256, default 32); later ones are
+          counted.
+      --ref <REF>
+          A caller reference for this job. Each originated request is charged
+          as its own Hallpass debit and can be verified with `jobs lookup`.
+      --run <RUN>
+          Group this referenced job in the current `runs show` snapshot.
+          Requires `--ref`.
+      --session <NAME|anon|none>
+          The session the visit's listener applies to every request: a name,
+          `anon` or `none`; without it the project default.
+      --timeout <SECS>
+          Seconds the whole visit may take (1 to 120, default 60).
+  -h, --help
+          Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward
+                            from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text
+                            otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a
+                            prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control
+                            sequences included)
+      --no-header           Leave out the header row of a table (text and
+                            pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when
+                            several are (teapot clients list)
+      --remote <DEST>       Use the engine on DEST over SSH (ssh DEST teapot
+                            engine pipe); --project is then the remote directory
+                            (teapot guide remote)
+
+Starts a fresh headless Chromium (its sandbox always on; a fresh profile,
+removed at the end) whose every request goes through a proxy listener of the
+visit's job. The listener applies the session (--session, or the project
+default) to each request: the browser is given no cookie and no header.
+
+Every request is a flow of the project with the job's ID, judged by scope and
+the pass, and every request outside URL's origin (scheme, host and port) is
+refused and recorded (visit-off-origin), redirects and frames included.
+
+The visit loads URL, then runs --action in order, at most 8: click=SELECTOR
+(CSS, at most 256 bytes; a trusted mouse click at the element's centre), wait=MS
+(1 to 5000) or navigate=URL (same origin).
+
+--binding NAME installs a DevTools binding before the first navigation; each
+call is reported with its argument and the calling context as the browser
+reports it, never as the page says: world (page for the page's own script,
+verifier for teapot's isolated world), origin, frame URL, top frame or not, and
+the time received.
+
+--call ARG calls the binding once from teapot's own isolated world after the
+actions. Calls past --max-calls and argument bytes past --max-arg-bytes are
+counted, not kept. JavaScript dialogs are dismissed at once and listed. The
+whole visit is bounded by --timeout (default 60 s).
+
+The result lists each action as performed or failed, the flow IDs, the refused
+requests, the calls, the dialogs and the caps reached. It is a job
+(browser-visit): jobs list shows it, jobs stop ends it. Needs a running engine
+and a Chromium.
+
+Examples:
+  # Load a page as alice and report what its scripts call
+  teapot browser visit https://app.example.test/board/7 --session alice --binding s1 --json
+
+  # Click, wait, then call the sentinel from teapot's own world
+  teapot browser visit https://app.example.test/board/7 --session alice --action click=#show --action wait=500 --binding s1 --call probe-token --json
+
+Agent workflow:
+  # Put the site in scope
+  teapot scope add app.example.test
+
+  # Visit as the victim's session
+  teapot browser visit https://app.example.test/board/7 --session alice --action wait=500 --binding s1 --call tk-1 --json
+  {"visit":{"job":12,"state":"completed","actions":[{"index":0,"action":"navigate","status":"performed",...}],"calls":[{"seq":1,"arg":"tk-1","world":"verifier","origin":"https://app.example.test","top":true,...}],"flows":[301,302],...},"advice":[]}
+
+  # See what the browser was served
+  teapot flows show 301
+
+Changes state; needs a running engine.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

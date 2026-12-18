@@ -447,6 +447,9 @@ pub struct JobTraffic {
     session: Option<String>,
     /// Present only on a contained clearance-solve listener.
     solve: Option<Arc<crate::clearance::jobs::JobCapture>>,
+    /// bn-32o40: a browser visit's listener: its client never gets a
+    /// response cookie (`crate::pipeline::client_cookies`).
+    client_cookies: Option<Arc<ClientCookies>>,
 }
 
 /// An accepted request of a job: its permit, its stop ticket and its
@@ -635,6 +638,7 @@ impl JobTraffic {
             origin,
             session: None,
             solve: None,
+            client_cookies: None,
         }
     }
 
@@ -648,6 +652,7 @@ impl JobTraffic {
             origin: Origin::ClearanceSolve,
             session: None,
             solve: Some(capture),
+            client_cookies: None,
         }
     }
 
@@ -656,6 +661,19 @@ impl JobTraffic {
     pub fn with_session(mut self, name: Option<&str>) -> Self {
         self.session = name.map(str::to_owned);
         self
+    }
+
+    /// bn-32o40: the same, for a client that must never hold a cookie.
+    #[must_use]
+    pub fn with_client_cookies(mut self, filter: Option<Arc<ClientCookies>>) -> Self {
+        self.client_cookies = filter;
+        self
+    }
+
+    /// The cookie filter of this listener's client, when it has one.
+    #[must_use]
+    pub fn client_cookies(&self) -> Option<Arc<ClientCookies>> {
+        self.client_cookies.clone()
     }
 
     /// The session the job runs as on this listener: every request of the
@@ -807,6 +825,38 @@ impl JobTraffic {
         ))
     }
 
+    /// bn-32o40: a browser visit's origin limit (`JobRef::origin_limit`):
+    /// a request (or `CONNECT`) to any other scheme, host or port is
+    /// refused, listed in the job's result and its flow tagged
+    /// `visit-off-origin`, whatever in the page made it. Nothing is
+    /// resolved or dialled.
+    fn off_origin(&self, destination: &Destination, what: &str) -> Option<JobRefusal> {
+        let limit = self.job.origin_limit()?;
+        if destination == limit {
+            return None;
+        }
+        let code = teapot_api::commands::browser_visit::OFF_ORIGIN;
+        let refusal = self.refuse(
+            code,
+            format!(
+                "refused ({code}); {what} is outside the visit's origin {}://{}:{}; nothing was sent",
+                limit.scheme.as_str(),
+                limit.host,
+                limit.port
+            ),
+            what,
+        );
+        Some(if refusal.code() == code {
+            JobRefusal {
+                tag: Some(teapot_api::commands::browser_visit::OFF_ORIGIN_TAG),
+                words: "outside the visit's origin; this job's listener never sends it",
+                ..refusal
+            }
+        } else {
+            refusal
+        })
+    }
+
     /// Step 2: the job's end, if it ended.
     fn ended(&self) -> Option<JobRefusal> {
         self.job
@@ -891,6 +941,9 @@ impl JobTraffic {
             return Err(refusal);
         }
         if let Some(refusal) = self.ended() {
+            return Err(refusal);
+        }
+        if let Some(refusal) = self.off_origin(destination, &what_of(query)) {
             return Err(refusal);
         }
         if let Some(refusal) = self.state_change(query, body) {
@@ -1065,6 +1118,20 @@ impl JobTraffic {
             return Err(ConnectDenied::Refused(refusal));
         }
         if let Some(refusal) = self.ended() {
+            return Err(ConnectDenied::Refused(refusal));
+        }
+        // bn-32o40: a tunnel names a host and port only; what is inside it
+        // (TLS, or a plaintext `ws://` that Chromium tunnels) is judged
+        // again, request by request, with its own scheme. So a tunnel to
+        // the origin's host and port is let through whatever the scheme.
+        let tunnel = self.job.origin_limit().map_or_else(
+            || https.clone(),
+            |limit| Destination {
+                scheme: limit.scheme,
+                ..https.clone()
+            },
+        );
+        if let Some(refusal) = self.off_origin(&tunnel, &format!("https://{target}")) {
             return Err(ConnectDenied::Refused(refusal));
         }
         if let Some(solve) = &self.solve
@@ -1432,6 +1499,20 @@ impl SessionBound {
     /// name is not a session name.
     #[must_use]
     pub fn bind(sessions: &Sessions, addr: SocketAddr, name: &str) -> Option<Self> {
+        Self::bind_as(sessions, addr, name, None)
+    }
+
+    /// [`Self::bind`] with the use given (`None`: [`listener_use`]).
+    /// bn-32o40: a browser visit's listener is bound [`ListenerUse::Apply`]:
+    /// it applies the session's cookies and headers to each request, so the
+    /// visit's browser is given no credential.
+    #[must_use]
+    pub fn bind_as(
+        sessions: &Sessions,
+        addr: SocketAddr,
+        name: &str,
+        use_: Option<ListenerUse>,
+    ) -> Option<Self> {
         let session = match SessionRef::parse(name) {
             Ok(session) => session,
             Err(e) => {
@@ -1439,7 +1520,8 @@ impl SessionBound {
                 return None;
             }
         };
-        sessions.bind_listener(addr, session.clone(), listener_use(sessions, &session));
+        let use_ = use_.unwrap_or_else(|| listener_use(sessions, &session));
+        sessions.bind_listener(addr, session.clone(), use_);
         Some(Self {
             sessions: sessions.clone(),
             addr,
@@ -1512,6 +1594,10 @@ impl crate::pipeline::stage::Stage for BoundaryBody {
     }
 }
 
+/// The tag of a visit's flow whose response cookies the browser never got.
+pub use crate::pipeline::client_cookies::COOKIES_WITHHELD;
+use crate::pipeline::client_cookies::ClientCookies;
+
 /// A job's listener (module docs). Dropping it changes nothing: the
 /// listener lives as long as the job's region.
 #[derive(Debug)]
@@ -1522,6 +1608,8 @@ pub struct JobListener {
     task: TaskHandle<()>,
     stop: Arc<ShutdownController>,
     gate: Option<SandboxGate>,
+    /// bn-32o40: a visit's filter of response cookies, with its count.
+    cookies_withheld: Option<Arc<ClientCookies>>,
 }
 
 /// Who may open a job listener's connections besides the job: a browser's
@@ -1648,14 +1736,22 @@ impl JobListener {
         } = serve;
         let addr = listener.local_addr().map_err(JobListenerError::Address)?;
         let bound = if solve.is_none() {
-            sessions.and_then(|s| SessionBound::bind(s, addr, job.session()?))
+            // bn-32o40: a browser visit's listener applies its session.
+            let use_ = (job.kind() == teapot_api::commands::browser_visit::JOB_KIND)
+                .then_some(ListenerUse::Apply);
+            sessions.and_then(|s| SessionBound::bind_as(s, addr, job.session()?, use_))
         } else {
             None
         };
+        // bn-32o40 (review th-1nowxa): a visit's browser never gets a
+        // response cookie, on any path the driver writes a head to it.
+        let cookies_withheld = (job.kind() == teapot_api::commands::browser_visit::JOB_KIND)
+            .then(|| Arc::new(ClientCookies::new()));
         let traffic = Arc::new(solve.map_or_else(
             || {
                 JobTraffic::new(job.clone(), origin)
                     .with_session(bound.as_ref().and_then(SessionBound::name))
+                    .with_client_cookies(cookies_withheld.clone())
             },
             |capture| JobTraffic::clearance_solve(job, capture),
         ));
@@ -1707,7 +1803,17 @@ impl JobListener {
             task,
             stop,
             gate,
+            cookies_withheld,
         })
+    }
+
+    /// bn-32o40: how many responses had their cookies removed before they
+    /// reached a visit's browser.
+    #[must_use]
+    pub fn cookies_withheld(&self) -> u64 {
+        self.cookies_withheld
+            .as_ref()
+            .map_or(0, |filter| filter.withheld())
     }
 
     /// Its sandbox gate (bn-3a3c), when it serves a browser: give it to the

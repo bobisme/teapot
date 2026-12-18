@@ -142,6 +142,10 @@ pub struct ExchangeParts {
     pub next_hop: NextHop,
     /// When the request's first byte arrived.
     pub started_at: OffsetDateTime,
+    /// bn-32o40: set for a client that must never hold a cookie (a browser
+    /// visit's): every response head and trailer section written to it
+    /// loses its `Set-Cookie` and `Set-Cookie2` (`super::client_cookies`).
+    pub client_cookies: Option<Arc<super::client_cookies::ClientCookies>>,
 }
 
 impl std::fmt::Debug for ExchangeParts {
@@ -2092,9 +2096,11 @@ impl Exchange {
         if self.h2_upstream {
             line.version = HttpVersion::Http11;
         }
+        let mut headers = head.headers.clone();
+        self.strip_client_cookies(&mut headers);
         let message = Message {
             start: Start::Response(&line),
-            headers: &head.headers,
+            headers: &headers,
             anomalies: &head.anomalies,
         };
         let written = write_head(&message, &forwarding, &mut bytes);
@@ -2316,6 +2322,10 @@ impl Exchange {
     }
 
     fn switch_protocols(&mut self, response: &Response) {
+        // bn-32o40: a WebSocket handshake may set a cookie too.
+        let mut response = response.clone();
+        self.strip_client_cookies(&mut response.headers);
+        let response = &response;
         let mut bytes = Vec::new();
         let forwarding = Forwarding {
             next_hop: NextHop::Origin,
@@ -2387,6 +2397,7 @@ impl Exchange {
             return self.fail_closed("streaming without a response");
         };
         self.project_upstream_h2_response(&mut working);
+        self.strip_client_cookies(&mut working.headers);
         let persistence = self.client_persistence();
         let framing = match self.response_framing {
             Some(Framing::FixedLength(_))
@@ -2588,6 +2599,8 @@ impl Exchange {
 
     fn write_buffered_response(&mut self, mut working: Response, body: Option<&[u8]>) {
         self.project_upstream_h2_response(&mut working);
+        // After every stage: a body-phase rule, hook or edit included.
+        self.strip_client_cookies(&mut working.headers);
         let now = self.now();
         let mut out = Vec::new();
         let persistence = self.to_client(self.client_persistence());
@@ -2702,6 +2715,14 @@ impl Exchange {
     }
 
     fn client_trailers(&self, trailers: Option<&Headers>) -> Option<Headers> {
+        let mut out = self.client_trailers_unfiltered(trailers)?;
+        if let Some(filter) = &self.parts.client_cookies {
+            filter.strip(&mut out);
+        }
+        Some(out)
+    }
+
+    fn client_trailers_unfiltered(&self, trailers: Option<&Headers>) -> Option<Headers> {
         if self.h2_stream.is_none() && !self.h2_upstream {
             return trailers.cloned();
         }
@@ -2824,7 +2845,8 @@ impl Exchange {
             .and_then(Request::method)
             .is_some_and(|m| m.eq_ignore_ascii_case(b"HEAD"));
         let now = self.now();
-        let response = local_response(reply, now);
+        let mut response = local_response(reply, now);
+        self.strip_client_cookies(&mut response.headers);
         let body = (!head_request).then_some(reply.body.as_slice());
         let mut out = Vec::new();
         let written = Message::of_response(&response)
@@ -2972,6 +2994,20 @@ impl Exchange {
             _ => {}
         }
         self.out.push(Action::Capture(event));
+    }
+
+    /// bn-32o40: removes the cookie headers of a head about to be written
+    /// to a client that must hold none, and tags the flow.
+    fn strip_client_cookies(&mut self, headers: &mut Headers) {
+        let stripped = self
+            .parts
+            .client_cookies
+            .as_ref()
+            .is_some_and(|filter| filter.strip(headers));
+        if stripped {
+            self.tag(super::client_cookies::COOKIES_WITHHELD);
+            self.flush_tags();
+        }
     }
 
     fn tag(&mut self, tag: &str) {

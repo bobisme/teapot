@@ -7,6 +7,7 @@ mod authz_matrix;
 mod browser;
 mod browser_tests_guard;
 mod browser_tests_verdict;
+mod browser_visit;
 mod ca;
 mod capture_cut;
 mod child_spawns;

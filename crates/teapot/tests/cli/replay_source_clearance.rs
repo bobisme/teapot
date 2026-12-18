@@ -332,8 +332,10 @@ fn every_sender_from_a_stored_flow_has_a_case() {
     // Sends that do not start from one stored flow's request: a URL or a
     // macro file (`macros.run` and `macros.verify`; a macro made from flows
     // is checked above), a finding (`findings.repro --verify` replays its
-    // flow through `flows replay`'s build), a crawl and the doctor.
+    // flow through `flows replay`'s build), a crawl, a browser visit (a URL)
+    // and the doctor.
     const NOT_FROM_A_FLOW: &[&str] = &[
+        "browser.visit",
         "crawl.start",
         "doctor",
         "findings.repro",

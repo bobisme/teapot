@@ -457,6 +457,8 @@ fn exchange_on(
         limits: BodyLimits::default(),
         next_hop: NextHop::Origin,
         started_at: clock.shared().now_utc(),
+
+        client_cookies: None,
     });
     let mut client = Side::new(MessageReader::requests(Limits::default()), request);
     let mut upstream: Option<Side> = None;

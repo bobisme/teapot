@@ -15,6 +15,8 @@
 pub mod authz_compare;
 pub mod authz_matrix;
 pub mod browser;
+// bn-32o40: browser visit.
+pub mod browser_visit;
 pub mod ca;
 pub mod checks;
 pub mod clearances;
@@ -136,6 +138,8 @@ pub const ALL: &[Describe] = &[
     CommandInfo::of_streaming::<browser::Browser>,
     // bn-3rgp: browser approve.
     CommandInfo::of::<browser::BrowserApprove>,
+    // bn-32o40: browser visit.
+    CommandInfo::of::<browser_visit::BrowserVisitCommand>,
     CommandInfo::of::<run::Run>,
     // bn-2sw: doctor.
     CommandInfo::of::<doctor::Doctor>,

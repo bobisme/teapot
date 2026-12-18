@@ -798,6 +798,7 @@ where
             ),
             limits: ctx.streaming.limits,
             next_hop: NextHop::Origin,
+            client_cookies: ctx.job.as_ref().and_then(|job| job.client_cookies()),
             started_at: ctx.clock.now_utc(),
         };
         let mut fl = Flight {

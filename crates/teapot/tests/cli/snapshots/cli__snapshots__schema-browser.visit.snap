@@ -1,0 +1,887 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "BrowserVisitArgs": {
+        "description": "Arguments of `teapot browser visit`.",
+        "properties": {
+          "action": {
+            "default": [],
+            "description": "One action after the first navigation, in order, at most 8:\n`click=SELECTOR` (CSS, at most 256 bytes), `wait=MS` (1 to 5000) or\n`navigate=URL` (the same origin). Repeatable.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "binding": {
+            "default": null,
+            "description": "The sentinel: a binding of this name (a JavaScript identifier, at\nmost 64 bytes) is installed before the first navigation, and every\ncall of it is reported with its calling context.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "call": {
+            "default": null,
+            "description": "After the actions, call the binding once with this argument from the\nvisit's own isolated world (reported as world `verifier`). Needs\n--binding.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_arg_bytes": {
+            "default": null,
+            "description": "Bytes of a call's argument kept (1 to 8192, default 1024); a longer\none is cut and counted.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_calls": {
+            "default": null,
+            "description": "Calls of the binding kept (1 to 256, default 32); later ones are\ncounted.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "ref": {
+            "default": null,
+            "description": "A caller reference for this job. Each originated request is charged\nas its own Hallpass debit and can be verified with `jobs lookup`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run": {
+            "default": null,
+            "description": "Group this referenced job in the current `runs show` snapshot.\nRequires `--ref`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "session": {
+            "default": null,
+            "description": "The session the visit's listener applies to every request: a name,\n`anon` or `none`; without it the project default.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "timeout": {
+            "default": null,
+            "description": "Seconds the whole visit may take (1 to 120, default 60).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "url": {
+            "description": "The page to load first (`http` or `https`, in scope). Its origin is\nthe only one the browser may reach.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/BrowserVisitArgs"
+  },
+  "command": "browser visit",
+  "destructive": 1,
+  "effect": "mutating",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that fixes it."
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "missing": {
+            "description": "For a call that left out required arguments: their names, as the\ncommand's arguments schema gives them (`key`). Absent otherwise.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "browser.visit",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "BindingCall": {
+        "description": "One call of the binding, as the browser reported it.",
+        "properties": {
+          "arg": {
+            "description": "The argument, exactly as the caller passed it, cut to\n`--max-arg-bytes` (at a character boundary).",
+            "type": "string"
+          },
+          "arg_bytes": {
+            "description": "The argument's whole length in bytes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "arg_cut": {
+            "description": "The argument was longer than `--max-arg-bytes` and is cut.",
+            "type": "boolean"
+          },
+          "at": {
+            "description": "When teapot received the call (RFC 3339, nanoseconds).",
+            "type": "string"
+          },
+          "at_ms": {
+            "description": "Milliseconds from the start of the visit's first navigation.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "frame_url": {
+            "default": null,
+            "description": "The URL of the context's frame when the call arrived (recorded).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "origin": {
+            "default": null,
+            "description": "The calling context's origin, as the browser reported it when it\nmade the context.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seq": {
+            "description": "Its order among the calls received (1 first), dropped ones counted.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "top": {
+            "default": null,
+            "description": "The context's frame is the top frame.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "world": {
+            "description": "`page` (a page script, the frame's main world), `verifier` (the\nvisit's isolated world) or `unknown` (a context the browser had not\ndescribed).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "seq",
+          "arg",
+          "arg_bytes",
+          "arg_cut",
+          "world",
+          "at",
+          "at_ms"
+        ],
+        "type": "object"
+      },
+      "BrowserVisit": {
+        "description": "The result of `teapot browser visit`.",
+        "properties": {
+          "actions": {
+            "description": "Each action: the first navigation, then the list given.",
+            "items": {
+              "$ref": "#/$defs/VisitAction"
+            },
+            "type": "array"
+          },
+          "binding": {
+            "default": null,
+            "description": "The sentinel's binding name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "browser": {
+            "$ref": "#/$defs/VisitBrowser",
+            "description": "The browser."
+          },
+          "calls": {
+            "description": "The binding's calls, in the order received, at most `max_calls`.",
+            "items": {
+              "$ref": "#/$defs/BindingCall"
+            },
+            "type": "array"
+          },
+          "calls_total": {
+            "description": "All calls received, the dropped ones too.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "caps": {
+            "$ref": "#/$defs/VisitCaps",
+            "description": "The caps."
+          },
+          "cookies_withheld": {
+            "default": 0,
+            "description": "Responses whose `Set-Cookie` headers were removed before they\nreached the browser: the browser never holds a cookie. With a named\nsession the session learned them first, and the listener applies\nthem to the visit's later requests.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dialogs": {
+            "description": "The dialogs, dismissed, at most 32.",
+            "items": {
+              "$ref": "#/$defs/VisitDialog"
+            },
+            "type": "array"
+          },
+          "dialogs_total": {
+            "description": "All dialogs.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ended": {
+            "default": null,
+            "description": "When it ended (RFC 3339, nanoseconds): after the browser ended and\nevery flow was written.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "flows": {
+            "description": "The IDs of the flows the visit's listener recorded (every request the\nbrowser made, refused ones too), oldest first, at most 1000.",
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "flows_total": {
+            "description": "All of them.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "job": {
+            "default": null,
+            "description": "The visit's job.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "message": {
+            "default": null,
+            "description": "In words.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "off_origin": {
+            "description": "Of those, requests outside the origin (`visit-off-origin`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "origin": {
+            "description": "The only origin the browser could reach.",
+            "type": "string"
+          },
+          "own_traffic": {
+            "description": "The browser's own background calls refused (`browser-own`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "default": null,
+            "description": "Why it failed or ended early.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "refused": {
+            "description": "Requests the listener refused, by code and subject (the first 50).",
+            "items": {
+              "$ref": "#/$defs/RefusedSeen"
+            },
+            "type": "array"
+          },
+          "refused_total": {
+            "description": "All refused requests (own traffic not counted).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "requests": {
+            "description": "Requests that reached the target.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SessionUsed"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The session the listener applied."
+          },
+          "started": {
+            "default": null,
+            "description": "When the job started (RFC 3339, nanoseconds): before the browser\nwas launched.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "`completed` (every action was tried), `failed` (the visit could not\ngo on: `reason`), or the job's end (`stopped`, `budget`, ...).",
+            "type": "string"
+          },
+          "url": {
+            "description": "The first page (recorded).",
+            "type": "string"
+          },
+          "verifier_call": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/VerifierCall"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The verifier's own call (`--call`)."
+          }
+        },
+        "required": [
+          "state",
+          "url",
+          "origin",
+          "actions",
+          "calls",
+          "calls_total",
+          "dialogs",
+          "dialogs_total",
+          "caps",
+          "flows",
+          "flows_total",
+          "requests",
+          "refused",
+          "refused_total",
+          "off_origin",
+          "own_traffic",
+          "browser"
+        ],
+        "type": "object"
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
+      "RefusedSeen": {
+        "description": "A request the job refused, as listed.",
+        "properties": {
+          "reason": {
+            "description": "The refusal's code (`out-of-scope`, `job-budget`, ...).",
+            "type": "string"
+          },
+          "what": {
+            "description": "What was refused (a URL or `host:port`; target text), recorded\nwhole (credentials masked), then cut.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "what"
+        ],
+        "type": "object"
+      },
+      "Renderer": {
+        "description": "One renderer process and its seccomp mode.",
+        "properties": {
+          "pid": {
+            "description": "Its process ID (as this engine sees it).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "seccomp": {
+            "description": "`Seccomp:` of `/proc/<pid>/status`: 2 is a filter (the sandbox).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "pid",
+          "seccomp"
+        ],
+        "type": "object"
+      },
+      "SandboxReport": {
+        "description": "What `/proc` showed of the browser's sandbox.",
+        "properties": {
+          "detail": {
+            "description": "In words.",
+            "type": "string"
+          },
+          "renderers": {
+            "description": "The renderers seen.",
+            "items": {
+              "$ref": "#/$defs/Renderer"
+            },
+            "type": "array"
+          },
+          "verified": {
+            "description": "A renderer was seen and every one ran seccomp mode 2.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "verified",
+          "renderers",
+          "detail"
+        ],
+        "type": "object"
+      },
+      "SessionSource": {
+        "description": "Where a sending command's session came from.",
+        "oneOf": [
+          {
+            "const": "flag",
+            "description": "`--session` on this command (`anon` included).",
+            "type": "string"
+          },
+          {
+            "const": "default",
+            "description": "The project default (`sessions use`, `[sessions] default`).",
+            "type": "string"
+          },
+          {
+            "const": "none",
+            "description": "Neither: the request went without a session.",
+            "type": "string"
+          }
+        ]
+      },
+      "SessionUsed": {
+        "description": "The session a send used and why: in every result of a command that\nsends (`session: { name, source }`). Never a value.",
+        "properties": {
+          "name": {
+            "description": "The session's name, `anon` for `--session anon`; null when the\nrequest went with no session.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "$ref": "#/$defs/SessionSource",
+            "description": "Where the choice came from."
+          }
+        },
+        "required": [
+          "source"
+        ],
+        "type": "object"
+      },
+      "VerifierCall": {
+        "description": "The verifier's own call of the binding (`--call`).",
+        "properties": {
+          "arrived": {
+            "description": "The browser reported the call (it is in `calls` with world\n`verifier`).",
+            "type": "boolean"
+          },
+          "error": {
+            "description": "Why it failed or was not run.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "`performed`, `failed` or `not-run`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "arrived"
+        ],
+        "type": "object"
+      },
+      "VisitAction": {
+        "description": "One action and what became of it.",
+        "properties": {
+          "action": {
+            "description": "`navigate`, `click` or `wait`.",
+            "type": "string"
+          },
+          "error": {
+            "description": "Why it failed or was not run.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "index": {
+            "description": "Its place: 0 is the first navigation (the URL), then the actions in\norder.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "loaded": {
+            "description": "A navigation: its load event came in time.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "`performed`, `failed` or `not-run`.",
+            "type": "string"
+          },
+          "value": {
+            "description": "The URL (recorded), the selector or the milliseconds.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "index",
+          "action",
+          "value",
+          "status"
+        ],
+        "type": "object"
+      },
+      "VisitBrowser": {
+        "description": "The browser of a visit.",
+        "properties": {
+          "cleaned_up": {
+            "default": null,
+            "description": "The browser was reaped and its profile removed.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "executable": {
+            "description": "The executable.",
+            "type": "string"
+          },
+          "found_by": {
+            "description": "How it was found.",
+            "type": "string"
+          },
+          "sandbox": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SandboxReport"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Renderer sandbox, read from `/proc` before the first navigation and\nagain at the end."
+          }
+        },
+        "required": [
+          "executable",
+          "found_by"
+        ],
+        "type": "object"
+      },
+      "VisitCaps": {
+        "description": "The caps of the visit and which were reached.",
+        "properties": {
+          "args_cut": {
+            "description": "Calls whose argument was cut.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "calls_dropped": {
+            "description": "Calls received past `max_calls`, not listed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dialogs_dropped": {
+            "description": "Dialogs past the listed ones.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "flows_dropped": {
+            "description": "Flow IDs past the listed ones.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_arg_bytes": {
+            "description": "`--max-arg-bytes`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_calls": {
+            "description": "`--max-calls`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reached": {
+            "description": "Any cap was reached: one of the counts above is not zero.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "max_calls",
+          "max_arg_bytes",
+          "calls_dropped",
+          "args_cut",
+          "dialogs_dropped",
+          "flows_dropped",
+          "reached"
+        ],
+        "type": "object"
+      },
+      "VisitDialog": {
+        "description": "One JavaScript dialog, dismissed.",
+        "properties": {
+          "at": {
+            "description": "When teapot received it (RFC 3339).",
+            "type": "string"
+          },
+          "kind": {
+            "description": "`alert`, `confirm`, `prompt` or `beforeunload`.",
+            "type": "string"
+          },
+          "message": {
+            "description": "Its message, at most 256 characters (target text).",
+            "type": "string"
+          },
+          "url": {
+            "description": "The URL of the page that opened it (recorded).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "message",
+          "url",
+          "at"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "visit": {
+        "$ref": "#/$defs/BrowserVisit"
+      }
+    },
+    "required": [
+      "visit",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Load one page in a fresh browser as a session, act, and report script calls"
+}

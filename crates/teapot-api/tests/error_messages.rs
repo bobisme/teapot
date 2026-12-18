@@ -392,6 +392,16 @@ const FILE: &str = "the `truncate` option of a file it opens, not a text";
 /// Crawl judgement cuts must stay data cuts; `cut_for_message` there fails
 /// open (the avoid matcher would read a mask, not the page's text).
 const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
+    // bn-32o40: a browser visit's data: a binding call's argument cut to
+    // --max-arg-bytes, and a dialog message, URL or ID the browser sent
+    // bounded for the report; the clip of an error quote is recorded first.
+    ("teapot-engine/src/crawl/browser/watch.rs", "cap", CAP),
+    ("teapot-engine/src/crawl/browser/watch.rs", "cut_bytes", CAP),
+    (
+        "teapot-engine/src/commands/browser_visit.rs",
+        "clip",
+        RECORDED,
+    ),
     // bn-1hvi: replaces a token's exact text at the offsets it found, and
     // cuts a secret into the pieces the literal masker holds (never shown).
     ("teapot-core/src/token/attack.rs", "replace_all", SLICE),

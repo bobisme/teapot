@@ -1133,6 +1133,46 @@ fn crawl_start_case(lab: &mut CommandContainment) {
     );
 }
 
+/// bn-32o40: a browser visit needs a Chromium, which this lab has none of
+/// (CI neither): with `browser.path` naming no file, the visit is refused
+/// before any job or browser and nothing reaches a peer. Its requests go
+/// through the job listener as a browser crawl's do (`browser_visit.rs`
+/// runs it with a real Chromium).
+#[cfg(feature = "impersonate")]
+fn browser_visit_case(lab: &mut CommandContainment) {
+    let url = lab.url.clone();
+    let missing = lab.world.project().join("no-chromium-here");
+    let missing = missing.to_str().expect("utf-8 path");
+    let (exit, value) = lab.world.json(&["config", "set", "browser.path", missing]);
+    assert_eq!(exit, 0, "{value:#}");
+    let before = lab.world.testbed().recorder().request_count();
+    let flows_before = lab.flow_ids();
+    let (exit, value) = lab.world.json(&[
+        "browser",
+        "visit",
+        &url,
+        "--session",
+        "none",
+        "--timeout",
+        "5",
+    ]);
+    assert_ne!(exit, 0, "{value:#}");
+    assert!(value["error"]["reason"].is_string(), "{value:#}");
+    assert_eq!(
+        lab.world.testbed().recorder().request_count(),
+        before,
+        "a refused visit emitted traffic"
+    );
+    assert_eq!(
+        lab.flow_ids(),
+        flows_before,
+        "a refused visit recorded a flow"
+    );
+    lab.assert_denied_peer_untouched();
+    let (exit, value) = lab.world.json(&["config", "unset", "browser.path"]);
+    assert_eq!(exit, 0, "{value:#}");
+}
+
 #[cfg(feature = "impersonate")]
 fn flows_race_case(lab: &mut CommandContainment) {
     let flow = lab.flow.clone();
@@ -1464,6 +1504,11 @@ const COMMAND_CASES: &[CommandCase] = &[
     CommandCase {
         command: "doctor",
         run: doctor_case,
+    },
+    // bn-32o40.
+    CommandCase {
+        command: "browser.visit",
+        run: browser_visit_case,
     },
 ];
 

@@ -50,7 +50,9 @@ use teapot_engine::jobs::{
 };
 use teapot_engine::jobs::{JobListenerStatus, JobOutcome};
 use teapot_engine::listener::{self, ListenerStats, RegionMode, ServeConfig};
-use teapot_engine::pipeline::stage::{RequestEdit, Stage, StageOutcome, StageSlot, Stages};
+use teapot_engine::pipeline::stage::{
+    RequestEdit, ResponseEdit, Stage, StageOutcome, StageSlot, Stages,
+};
 use teapot_engine::relay::http1::RelayParts;
 use teapot_engine::relay::loop_guard::OwnListeners;
 use teapot_engine::relay::timeouts::RelayTimeouts;
@@ -98,6 +100,16 @@ const GOOGLE_IP: &str = "198.51.100.20";
 const BIG: &str = "big.example.test";
 const BIG_IP: &str = "192.0.2.40";
 const BIG_BODY: usize = 256 * 1024;
+/// bn-32o40: a host whose every answer sets a session cookie and another.
+const COOKIE: &str = "cookie.example.test";
+const COOKIE_IP: &str = "192.0.2.50";
+const SET_COOKIES: &[u8] = b"HTTP/1.1 200 OK\r\nset-cookie: sid=rotated-secret; Path=/; SameSite=Lax\r\nSet-Cookie: theme=dark; Path=/\r\nset-cookie2: old=1\r\ncontent-length: 2\r\n\r\nok";
+/// bn-32o40 (review th-1nowxa round 2): a WebSocket origin whose handshake
+/// answer sets a session cookie.
+const WS: &str = "ws.example.test";
+const WS_IP: &str = "192.0.2.60";
+const WS_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
+const WS_101: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSet-Cookie: sid=ws-secret; Path=/; SameSite=Lax\r\n\r\n";
 /// A host whose lookup takes far longer than any case waits (bn-23vf).
 const SLOW: &str = "slow.example.test";
 
@@ -131,7 +143,9 @@ fn scope(entries: &[&str]) -> Scope {
 /// The app, the redirector, the off-pass host and the Google hosts are in
 /// scope; the third party is not.
 fn default_scope() -> Scope {
-    scope(&[APP, REDIR, OFFPASS, ACCOUNTS, ANDROID, AUTOFILL, BIG])
+    scope(&[
+        APP, REDIR, OFFPASS, ACCOUNTS, ANDROID, AUTOFILL, BIG, COOKIE, WS,
+    ])
 }
 
 // ---- the world ------------------------------------------------------------------
@@ -158,6 +172,11 @@ fn world() -> (VirtualNet, ScriptedResolver) {
     let mut big = format!("HTTP/1.1 200 OK\r\ncontent-length: {BIG_BODY}\r\n\r\n").into_bytes();
     big.resize(big.len() + BIG_BODY, b'x');
     net.peer(sock(BIG_IP, 80), Peer::http(HttpPeer::new().respond(big)));
+    net.peer(
+        sock(COOKIE_IP, 80),
+        Peer::http(HttpPeer::new().respond(SET_COOKIES)),
+    );
+    net.peer(sock(WS_IP, 80), Peer::http(HttpPeer::new().respond(WS_101)));
     let ip = |s: &str| s.parse::<IpAddr>().expect("ip");
     let resolver = ScriptedResolver::new()
         .script(APP, [Step::answer([ip(APP_IP)])])
@@ -168,6 +187,8 @@ fn world() -> (VirtualNet, ScriptedResolver) {
         .script(ANDROID, [Step::answer([ip(GOOGLE_IP)])])
         .script(AUTOFILL, [Step::answer([ip(GOOGLE_IP)])])
         .script(BIG, [Step::answer([ip(BIG_IP)])])
+        .script(COOKIE, [Step::answer([ip(COOKIE_IP)])])
+        .script(WS, [Step::answer([ip(WS_IP)])])
         .script(
             SLOW,
             [Step::answer([ip(APP_IP)]).after(Duration::from_secs(3600))],
@@ -214,6 +235,18 @@ ports = [80, 443]
 [[destination]]
 label = "big"
 address = "{BIG_IP}"
+protocol = "tcp"
+ports = 80
+
+[[destination]]
+label = "cookie"
+address = "{COOKIE_IP}"
+protocol = "tcp"
+ports = 80
+
+[[destination]]
+label = "websocket"
+address = "{WS_IP}"
 protocol = "tcp"
 ports = 80
 
@@ -435,6 +468,37 @@ impl Ctl {
                 regions: RegionMode::Shared,
             },
             None,
+            None,
+        )
+        .expect("job listener");
+        (job, listener)
+    }
+
+    /// bn-32o40: a browser visit's job as `session`, its listener bound to
+    /// `sessions` (applied, as `JobListener::open` binds a visit's).
+    async fn start_visit(
+        &self,
+        cx: &Cx,
+        sessions: &teapot_engine::sessions::Sessions,
+        session: Option<&str>,
+    ) -> (JobHandle, JobListener) {
+        let mut spec =
+            JobSpec::new(teapot_api::commands::browser_visit::JOB_KIND, json!({})).max_requests(50);
+        if let Some(name) = session {
+            spec = spec.session(name);
+        }
+        let job = self.jobs.start(cx, spec).await.expect("job starts");
+        let listener = JobListener::serve_on(
+            &job,
+            Origin::Crawl,
+            &self.ctx,
+            self.net.listen(addr(JOB)),
+            ServeConfig {
+                max_connections: 64,
+                shutdown_grace: Duration::from_secs(1),
+                regions: RegionMode::Shared,
+            },
+            Some(sessions),
             None,
         )
         .expect("job listener");
@@ -1271,6 +1335,288 @@ fn a_connect_off_scope_is_refused_before_the_200_and_nothing_is_dialled() {
         "{:?}",
         ran.flows[0]
     );
+}
+
+/// bn-32o40: a browser visit's job listener lets through only its origin
+/// (scheme, host and port): another in-scope host, a redirect's next hop
+/// and a `CONNECT` to the same host over https are refused before any dial,
+/// listed as `visit-off-origin` and recorded with the tag.
+#[test]
+fn a_visits_origin_limit_refuses_every_other_origin_before_any_dial() {
+    let ran = run(
+        3,
+        default_scope(),
+        JobLimits::default(),
+        |cx, ctl| async move {
+            let (job, listener) = ctl.start(&cx, 50, None).await;
+            job.job_ref().set_origin_limit(Destination {
+                scheme: Scheme::Http,
+                host: "app.example.test".to_owned(),
+                port: 80,
+            });
+            let app = exchange(ctl.job_client(), get("http://app.example.test/a")).await;
+            // In scope and on the pass, but another origin.
+            let other = exchange(ctl.job_client(), get("http://redir.example.test/go")).await;
+            // The same host over https.
+            let tunnel = exchange(ctl.job_client(), connect("app.example.test:443")).await;
+            let outcome = job.finish(json!({}));
+            listener.closed(&cx).await;
+            (app, other, tunnel, outcome)
+        },
+    );
+    let (app, other, tunnel, outcome) = &ran.out;
+    assert!(app.starts_with("HTTP/1.1 200"), "{app}");
+    let code = teapot_api::commands::browser_visit::OFF_ORIGIN;
+    assert_eq!(refused_code(other).as_deref(), Some(code), "{other}");
+    assert_eq!(refused_code(tunnel).as_deref(), Some(code), "{tunnel}");
+    assert!(!tunnel.contains("200 Connection Established"), "{tunnel}");
+    assert_eq!(ran.net.handle(sock(APP_IP, 80)).requests().len(), 1);
+    ran.net.assert_untouched(sock(REDIR_IP, 80));
+    ran.net.assert_untouched(sock(APP_IP, 443));
+    assert_eq!(outcome.counters.sent, 1);
+    assert_eq!(outcome.counters.refused, 2);
+    let listed = outcome.result["refused"].as_array().expect("refused list");
+    assert!(listed.iter().all(|e| e["reason"] == code), "{listed:?}");
+    let refused: Vec<&FlowRow> = ran.flows.iter().filter(|f| f.refused_with(code)).collect();
+    assert_eq!(refused.len(), 2, "{:#?}", ran.flows);
+    for flow in refused {
+        assert!(flow.tags.iter().any(|t| t == code), "{flow:?}");
+    }
+}
+
+/// One visit job as `session` (alice, with no cookie yet, is loaded),
+/// limited to `host`:80, with `extra` stages beside the session stage,
+/// whose listener is sent `requests` in turn: the answers the browser got
+/// and the heads withheld.
+fn visit_run(
+    seed: u64,
+    session: Option<&'static str>,
+    extra: Vec<(StageSlot, Arc<dyn Stage>)>,
+    host: &'static str,
+    requests: Vec<String>,
+) -> Ran<(Vec<String>, u64)> {
+    let sessions = teapot_engine::sessions::Sessions::new(LabClock::default().shared());
+    let alice = teapot_core::session::Session::new(
+        teapot_core::session::SessionName::new("alice").expect("name"),
+        OffsetDateTime::UNIX_EPOCH,
+    );
+    sessions.load(vec![alice]);
+    let mut all: Vec<(StageSlot, Arc<dyn Stage>)> = vec![(
+        StageSlot::Session,
+        Arc::new(teapot_engine::sessions::stage::SessionStage::new(
+            sessions.clone(),
+        )),
+    )];
+    all.extend(extra);
+    run_with(
+        seed,
+        default_scope(),
+        JobLimits::default(),
+        Stages::new(all),
+        move |cx, ctl| async move {
+            let (job, listener) = ctl.start_visit(&cx, &sessions, session).await;
+            job.job_ref().set_origin_limit(Destination {
+                scheme: Scheme::Http,
+                host: host.to_owned(),
+                port: 80,
+            });
+            let mut answers = Vec::new();
+            for request in requests {
+                answers.push(exchange(ctl.job_client(), request).await);
+            }
+            let withheld = listener.cookies_withheld();
+            let _ = job.finish(json!({}));
+            listener.closed(&cx).await;
+            (answers, withheld)
+        },
+    )
+}
+
+/// [`visit_run`] of plain `GET`s of `paths` at the cookie host.
+fn visit_cookies(
+    seed: u64,
+    session: Option<&'static str>,
+    paths: &'static [&'static str],
+) -> Ran<(Vec<String>, u64)> {
+    let requests = paths
+        .iter()
+        .map(|path| get(&format!("http://{COOKIE}{path}")))
+        .collect();
+    visit_run(seed, session, Vec::new(), COOKIE, requests)
+}
+
+fn tagged_withheld(flows: &[FlowRow]) -> usize {
+    let tag = teapot_engine::jobs::listener::COOKIES_WITHHELD;
+    flows
+        .iter()
+        .filter(|f| f.tags.iter().any(|t| t == tag))
+        .count()
+}
+
+/// bn-32o40 (review th-1nowxa round 2): a WebSocket handshake's `101`
+/// is written to the client by the protocol switch, outside the response
+/// stages; its `Set-Cookie` is removed there too.
+#[test]
+fn a_visits_websocket_handshake_reaches_the_browser_with_no_cookie() {
+    let request = format!(
+        "GET http://{WS}/ws HTTP/1.1\r\nhost: {WS}\r\nupgrade: websocket\r\nconnection: Upgrade\r\n\
+         sec-websocket-key: {WS_KEY}\r\nsec-websocket-version: 13\r\n\r\n"
+    );
+    let ran = visit_run(7, Some("alice"), Vec::new(), WS, vec![request]);
+    let (answers, withheld) = &ran.out;
+    assert!(answers[0].starts_with("HTTP/1.1 101"), "{}", answers[0]);
+    assert!(
+        answers[0].contains("Sec-WebSocket-Accept"),
+        "{}",
+        answers[0]
+    );
+    assert!(
+        !answers[0].to_ascii_lowercase().contains("set-cookie"),
+        "{}",
+        answers[0]
+    );
+    assert!(!answers[0].contains("ws-secret"), "{}", answers[0]);
+    assert_eq!(*withheld, 1);
+    assert_eq!(tagged_withheld(&ran.flows), 1, "{:#?}", ran.flows);
+}
+
+/// Adds a `Set-Cookie` in the response body phase, after every headers
+/// stage: what a Lua `response` hook or an intercept edit of a held
+/// response can do.
+struct LateCookie;
+
+impl Stage for LateCookie {
+    fn name(&self) -> &'static str {
+        "late-cookie"
+    }
+
+    fn wants_response_body(&self) -> bool {
+        true
+    }
+
+    fn response_body(&self, edit: &mut ResponseEdit<'_>) -> StageOutcome {
+        edit.headers_mut()
+            .push(b"Set-Cookie".to_vec(), b"late=late-secret; Path=/".to_vec());
+        StageOutcome::Continue
+    }
+}
+
+/// The project's rules, loaded from `text` as the engine loads them.
+fn rules_stage(text: &str) -> (tempfile::TempDir, Arc<dyn Stage>) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = teapot_store::config::Config::parse_with(
+        std::path::Path::new("config.toml"),
+        text,
+        teapot_store::config::SECTIONS,
+    )
+    .expect("config.toml");
+    let section: teapot_store::config::rules::Rules = config.section().expect("rules");
+    let approvals = teapot_engine::approval::ApprovalStore::new(dir.path().join("state"));
+    let rules = teapot_engine::rules::Rules::load(
+        &section,
+        &teapot_engine::rules::LoadContext {
+            project_id: "job-listener-lab",
+            project_root: dir.path(),
+            approvals: &approvals,
+        },
+    );
+    let scope = teapot_engine::gate::scope::ScopeSnapshot::new(default_scope());
+    let stage = teapot_engine::rules::stage::RulesStage::new(rules, scope);
+    (dir, Arc::new(stage))
+}
+
+/// bn-32o40 (review th-1nowxa round 2): a response rule that adds a
+/// `Set-Cookie`, and a body-phase edit that adds one after every headers
+/// stage, never reach a visit's browser: the cookie headers are removed
+/// when the head is written.
+#[test]
+fn a_rule_or_a_late_edit_that_adds_a_cookie_still_gives_the_browser_none() {
+    let (_dir, rules) = rules_stage(
+        r#"
+[[rules]]
+name = "plant"
+kind = "set-header"
+direction = "response"
+header = "Set-Cookie"
+value = "sid=rule-secret; Path=/"
+"#,
+    );
+    let ran = visit_run(
+        8,
+        Some("alice"),
+        vec![
+            (StageSlot::Rules, rules),
+            (StageSlot::Lua, Arc::new(LateCookie) as Arc<dyn Stage>),
+        ],
+        APP,
+        vec![get("http://app.example.test/a")],
+    );
+    let (answers, withheld) = &ran.out;
+    assert!(answers[0].starts_with("HTTP/1.1 200"), "{}", answers[0]);
+    let lower = answers[0].to_ascii_lowercase();
+    assert!(!lower.contains("set-cookie"), "{}", answers[0]);
+    assert!(!answers[0].contains("rule-secret"), "{}", answers[0]);
+    assert!(!answers[0].contains("late-secret"), "{}", answers[0]);
+    assert_eq!(*withheld, 1);
+    let flow = &ran.flows[0];
+    assert!(flow.tags.iter().any(|t| t == "rule:plant"), "{flow:?}");
+    assert_eq!(tagged_withheld(&ran.flows), 1, "{:#?}", ran.flows);
+}
+
+fn no_cookie_reached_the_browser(answers: &[String]) {
+    for answer in answers {
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(
+            !answer.to_ascii_lowercase().contains("set-cookie"),
+            "{answer}"
+        );
+        assert!(!answer.contains("rotated-secret"), "{answer}");
+    }
+}
+
+/// bn-32o40 (review th-1nowxa): no response cookie reaches a visit's
+/// browser. alice (no cookie yet) is applied by the listener; the origin's
+/// answer sets `sid` (as a rotated session cookie would), another cookie
+/// and a `Set-Cookie2`. The response written to the browser has none of
+/// them, the flow is tagged, and the next request of the visit carries
+/// both cookies the session learned.
+#[test]
+fn a_visits_browser_gets_no_response_cookie_and_the_session_applies_the_rotated_one() {
+    let ran = visit_cookies(5, Some("alice"), &["/a", "/b"]);
+    let (answers, withheld) = &ran.out;
+    no_cookie_reached_the_browser(answers);
+    assert_eq!(*withheld, 2);
+    let requests = ran.net.handle(sock(COOKIE_IP, 80)).requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    let head = |i: usize| String::from_utf8_lossy(&requests[i].head).into_owned();
+    assert!(
+        !head(0).to_ascii_lowercase().contains("cookie:"),
+        "{}",
+        head(0)
+    );
+    assert!(head(1).contains("sid=rotated-secret"), "{}", head(1));
+    assert!(head(1).contains("theme=dark"), "{}", head(1));
+    let tag = teapot_engine::jobs::listener::COOKIES_WITHHELD;
+    let tagged = ran
+        .flows
+        .iter()
+        .filter(|f| f.tags.iter().any(|t| t == tag))
+        .count();
+    assert_eq!(tagged, 2, "{:#?}", ran.flows);
+}
+
+/// bn-32o40: a visit with no session (`--session none`) strips them too;
+/// nothing learns them, so the next request carries no cookie.
+#[test]
+fn a_visit_with_no_session_also_gives_its_browser_no_response_cookie() {
+    let ran = visit_cookies(6, None, &["/a", "/b"]);
+    let (answers, withheld) = &ran.out;
+    no_cookie_reached_the_browser(answers);
+    assert_eq!(*withheld, 2);
+    for r in ran.net.handle(sock(COOKIE_IP, 80)).requests() {
+        let head = String::from_utf8_lossy(&r.head).to_ascii_lowercase();
+        assert!(!head.contains("cookie:"), "{head}");
+    }
 }
 
 #[path = "m6_containment.rs"]

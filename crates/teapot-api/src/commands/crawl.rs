@@ -857,7 +857,7 @@ pub struct RefusedSeen {
     /// The refusal's code (`out-of-scope`, `job-budget`, ...).
     pub reason: String,
     /// What was refused (a URL or `host:port`; target text), recorded
-    /// whole, then cut (bn-2sga).
+    /// whole (credentials masked), then cut.
     pub what: RecordedText,
 }
 

@@ -91,6 +91,8 @@ fn the_default_gate_relays_a_client_request_through_the_driver() {
             limits: BodyLimits::default(),
             next_hop: NextHop::Origin,
             started_at: clock.shared().now_utc(),
+
+            client_cookies: None,
         });
         let mut reader = MessageReader::requests(Limits::default());
         let mut input: &[u8] = b"GET http://192.0.2.10/ HTTP/1.1\r\nHost: 192.0.2.10\r\n\r\n";

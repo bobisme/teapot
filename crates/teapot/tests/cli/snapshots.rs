@@ -710,6 +710,10 @@ const STRUCTURAL_ONLY: &[(&str, &str)] = &[
         "launches a real Chromium inside its sandbox; CI has none (the browser tests are bn-3mn's)",
     ),
     (
+        "browser.visit",
+        "launches a real Chromium inside its sandbox; browser_visit.rs's real_chromium tests check every field of its output where one is found",
+    ),
+    (
         "proxy.capture.resume",
         "succeeds only after capture failed (disk full, writer stopped); a healthy engine answers exit 1, and that error is checked",
     ),
@@ -1671,6 +1675,15 @@ const EXAMPLE_EXITS: &[(&str, i32)] = &[
         "teapot browser approve /opt/chrome/chrome --digest 3f1c... --yes",
         1,
     ),
+    // bn-32o40: a visit runs in an engine; the scratch project has none.
+    (
+        "teapot browser visit https://app.example.test/board/7 --session alice --binding s1 --json",
+        2,
+    ),
+    (
+        "teapot browser visit https://app.example.test/board/7 --session alice --action click=#show --action wait=500 --binding s1 --call probe-token --json",
+        2,
+    ),
     // bn-u4h5: no run members are recorded in a scratch project.
     ("teapot runs show nightly-2026-11-25 --json", 1),
     // bn-1w9: flows diff.
@@ -2115,6 +2128,9 @@ const SHOWS_CAPTURED: &[&str] = &[
     "crawl.start",
     "crawl.status",
     "crawl.stop",
+    // bn-32o40: browser visit (call arguments, dialog messages and URLs
+    // come from the page).
+    "browser.visit",
     // bn-yur1: authz compare (methods and paths come from captured flows).
     "authz.compare",
     // bn-10kq: authz matrix (hosts and paths come from captured flows, session
@@ -2508,6 +2524,12 @@ const ESCAPE_TESTED_IN: &[(&str, &str)] = &[
     (
         "macros.create",
         "macros_record.rs: hostile_bytes_in_a_flow_are_escaped_in_text_and_intact_in_json",
+    ),
+    // bn-32o40: browser visit (a page's call and alert with control bytes;
+    // needs a Chromium, so it is a real_chromium test).
+    (
+        "browser.visit",
+        "browser_visit.rs: real_chromium_a_pages_control_bytes_are_escaped_in_text_and_intact_in_json",
     ),
     // bn-32p3: crawl start|status|stop (a hostile `Location`).
     (

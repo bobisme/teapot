@@ -70,6 +70,7 @@ fn parts(stages: Stages, gate: Arc<dyn RequestGate>, provenance: FlowProvenance)
         limits: BodyLimits::default(),
         next_hop: NextHop::Origin,
         started_at: datetime!(2026-11-19 12:00 UTC),
+        client_cookies: None,
     }
 }
 

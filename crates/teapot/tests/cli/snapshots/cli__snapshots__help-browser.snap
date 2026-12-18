@@ -9,6 +9,8 @@ Usage: teapot browser [OPTIONS] [URL]
 
 Commands:
   approve  Approve the project's browser.path by its exact path and digest
+  visit    Load one page in a fresh browser as a session, act, and report script
+           calls
   help     Print this message or the help of the given subcommand(s)
 
 Arguments:

@@ -1668,6 +1668,13 @@ const COVERAGE: &[(&str, &str, &str)] = &[
         "teapot-engine/tests/lab/m4_jobs.rs",
         "the_http_crawl_refuses_off_scope_scripts_redirect_chains_off_pass_and_odd_ports",
     ),
+    // bn-32o40: a scope refusal before any job sends nothing; the job's
+    // listener refuses every other origin before any dial.
+    (
+        "browser.visit",
+        "teapot-engine/tests/lab/job_listener.rs",
+        "a_visits_origin_limit_refuses_every_other_origin_before_any_dial",
+    ),
     (
         "macros.run",
         "teapot/tests/cli/macros_run.rs",

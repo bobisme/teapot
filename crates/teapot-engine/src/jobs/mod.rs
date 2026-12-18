@@ -700,6 +700,8 @@ struct Shared {
     skipped: AtomicU64,
     /// A crawl's state rules at the listener (`StateBoundary`).
     boundary: OnceLock<Arc<StateBoundary>>,
+    /// bn-32o40: a browser visit's one origin at the listener.
+    origin_limit: OnceLock<teapot_core::flow::Destination>,
     /// The session it sends as (`JobSpec::session`), for its listeners.
     session: Option<String>,
     /// The caller reference, when any.
@@ -1141,6 +1143,7 @@ impl Jobs {
             )),
             skipped: AtomicU64::new(0),
             boundary: OnceLock::new(),
+            origin_limit: OnceLock::new(),
             session: spec.session.clone(),
             reference: spec.reference.as_ref().map(|r| r.reference.clone()),
             units: Mutex::new(UnitSource::Shared),
@@ -2819,6 +2822,20 @@ impl JobRef {
     #[must_use]
     pub fn state_boundary(&self) -> Option<&Arc<StateBoundary>> {
         self.shared.boundary.get()
+    }
+
+    /// bn-32o40: limits this job's listeners to one origin (scheme, host
+    /// and port), once: every request and `CONNECT` to another is refused
+    /// (`visit-off-origin`, `listener::JobTraffic`). A browser visit sets it
+    /// before its listener opens.
+    pub fn set_origin_limit(&self, origin: teapot_core::flow::Destination) {
+        let _ = self.shared.origin_limit.set(origin);
+    }
+
+    /// The origin limit, when a visit set one.
+    #[must_use]
+    pub fn origin_limit(&self) -> Option<&teapot_core::flow::Destination> {
+        self.shared.origin_limit.get()
     }
 }
 

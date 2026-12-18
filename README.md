@@ -72,6 +72,7 @@ every site wherever that root is trusted. See
 - [Scope, hallpass and playpen](docs/scope.md)
 - [Sessions, macros and authorization](docs/sessions.md)
 - [Crawl](docs/crawl.md)
+- [Browser visit](docs/browser-visit.md)
 - [Scan, findings, leads and fuzz](docs/testing.md)
 - [Race testing](docs/race.md)
 - [Out-of-band interaction server](docs/oob.md)

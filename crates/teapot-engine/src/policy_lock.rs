@@ -517,6 +517,11 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "crawl.stop",
         "only narrows: it stops one crawl job and sends nothing; it changes no pass, scope or policy",
     ),
+    // bn-32o40: browser visit, a job like a browser crawl.
+    (
+        "browser.visit",
+        "originated traffic in a job: every browser request goes through the job's proxy listener, scope and the pass decide, a unit is spent per request and anything off the visit's origin is refused; it changes no pass, scope or policy",
+    ),
     // M5 (notes/m5-layout.md): each bone adds its lines directly under its own
     // slot, one entry per mutating command, with the reason it is not locked.
     // bn-8gw9: scan start|stop (originated traffic in a job, like crawl.start).

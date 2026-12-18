@@ -286,6 +286,8 @@ pub fn exchanges_through(
                 limits: BodyLimits::default(),
                 next_hop: NextHop::Origin,
                 started_at: clock.shared().now_utc(),
+
+                client_cookies: None,
             });
             let mut client = Side::new(MessageReader::requests(CodecLimits::default()), request);
             let mut upstream: Option<Side> = None;

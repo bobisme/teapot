@@ -941,6 +941,11 @@ pub const TOPICS: &[Topic] = &[
                 "A single-page app: crawl it in a headless browser (its sandbox always on; slow by design, about 25 loads a page; logout and delete buttons are never clicked)",
                 "teapot crawl start https://app.example.test/ --mode browser --session alice --max-actions 200 --wait",
             ),
+            // bn-32o40, bn-34q2l: browser visit.
+            step(
+                "Load one page as a session in a fresh browser, click and wait, and see what its scripts call, with the context the browser reports (world, origin, frame, top); every request is a flow, anything off the page's origin is refused (docs/browser-visit.md)",
+                "teapot browser visit https://app.example.test/board/7 --session alice --action click=#show --action wait=500 --binding s1 --call probe-token --json",
+            ),
             // bn-19mi: jobs list|stop.
             step(
                 "See what the jobs are doing and how finished ones ended",

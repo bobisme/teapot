@@ -23,6 +23,8 @@
 pub mod authz_compare;
 pub mod authz_matrix;
 pub mod browser;
+// bn-32o40: browser visit.
+pub mod browser_visit;
 pub mod ca;
 pub mod checks;
 pub mod clearances;
@@ -398,6 +400,8 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register_engine_only::<teapot_api::commands::macros_run::MacrosRun>,
     Registry::register_engine_only::<teapot_api::commands::macros_verify::MacrosVerify>,
     Registry::register_engine_only::<teapot_api::commands::crawl::CrawlStart>,
+    // bn-32o40: browser visit.
+    Registry::register_engine_only::<teapot_api::commands::browser_visit::BrowserVisitCommand>,
     Registry::register_engine_only::<teapot_api::commands::crawl::CrawlStop>,
     Registry::register_engine_only::<teapot_api::commands::leads::LeadsPromote>,
     Registry::register_engine_only::<teapot_api::commands::scan::ScanStart>,
@@ -465,6 +469,8 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register_streaming::<teapot_api::commands::browser::Browser>,
     // bn-3rgp: browser approve.
     Registry::register::<teapot_api::commands::browser::BrowserApprove>,
+    // bn-32o40: browser visit.
+    Registry::register::<teapot_api::commands::browser_visit::BrowserVisitCommand>,
     Registry::register::<teapot_api::commands::run::Run>,
     // bn-2nv: guide, schema.
     Registry::register::<teapot_api::commands::guide::Guide>,

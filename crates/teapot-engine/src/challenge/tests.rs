@@ -238,6 +238,7 @@ fn run(stages: Stages, response: &[u8], pace: Pace, clock: &Arc<StepClock>) -> R
         limits: BodyLimits::default(),
         next_hop: NextHop::Origin,
         started_at: NOW,
+        client_cookies: None,
     });
     let request = b"GET /x HTTP/1.1\r\nHost: app.example.test\r\n\r\n";
     let mut client = MessageReader::requests(Limits::default());
@@ -1145,6 +1146,7 @@ fn the_deadline_input_releases_a_stalled_hold() {
         limits: BodyLimits::default(),
         next_hop: NextHop::Origin,
         started_at: NOW,
+        client_cookies: None,
     });
     let mut client = MessageReader::requests(Limits::default());
     let mut request: &[u8] = b"GET / HTTP/1.1\r\nHost: a.example.test\r\n\r\n";

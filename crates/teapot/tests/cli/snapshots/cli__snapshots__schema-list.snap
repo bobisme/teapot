@@ -302,6 +302,14 @@ expression: pretty(&listing)
       "summary": "Approve the project's browser.path by its exact path and digest"
     },
     {
+      "command": "browser visit",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "browser.visit",
+      "streaming": false,
+      "summary": "Load one page in a fresh browser as a session, act, and report script calls"
+    },
+    {
       "command": "run",
       "destructive": 1,
       "effect": "mutating",

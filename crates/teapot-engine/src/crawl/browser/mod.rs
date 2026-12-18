@@ -100,6 +100,8 @@
 pub mod auth;
 pub mod driver;
 pub mod explore;
+pub mod visit;
+pub mod watch;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -525,7 +527,7 @@ struct Running {
     driver: Driver,
 }
 
-fn launch_failure(error: &LaunchError, removed: bool) -> CrawlFailure {
+pub(crate) fn launch_failure(error: &LaunchError, removed: bool) -> CrawlFailure {
     let mut message = error.to_string();
     if !removed {
         message.push_str("; the profile directory could not be removed");
@@ -597,55 +599,36 @@ fn setting(
         .map(|_| ())
 }
 
-/// Launches one browser and readies it (module docs, steps 1-4).
-fn start(
-    launcher: &mut dyn Launcher,
-    proxy: SocketAddr,
-    plan: &BrowserPlan,
-    clock: &SharedClock,
-    shared: &Shared,
-) -> Result<Running, CrawlFailure> {
-    shared.beat();
-    let mut browser = launcher
-        .launch(proxy)
-        .map_err(|(e, removed)| launch_failure(&e, removed))?;
-    *locked(&shared.killer) = Some(browser.killer());
-    {
-        let mut progress = locked(&shared.progress);
-        progress.browser.pid = Some(browser.pid());
-        if !browser.args().is_empty() {
-            progress.browser.args = browser.args().to_vec();
-        }
-    }
-    tracing::info!(pid = browser.pid(), "crawl browser launched");
-    let fail = |mut browser: LiveBrowser, error: LaunchError, shared: &Shared| {
-        let removed = browser.finish().profile_removed;
-        end_browser(browser, shared);
-        launch_failure(&error, removed)
-    };
+/// Steps 2 and 3 of the module docs on a launched browser: the blank tab,
+/// the one sandbox gate (no page is asked for before it passed), and the
+/// hostile-page settings. The tab's session ID and the sandbox report.
+///
+/// Shared by the crawl ([`start`]) and a browser visit (bn-32o40,
+/// [`visit`]), so both pass the gate the same way. `beat` is called
+/// between the steps.
+///
+/// # Errors
+///
+/// Why the browser cannot be used; a [`LaunchError::SandboxOff`] carries
+/// its report. Nothing was navigated; the caller ends the browser.
+pub(crate) fn ready_tab(
+    browser: &mut LiveBrowser,
+    gate: &SandboxGate,
+    open_timeout: Duration,
+    beat: &dyn Fn(),
+) -> Result<(String, teapot_api::commands::browser::SandboxReport), LaunchError> {
     let Some(cdp) = browser.cdp() else {
-        return Err(fail(browser, LaunchError::Cdp(CdpError::Closed), shared));
+        return Err(LaunchError::Cdp(CdpError::Closed));
     };
-    let session = match cdp::open_page(cdp, plan.open_timeout) {
+    let session = match cdp::open_page(cdp, open_timeout) {
         Ok(session) => session,
-        Err(e) => {
-            let error = browser.failure(e);
-            return Err(fail(browser, error, shared));
-        }
+        Err(e) => return Err(browser.failure(e)),
     };
-    shared.beat();
+    beat();
     // Fail closed before the first navigation (bn-1nz3): the one gate
     // (bn-3a3c), which also lets the job listener pass target traffic.
-    match browser.pass_sandbox_gate(&shared.gate) {
-        Ok(report) => locked(&shared.progress).browser.sandbox = Some(report),
-        Err(error) => {
-            if let LaunchError::SandboxOff { report, .. } = &error {
-                locked(&shared.progress).browser.sandbox = Some(report.clone());
-            }
-            return Err(fail(browser, error, shared));
-        }
-    }
-    shared.beat();
+    let report = browser.pass_sandbox_gate(gate)?;
+    beat();
     let settings = browser.cdp().map_or(Err(CdpError::Closed), |cdp| {
         setting(
             cdp,
@@ -673,9 +656,51 @@ fn start(
         )
     });
     if let Err(e) = settings {
-        let error = browser.failure(e);
-        return Err(fail(browser, error, shared));
+        return Err(browser.failure(e));
     }
+    Ok((session, report))
+}
+
+/// Launches one browser and readies it (module docs, steps 1-4).
+fn start(
+    launcher: &mut dyn Launcher,
+    proxy: SocketAddr,
+    plan: &BrowserPlan,
+    clock: &SharedClock,
+    shared: &Shared,
+) -> Result<Running, CrawlFailure> {
+    shared.beat();
+    let mut browser = launcher
+        .launch(proxy)
+        .map_err(|(e, removed)| launch_failure(&e, removed))?;
+    *locked(&shared.killer) = Some(browser.killer());
+    {
+        let mut progress = locked(&shared.progress);
+        progress.browser.pid = Some(browser.pid());
+        if !browser.args().is_empty() {
+            progress.browser.args = browser.args().to_vec();
+        }
+    }
+    tracing::info!(pid = browser.pid(), "crawl browser launched");
+    let fail = |mut browser: LiveBrowser, error: LaunchError, shared: &Shared| {
+        let removed = browser.finish().profile_removed;
+        end_browser(browser, shared);
+        launch_failure(&error, removed)
+    };
+    let session = match ready_tab(&mut browser, &shared.gate, plan.open_timeout, &|| {
+        shared.beat();
+    }) {
+        Ok((session, report)) => {
+            locked(&shared.progress).browser.sandbox = Some(report);
+            session
+        }
+        Err(error) => {
+            if let LaunchError::SandboxOff { report, .. } = &error {
+                locked(&shared.progress).browser.sandbox = Some(report.clone());
+            }
+            return Err(fail(browser, error, shared));
+        }
+    };
     let Some(cdp) = browser.take_cdp() else {
         return Err(fail(browser, LaunchError::Cdp(CdpError::Closed), shared));
     };

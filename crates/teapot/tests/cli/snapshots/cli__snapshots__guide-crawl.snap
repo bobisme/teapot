@@ -37,8 +37,11 @@ Crawl a site
 11. A single-page app: crawl it in a headless browser (its sandbox always on; slow by design, about 25 loads a page; logout and delete buttons are never clicked)
    teapot crawl start https://app.example.test/ --mode browser --session alice --max-actions 200 --wait
 
-12. See what the jobs are doing and how finished ones ended
+12. Load one page as a session in a fresh browser, click and wait, and see what its scripts call, with the context the browser reports (world, origin, frame, top); every request is a flow, anything off the page's origin is refused (docs/browser-visit.md)
+   teapot browser visit https://app.example.test/board/7 --session alice --action click=#show --action wait=500 --binding s1 --call probe-token --json
+
+13. See what the jobs are doing and how finished ones ended
    teapot jobs list
 
-13. Stop a running job by its id from the list, or every job
+14. Stop a running job by its id from the list, or every job
    teapot jobs stop --all

@@ -665,6 +665,10 @@ const CRAWL_WALK: &[(&str, i32)] = &[
         "teapot crawl start https://app.example.test/ --mode browser --session alice --max-actions 200 --wait",
         SKIPPED,
     ),
+    (
+        "teapot browser visit https://app.example.test/board/7 --session alice --action click=#show --action wait=500 --binding s1 --call probe-token --json",
+        SKIPPED,
+    ),
     ("teapot jobs list", 0),
     ("teapot jobs stop --all", 0),
 ];
@@ -679,6 +683,10 @@ const BROWSER_STEPS: &[(&str, &str)] = &[
     (
         "teapot crawl start https://app.example.test/ --mode browser --session alice --max-actions 200 --wait",
         "launches a headless Chromium; crawl_browser.rs runs browser crawls where one is found",
+    ),
+    (
+        "teapot browser visit https://app.example.test/board/7 --session alice --action click=#show --action wait=500 --binding s1 --call probe-token --json",
+        "launches a headless Chromium; browser_visit.rs runs visits where one is found",
     ),
 ];
 

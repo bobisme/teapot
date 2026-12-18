@@ -742,6 +742,8 @@ pub struct Driver {
     activity: Activity,
     bad_messages: u64,
     windows_closed: u64,
+    /// bn-34q2l: a browser visit's watch (`Driver::watch`).
+    watch: Option<super::watch::Watch>,
 }
 
 impl fmt::Debug for Driver {
@@ -1007,6 +1009,7 @@ impl Driver {
             activity: Activity::default(),
             bad_messages: 0,
             windows_closed: 0,
+            watch: None,
         }
     }
 
@@ -1257,6 +1260,9 @@ impl Driver {
             return;
         }
         let now = self.clock.monotonic();
+        if let Some(watch) = self.watch.as_mut() {
+            watch.event(method, params, &self.clock);
+        }
         match method {
             "Network.requestWillBeSent" => {
                 self.activity.requests += 1;
@@ -1487,6 +1493,150 @@ impl Driver {
             &json!({"type": kind, "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1}),
         )
         .map(drop)
+    }
+}
+
+// ---- bn-32o40, bn-34q2l: what a browser visit adds -----------------------------------
+
+impl Driver {
+    /// Starts the visit's watch ([`super::watch`]): `Runtime.enable`, the
+    /// frame tree, and, with `binding`, the sentinel binding installed in
+    /// every frame's main world and in the verifier's isolated world
+    /// ([`super::watch::VERIFIER_WORLD`]). Call it after
+    /// [`Driver::attach`] and before the first navigation.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError`] when the session fails.
+    pub fn watch(
+        &mut self,
+        binding: Option<&str>,
+        max_calls: usize,
+        max_arg_bytes: usize,
+    ) -> Result<(), DriverError> {
+        self.watch = Some(super::watch::Watch::new(
+            binding,
+            max_calls,
+            max_arg_bytes,
+            self.clock.monotonic(),
+        ));
+        let tree = self.call("Page.getFrameTree", &json!({}))?;
+        if let (Some(watch), Some(tree)) = (self.watch.as_mut(), tree.get("frameTree")) {
+            watch.frame_tree(tree, None);
+        }
+        // Each context the page has now, and each it makes later, is
+        // described by `Runtime.executionContextCreated`.
+        self.call("Runtime.enable", &json!({}))?;
+        if let Some(name) = binding {
+            self.call("Runtime.addBinding", &json!({"name": name}))?;
+            self.call(
+                "Runtime.addBinding",
+                &json!({"name": name, "executionContextName": super::watch::VERIFIER_WORLD}),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Marks where the visit's time is counted from (`BindingCall::at_ms`).
+    pub fn watch_from_now(&mut self) {
+        let now = self.clock.monotonic();
+        if let Some(watch) = self.watch.as_mut() {
+            watch.start_at(now);
+        }
+    }
+
+    /// Handles events for `pause` (by the engine clock), as a `wait`
+    /// action.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError`] when the session fails.
+    pub fn pause(&mut self, pause: Duration) -> Result<(), DriverError> {
+        self.live()?;
+        let deadline = self.clock.monotonic() + pause;
+        self.pump_until(deadline, |_| false).map(drop)
+    }
+
+    /// Calls the sentinel binding once with `arg` from a new isolated
+    /// world of the visit's own ([`super::watch::VERIFIER_WORLD`]) on the
+    /// top frame, then handles events until the browser reports the call
+    /// or `wait` passes. True when it was reported.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError`] when there is no watch with a binding, the world
+    /// cannot be made, the call throws, or the session fails.
+    pub fn call_from_verifier(&mut self, arg: &str, wait: Duration) -> Result<bool, DriverError> {
+        let name = self
+            .watch
+            .as_ref()
+            .and_then(|w| w.binding().map(str::to_owned))
+            .ok_or_else(|| DriverError::BadReply {
+                method: "Runtime.addBinding".to_owned(),
+                why: "no sentinel binding is installed".to_owned(),
+            })?;
+        let frame = self
+            .main_frame
+            .clone()
+            .ok_or_else(|| DriverError::BadReply {
+                method: "Page.getFrameTree".to_owned(),
+                why: "no main frame".to_owned(),
+            })?;
+        let made = self.call(
+            "Page.createIsolatedWorld",
+            &json!({
+                "frameId": frame,
+                "worldName": super::watch::VERIFIER_WORLD,
+                "grantUniveralAccess": false,
+            }),
+        )?;
+        let context = made
+            .get("executionContextId")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| DriverError::BadReply {
+                method: "Page.createIsolatedWorld".to_owned(),
+                why: "no executionContextId".to_owned(),
+            })?;
+        let before = self
+            .watch
+            .as_ref()
+            .map_or(0, super::watch::Watch::verifier_calls);
+        if let Some(watch) = self.watch.as_mut() {
+            watch.verifier_context(context);
+        }
+        let reply = self.call(
+            "Runtime.callFunctionOn",
+            &json!({
+                "functionDeclaration": "function (name, arg) { globalThis[name](arg); return true; }",
+                "executionContextId": context,
+                "arguments": [{"value": name}, {"value": arg}],
+                "returnByValue": true,
+                "awaitPromise": false,
+                "silent": true,
+            }),
+        )?;
+        if let Some(details) = reply.get("exceptionDetails") {
+            let text = details
+                .pointer("/exception/description")
+                .or_else(|| details.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("an exception");
+            return Err(DriverError::Script {
+                op: "verifier-call".to_owned(),
+                message: clip(text, MAX_ERROR_TEXT),
+            });
+        }
+        let deadline = self.clock.monotonic() + wait;
+        self.pump_until(deadline, |d| {
+            d.watch
+                .as_ref()
+                .is_some_and(|w| w.verifier_calls() > before)
+        })
+    }
+
+    /// The watch, taken (what it saw so far).
+    pub const fn take_watch(&mut self) -> Option<super::watch::Watch> {
+        self.watch.take()
     }
 }
 
