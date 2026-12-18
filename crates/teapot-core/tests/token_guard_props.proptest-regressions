@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc e8646bea67b17f8863bca9944e9c4b00c1ace81c170240cf39b38ddbf611bc44 # shrinks to (text, _) = ("eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJhYWEwMCIsInNjb3BlIjoiYSBiIn0.r_RP7Jvq4TzDpgn2ey8Zqw", "r_RP7Jvq4TzDpgn2ey8Zqw"), chain = [Percent { seed: 5741878966646260226, how: 2 }, Base64 { url: false, pad: false, mime: Some((116, 0)) }], variant = 0, junk = ["a", "a"], delim = 0
+cc af50b416d3a46f634485d16e497da44293f7beb85ff389f2210a4e9053448003 # shrinks to (text, _) = ("eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJhYWEwYTBhMGFhYSIsInNjb3BlIjoiYSBiIn0.r_RP7Jvq4TzDpgn2ey8Zqw", "r_RP7Jvq4TzDpgn2ey8Zqw"), chain = [Base64 { url: false, pad: false, mime: Some((92, 0)) }], variant = 0, junk = ["a", "a"], delim = 0

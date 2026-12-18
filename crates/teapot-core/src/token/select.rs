@@ -970,6 +970,9 @@ struct Look<'a> {
     known: Vec<(&'a [u8], Option<&'static str>)>,
     /// Any token too, the text of none known: [`token_shaped`].
     any: bool,
+    /// The signatures [`Judge::learn`] met, as one automaton: a view that
+    /// holds one holds a token's signature.
+    learned: Option<&'a aho_corasick::AhoCorasick>,
 }
 
 /// The shortest text [`super::decode`] reads as a token, or refuses only
@@ -1015,7 +1018,11 @@ impl<'a> Deep<'a> {
             .min()
             .unwrap_or(0);
         Self {
-            look: Look { known, any },
+            look: Look {
+                known,
+                any,
+                learned: None,
+            },
             walk: Walk::new(shortest),
             copy: None,
         }
@@ -1025,6 +1032,15 @@ impl<'a> Deep<'a> {
     /// [`MAX_DECODED`].
     const fn capped(mut self, cap: usize) -> Self {
         self.walk.cap = cap;
+        self
+    }
+
+    /// The same search, looking for each needle of `learned` too, as a
+    /// known token's signature ([`Judge::learn`]: built once per text, each
+    /// needle [`crate::token::attack::MIN_PART`] bytes, so the shortest run
+    /// decoded stays the one of a token's shape).
+    const fn and_learned(mut self, learned: Option<&'a aho_corasick::AhoCorasick>) -> Self {
+        self.look.learned = learned;
         self
     }
 
@@ -1062,6 +1078,11 @@ impl Look<'_> {
             .iter()
             .find(|(part, _)| contains(bytes, part))
             .map(|(_, what)| *what)
+            .or_else(|| {
+                self.learned
+                    .is_some_and(|ac| ac.is_match(bytes))
+                    .then_some(Some("its signature"))
+            })
             .or_else(|| (self.any && token_shaped(bytes)).then_some(None))?;
         Some(match (what, depth > 0) {
             (None, false) => place.to_owned(),
@@ -1099,6 +1120,11 @@ struct Walk {
     /// Whether each text carries its [`Map`] to its root ([`each_token`]
     /// says where each token is; [`Deep`] only whether one is).
     maps: bool,
+    /// Whether a base64 byte's map is the characters that hold its bits
+    /// ([`b64_map_tight`]) instead of its whole group of four
+    /// ([`b64_map`]): [`Judge::learn`] maps a token to the bytes that hold
+    /// it and nothing of the text after it.
+    tight: bool,
     /// Every text visited already, with the range of its root it comes
     /// from when the walk keeps maps: one met again (another path to the
     /// same bytes from the same part of the root) is not visited or charged
@@ -1132,6 +1158,7 @@ impl Walk {
             cap: MAX_DECODED,
             spent: 0,
             maps: false,
+            tight: false,
             seen: std::collections::HashSet::new(),
             gap: None,
             cut: false,
@@ -1368,7 +1395,9 @@ impl Walk {
                 if !self.charge(decoded.len()) {
                     return;
                 }
-                let map = if self.maps {
+                let map = if self.maps && self.tight {
+                    b64_map_tight(&places[first..], decoded.len())
+                } else if self.maps {
                     b64_map(&places[first..], decoded.len())
                 } else {
                     Map::new()
@@ -1557,6 +1586,20 @@ fn b64_map(places: &[u32], len: usize) -> Map {
         .map(|k| {
             let first = 4 * (k / 3);
             let last = (first + 3).min(places.len() - 1);
+            (places[first], places[last] + 1)
+        })
+        .collect()
+}
+
+/// The [`Map`] of `len` bytes [`b64_lenient`] made from characters at
+/// `places`, each byte from the characters that hold its bits: byte `k`
+/// (`r = k % 3` in its group) from characters `4 * (k / 3) + r` and the
+/// one after it, from the first one's place to just past the second's.
+fn b64_map_tight(places: &[u32], len: usize) -> Map {
+    (0..len)
+        .map(|k| {
+            let first = 4 * (k / 3) + k % 3;
+            let last = (first + 1).min(places.len() - 1);
             (places[first], places[last] + 1)
         })
         .collect()
@@ -1870,10 +1913,149 @@ const fn splits_coarse(b: u8) -> bool {
     skipped_inside_run(b) || matches!(b, b'&' | b';' | b',' | b'"' | b'\'' | b'\\')
 }
 
+/// Most tokens [`Judge::learn`] maps in one text.
+///
+/// Every view counts, once a source range. Past it the text is withheld
+/// whole (fail closed), so the ranges, the needles and the work on them
+/// stay bounded (review th-draq4t).
+pub const MAX_MAPPED_TOKENS: usize = 4096;
+
+/// The judge of the one map back ([`token_spans`]) and of what is shown
+/// after it: any token, each of `known` and its signature on its own
+/// ([`Deep::shown`]), within `cap` decoded bytes; and, once
+/// [`Judge::learn`] has read the text, the signature of each token met in
+/// it. Every call is charged to the redaction's work meter
+/// ([`crate::redact::work`]): [`withhold_text`] runs under a meter of its
+/// own, the record redactor under its entry's.
+pub(crate) struct Judge<'a> {
+    known: &'a [&'a str],
+    cap: usize,
+    /// The range of the text each token [`Judge::learn`] met behind a
+    /// decoding step was decoded from, its signature included.
+    sources: Vec<std::ops::Range<usize>>,
+    /// The first [`crate::token::attack::MIN_PART`] characters of the
+    /// signature of each token [`Judge::learn`] met, as one automaton,
+    /// built once per text.
+    learned: Option<aho_corasick::AhoCorasick>,
+}
+
+impl<'a> Judge<'a> {
+    const fn new(known: &'a [&'a str], cap: usize) -> Self {
+        Self {
+            known,
+            cap,
+            sources: Vec::new(),
+            learned: None,
+        }
+    }
+
+    /// Whether `bytes` holds what the judge looks for in any view, or has
+    /// a part the search cannot read whole, or the work meter ran out
+    /// (fail closed).
+    pub(crate) fn holds(&self, bytes: &[u8]) -> bool {
+        if !crate::redact::work::charge(crate::redact::work::SCAN + bytes.len()) {
+            return true;
+        }
+        Deep::shown(self.known)
+            .capped(self.cap)
+            .and_learned(self.learned.as_ref())
+            .holds(bytes)
+    }
+
+    /// Maps every token shape ([`token_windows`]) in every view of `text`
+    /// ([`Walk`]) to the bytes of `text` it was decoded from (bn-1e7gs).
+    /// A token's shape needs its header and claims, never its signature,
+    /// so a split inside an encoded run (a MIME line break after the
+    /// second dot, a `/` of the standard alphabet, an escape) leaves a
+    /// part that holds the signature alone, which is no shape: a search
+    /// for shapes would hide the first part and show that one, whatever
+    /// the signature's length. The window runs from the header to the end
+    /// of the signature, and its source is every byte any codec read for
+    /// any byte of it, from the first to the last ([`source`]; a base64
+    /// byte by the characters that hold its bits, [`b64_map_tight`]), so a
+    /// part that holds a bit of the signature is in it: [`token_spans`]
+    /// hides it, of any length, one byte included. A token as written
+    /// needs no map: its window holds no byte a part splits at but `=`
+    /// padding, so its part, or its coarse part, holds it whole, signature
+    /// included, and the levels of [`token_spans`] hide that.
+    ///
+    /// The second net: the first `MIN_PART` characters of each signature
+    /// at least that long, as needles of the judge, so a copy of the
+    /// signature elsewhere in the text, in any view, is found too. A
+    /// shorter signature is no needle (it would match too much); the map
+    /// covers it where it stands.
+    ///
+    /// False, and the caller withholds the whole text, when the walk could
+    /// not read every view, met more than [`MAX_MAPPED_TOKENS`] tokens, or
+    /// ran out of work (each view's scan is charged).
+    fn learn(&mut self, text: &[u8]) -> bool {
+        let min = crate::token::attack::MIN_PART;
+        let mut walk = Walk::new(SHORTEST_TOKEN);
+        walk.cap = self.cap;
+        walk.maps = true;
+        walk.tight = true;
+        let mut sources = std::collections::HashSet::new();
+        let mut needles = std::collections::HashSet::new();
+        let mut ok = true;
+        walk.run(
+            vec![(String::new(), text.to_vec())],
+            |_, view, depth, map, _| {
+                if !crate::redact::work::charge(crate::redact::work::SCAN + view.len()) {
+                    ok = false;
+                    return Visit::Stop;
+                }
+                let flow = token_windows(view, |window| {
+                    // The window runs from the header to the end of the
+                    // signature: two dots, the signature after the second.
+                    if let Some(signature) = view[window.clone()].splitn(3, |&b| b == b'.').nth(2)
+                        && signature.len() >= min
+                    {
+                        needles.insert(signature[..min].to_vec());
+                    }
+                    // A token as written (no decoding step) is mapped too, to
+                    // count it; its range is not widened ([`token_spans`]).
+                    sources.insert((source(map, window), depth > 0));
+                    if sources.len() > MAX_MAPPED_TOKENS {
+                        return ControlFlow::Break(());
+                    }
+                    ControlFlow::Continue(())
+                });
+                if flow.is_break() {
+                    ok = false;
+                    return Visit::Stop;
+                }
+                Visit::Go
+            },
+        );
+        if !ok || walk.gap.is_some() {
+            return false;
+        }
+        let mut sources: Vec<_> = sources
+            .into_iter()
+            .filter_map(|(range, decoded)| decoded.then_some(range))
+            .collect();
+        sources.sort_unstable_by_key(|r| (r.start, r.end));
+        self.sources = sources;
+        if !needles.is_empty() {
+            let Ok(ac) = aho_corasick::AhoCorasick::new(needles) else {
+                return false;
+            };
+            self.learned = Some(ac);
+        }
+        true
+    }
+}
+
 /// The one map back from "this text holds a token in some view" to the
-/// bytes to hide: decode, judge, map back (bn-1d8ix). `holds` is the
-/// judge ([`Deep`]). Without a token, no range. Otherwise, with `windows`,
-/// first each token shape as written ([`token_windows`]); then, while the
+/// bytes to hide: decode, judge, map back (bn-1d8ix). `judge` is the
+/// judge ([`Deep`]); when the text holds a token, it first maps each token
+/// in any view to the bytes it was decoded from ([`Judge::learn`]), so a
+/// part that holds a token's signature alone, cut from its header and
+/// claims by a split, is hidden with them, and what is shown is judged
+/// with the signatures learned too (bn-1e7gs). Without a token, no range.
+/// Otherwise, with `windows`, first each token shape as written
+/// ([`token_windows`]); then each token's source bytes, widened to whole
+/// parts at its ends ([`splits_part`]); then, while the
 /// text with what is hidden so far blanked out still holds one, each part
 /// that holds one ([`splits_part`]), then the inside of each quoted string
 /// that holds one with its quotes (`quoted`: a token behind JSON escapes),
@@ -1886,18 +2068,38 @@ const fn splits_coarse(b: u8) -> bool {
 /// joined to the bytes around it is read again).
 fn token_spans(
     text: &[u8],
-    holds: &dyn Fn(&[u8]) -> bool,
+    judge: &mut Judge<'_>,
     windows: bool,
 ) -> Option<Vec<std::ops::Range<usize>>> {
-    if !holds(text) {
+    if !judge.holds(text) {
         return Some(Vec::new());
     }
+    if !judge.learn(text) {
+        return None;
+    }
+    let holds = |bytes: &[u8]| judge.holds(bytes);
     let mut spans = Vec::new();
     if windows {
         let _ = token_windows(text, |range| {
             spans.push(range);
             ControlFlow::Continue(())
         });
+    }
+    // Each token met in any view, by the bytes it was decoded from
+    // ([`Judge::learn`]), widened at its two ends to whole parts: the
+    // parts it starts and ends in go whole, every byte between with them.
+    let splits: Vec<usize> = (0..text.len()).filter(|&i| splits_part(text[i])).collect();
+    for range in &judge.sources {
+        if range.is_empty() {
+            continue;
+        }
+        // After the last split before the range, to the first split at or
+        // after its end.
+        let before = splits.partition_point(|&s| s < range.start);
+        let start = before.checked_sub(1).map_or(0, |i| splits[i] + 1);
+        let after = splits.partition_point(|&s| s < range.end);
+        let end = splits.get(after).copied().unwrap_or(text.len());
+        spans.push(start..end);
     }
     for level in [Level::Parts, Level::Quoted, Level::Coarse] {
         let blank = blanked(text, &spans);
@@ -1998,22 +2200,18 @@ pub(crate) fn masked(text: &[u8], spans: &[std::ops::Range<usize>], mask: &[u8])
     out
 }
 
-/// The record redactor's judge (`crate::redact`, bn-1d8ix): whether
-/// `text` holds a token in any view [`Deep`] reads, failing closed. The
-/// decoded bytes may reach four times `text`'s length, at least
-/// [`MAX_DECODED`] (a text written out can be longer than a body searched
-/// here), and are charged to the redaction's work meter.
-pub(crate) fn record_holds(text: &[u8]) -> bool {
-    Deep::any()
-        .capped(MAX_DECODED.max(text.len().saturating_mul(4)))
-        .holds(text)
-}
-
 /// The record redactor's ranges to mask in `text` ([`token_spans`], token
-/// shapes as written first, judged by [`record_holds`]); `None` to mask it
-/// whole.
-pub(crate) fn record_spans(text: &[u8]) -> Option<Vec<std::ops::Range<usize>>> {
-    token_spans(text, &record_holds, true)
+/// shapes as written first), and the judge to read the masked text with
+/// (`crate::redact`, bn-1d8ix): whether a text holds a token in any view
+/// [`Deep`] reads, or the signature of one met in `text` ([`Judge::learn`]),
+/// failing closed. The decoded bytes may reach four times `text`'s length,
+/// at least [`MAX_DECODED`] (a text written out can be longer than a body
+/// searched here), and are charged to the redaction's work meter. `None`
+/// to mask it whole.
+pub(crate) fn record_spans(text: &[u8]) -> Option<(Vec<std::ops::Range<usize>>, Judge<'static>)> {
+    let mut judge = Judge::new(&[], MAX_DECODED.max(text.len().saturating_mul(4)));
+    let spans = token_spans(text, &mut judge, true)?;
+    Some((spans, judge))
 }
 
 /// A field from the wire or the command line as output may show it.
@@ -2034,19 +2232,32 @@ pub(crate) fn record_spans(text: &[u8]) -> Option<Vec<std::ops::Range<usize>>> {
 /// space, so a path segment or a query value goes whole; then, for what is
 /// still found, at quotes, a backslash, white space and `& ; ,` alone. When
 /// a token is still found after that (one written across a split), the
-/// whole field is [`FIELD_WITHHELD`]: fail closed. The one withholding
-/// function of `token attack`'s output (bn-1hvi review cr-1z5my4).
+/// whole field is [`FIELD_WITHHELD`]: fail closed. A part that holds a
+/// bit of a found token's signature goes with the token, whatever the
+/// signature's length (bn-1e7gs, [`Judge::learn`]). Past
+/// [`MAX_MAPPED_TOKENS`] tokens, or past the work meter of the field's
+/// length ([`crate::redact::work`]), the whole field is withheld too. The
+/// one withholding function of `token attack`'s output (bn-1hvi review
+/// cr-1z5my4).
 #[must_use]
 pub fn withhold_text(text: &str, known: &[&str]) -> String {
-    let holds = |bytes: &[u8]| Deep::shown(known).holds(bytes);
-    let Some(spans) = token_spans(text.as_bytes(), &holds, false) else {
+    // One work meter for the whole field (review th-draq4t): past it, the
+    // field is withheld whole.
+    crate::redact::work::metered(text.len(), || withhold_text_metered(text, known))
+        .unwrap_or_else(|| FIELD_WITHHELD.to_owned())
+}
+
+/// [`withhold_text`] under its meter.
+fn withhold_text_metered(text: &str, known: &[&str]) -> String {
+    let mut judge = Judge::new(known, MAX_DECODED);
+    let Some(spans) = token_spans(text.as_bytes(), &mut judge, false) else {
         return FIELD_WITHHELD.to_owned();
     };
     if spans.is_empty() {
         return text.to_owned();
     }
     let out = masked(text.as_bytes(), &spans, TOKEN_SHOWN.as_bytes());
-    if holds(&out) {
+    if judge.holds(&out) {
         return FIELD_WITHHELD.to_owned();
     }
     // Every range ends at an ASCII byte or the end, so the text stays UTF-8.
@@ -3543,12 +3754,14 @@ mod tests {
             r#"x {"t":"(token)"} y"#
         );
         // One no part holds alone (base64 broken by white space, which the
-        // decoder reads past): the whole field is withheld.
+        // decoder reads past): it was withheld whole; the map from the
+        // decoded token to the bytes it came from (bn-1e7gs) cuts it out
+        // with the white space inside it, and the words around stay.
         let b64 = b64::encode(t.as_bytes(), true, 1 << 20).expect("small");
         let (one, two) = b64.split_at(b64.len() / 2);
         assert_eq!(
             withhold_text(&format!("x {one} {two} y"), &[]),
-            FIELD_WITHHELD
+            "x (token) y"
         );
     }
 
@@ -3789,6 +4002,159 @@ mod tests {
         // A field with neither stays as it is.
         let plain = "/api/v1/users/abcdefghijklmnopqrstuvwxyz0123456789/profile";
         assert_eq!(withhold_text(plain, &[&t]), plain);
+    }
+
+    /// bn-1e7gs (property test `token_guard_props`): a base64 run the
+    /// search reads across a line break (MIME), split right after the
+    /// token's second dot, is two parts: one decodes to a token's shape
+    /// (header and claims), the other to the signature alone, which is no
+    /// shape. The display and the record redactor hid the first and
+    /// showed the second; the guard found the signature in what they
+    /// showed. Each run-joining byte, with the signature behind percent
+    /// or not, and the whole behind percent too.
+    /// bn-1e7gs review th-3efkvk: a signature of any length, cut from its
+    /// header and claims by a split inside the run, goes with them: in the
+    /// display and in the record, by the map from the decoded token to the
+    /// bytes it came from, not by a needle (a signature under 16
+    /// characters is none). The reviewer's case first, then signatures of
+    /// 1, 4, 15 and 16 characters, each run-joining byte, both alphabets,
+    /// the whole behind percent too.
+    #[test]
+    fn a_short_signature_split_from_its_token_is_never_shown() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+        let redactor = crate::redact::Redactor::standard();
+        let mask = std::str::from_utf8(crate::redact::MASK).expect("ascii");
+        let check = |enc: &str| {
+            for field in [
+                enc.to_owned(),
+                format!("/v1/{enc}/me"),
+                format!("x {enc} y"),
+            ] {
+                assert!(holds_token(field.as_bytes()), "{field:?}");
+                let shown = withhold_text(&field, &[]);
+                assert_eq!(shown, field.replace(enc, TOKEN_SHOWN), "{field:?}");
+                let recorded = String::from_utf8(redactor.scrub(field.as_bytes())).expect("utf-8");
+                assert_eq!(recorded, field.replace(enc, mask), "{field:?}");
+            }
+        };
+        // The reviewer's: `e30.eyJhIjoxfQ.AAAAAAAAAAAAAAA`, a 15-character
+        // signature, split at the second dot by a line feed.
+        check("ZTMwLmV5SmhJam94ZlEu\nQUFBQUFBQUFBQUFBQUFB");
+        // `e30.eyJhIjoxfQ.` is 15 characters, whole base64 groups.
+        let head = "e30.eyJhIjoxfQ.";
+        let sig = "Zq9_x-Ab3KLmNoPqR";
+        for len in [1, 4, 15, 16] {
+            for engine in [&STANDARD_NO_PAD, &URL_SAFE_NO_PAD] {
+                let one = engine.encode(head);
+                let two = engine.encode(&sig[..len]);
+                for brk in ["\t", "\n", "\x0b", "\x0c", "\r", " ", "\r\n"] {
+                    let run = format!("{one}{brk}{two}");
+                    let outer = run.bytes().fold(String::new(), |mut out, b| {
+                        let _ = write!(out, "%{b:02X}");
+                        out
+                    });
+                    check(&run);
+                    check(&outer);
+                }
+            }
+        }
+    }
+
+    /// bn-1e7gs review th-draq4t: many distinct tokens in one field or
+    /// record cost work linear in the text, charged to the work meter, and
+    /// past [`MAX_MAPPED_TOKENS`] the text is withheld whole: never partly
+    /// shown. 40,000 tokens as written (999,999 bytes) and 40,000 in
+    /// base64, then 3,000 in base64 (under the cap: each cut out, the rest
+    /// shown). The bound is generous for a debug build under load; the
+    /// quadratic judge took far longer.
+    #[test]
+    fn many_distinct_tokens_are_bounded_and_never_partly_shown() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let redactor = crate::redact::Redactor::standard();
+        let started = std::time::Instant::now();
+        let raw: Vec<String> = (0..40_000).map(|i| format!("e30.e30.{i:016}")).collect();
+        let encoded: Vec<String> = raw.iter().map(|t| URL_SAFE_NO_PAD.encode(t)).collect();
+        for tokens in [&raw, &encoded] {
+            let field = tokens.join("&");
+            let shown = withhold_text(&field, &[]);
+            assert_eq!(shown, FIELD_WITHHELD);
+            assert_eq!(redactor.scrub(field.as_bytes()), crate::redact::MASK);
+        }
+        let some = encoded[..3000].join("&");
+        let shown = withhold_text(&some, &[]);
+        assert_eq!(shown, vec![TOKEN_SHOWN; 3000].join("&"));
+        let recorded = redactor.scrub(some.as_bytes());
+        let mask = std::str::from_utf8(crate::redact::MASK).expect("ascii");
+        assert_eq!(
+            String::from_utf8(recorded).expect("utf-8"),
+            vec![mask; 3000].join("&")
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(60),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_token_split_from_its_signature_inside_a_run_is_never_shown() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD_NO_PAD;
+        let redactor = crate::redact::Redactor::standard();
+        // A token whose signature starts at a whole base64 group, so the
+        // part after the break decodes to the whole signature.
+        let t = (0..3)
+            .map(|n| {
+                token(
+                    r#"{"alg":"HS256"}"#,
+                    &format!(r#"{{"sub":"alice{}"}}"#, "x".repeat(n)),
+                    b"a-signature-of-enough-bytes",
+                )
+            })
+            .find(|t| t.rfind('.').is_some_and(|d| (d + 1) % 3 == 0))
+            .expect("one of three aligns");
+        let s = t.rfind('.').expect("a dot") + 1;
+        let sig_escaped = format!("{}%{:02X}", &t[s..t.len() - 1], t.as_bytes()[t.len() - 1]);
+        for (case, tail) in [("plain", t[s..].to_owned()), ("percent", sig_escaped)] {
+            for brk in ["\t", "\n", "\x0b", "\x0c", "\r", " ", "\r\n", "\t\n"] {
+                let run = format!(
+                    "{}{brk}{}",
+                    STANDARD_NO_PAD.encode(&t[..s]),
+                    STANDARD_NO_PAD.encode(&tail)
+                );
+                let outer = run.bytes().fold(String::new(), |mut out, b| {
+                    let _ = write!(out, "%{b:02x}");
+                    out
+                });
+                for enc in [&run, &outer] {
+                    for field in [
+                        format!("/v1/{enc}/me"),
+                        format!("x {enc} y"),
+                        format!("https://api.test/me?a=1&t={enc}&b=2"),
+                    ] {
+                        let what = format!("{case} {brk:?}: {field:?}");
+                        assert!(!no_copy_left(&field, &t), "{what}");
+                        let shown = withhold_text(&field, &[]);
+                        assert!(no_copy_left(&shown, &t), "{what} shows as {shown:?}");
+                        assert!(shown.contains(TOKEN_SHOWN) || shown == FIELD_WITHHELD);
+                        if field.starts_with("/v1/") && shown != FIELD_WITHHELD {
+                            assert!(
+                                shown.starts_with("/v1/") && shown.ends_with("/me"),
+                                "{shown}"
+                            );
+                        }
+                        let recorded =
+                            String::from_utf8(redactor.scrub(field.as_bytes())).expect("utf-8");
+                        assert!(
+                            no_copy_left(&recorded, &t),
+                            "{what} is recorded as {recorded:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// The listing reads every view the search reads: a token behind
@@ -4037,7 +4403,7 @@ mod tests {
         assert!(found.occurrences.is_empty());
         // The record redactor's judge, over 4 MiB.
         let big = noise.repeat(4);
-        let _ = record_holds(&big);
+        let _ = record_spans(&big);
         assert!(
             started.elapsed() < std::time::Duration::from_secs(120),
             "{:?}",
@@ -4053,7 +4419,7 @@ mod tests {
         use base64::engine::general_purpose::STANDARD;
         let t = deep_token();
         let mask = |text: &str| {
-            record_spans(text.as_bytes()).map(|spans| {
+            record_spans(text.as_bytes()).map(|(spans, _)| {
                 String::from_utf8(masked(text.as_bytes(), &spans, b"[M]")).expect("utf-8")
             })
         };

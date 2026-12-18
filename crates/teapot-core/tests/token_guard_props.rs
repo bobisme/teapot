@@ -781,6 +781,82 @@ fn display_field(variant: u8, enc: &str, junk: &[String], delim: usize) -> Strin
     }
 }
 
+/// The display property of [`a_chain_the_guard_finds_is_never_shown`] for
+/// one case.
+fn check_never_shown(
+    text: &str,
+    chain: &[Layer],
+    variant: u8,
+    junk: &[String],
+    delim: usize,
+) -> Result<(), TestCaseError> {
+    let enc = String::from_utf8(wrap(text.as_bytes(), chain)).unwrap();
+    let field = display_field(variant, &enc, junk, delim);
+    let guard = left_in_value(field.as_bytes(), text);
+    prop_assume!(guard.is_err());
+    let shown = withhold_text(&field, &[]);
+    let left = left_in_value(shown.as_bytes(), text);
+    prop_assert!(
+        !matches!(left, Err(Left::Copy(_))),
+        "{left:?} for {chain:?}\nfield {field:?}\nshown {shown:?}"
+    );
+    prop_assert!(
+        shown == FIELD_WITHHELD || shown.contains(TOKEN_SHOWN),
+        "{chain:?}\nfield {field:?}\nshown {shown:?}"
+    );
+    // A part the fine split cannot cut out goes with its coarse part
+    // (bn-1d8ix), here the whole path.
+    if variant == 0 && shown != FIELD_WITHHELD && shown != TOKEN_SHOWN {
+        prop_assert!(
+            shown.starts_with("/v1/") && shown.ends_with("/me"),
+            "{shown:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The shrunk cases of the two seeds in `token_guard_props.proptest-regressions`
+/// (bn-1e7gs), as plain inputs, so they replay even if the strategies change
+/// and a seed no longer makes them. MIME base64 whose line break falls after
+/// the token's second dot: the part before it decodes to a token's shape,
+/// the part after it to the signature alone, which no shape search sees.
+#[test]
+fn a_token_split_by_a_mime_line_break_is_never_shown() {
+    let junk = ["a".to_owned(), "a".to_owned()];
+    let cases = [
+        (
+            "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJhYWEwMCIsInNjb3BlIjoiYSBiIn0.r_RP7Jvq4TzDpgn2ey8Zqw",
+            vec![
+                Layer::Percent {
+                    seed: 5_741_878_966_646_260_226,
+                    how: 2,
+                },
+                Layer::Base64 {
+                    url: false,
+                    pad: false,
+                    mime: Some((116, 0)),
+                },
+            ],
+        ),
+        (
+            "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJhYWEwYTBhMGFhYSIsInNjb3BlIjoiYSBiIn0.r_RP7Jvq4TzDpgn2ey8Zqw",
+            vec![Layer::Base64 {
+                url: false,
+                pad: false,
+                mime: Some((92, 0)),
+            }],
+        ),
+    ];
+    for (text, chain) in &cases {
+        for variant in 0..5 {
+            for delim in 0..7 {
+                let got = check_never_shown(text, chain, variant, &junk, delim);
+                assert!(got.is_ok(), "{got:?}");
+            }
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(config(1))]
 
@@ -795,25 +871,7 @@ proptest! {
         junk in proptest::collection::vec(junk(), 2),
         delim in 0usize..7,
     ) {
-        let enc = String::from_utf8(wrap(text.as_bytes(), &chain)).unwrap();
-        let field = display_field(variant, &enc, &junk, delim);
-        let guard = left_in_value(field.as_bytes(), &text);
-        prop_assume!(guard.is_err());
-        let shown = withhold_text(&field, &[]);
-        let left = left_in_value(shown.as_bytes(), &text);
-        prop_assert!(
-            !matches!(left, Err(Left::Copy(_))),
-            "{left:?} for {chain:?}\nfield {field:?}\nshown {shown:?}"
-        );
-        prop_assert!(
-            shown == FIELD_WITHHELD || shown.contains(TOKEN_SHOWN),
-            "{chain:?}\nfield {field:?}\nshown {shown:?}"
-        );
-        // A part the fine split cannot cut out goes with its coarse part
-        // (bn-1d8ix), here the whole path.
-        if variant == 0 && shown != FIELD_WITHHELD && shown != TOKEN_SHOWN {
-            prop_assert!(shown.starts_with("/v1/") && shown.ends_with("/me"), "{shown:?}");
-        }
+        check_never_shown(&text, &chain, variant, &junk, delim)?;
     }
 
     /// Another candidate under a chain the guard does not accept, whole or

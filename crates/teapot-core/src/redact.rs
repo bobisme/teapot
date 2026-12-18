@@ -1130,7 +1130,7 @@ impl Redactor {
         }
         let p = &*PATTERNS;
         let formats = self.formats.as_ref().unwrap_or(&p.formats);
-        let Some(mut spans) = crate::token::select::record_spans(text) else {
+        let Some((mut spans, judge)) = crate::token::select::record_spans(text) else {
             return MASK.to_vec();
         };
         spans.extend(
@@ -1155,7 +1155,7 @@ impl Redactor {
             spans.extend(keys.into_iter().map(|k| k.start..k.end.min(text.len())));
         }
         let cur = crate::token::select::masked(text, &spans, MASK);
-        if !spans.is_empty() && crate::token::select::record_holds(&cur) {
+        if !spans.is_empty() && judge.holds(&cur) {
             return MASK.to_vec();
         }
         p.scheme_credential

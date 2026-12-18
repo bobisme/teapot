@@ -532,6 +532,9 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     // `?`; the search for a known token reads the first 1 MiB of a body.
     ("teapot-core/src/token/select.rs", "places", SLICE),
     ("teapot-core/src/token/select.rs", "left_in", CAP),
+    // bn-1e7gs: the display's judge keeps the first MIN_PART characters of
+    // each found token's signature as a needle to search for; never shown.
+    ("teapot-core/src/token/select.rs", "learn", SLICE),
     // bn-2znx: the HMAC key-material check reads a DER length and an SSH
     // blob's name length and answers yes or no; nothing is quoted.
     ("teapot-core/src/token/sign.rs", "is_der_sequence", SLICE),
