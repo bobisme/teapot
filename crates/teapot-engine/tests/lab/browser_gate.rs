@@ -165,11 +165,26 @@ fn real_chromium_headless_session_passes_the_sandbox_gate_before_its_first_reque
     let cache = disk_tempdir();
     let gate = SandboxGate::new();
     let (addr, seen) = proxy(&gate);
-    let events = Session::start(spec(cache.path(), addr, true, &gate)).wait();
+    let spec = spec(cache.path(), addr, true, &gate);
+    // bn-gncm4: the browser's TMPDIR (where Chromium puts its singleton
+    // socket directory) is the profile's, so it goes with the profile.
+    let browser_tmp = spec
+        .launch
+        .profile
+        .env()
+        .into_iter()
+        .find_map(|(k, v)| (k == "TMPDIR").then_some(v))
+        .expect("TMPDIR");
+    let events = Session::start(spec).wait();
     let Some(SessionEvent::Done(done)) = events.into_iter().last() else {
         panic!("no result");
     };
     let closed = done.map_err(|(e, _)| e).expect("the session");
+    assert!(
+        std::fs::symlink_metadata(&browser_tmp).is_err(),
+        "the browser's temp directory is left: {}",
+        browser_tmp.display()
+    );
     assert!(closed.sandbox.verified, "{:?}", closed.sandbox);
     assert!(
         closed.sandbox.renderers.iter().all(|r| r.seccomp == 2),

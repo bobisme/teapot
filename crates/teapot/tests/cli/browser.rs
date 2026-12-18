@@ -58,7 +58,7 @@ if [ -n "$FAKE_BROWSER_LOG" ]; then
   udd=""
   for a in "$@"; do case "$a" in --user-data-dir=*) udd="${a#--user-data-dir=}";; esac; done
   root="$(dirname "$udd")"
-  stat -c '%a %n' "$root" "$root"/* > "$log/modes"
+  stat -L -c '%a %n' "$root" "$root"/* > "$log/modes"
 fi
 closes=0
 if ! printf '%s\n' "$@" | grep -qx -- '--headless=new' && [ "$FAKE_BROWSER_CDP" != 1 ]; then closes=1; fi
@@ -240,6 +240,7 @@ fn ca_pin(world: &World) -> String {
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "one end-to-end scenario")]
 fn headless_browser_starts_an_engine_loads_through_it_and_leaves_nothing() {
     let world = World::new();
     let exe = world.fake_browser();
@@ -316,7 +317,7 @@ fn headless_browser_starts_an_engine_loads_through_it_and_leaves_nothing() {
     );
     for line in world.log("modes").lines() {
         let (mode, path) = line.split_once(' ').expect("mode path");
-        if !path.ends_with("/owner") && !path.ends_with("/lock") {
+        if !path.ends_with("/owner") && !path.ends_with("/lock") && !path.ends_with("/outer") {
             assert_eq!(mode, "700", "{line}");
         }
     }
@@ -330,6 +331,22 @@ fn headless_browser_starts_an_engine_loads_through_it_and_leaves_nothing() {
         let want = format!("{name}={}", profile.join(sub).display());
         assert!(env.lines().any(|l| l == want), "{want} not in {env}");
     }
+    // bn-gncm4: the browser's TMPDIR is the profile's `tmp` (or the short
+    // directory it links to), so Chromium's singleton directory goes with it.
+    let tmpdir = env
+        .lines()
+        .find_map(|l| l.strip_prefix("TMPDIR="))
+        .unwrap_or_else(|| panic!("no TMPDIR in {env}"));
+    let tmpdir = std::path::Path::new(tmpdir);
+    assert!(
+        tmpdir == profile.join("tmp")
+            || tmpdir
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("tp-")),
+        "{}",
+        tmpdir.display()
+    );
+    assert!(fs::symlink_metadata(tmpdir).is_err(), "temp directory left");
     assert!(!env.lines().any(|l| l.starts_with("DISPLAY=")));
 
     // The profile is gone, the engine this command started is stopped, and

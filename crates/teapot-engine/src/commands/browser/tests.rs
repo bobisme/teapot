@@ -32,7 +32,7 @@ if [ -n "$FAKE_BROWSER_LOG" ]; then
   udd=""
   for a in "$@"; do case "$a" in --user-data-dir=*) udd="${a#--user-data-dir=}";; esac; done
   root="$(dirname "$udd")"
-  stat -c '%a %n' "$root" "$root"/* > "$log/modes"
+  stat -L -c '%a %n' "$root" "$root"/* > "$log/modes"
 fi
 if printf '%s\n' "$@" | grep -qx -- '--headless=new' || [ "$FAKE_BROWSER_CDP" = 1 ]; then
   while IFS= read -r -d '' msg <&3; do
@@ -359,15 +359,33 @@ fn headless_loads_over_the_pipe_and_removes_the_profile() {
         let want = format!("{name}={}", profile_root.join(sub).display());
         assert!(env.lines().any(|l| l == want), "{want} not in {env}");
     }
+    // bn-gncm4: the browser's TMPDIR is the profile's `tmp` (or a short
+    // `tp-<id>` directory named from the profile's id), so Chromium's singleton directory goes with it.
+    let tmpdir = env
+        .lines()
+        .find_map(|l| l.strip_prefix("TMPDIR="))
+        .unwrap_or_else(|| panic!("no TMPDIR in {env}"));
+    let tmpdir = std::path::Path::new(tmpdir);
+    assert!(
+        tmpdir == profile_root.join("tmp")
+            || tmpdir
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("tp-")),
+        "{}",
+        tmpdir.display()
+    );
+    assert!(fs::symlink_metadata(tmpdir).is_err(), "temp directory left");
     assert!(
         !env.lines()
             .any(|l| l.starts_with("DISPLAY=") || l.starts_with("WAYLAND_DISPLAY="))
     );
     let modes = fx.log("modes");
-    assert_eq!(modes.lines().count(), 8, "{modes}");
+    // The profile and its eight entries: `tmp` when the profile's path is
+    // short enough for the browser's socket, else the `outer` record.
+    assert_eq!(modes.lines().count(), 9, "{modes}");
     for line in modes.lines() {
         let (mode, path) = line.split_once(' ').expect("mode path");
-        if !path.ends_with("/owner") && !path.ends_with("/lock") {
+        if !path.ends_with("/owner") && !path.ends_with("/lock") && !path.ends_with("/outer") {
             assert_eq!(mode, "700", "{line}");
         }
     }
