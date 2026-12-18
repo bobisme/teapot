@@ -21,6 +21,17 @@ default:
 check: _nextest
     scripts/check.sh
 
+# bn-2jvvh: `check` and `check-impersonate` in one run, for a change that
+# touches the feature-gated code (AGENTS.md). Three halves side by side: lint
+# (fmt, clippy, clippy with the feature; target/lint), test (target) and
+# test-impersonate (target/imp). Measured against the two recipes one after the
+# other in notes/build-speed.md ("check-all"). On a pass, the stamp
+# target/.check-ok (it ran everything `check` runs) and
+# target/.check-impersonate-ok, both the tree it passed on.
+# Everything `check` runs, plus the impersonate feature's clippy and tests.
+check-all: _nextest
+    scripts/check.sh --impersonate
+
 # bn-2024 (notes/build-speed.md, "Workspace cold start"): a new workspace starts
 # from a built target in ~/.cache/teapot-seed (scripts/seed.sh).
 # Build or refresh the seed from main, in a clone of its own (a heavy build).
@@ -91,25 +102,50 @@ test: _nextest
 # `just install` build with `--features impersonate`; `check` builds with no
 # feature, so the tests behind `cfg(feature = "impersonate")` run only here
 # (and in CI's "impersonate tests" job, on every push). Clippy with the
-# feature, then the default-filter suite with it. Not part of `check` (one more
-# build of the tree). Required before a merge that touches
+# feature, then the feature's tests (`test-impersonate`). Not part of `check`
+# (one more build of the tree). A change that touches
 # crates/teapot-impersonate, crates/teapot-engine/src/upstream, relay, replay,
-# challenge or clearance code (AGENTS.md). Needs cmake, clang and libclang
-# (BoringSSL).
+# challenge or clearance code runs `just check-all` (this and `check` in one
+# run; AGENTS.md). Needs cmake, clang and libclang (BoringSSL).
+# bn-2jvvh: the same directories as `check-all`, so either reuses the other's
+# build: clippy in target/lint, the tests in target/imp.
+# Clippy and the tests with the impersonate feature (the feature half of `check-all`).
 check-impersonate: _nextest
-    cargo clippy --workspace --all-targets --locked --features teapot/impersonate -- -D warnings
-    just test-impersonate
+    #!/usr/bin/env bash
+    set -uo pipefail
+    CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}/lint" just lint-impersonate
+    r=$?
+    just test-impersonate || r=1
+    exit $r
 
-# The default-filter suite over the whole workspace with the impersonate
-# feature (CI's "impersonate tests" job runs this).
+# Clippy with the impersonate feature (the lint of `check-impersonate`).
+lint-impersonate:
+    cargo clippy --workspace --all-targets --locked --features teapot/impersonate -- -D warnings
+
+# The tests the impersonate feature can change, with the feature (CI's
+# "impersonate tests" job runs this). bn-2jvvh: the default-filter suite of
+# every package that links teapot-impersonate, directly or through
+# teapot-engine (`rdeps(teapot-impersonate)`: teapot, teapot-engine,
+# teapot-impersonate, teapot-lab, teapot-testbed, teapot-tui). The other
+# packages' test binaries never link the feature's code; they differ only in
+# features of shared dependencies, and `test` runs them. Every
+# `cfg(feature = "impersonate")` test is in that set (notes/build-speed.md,
+# "check-all", has the list).
+# Built in target/imp (TEAPOT_IMP_TARGET overrides): both test builds copy their
+# `teapot` binary to <target>/debug/teapot, which the CLI tests run, so the two
+# builds in one directory cannot run side by side, and each would replace the
+# other's binary. Skips go to target/test-skips-impersonate.log.
+# The tests of the packages that link teapot-impersonate, with the feature.
 test-impersonate:
     #!/usr/bin/env bash
     set -uo pipefail
-    export TEAPOT_SKIP_LOG="$PWD/target/test-skips.log"
+    export CARGO_TARGET_DIR="${TEAPOT_IMP_TARGET:-${CARGO_TARGET_DIR:-$PWD/target}/imp}"
+    export TEAPOT_SKIP_LOG="$PWD/target/test-skips-impersonate.log"
+    mkdir -p "$PWD/target"
     rm -f "$TEAPOT_SKIP_LOG"
-    scripts/test-tmp.sh cargo nextest run --workspace --locked --features teapot/impersonate
+    scripts/test-tmp.sh cargo nextest run --workspace --locked --features teapot/impersonate -E 'rdeps(teapot-impersonate)'
     rc=$?
-    scripts/test-skips.sh report
+    scripts/test-skips.sh report "$TEAPOT_SKIP_LOG"
     exit $rc
 
 # bn-1sxt: one slice of `test` for CI, which runs the slices side by side (one

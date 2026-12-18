@@ -129,6 +129,10 @@ jobs:
 
       - run: cargo test -p teapot-impersonate --features backend,test-hooks --locked
       - run: cargo rustdoc -p teapot-impersonate --features backend --locked --lib -- -D warnings
+      # bn-2jvvh: clippy over the code behind `cfg(feature = "impersonate")`,
+      # which the `lint` job (no feature) never compiles; locally it runs in
+      # `just check-all` and `just check-impersonate`.
+      - run: just lint-impersonate
       - run: cargo build -p teapot --features impersonate --locked
       - run: cargo deny --all-features --locked check
       - name: check release packaging and notices
@@ -143,9 +147,11 @@ jobs:
   # m6_clearance_*, the CLI's m6_doctor_target and leakage_m6, and unit tests in
   # upstream, relay and replay) ran nowhere. One build of the workspace with the
   # feature (its own cache key: the feature changes the dependency set), then
-  # the default-filter suite, which `just test-impersonate` runs. Built and run
-  # in one job, without an archive: no second job would save time, as its
-  # tests are about the size of one slice.
+  # the default-filter suite of the packages that link the feature's code
+  # (bn-2jvvh: `rdeps(teapot-impersonate)`; the other packages' tests run in
+  # the slices), which `just test-impersonate` runs. Built and run in one job,
+  # without an archive: no second job would save time, as its tests are about
+  # the size of one slice.
   impersonate-tests:
     name: impersonate tests
     needs: changes
@@ -179,9 +185,13 @@ jobs:
           cache-on-failure: true
 
       # The `ci` profile of .config/nextest.toml: 8 test threads, a JUnit file.
+      # TEAPOT_IMP_TARGET: build in target/ as before (the recipe's own
+      # target/imp is for running beside `just test` locally), so rust-cache
+      # and the JUnit path below are unchanged.
       - run: just test-impersonate
         env:
           NEXTEST_PROFILE: ci
+          TEAPOT_IMP_TARGET: target
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()

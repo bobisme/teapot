@@ -14,8 +14,9 @@
 #                          old seeds only while it holds it exclusively
 #   .refresh.lock          one refresh at a time
 #
-# What a seed holds: both builds of `just check` (clippy in lint/, the tests in
-# debug/) of every DEPENDENCY, about 2.5 GB. Our own crates (the path packages:
+# What a seed holds: the builds of `just check-all` (clippy with and without the
+# impersonate feature in lint/, the tests in debug/, the feature's tests in
+# imp/; bn-2jvvh) of every DEPENDENCY. Our own crates (the path packages:
 # crates/* and any under vendor/) and rustc's incremental state are left out: a
 # new checkout rebuilds our crates anyway, and measured, the 13 GB of their
 # incremental state made a first check no faster (notes/build-speed.md).
@@ -51,7 +52,7 @@ set_excludes() {
   local p r
   EXCL=()
   for p in $(path_packages "$1"); do
-    for r in /debug /lint/debug; do
+    for r in /debug /lint/debug /imp/debug; do
       if [ "${TEAPOT_SEED_COPY:-deps}" = full ]; then
         EXCL+=(--exclude "$r/build/$p/*/fingerprint/" --exclude "$r/.fingerprint/$p-*")
       else
@@ -60,7 +61,7 @@ set_excludes() {
     done
   done
   [ ${#EXCL[@]} -gt 0 ] || die "found no path packages in $1/Cargo.lock"
-  [ "${TEAPOT_SEED_COPY:-deps}" = full ] || EXCL+=(--exclude /debug/incremental/ --exclude /lint/debug/incremental/)
+  [ "${TEAPOT_SEED_COPY:-deps}" = full ] || EXCL+=(--exclude /debug/incremental/ --exclude /lint/debug/incremental/ --exclude /imp/debug/incremental/)
   EXCL+=(--exclude /.teapot-seed)
 }
 
@@ -156,8 +157,20 @@ refresh() {
     ( cd "$src" && CARGO_TARGET_DIR="$new" cargo nextest run --workspace --locked --no-run --cargo-quiet ) \
       || die "the test build failed; $new is left for the next refresh to remove"
     echo "seed: test build: $((SECONDS - t1)) s"
+    # bn-2jvvh: and the two builds `just check-all` adds (scripts/check.sh --impersonate):
+    # clippy with the feature in target/lint, its tests in target/imp. Without them a
+    # workspace's first feature build compiled BoringSSL and about 95 dependency units
+    # (561 s, notes/build-speed.md "check-all"). Needs cmake, clang and libclang.
+    t1=$SECONDS
+    ( cd "$src" && CARGO_TARGET_DIR="$new/lint" cargo clippy --workspace --all-targets --locked -q --features teapot/impersonate -- -D warnings ) \
+      || die "clippy with the impersonate feature failed; $new is left for the next refresh to remove"
+    echo "seed: clippy (impersonate): $((SECONDS - t1)) s"
+    t1=$SECONDS
+    ( cd "$src" && CARGO_TARGET_DIR="$new/imp" cargo nextest run --workspace --locked --no-run --cargo-quiet --features teapot/impersonate ) \
+      || die "the test build with the impersonate feature failed; $new is left for the next refresh to remove"
+    echo "seed: test build (impersonate): $((SECONDS - t1)) s"
     # keep the dependencies only: our crates' units and the incremental state (all ours) go
-    for d in "$new/debug" "$new/lint/debug"; do
+    for d in "$new/debug" "$new/lint/debug" "$new/imp/debug"; do
       for p in $(path_packages "$src"); do
         if [ -d "$d/build/$p" ]; then rm -r -- "$d/build/$p"; fi
       done

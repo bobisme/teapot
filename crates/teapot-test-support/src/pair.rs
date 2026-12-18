@@ -127,17 +127,29 @@ mod tests {
         let one = Ipv4Addr::LOCALHOST;
         let two = Ipv4Addr::new(127, 0, 0, 2);
         let mut tried = Vec::new();
-        let mut blocker = None;
+        let mut blocked = false;
+        // the blocker, held to the end of the test
+        let mut blockers = Vec::new();
         let (held, other) = beside(
             one.into(),
             |p| {
                 tried.push(p);
-                if blocker.is_none() {
-                    // What a TIME_WAIT socket or another test's listener does:
-                    // the number is taken at 127.0.0.2.
-                    blocker = Some(TcpListener::bind((two, p)).expect("the blocker"));
+                // What a TIME_WAIT socket or another test's listener does: the
+                // number is taken at 127.0.0.2, once.
+                let first = (!blocked).then(|| TcpListener::bind((two, p)));
+                blocked = true;
+                match first {
+                    Some(Ok(l)) => {
+                        blockers.push(l);
+                        TcpListener::bind((two, p))
+                    }
+                    // bn-2jvvh: another test holds the number there already
+                    // (seen under `just check-all`, two suites at once); that
+                    // refusal is the one this test needs.
+                    Some(Err(e)) if e.kind() == ErrorKind::AddrInUse => Err(e),
+                    Some(Err(e)) => panic!("the blocker: {e}"),
+                    None => TcpListener::bind((two, p)),
                 }
-                TcpListener::bind((two, p))
             },
             |e| e.kind() == ErrorKind::AddrInUse,
         );
@@ -159,6 +171,10 @@ mod tests {
         assert!(TcpListener::bind(a).is_err());
         assert!(TcpListener::bind(b).is_err());
         let _client = TcpStream::connect_timeout(&a, Duration::from_secs(5)).expect("connect");
+        // The blocker (when this test made it) held the first number, still does.
+        for blocker in &blockers {
+            assert_eq!(blocker.local_addr().expect("blocker").port(), tried[0]);
+        }
     }
 
     /// An error that is not "in use" is not retried.

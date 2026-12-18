@@ -20,6 +20,10 @@ cores, 125 GB RAM, shared with other workers' builds. Toolchain 1.100.0.
   section).
 - bn-3tjt: E0275 on an incremental rebuild, and where the `Send` proof is
   cut ("E0275 on an incremental rebuild").
+- bn-2jvvh: `just check-all`, the impersonate feature's checks beside
+  `check`, the feature's tests limited to the packages it reaches, the
+  feature's builds in the seed; cargo-hakari measured and rejected
+  ("check-all", the last section).
 
 ## What changed
 
@@ -239,7 +243,9 @@ are not bound, and the namespace ends them.
 ## Tried and rejected
 
 bn-qky8 rejected nothing; bn-31ks's trials are under "Build options" and
-"Workspace cold start" below.
+"Workspace cold start" below. bn-2jvvh rejected cargo-hakari (a
+workspace-hack crate) and running only the feature build; both are under
+"check-all", the last section.
 
 ## CI
 
@@ -1675,3 +1681,179 @@ The whole `teapot` bin suite went from 236 s to 1.1 s (`cargo nextest run -p
 teapot --bin teapot`). A test that parses many lines with `Catalog::parse`
 needs nothing special; one that renders help for many commands builds
 `Catalog::command()` once, not once per command.
+
+## check-all: check and the impersonate feature in one run (bn-2jvvh)
+
+The owner, 2026-12-17: every worker whose change touches upstream, relay,
+replay, challenge or clearance code ran `just check`, then `just
+check-impersonate`: two clippy passes, two test builds and about 9,500 tests
+twice, one after the other under the machine-wide check lock. With 5 or 6
+workers the queue for the lock cost more than compiling.
+
+All numbers: the workstation (64 cores), `CARGO_BUILD_JOBS=12`, under the
+check lock, main at 733eba49c then 5ed2b60b8 (2026-12-17/18), with other
+workers building (the load is the 1-minute load average at the start and the
+end). Wall and CPU (user + sys of every process) from `/usr/bin/time`.
+
+### What the feature changes
+
+- **Dependencies.** `--features teapot/impersonate` adds wreq, tokio and
+  BoringSSL, and changes the features of five shared dependencies (`bytes`,
+  `futures-core`, `percent-encoding`, `smallvec`, `zstd-sys`). teapot-core
+  depends on three of them, so every crate of ours and about 40 shared
+  dependencies (url, idna, html5ever, rusqlite, mlua, ftui-*, ...) are built
+  twice, once per feature set. The first `check-impersonate` in a workspace
+  compiled 109 units (our 10 crates, BoringSSL, about 95 dependencies): 561 s,
+  4,699 CPU-s. After that both sets sit in the target directory side by side
+  and nothing of the dependencies is rebuilt.
+- **Code.** 22 files use `cfg(feature = "impersonate")`, all in teapot-engine
+  and teapot. With the feature every engine starts the impersonate backend
+  (`engine.rs`), so every test that runs an engine (teapot-engine, teapot's
+  CLI, teapot-lab, teapot-testbed, teapot-tui) runs other code. The packages
+  that do not link teapot-impersonate (teapot-core, -store, -lua, -oob, -api,
+  -test-support) differ only in those five dependencies' features.
+- **Tests.** 9,503 tests without the feature, 9,639 with it: 137 exist only
+  with it (teapot::cli 10, teapot-engine 6, teapot-engine::lab_transport 80,
+  teapot-impersonate 39, teapot-impersonate::loopback_tls 2), 1 only without
+  it (teapot::cli).
+- **Where the time went, warm, no edit** (load 59 to 74): `check` 130 s
+  (2,522 CPU-s), `check-impersonate` 94 s (2,562 CPU-s; clippy 0.3 s). The
+  feature's suite split in two: the packages that link teapot-impersonate,
+  5,931 tests, 102 s and 2,323 CPU-s; the rest, 3,708 tests, 20 s and 255
+  CPU-s. After an edit, `check-impersonate` was clippy 44 to 56 s, then the
+  test build 30 to 111 s, then the tests 89 to 98 s, all one after the other.
+- **One target directory cannot run both.** Both test builds copy their
+  `teapot` binary to `target/debug/teapot`, and the CLI tests run that path
+  (`CARGO_BIN_EXE_teapot`, read from both `teapot::cli` binaries). Run side by
+  side in one directory, one build's tests would run the other build's binary.
+
+### What changed
+
+- `just check-all` (`scripts/check.sh --impersonate`): the halves of `check`
+  plus a third, side by side. lint (target/lint): fmt, clippy, then clippy
+  with the feature (`just lint-impersonate`). test (target): as in `check`.
+  test-impersonate (target/imp): `just test-impersonate`. On a pass the stamp
+  `target/.check-ok` (it ran all of `check`) and
+  `target/.check-impersonate-ok`, the same tree; any check removes both when
+  it starts. `TEAPOT_CHECK=serial` runs the four one after the other.
+- `just test-impersonate` runs `-E 'rdeps(teapot-impersonate)'`: the
+  default-filter suite of every package that links teapot-impersonate,
+  directly or through teapot-engine (teapot, teapot-engine,
+  teapot-impersonate, teapot-lab, teapot-testbed, teapot-tui). It still builds
+  with `--workspace`, so the features are those of the release build. It
+  builds in target/imp (`TEAPOT_IMP_TARGET` overrides; CI sets `target`, so
+  its cache and JUnit path are unchanged) and logs skips to
+  `target/test-skips-impersonate.log`.
+- `just check-impersonate` is clippy with the feature (in target/lint) and
+  `test-impersonate`, the same directories as `check-all`, so either reuses
+  the other's build.
+- `just seed-refresh` also builds the feature's clippy (into lint/) and test
+  build (into imp/). The seed is 4.4 GB instead of about 2.5 GB; a cold
+  refresh took 1,108 s (clippy 196, tests 367, the feature's clippy 177, its
+  tests 366).
+- CI: the "impersonate feature" job also runs `just lint-impersonate`. Before,
+  no CI job ran clippy with the feature (`lint` has no feature; the job ran
+  only rustdoc on teapot-impersonate). The "impersonate tests" job runs the
+  narrower `test-impersonate`; the 3,708 tests it no longer runs are in the
+  test slices.
+- `teapot-test-support pair::tests::beside_takes_a_new_port_when_the_other_address_holds_the_first`
+  failed once in the first `check-all` (`the blocker: AddrInUse`): it bound
+  a blocker at `127.0.0.2:P` with `expect`, and another test held that
+  number. Another holder now counts as the blocker (that refusal is the one
+  the test needs).
+
+### The tests run with the feature, before and after
+
+`cargo nextest list` with the feature, before (the whole workspace) and after
+(`rdeps(teapot-impersonate)`): 9,639 and 5,931. Every one of the 137 tests
+that exist only with the feature is in both. The 3,708 left out are
+teapot-core 1,760, teapot-store 737, teapot-lua 775, teapot-api 261,
+teapot-oob 100 and teapot-test-support 75; all 3,708 are in the default suite,
+which `check-all` and CI still run. No test is new. Clippy with the feature
+still covers the whole workspace.
+
+### Before and after
+
+A one-line change in teapot-engine (`const _: u32 = N;` appended to
+`lib.rs`, a new N each round), rounds alternating, each round under its own
+hold of the lock:
+
+| Round | before: `check`, then `check-impersonate` | after: `check-all` |
+|---|---|---|
+| 1 | 143 + 164 = 308 s, 5,454 CPU-s (load 52 to 46) | 170 s, 5,282 CPU-s (33 to 106) |
+| 2 | 122 + 172 = 294 s, 5,481 CPU-s (106 to 51) | 226 s, 5,454 CPU-s (51 to 115) |
+| mean | 301 s, 5,468 CPU-s | 198 s, 5,368 CPU-s |
+
+The halves of `check-all`: lint 164 and 215 s, test 167 and 226 s (build 31
+and 53 s, tests 126 and 163 s), test-impersonate 170 and 214 s (build 40 and
+54 s, tests 129 and 159 s). Wall under the lock: a third less. CPU: 2 % less,
+within the noise. The 255 CPU-s of tests no longer run with the feature are
+taken back by two suites at once, each test slower (126 to 163 s for a suite
+that takes 93 s alone).
+
+A new workspace, its first check of a change to the gated code:
+
+| Start | wall | CPU |
+|---|---|---|
+| before: the old seed (no feature build), `check` then `check-impersonate` | 145 + 561 = 706 s | 7,555 CPU-s |
+| no feature build in the seed, `check-all` (target/imp empty) | 589 s | 9,041 CPU-s |
+| after: the new seed, `check-all` | 354 s (load 33 to 73) | 7,891 CPU-s |
+
+Disk: a workspace after a first `check-all` held 51 GB (target/, lint/,
+imp/, the incremental state of our crates three times over). A workspace that
+ran `check` and `check-impersonate` held both test builds in target/ too
+(this workspace: 50 GB in target/debug, 5 GB in target/lint).
+
+Memory: three builds at once instead of two. The lock is still one check at
+a time; `check-all` held the lock about 200 s where the pair held it 300 s.
+
+### Rejected
+
+- **cargo-hakari (a workspace-hack crate).** `cargo hakari generate` (0.9.39)
+  made `teapot-hack` with 59 normal and 19 build dependencies, the five
+  shared dependencies' features among them, and no tokio, wreq or BoringSSL
+  (`default_workspace_dependency_tree_is_tokio_free` would still hold). Each
+  build in a scratch worktree of its own target directory, 8 jobs:
+
+  | Step | without | with |
+  |---|---|---|
+  | cold clippy | 217 s, 376 units | 261 s, 377 units |
+  | then clippy with the feature (the second build) | 218 s, 110 units (11 ours) | 156 s, 56 units (6 ours) |
+  | after a teapot-core change: clippy, then with the feature | 54 + 50 s; 40 + 48 s (10 + 10 of ours) | 66 + 51 s; 54 + 41 s (10 + 5 of ours) |
+  | first `just lint-crates` | 935 s, 243 units (load 40) | 493 s, 71 units (load 21) |
+  | second `just lint-crates` | 2 s, nothing rebuilt | 3 s, nothing rebuilt |
+
+  Without hakari, `lint-crates` builds up to seven variants of a dependency
+  (tempfile 7, scraper, html5ever, markup5ever and asupersync 6, ...), one per
+  crate's own feature set, and our crates 47 times; the second run rebuilds
+  nothing. With hakari the second build of a feature set shares our
+  non-engine crates and most dependencies, but only within one target
+  directory. `check-all` must build the two test sets in two directories (the
+  `teapot` binary above), and the edit-to-check time is set by teapot-engine,
+  which every feature set rebuilds: after a teapot-core change the clippy
+  with the feature checked 5 crates instead of 10 in the same wall time. What
+  hakari saves is a first build (covered by the seed) and a first
+  `lint-crates` (an occasional recipe, not in `check`). Its cost: a generated
+  crate, a dependency line in all 12 crates' manifests, `cargo hakari
+  generate` after every dependency change, a verify step and one more tool
+  in CI and for every worker. Not adopted. The generated patch was not kept
+  in the repository.
+- **Only the feature build.** The feature build compiles all but one
+  `cfg(not(feature))` line and one test of the default build. But every
+  engine in it starts the impersonate backend, the default build is what
+  `cargo install` without features and CI's slices build, and a change that
+  breaks only the default build would reach main untested. Not adopted.
+- **Only the `cfg(feature)` tests with the feature.** The feature changes
+  every engine (above), so the tests that start one run other code with it.
+  Not adopted; the cut is at the packages that link teapot-impersonate.
+
+### What the lead does differently
+
+- A worker whose change touches the gated code runs `just check-all` instead
+  of `just check`, and not `check` then `check-impersonate`.
+- Merging such a change: `just check-all` once instead of the two recipes
+  (the lead's merge script picks it when the workspace's justfile has it).
+- `just seed-refresh` after this merges: until then a new workspace's first
+  `check-all` builds the feature's dependencies itself (589 s above).
+- The land script (`scripts/lead/land.sh`) reads `target/.check-ok` as
+  before; `check-all` writes it.
