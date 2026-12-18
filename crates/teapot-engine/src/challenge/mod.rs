@@ -135,7 +135,7 @@ pub const AUTO_IMPERSONATE_OFF: &str = "teapot config set challenge.auto-imperso
 
 /// What the impersonate backend can and cannot do, for the first-challenge
 /// advice on a host that stayed native.
-pub const IMPERSONATE_LIMITS: &str = "The impersonate backend is a reachability aid: GET, HEAD, POST, PUT, PATCH and DELETE, request bodies up to the proxy buffer limit (`buffer-limit-bytes`), HTTP/1 only, one request at a time per engine";
+pub const IMPERSONATE_LIMITS: &str = "The impersonate backend is a reachability aid: GET, HEAD, POST, PUT, PATCH and DELETE, request bodies up to the proxy buffer limit (`buffer-limit-bytes`), one request at a time per engine";
 
 /// The command that returns one host from its runtime override to native.
 ///

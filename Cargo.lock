@@ -3668,6 +3668,7 @@ dependencies = [
 name = "teapot-impersonate"
 version = "0.2.1"
 dependencies = [
+ "asupersync",
  "flate2",
  "futures-util",
  "rcgen",

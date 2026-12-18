@@ -666,6 +666,28 @@ impl Exchange {
         self.parts.facts.upstream_alpn = alpn.map(WireBytes);
     }
 
+    /// bn-2xtfq: records the protocol an alternate backend's response came
+    /// over, known only once its response head came, on the stored flow.
+    #[cfg(feature = "impersonate")]
+    pub(crate) fn record_upstream_alpn(&mut self, alpn: &[u8]) {
+        if self
+            .parts
+            .facts
+            .upstream_alpn
+            .as_ref()
+            .is_some_and(|known| known.as_bytes() == alpn)
+        {
+            return;
+        }
+        self.parts.facts.upstream_alpn = Some(WireBytes(alpn.to_vec()));
+        if self.connected {
+            self.capture(CaptureEvent::Update(Box::new(FlowChange {
+                connection: Some(self.parts.facts.clone()),
+                ..FlowChange::default()
+            })));
+        }
+    }
+
     /// Where the request goes, once its head phase ran (bn-2nel: the
     /// `flow_error` and `websocket_message` hooks' flow).
     #[must_use]

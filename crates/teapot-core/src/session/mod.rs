@@ -391,10 +391,13 @@ pub struct EgressIdentity {
 /// must make the same offer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum AlpnOffer {
-    /// `http/1.1` only: every job send, the native backend without HTTP/2,
-    /// and the impersonation backend (HTTP/1 only).
+    /// `http/1.1` only: a send that does not offer HTTP/2, the native backend
+    /// without HTTP/2, and the impersonation backend where the Host field is
+    /// not the TLS name (or a clearance earned under this offer narrows it).
     Http1,
-    /// `h2`, then `http/1.1`: the native backend with HTTP/2 offered.
+    /// `h2`, then `http/1.1`: the native backend with HTTP/2 offered, and
+    /// the impersonation backend's browser profile where the Host field is
+    /// the TLS name.
     H2Http1,
 }
 

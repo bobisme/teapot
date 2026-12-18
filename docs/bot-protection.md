@@ -69,6 +69,10 @@ the same offer:
   clearance is relayed with an HTTP/1.1-only offer.
 - The solve browser's requests offer HTTP/1.1 only, even when `proxy.http2`
   is on, so a solved clearance works on the job's retry.
+- On the impersonate backend the hello offers `h2` where the Host field is the
+  TLS name. A clearance earned under `http/1.1` narrows that offer to
+  `http/1.1` before the request is sent; one earned under `h2` is sent with
+  `h2` and is refused where the Host field rules `h2` out.
 
 When a request cannot make the recorded offer, teapot refuses it before it
 connects, with `clearance-alpn-unavailable` and the reason. Examples are an
@@ -120,7 +124,7 @@ its exact host and recorded identity. The target owner can allowlist an
 authorized test source.
 
 The impersonate backend is a reachability aid. It sends GET, HEAD, POST, PUT,
-PATCH and DELETE over HTTP/1, one request at a time per engine. A request body
+PATCH and DELETE, one request at a time per engine. A request body
 goes out whole: under the request's own `Content-Length`, or chunked when the
 request is chunked, with the framing header in its place. Teapot holds the
 whole body before it sends it, so a body larger than the proxy buffer limit
@@ -130,7 +134,18 @@ in the order given; the profile places the name once, and its values stay
 together there. A repeated `Content-Length` or `Transfer-Encoding` is still
 refused, as are chunk extensions, request trailers and upgrades. One exchange
 is limited to 10 seconds. Its TLS handshake follows the browser
-profile, but it does not speak HTTP/2. It carries a DNS name only: the name is
+profile, and so does its ALPN offer, `h2` then `http/1.1`. Over HTTP/2 it sends
+the profile's SETTINGS, connection window and pseudo-header order; a server
+that picks `http/1.1` gets HTTP/1.1. It offers `h2` only when the Host field
+is the TLS name (with the port unless it is 443), because the HTTP/2
+`:authority` comes from the TLS name; any other Host field gets an
+`http/1.1`-only offer. The flow's `upstream_alpn` says which protocol the
+server chose. Over HTTP/2 a request body goes out as DATA frames: the
+request's `Content-Length` is kept, and a chunked request goes without a
+length, since HTTP/2 has no chunked encoding. HTTP/2 could carry request
+trailers, but the backend does not send them, so a request with trailers or
+with a chunk extension (which has no HTTP/2 form) is refused before any byte
+leaves, as on HTTP/1. It carries a DNS name only: the name is
 the TLS server name, so a host that is an IP address (`127.0.0.1`,
 `192.0.2.10`) cannot use it. A challenge from an address is reported and
 recorded, and the host stays on native (the notice says it is an IP address;

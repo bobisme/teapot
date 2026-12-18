@@ -55,6 +55,9 @@ mod m6_ws_inject;
 #[cfg(feature = "impersonate")]
 #[path = "lab/m7_impersonate_bodies.rs"]
 mod m7_impersonate_bodies;
+// bn-2xtfq: the impersonate backend negotiates HTTP/2 with the profile's ALPN.
+#[path = "lab/m7_impersonate_h2.rs"]
+mod m7_impersonate_h2;
 #[path = "lab/macros_run.rs"]
 mod macros_run;
 #[path = "lab/minimise.rs"]

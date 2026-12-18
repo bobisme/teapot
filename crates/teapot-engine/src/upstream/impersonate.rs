@@ -4,6 +4,8 @@
 //! translates only the final, normalized request into the transport crate's
 //! exact authorization scope. Its synthetic duplex stream lets the existing
 //! HTTP/1 request-write and response-read pipeline remain the wire owner.
+//! Upstream, the transport speaks HTTP/2 or HTTP/1.1 as the server's ALPN
+//! choice says (bn-2xtfq); the synthetic exchange is HTTP/1 either way.
 
 use std::collections::VecDeque;
 use std::io;
@@ -20,8 +22,9 @@ use teapot_core::names::canonical::WireHost;
 #[cfg(feature = "test-hooks")]
 use teapot_impersonate::WireDispatchPause;
 use teapot_impersonate::{
-    AddressEvidence, AuthorizationGate, BodyFraming, BrowserProfile, ImpersonateClient, Method,
-    RequestCancellation, RequestScope, SendPermit, TransactionEvidence, profile_for_request,
+    AddressEvidence, AlpnPolicy, AuthorizationGate, BodyFraming, BrowserProfile, ImpersonateClient,
+    Method, Protocol, RequestCancellation, RequestScope, SendPermit, TransactionEvidence,
+    profile_for_request,
 };
 
 use super::backend::{Backend, BackendOpen};
@@ -289,10 +292,14 @@ impl<S> Backend<S> for ImpersonateBackend {
                     );
                 }
             };
+            // bn-2xtfq: the profile's ALPN (h2 first) where the Host field
+            // allows it; a clearance earned under http/1.1 narrows it before
+            // dispatch (`ImpersonateStream::narrow_to_http1`).
             let request = teapot_impersonate::Request {
                 authorization,
                 scope,
                 body: Vec::new(),
+                alpn: AlpnPolicy::Profile,
             };
             let Ok(permit) = self.client.try_reserve_owned() else {
                 return Err(checked.refused(cx, "the impersonate backend is busy"));
@@ -474,6 +481,8 @@ struct SharedResponse {
 struct DispatchState {
     result: Option<Result<(), String>>,
     waker: Option<Waker>,
+    /// bn-2xtfq: the protocol the response head came over.
+    protocol: Option<Protocol>,
 }
 
 struct SharedDispatch {
@@ -500,6 +509,8 @@ pub struct ImpersonateStream {
     lease_bound: bool,
     response: Arc<SharedResponse>,
     current: Option<(Vec<u8>, usize)>,
+    /// bn-2xtfq: the TLS hello's ALPN offer (`Request::offers_http2`).
+    offer: teapot_core::session::AlpnOffer,
     /// bn-3a3c: whether the sandbox gate was consulted, and the
     /// registration that cancels this transaction in the gate's close.
     gate_bound: GateBinding,
@@ -582,6 +593,7 @@ impl ImpersonateStream {
             written: 0,
             body,
             permit: Some(permit),
+            offer: alpn_offer(&request),
             request: Some(request),
             cancellation,
             dispatch_cancel,
@@ -641,6 +653,7 @@ impl ImpersonateStream {
             state: Mutex::new(DispatchState {
                 result: None,
                 waker: None,
+                protocol: None,
             }),
             response: Arc::clone(&self.response),
         });
@@ -664,6 +677,39 @@ impl ImpersonateStream {
             .map_err(|error| io::Error::other(format!("cannot start response bridge: {error}")))?;
         self.dispatch = Some(shared);
         Ok(())
+    }
+
+    /// bn-2xtfq: whether this transaction's TLS hello offers `h2`, then
+    /// `http/1.1` (the browser profile's list), rather than `http/1.1` only.
+    pub(super) const fn offers_http2(&self) -> bool {
+        matches!(self.offer, teapot_core::session::AlpnOffer::H2Http1)
+    }
+
+    /// bn-2xtfq: makes the TLS hello offer `http/1.1` only, for a request
+    /// that carries a clearance earned under that offer.
+    ///
+    /// # Errors
+    ///
+    /// The request already went to the transport.
+    pub(super) fn narrow_to_http1(&mut self) -> io::Result<()> {
+        let request = self
+            .request
+            .as_mut()
+            .ok_or_else(|| io::Error::other("impersonate request already entered dispatch"))?;
+        request.alpn = AlpnPolicy::Http1Only;
+        self.offer = alpn_offer(request);
+        Ok(())
+    }
+
+    /// bn-2xtfq: the ALPN id of the protocol the response head came over;
+    /// `None` until it came.
+    pub(super) fn negotiated_alpn(&self) -> Option<&'static [u8]> {
+        let dispatch = self.dispatch.as_ref()?;
+        let state = dispatch
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.protocol.map(Protocol::alpn_id)
     }
 
     pub(super) fn cancel_transaction(&self) -> TransactionEvidence {
@@ -1078,6 +1124,11 @@ fn deliver(
     // A successful synthetic flush means the real transport has produced a
     // response head. Relay/replay therefore keep every live wire control
     // through the whole uncertain Command::Send-to-wreq interval.
+    dispatch
+        .state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .protocol = Some(response.protocol);
     finish_dispatch(dispatch, Ok(()));
     let result = (|| {
         while let Some(chunk) = response.body.recv()? {
@@ -1086,6 +1137,15 @@ fn deliver(
         Ok::<(), String>(())
     })();
     finish_response(dispatch, result.err());
+}
+
+/// The ALPN offer `request`'s TLS hello makes.
+fn alpn_offer(request: &teapot_impersonate::Request) -> teapot_core::session::AlpnOffer {
+    if request.offers_http2() {
+        teapot_core::session::AlpnOffer::H2Http1
+    } else {
+        teapot_core::session::AlpnOffer::Http1
+    }
 }
 
 fn finish_dispatch(dispatch: &SharedDispatch, result: Result<(), String>) {

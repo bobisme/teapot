@@ -626,6 +626,17 @@ impl<S> UpstreamStream<S> {
         None
     }
 
+    /// bn-2xtfq: the ALPN id of the protocol an alternate transaction's
+    /// response head came over; `None` before it came and on native streams.
+    #[cfg(feature = "impersonate")]
+    #[must_use]
+    pub(crate) fn negotiated_alpn(&self) -> Option<&'static [u8]> {
+        match self {
+            Self::Impersonate(stream) => stream.negotiated_alpn(),
+            Self::Plain(_) | Self::Tls(_) => None,
+        }
+    }
+
     /// Physical/action evidence published by an alternate transaction.
     #[cfg(feature = "impersonate")]
     #[must_use]
@@ -761,7 +772,43 @@ impl<S> Connected<S> {
     /// ([`PoolKey::alpn_offer`]); `None` without TLS.
     #[must_use]
     pub fn alpn_offer(&self) -> Option<teapot_core::session::AlpnOffer> {
-        self.key.alpn_offer(self.backend)
+        let offer = self.key.alpn_offer(self.backend)?;
+        // bn-2xtfq: an impersonated hello offers the profile's `h2` first
+        // where its Host field allows it; the transaction says which.
+        #[cfg(feature = "impersonate")]
+        if let UpstreamStream::Impersonate(stream) = &self.stream
+            && stream.offers_http2()
+        {
+            return Some(teapot_core::session::AlpnOffer::H2Http1);
+        }
+        Some(offer)
+    }
+
+    /// bn-2xtfq: before a clearance's lease is taken, an impersonated
+    /// transaction not yet dispatched makes the `http/1.1`-only offer the
+    /// clearance was earned with, where it would offer `h2`. Any other
+    /// mismatch stays, and the lease refuses it ([`Self::alpn_offer`]).
+    #[cfg_attr(
+        not(feature = "impersonate"),
+        allow(
+            clippy::unused_self,
+            clippy::needless_pass_by_ref_mut,
+            clippy::missing_const_for_fn,
+            reason = "only the impersonation backend's offer can be narrowed"
+        )
+    )]
+    pub(crate) fn fit_offer(&mut self, earned: Option<teapot_core::session::AlpnOffer>) {
+        #[cfg(feature = "impersonate")]
+        if earned == Some(teapot_core::session::AlpnOffer::Http1)
+            && let UpstreamStream::Impersonate(stream) = &mut self.stream
+            && stream.offers_http2()
+        {
+            // A transaction already dispatched cannot change its hello; its
+            // offer stays `h2` and the lease refuses it.
+            let _ = stream.narrow_to_http1();
+        }
+        #[cfg(not(feature = "impersonate"))]
+        let _ = earned;
     }
 }
 
@@ -844,7 +891,7 @@ impl<'a> CheckedRequest<'a> {
     }
 
     /// Returns an impersonated transaction with its selected browser profile
-    /// and application protocol recorded on the connection attempt.
+    /// recorded on the connection attempt.
     #[cfg(feature = "impersonate")]
     #[must_use]
     pub fn connected_impersonate<S>(
@@ -853,13 +900,14 @@ impl<'a> CheckedRequest<'a> {
         stream: super::impersonate::ImpersonateStream,
         profile: String,
     ) -> Connected<S> {
-        let alpn = self.target.needs_tls().then(|| b"http/1.1".to_vec());
+        // bn-2xtfq: the protocol is known only once the response head came
+        // (`UpstreamStream::negotiated_alpn`); the flow records it then.
         self.connected_with_metadata(
             cx,
             UpstreamStream::Impersonate(Box::new(stream)),
             None,
             Some(profile),
-            alpn,
+            None,
         )
     }
 

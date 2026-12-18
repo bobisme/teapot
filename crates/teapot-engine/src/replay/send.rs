@@ -65,7 +65,7 @@ use crate::capture::flow::FlowCapture;
 use crate::gate::decide::Permit;
 use crate::gate::{Lease, Revoked};
 use crate::h2::upstream as h2;
-use crate::pipeline::capture::{BodyRecord, CaptureEvent, FlowFinal};
+use crate::pipeline::capture::{BodyRecord, CaptureEvent, FlowChange, FlowFinal};
 use crate::pipeline::gate::{GateQuery, UNBOUND_TAG};
 use crate::stop::{Interruption, StopReason, Ticket};
 use crate::stream::{read_some, write_all, write_all_unflushed};
@@ -771,6 +771,9 @@ struct Exchanged {
     released_at: Option<Duration>,
     released_step: Option<u64>,
     release_ambiguous: bool,
+    /// bn-2xtfq: the ALPN id an impersonated request went over, known once
+    /// its response head came; `None` for every other transport.
+    negotiated_alpn: Option<&'static [u8]>,
 }
 
 impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
@@ -789,7 +792,10 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
     /// bn-inr9: the hop must make the ALPN offer its clearance was earned
     /// with (`UpstreamOffer::for_hop` chose it). A send path that cannot make
     /// it refuses here, before any dial, so the site never sees the
-    /// clearance under a `ClientHello` it did not issue it to.
+    /// clearance under a `ClientHello` it did not issue it to. The
+    /// impersonation backend makes its own offer (bn-2xtfq: `h2` first where
+    /// the Host field is the TLS name, narrowed to `http/1.1` for a clearance
+    /// earned under that); the lease checks it on the connection.
     fn check_clearance_offer(
         leg: &Leg<'_>,
         applied: &crate::clearance::Applied,
@@ -801,10 +807,6 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             Some("a held HTTP/1 race offers http/1.1 only")
         } else if earned.offers_h2() && leg.backend.is_some() {
             Some("a send on a fixed diagnostic backend offers http/1.1 only")
-        } else if earned.offers_h2()
-            && applied.egress().backend() != teapot_core::flow::connection::UpstreamBackend::Native
-        {
-            Some("the impersonation backend offers http/1.1 only")
         } else if !earned.offers_h2() && leg.h2_race.is_some() {
             Some("an HTTP/2 single-packet race offers h2")
         } else {
@@ -957,6 +959,11 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             Transport::Http1(Box::new(conn))
         };
         let mut connected = connected;
+        // bn-2xtfq: before any lease, an impersonated hello makes the
+        // http/1.1-only offer of a clearance earned under it.
+        if let Transport::Http1(conn) = &mut connected {
+            conn.fit_offer(leg.clearance.map(crate::clearance::Applied::alpn));
+        }
         let pass_lease = match &connected {
             Transport::Http1(conn) => Some(self.gate.lease(
                 conn.addr(),
@@ -1005,6 +1012,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
 
         let now = self.clock.now_utc();
         let (facts, stream_id) = connected.facts();
+        let mut later_facts = facts.clone();
         let upstream_backend = facts.upstream_backend;
         let mut rec = Rec {
             capture: FlowCapture::new(
@@ -1128,7 +1136,25 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             released_at,
             released_step,
             release_ambiguous,
+            negotiated_alpn,
         } = exchanged;
+        // bn-2xtfq: the flow started before the protocol was known.
+        if let Some(alpn) = negotiated_alpn
+            && later_facts
+                .upstream_alpn
+                .as_ref()
+                .is_none_or(|known| known.as_bytes() != alpn)
+        {
+            later_facts.upstream_alpn = Some(WireBytes(alpn.to_vec()));
+            rec.put(
+                cx,
+                CaptureEvent::Update(Box::new(FlowChange {
+                    connection: Some(later_facts),
+                    ..FlowChange::default()
+                })),
+            )
+            .await;
+        }
         attempt.report(outbound.write_report());
         let written = outbound.written;
         let sent_bytes_known = !outbound.wire_unknown;
@@ -1898,6 +1924,11 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                     .await
             }
         };
+        // bn-2xtfq: TLS only; plain HTTP has no ALPN.
+        #[cfg(feature = "impersonate")]
+        let negotiated_alpn = wire.and_then(|_| stream.negotiated_alpn());
+        #[cfg(not(feature = "impersonate"))]
+        let negotiated_alpn = None;
         Ok(Exchanged {
             outbound,
             answer,
@@ -1905,6 +1936,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             released_at,
             released_step,
             release_ambiguous,
+            negotiated_alpn,
         })
     }
 
@@ -1979,6 +2011,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             released_at: None,
             released_step: None,
             release_ambiguous: false,
+            negotiated_alpn: None,
         }
     }
 
@@ -2522,7 +2555,8 @@ fn recorded_version(
         return Some(FlowHttpVersion::Http2);
     }
     if facts.upstream_backend == Some(UpstreamBackend::Impersonate) {
-        // The backend rebuilds requests with its HTTP/1.1-only client.
+        // The backend rebuilds the request and the engine exchanges it as
+        // HTTP/1.1; the protocol on the wire is `upstream_alpn` (bn-2xtfq).
         return Some(FlowHttpVersion::Http1_1);
     }
     request

@@ -503,7 +503,7 @@ pub enum BodyFraming {
 /// Debug output redacts every target and header value.
 #[derive(Clone, Eq, PartialEq)]
 pub struct RequestScope {
-    /// Browser profile used for the TLS and HTTP/1 fingerprint.
+    /// Browser profile used for the TLS, HTTP/1 and HTTP/2 fingerprint.
     pub profile: BrowserProfile,
     /// The request method.
     pub method: Method,
@@ -558,6 +558,25 @@ pub struct Request {
     /// The whole body, de-chunked; empty without one. Its length must match
     /// `scope.framing` (bn-1x3zm).
     pub body: Vec<u8>,
+    /// bn-2xtfq: the ALPN list the TLS hello may offer. Outside the approved
+    /// scope: it can only narrow what the transport offers, never what is
+    /// sent or where.
+    pub alpn: AlpnPolicy,
+}
+
+impl Request {
+    /// Whether this request's TLS hello offers `h2` (then `http/1.1`), as the
+    /// browser profile does.
+    ///
+    /// Only over https, only under [`AlpnPolicy::Profile`], and only when the
+    /// Host field is exactly the authority the transport derives from the TLS
+    /// name and port (the name alone on 443). wreq sends HTTP/2 `:authority`
+    /// from that same authority, so the approved Host field stays the one
+    /// routing authority. Any other request offers `http/1.1` only.
+    #[must_use]
+    pub fn offers_http2(&self) -> bool {
+        self.alpn == AlpnPolicy::Profile && http2_authority(&self.scope).is_some()
+    }
 }
 
 impl fmt::Debug for Request {
@@ -569,8 +588,60 @@ impl fmt::Debug for Request {
                 "body",
                 &format_args!("<{} redacted bytes>", self.body.len()),
             )
+            .field("alpn", &self.alpn)
             .finish()
     }
+}
+
+/// bn-2xtfq: which ALPN list a request's TLS hello may offer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AlpnPolicy {
+    /// The browser profile's list, `h2` then `http/1.1`, where the request
+    /// can go over HTTP/2 ([`Request::offers_http2`]).
+    #[default]
+    Profile,
+    /// `http/1.1` only: the request carries a clearance earned under that
+    /// offer.
+    Http1Only,
+}
+
+/// bn-2xtfq: the application protocol a response came over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    /// HTTP/1.1 (or 1.0).
+    Http1,
+    /// HTTP/2, negotiated by ALPN.
+    Http2,
+}
+
+impl Protocol {
+    /// The protocol's ALPN identifier.
+    #[must_use]
+    pub const fn alpn_id(self) -> &'static [u8] {
+        match self {
+            Self::Http1 => b"http/1.1",
+            Self::Http2 => b"h2",
+        }
+    }
+}
+
+/// The HTTP/2 `:authority` of `scope`: its Host field, when that is exactly
+/// the authority wreq derives from the TLS name and the checked port.
+fn http2_authority(scope: &RequestScope) -> Option<&str> {
+    if scope.scheme != "https" {
+        return None;
+    }
+    let port = scope.checked_addr.port();
+    let matches = if port == 443 {
+        scope.host_header == scope.tls_server_name
+    } else {
+        scope
+            .host_header
+            .strip_prefix(scope.tls_server_name.as_str())
+            .and_then(|rest| rest.strip_prefix(':'))
+            .is_some_and(|rest| rest == port.to_string())
+    };
+    matches.then_some(scope.host_header.as_str())
 }
 
 /// A response head plus a bounded, backpressured body stream.
@@ -586,6 +657,8 @@ pub struct Response {
     pub address_evidence: AddressEvidence,
     /// Name of the private worker thread, for diagnostics.
     pub worker_thread: String,
+    /// The protocol the response came over.
+    pub protocol: Protocol,
 }
 
 impl fmt::Debug for Response {
@@ -596,6 +669,7 @@ impl fmt::Debug for Response {
             .field("body", &"<encoded body stream>")
             .field("address_evidence", &self.address_evidence)
             .field("worker_thread", &self.worker_thread)
+            .field("protocol", &self.protocol)
             .finish()
     }
 }
@@ -689,6 +763,7 @@ struct ResponseHead {
     headers: Vec<(String, Vec<u8>)>,
     address_evidence: AddressEvidence,
     worker_thread: String,
+    protocol: Protocol,
 }
 
 enum Command {
@@ -1160,6 +1235,7 @@ impl SendPermit<'_> {
             },
             address_evidence: head.address_evidence,
             worker_thread: head.worker_thread,
+            protocol: head.protocol,
         })
     }
 }
@@ -1240,6 +1316,9 @@ struct TransportIdentity {
     checked_addr: SocketAddr,
     host_header: String,
     accept_invalid_certificate: bool,
+    /// The hello offers `h2`: a client built for one offer never serves the
+    /// other.
+    http2: bool,
 }
 
 impl From<&RequestScope> for TransportIdentity {
@@ -1251,6 +1330,7 @@ impl From<&RequestScope> for TransportIdentity {
             checked_addr: scope.checked_addr,
             host_header: scope.host_header.clone(),
             accept_invalid_certificate: scope.accept_invalid_certificate,
+            http2: false,
         }
     }
 }
@@ -1422,30 +1502,14 @@ struct WorkerTransport<'a> {
     cached_client: &'a mut Option<CachedClient>,
 }
 
-async fn send_one_inner(
-    mut request: Request,
-    cancellation: RequestCancellation,
-    generation: Arc<RevisionSignal>,
-    transport: WorkerTransport<'_>,
-    head: &mut Option<mpsc::SyncSender<Result<ResponseHead, String>>>,
-    body: &mpsc::SyncSender<Vec<u8>>,
-    #[cfg(feature = "test-hooks")] pauses: WorkerPauses,
-) -> Result<(), String> {
-    validate_request_scope(&request.scope)?;
-    validate_body(&request)?;
-    validate_authorization(&request, &generation, transport.gate_id, false)?;
-    let (client, resolver_calls, resolver_calls_before, reused_identity) = exact_transport_client(
-        &request.scope,
-        transport.trust,
-        transport.cached_client,
-        #[cfg(feature = "test-hooks")]
-        pauses.before_connect.clone(),
-    )?;
-
-    // Pass the exact URI validated before authorization. Passing a String lets
-    // wreq fall back to url::Url and silently rewrite invalid raw paths.
-    let url = checked_wire_uri(&request.scope)?;
-
+/// The wreq request for `request`: method, URI, body under its framing, and
+/// the headers in their wire order. Takes the body out of `request`.
+fn wreq_request(
+    client: &wreq::Client,
+    request: &mut Request,
+    url: wreq::Uri,
+    http2: bool,
+) -> Result<(wreq::RequestBuilder, wreq::header::OrigHeaderMap), String> {
     let mut order = wreq::header::OrigHeaderMap::new();
     let method = wreq::Method::from_bytes(request.scope.method.as_str().as_bytes())
         .map_err(|_| "the request method is not valid".to_owned())?;
@@ -1462,10 +1526,14 @@ async fn send_one_inner(
             (!content.is_empty()).then_some(Ok::<_, io::Error>(content)),
         ))),
     };
-    let mut builder = builder
-        .default_headers(false)
-        .header("Host", request.scope.host_header.as_str())
-        .header("User-Agent", request.scope.user_agent.as_str());
+    let mut builder = builder.default_headers(false);
+    // bn-2xtfq: with h2 offered the URI authority is the Host field
+    // (`http2_authority`). HTTP/2 sends it as `:authority` and no Host field,
+    // as a browser does; HTTP/1 writes the same bytes as Host from the URI.
+    if !http2 {
+        builder = builder.header("Host", request.scope.host_header.as_str());
+    }
+    builder = builder.header("User-Agent", request.scope.user_agent.as_str());
     order.insert("Host");
     for (name, value) in &request.scope.headers {
         let parsed_name = wreq::header::HeaderName::from_bytes(name.as_bytes())
@@ -1476,6 +1544,36 @@ async fn send_one_inner(
         builder = builder.header(parsed_name, parsed_value);
     }
     order.insert("User-Agent");
+    Ok((builder, order))
+}
+
+async fn send_one_inner(
+    mut request: Request,
+    cancellation: RequestCancellation,
+    generation: Arc<RevisionSignal>,
+    transport: WorkerTransport<'_>,
+    head: &mut Option<mpsc::SyncSender<Result<ResponseHead, String>>>,
+    body: &mpsc::SyncSender<Vec<u8>>,
+    #[cfg(feature = "test-hooks")] pauses: WorkerPauses,
+) -> Result<(), String> {
+    validate_request_scope(&request.scope)?;
+    validate_body(&request)?;
+    validate_authorization(&request, &generation, transport.gate_id, false)?;
+    let http2 = request.offers_http2();
+    let (client, resolver_calls, resolver_calls_before, reused_identity) = exact_transport_client(
+        &request.scope,
+        http2,
+        transport.trust,
+        transport.cached_client,
+        #[cfg(feature = "test-hooks")]
+        pauses.before_connect.clone(),
+    )?;
+
+    // Pass the exact URI validated before authorization. Passing a String lets
+    // wreq fall back to url::Url and silently rewrite invalid raw paths.
+    let url = checked_wire_uri(&request.scope, http2)?;
+
+    let (builder, order) = wreq_request(&client, &mut request, url, http2)?;
 
     #[cfg(feature = "test-hooks")]
     if let Some(pause) = pauses.before_start {
@@ -1502,6 +1600,11 @@ async fn send_one_inner(
     if let Some(pause) = pauses.after_response_head {
         pause.arrive_and_wait().await;
     }
+    let protocol = match response.version() {
+        wreq::Version::HTTP_2 if http2 => Protocol::Http2,
+        wreq::Version::HTTP_11 | wreq::Version::HTTP_10 => Protocol::Http1,
+        _ => return Err("the response came over a protocol that was not offered".to_owned()),
+    };
     let status = response.status().as_u16();
     let headers = filtered_response_headers(response.headers())?;
     let resolver_calls_after = resolver_calls.load(Ordering::SeqCst);
@@ -1525,6 +1628,7 @@ async fn send_one_inner(
         headers,
         address_evidence,
         worker_thread: thread::current().name().unwrap_or("unnamed").to_owned(),
+        protocol,
     };
     head.take()
         .ok_or_else(|| "response head was already delivered".to_owned())?
@@ -1544,11 +1648,15 @@ async fn send_one_inner(
 
 fn exact_transport_client(
     scope: &RequestScope,
+    http2: bool,
     trust: &wreq::tls::trust::CertStore,
     cached_client: &mut Option<CachedClient>,
     #[cfg(feature = "test-hooks")] wire_pause: Option<WireDispatchPause>,
 ) -> Result<(wreq::Client, Arc<AtomicUsize>, usize, bool), String> {
-    let identity = TransportIdentity::from(scope);
+    let identity = TransportIdentity {
+        http2,
+        ..TransportIdentity::from(scope)
+    };
     let reused_identity = cached_client
         .as_ref()
         .is_some_and(|cached| cached.identity == identity);
@@ -1565,12 +1673,14 @@ fn exact_transport_client(
             #[cfg(feature = "test-hooks")]
             wire_pause,
         };
-        let client = wreq::Client::builder()
-            .emulation(wreq_profile(scope.profile)?)
-            // wreq 6.0.0-rc.31 cannot decouple HTTP/2 :authority from the URI
-            // authority used for TLS SNI. Restrict the backend to HTTP/1 so the one
-            // approved Host field is the only application routing authority.
-            .http1_only()
+        let builder = wreq::Client::builder().emulation(wreq_profile(scope.profile)?);
+        // wreq 6.0.0-rc.31 cannot decouple HTTP/2 :authority from the URI
+        // authority used for TLS SNI. HTTP/2 (the profile's ALPN, SETTINGS,
+        // window and pseudo-header order) is offered only when that authority
+        // is the approved Host field (`http2_authority`); otherwise the hello
+        // offers http/1.1 only and the Host field is the one routing authority.
+        let builder = if http2 { builder } else { builder.http1_only() };
+        let client = builder
             .dns_resolver(resolver)
             .no_proxy()
             .retry(wreq::retry::Policy::never())
@@ -1747,7 +1857,10 @@ fn validate_request_scope(request: &RequestScope) -> Result<(), String> {
         return Err("checked address must have a non-zero port".to_owned());
     }
     validate_dns_name(&request.tls_server_name)?;
-    checked_wire_uri(request)?;
+    checked_wire_uri(request, false)?;
+    if http2_authority(request).is_some() {
+        checked_wire_uri(request, true)?;
+    }
     let selected = profile_for_request(&request.user_agent, &request.headers, request.profile)?;
     if selected != request.profile {
         return Err("browser profile does not match the User-Agent family and major".to_owned());
@@ -1850,7 +1963,11 @@ fn validate_client_hints(
 
 /// Parse the complete absolute request URI with the exact parser wreq accepts
 /// without its `url::Url` fallback, and reject any textual reinterpretation.
-fn checked_wire_uri(request: &RequestScope) -> Result<wreq::Uri, String> {
+///
+/// With `http2` the authority is the scope's [`http2_authority`] (the TLS
+/// name, and the port unless it is 443), the `:authority` HTTP/2 sends; else
+/// the TLS name and the explicit checked port.
+fn checked_wire_uri(request: &RequestScope, http2: bool) -> Result<wreq::Uri, String> {
     if !request.path_and_query.starts_with('/') {
         return Err("path and query must start with '/'".to_owned());
     }
@@ -1861,13 +1978,19 @@ fn checked_wire_uri(request: &RequestScope) -> Result<wreq::Uri, String> {
         return Err("path and query must not contain a backslash".to_owned());
     }
 
-    let exact = format!(
-        "{}://{}:{}{}",
-        request.scheme,
-        request.tls_server_name,
-        request.checked_addr.port(),
-        request.path_and_query
-    );
+    let exact = if http2 {
+        let authority = http2_authority(request)
+            .ok_or_else(|| "the Host field is not the HTTP/2 authority".to_owned())?;
+        format!("{}://{authority}{}", request.scheme, request.path_and_query)
+    } else {
+        format!(
+            "{}://{}:{}{}",
+            request.scheme,
+            request.tls_server_name,
+            request.checked_addr.port(),
+            request.path_and_query
+        )
+    };
     let uri = wreq::Uri::try_from(exact.as_str())
         .map_err(|error| format!("path and query is not an exact HTTP wire target: {error}"))?;
     if uri.to_string() != exact {
@@ -2123,6 +2246,7 @@ mod tests {
             authorization: authorization(gate, &scope),
             scope,
             body: Vec::new(),
+            alpn: AlpnPolicy::Profile,
         }
     }
 
@@ -2442,6 +2566,7 @@ mod tests {
                         .expect("authorize bounded request"),
                     scope,
                     body: Vec::new(),
+                    alpn: AlpnPolicy::Profile,
                 }
             } else {
                 request(&gate, scope)
@@ -2728,6 +2853,7 @@ mod tests {
             authorization: authorization.clone(),
             scope: scope.clone(),
             body: Vec::new(),
+            alpn: AlpnPolicy::Profile,
         };
 
         let request_debug =
@@ -2756,6 +2882,7 @@ mod tests {
             },
             address_evidence: AddressEvidence::FreshCheckedDial,
             worker_thread: "teapot-impersonate-tokio".to_owned(),
+            protocol: Protocol::Http1,
         };
         let response_debug = format!("response={response:?}");
         assert!(response_debug.contains("Response"), "{response_debug}");
@@ -3740,6 +3867,7 @@ mod tests {
                 .expect("authorize request"),
             scope,
             body: Vec::new(),
+            alpn: AlpnPolicy::Profile,
         };
         let response = send(&client, request).expect("receive response head before deadline");
         let error = response
@@ -3939,6 +4067,7 @@ mod tests {
             authorization: authorization(gate, &scope),
             scope,
             body: body.to_vec(),
+            alpn: AlpnPolicy::Profile,
         }
     }
 

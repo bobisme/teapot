@@ -24,14 +24,15 @@ upstream-proxy mode. See
 
 The impersonate backend is a reachability aid with narrow limits: GET, HEAD,
 POST, PUT, PATCH and DELETE only, request bodies up to the proxy buffer limit
-(`buffer-limit-bytes`), HTTP/1 only (so it does not present the profile's
-HTTP/2 fingerprint and cannot reach HTTP/2-only targets), one request at a time
-per engine, and 10 seconds for a whole exchange. A repeated header name
-(`Cookie`) keeps every value in order. It refuses a repeated framing header,
-chunk extensions, request trailers and upgrades. `[challenge]
+(`buffer-limit-bytes`), one request at a time per engine, and 10 seconds for a
+whole exchange. It offers HTTP/2 with the profile's fingerprint only when the
+Host field is the TLS name (with the port unless it is 443); any other Host
+field gets HTTP/1.1. A repeated header name (`Cookie`) keeps every value in
+order. It refuses a repeated framing header, chunk extensions, request trailers
+and upgrades. `[challenge]
 auto-impersonate` is off by default, so a challenge does not switch a host. The
-first challenge prints the command that does. HTTP/2 and concurrency for
-this backend (`bn-3v5y`) moved from release 1.1 to M7. See
+first challenge prints the command that does. Concurrency for this backend
+(`bn-3v5y`) moved from release 1.1 to M7. See
 [Bot protection](bot-protection.md).
 
 ## Input and protocol support
@@ -658,8 +659,8 @@ this backend (`bn-3v5y`) moved from release 1.1 to M7. See
   attach over SSH (`teapot guide remote`) and phone setup by QR
   (`teapot guide phone`). See [CHANGELOG](../CHANGELOG.md),
   [M6.5 exit](../notes/m6-5-exit.md) and [Plan §11](../notes/plan.md#11-milestones).
-- M7 tracks HTTP/2 and concurrency for the impersonate backend
-  (`bn-3v5y`, moved from release 1.1; request bodies are done, `bn-1x3zm`)
+- M7 tracks concurrency for the impersonate backend (`bn-3v5y`, moved from
+  release 1.1; request bodies and HTTP/2 are done, `bn-1x3zm`, `bn-2xtfq`)
   and the rest of the
   out-of-band interaction service (its HTTP,
   HTTPS and DNS listeners, its API, the engine binding and the blind

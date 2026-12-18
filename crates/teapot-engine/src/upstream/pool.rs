@@ -96,8 +96,9 @@ impl PoolKey {
     /// bn-inr9: the TLS ALPN offer of the `ClientHello` a connection under
     /// this key made on `backend`; `None` without TLS. The native handshake
     /// offers `h2` exactly when the key names an HTTP/2 authority (the same
-    /// fact `connector` builds its TLS config from); the impersonation
-    /// backend is HTTP/1 only.
+    /// fact `connector` builds its TLS config from). For the impersonation
+    /// backend this is `http/1.1`; its connection reports the offer its
+    /// transaction makes (bn-2xtfq, `Connected::alpn_offer`).
     #[must_use]
     pub fn alpn_offer(
         &self,

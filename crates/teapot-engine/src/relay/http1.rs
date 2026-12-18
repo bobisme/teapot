@@ -1234,19 +1234,18 @@ where
         // the site does not expect would burn the clearance.
         if let Some(clearance) = &fl.clearance {
             let earned = clearance.alpn();
-            if !earned.offers_h2() {
+            // bn-2xtfq: the impersonation backend makes its own offer (`h2`
+            // first where the Host field is the TLS name) on the HTTP/1
+            // path; `clearance_guard` checks it before a byte is sent.
+            if !earned.offers_h2()
+                || clearance.egress().backend()
+                    != teapot_core::flow::connection::UpstreamBackend::Native
+            {
                 return Ok(None);
             }
             let unavailable = |reason| {
                 NoPlan::Clearance(crate::clearance::ApplyError::AlpnUnavailable { earned, reason })
             };
-            if clearance.egress().backend()
-                != teapot_core::flow::connection::UpstreamBackend::Native
-            {
-                return Err(unavailable(
-                    "the impersonation backend offers http/1.1 only",
-                ));
-            }
             if scheme != Scheme::Https {
                 return Err(unavailable("a plain HTTP request has no ALPN offer"));
             }
@@ -1954,6 +1953,14 @@ where
                             // response body must not retain the global
                             // clearance/backend mutation lease.
                             fl.clearance_lease = None;
+                        }
+                        // bn-2xtfq: the protocol the impersonated request
+                        // went over (TLS only: plain HTTP has no ALPN).
+                        #[cfg(feature = "impersonate")]
+                        if leg.conn.alpn_offer().is_some()
+                            && let Some(alpn) = leg.conn.stream.negotiated_alpn()
+                        {
+                            fl.ex.record_upstream_alpn(alpn);
                         }
                         // bn-22q: a final answer before the request was all
                         // sent: the rest is not sent, the upstream not reused.
@@ -2755,6 +2762,14 @@ where
     /// for this leg's connection, and the leg's hello made the ALPN offer the
     /// clearance was earned with. `Some` is the refusal; nothing is written.
     fn clearance_guard(fl: &mut Flight<D::Stream>) -> Option<Input> {
+        let earned = fl.clearance.as_ref()?.alpn();
+        if fl.clearance_lease.is_none()
+            && let Some(leg) = fl.leg.as_mut()
+        {
+            // bn-2xtfq: an impersonated hello not yet sent makes the
+            // http/1.1-only offer of a clearance earned under it.
+            leg.conn.fit_offer(Some(earned));
+        }
         let clearance = fl.clearance.as_ref()?;
         let wire = fl.leg.as_ref().and_then(|leg| leg.conn.alpn_offer());
         let checked = match &fl.clearance_lease {
