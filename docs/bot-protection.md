@@ -124,7 +124,10 @@ its exact host and recorded identity. The target owner can allowlist an
 authorized test source.
 
 The impersonate backend is a reachability aid. It sends GET, HEAD, POST, PUT,
-PATCH and DELETE, one request at a time per engine. A request body
+PATCH and DELETE. It runs up to `[jobs] concurrency` requests at once to one
+host (4 by default); the rest wait for a turn, and a request that cannot wait
+(64 already wait) is refused before anything is sent. The wait counts against
+the request's own response timeout, and a stop ends it. A request body
 goes out whole: under the request's own `Content-Length`, or chunked when the
 request is chunked, with the framing header in its place. Teapot holds the
 whole body before it sends it, so a body larger than the proxy buffer limit

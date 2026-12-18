@@ -22,9 +22,9 @@ use teapot_core::names::canonical::WireHost;
 #[cfg(feature = "test-hooks")]
 use teapot_impersonate::WireDispatchPause;
 use teapot_impersonate::{
-    AddressEvidence, AlpnPolicy, AuthorizationGate, BodyFraming, BrowserProfile, ImpersonateClient,
-    Method, Protocol, RequestCancellation, RequestScope, SendPermit, TransactionEvidence,
-    profile_for_request,
+    AddressEvidence, AlpnPolicy, AuthorizationGate, BodyFraming, BrowserProfile, Concurrency,
+    ImpersonateClient, Method, Protocol, RequestCancellation, RequestScope, SendPermit,
+    TransactionEvidence, profile_for_request,
 };
 
 use super::backend::{Backend, BackendOpen};
@@ -128,9 +128,35 @@ impl ImpersonateBackend {
         trust_anchors: &[Vec<u8>],
         body_limit: u64,
     ) -> Result<Arc<Self>, String> {
+        Self::spawn_with_limits(
+            default_profile,
+            trust_anchors,
+            body_limit,
+            Concurrency::default(),
+        )
+    }
+
+    /// [`Self::spawn_with_body_limit`] with the requests it runs at once
+    /// (bn-8og9q): `per_host` is `[jobs] concurrency`, the engine's limit of
+    /// requests at once to one host; past it a request waits for a turn,
+    /// and past `queue` waiting requests one is refused.
+    ///
+    /// # Errors
+    ///
+    /// The profile is unavailable or the worker cannot start.
+    pub fn spawn_with_limits(
+        default_profile: &str,
+        trust_anchors: &[Vec<u8>],
+        body_limit: u64,
+        concurrency: Concurrency,
+    ) -> Result<Arc<Self>, String> {
         let default_profile = BrowserProfile::parse_configured(default_profile)?;
         let gate = AuthorizationGate::new();
-        let client = Arc::new(ImpersonateClient::spawn(gate.clone(), trust_anchors)?);
+        let client = Arc::new(ImpersonateClient::spawn_with(
+            gate.clone(),
+            trust_anchors,
+            concurrency,
+        )?);
         Ok(Arc::new(Self {
             gate,
             client,
@@ -243,6 +269,14 @@ impl ImpersonateBackend {
 
 #[cfg(feature = "test-hooks")]
 impl ImpersonateBackend {
+    /// bn-8og9q: waits at most `bound` until `count` requests wait for a
+    /// turn on their host, and says whether they do.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn wait_until_waiting_for_turn(&self, count: usize, bound: std::time::Duration) -> bool {
+        self.client.wait_until_waiting_for_turn(count, bound)
+    }
+
     /// bn-3a3c: the same backend, its streams paused at `pauses`.
     ///
     /// # Panics
@@ -301,8 +335,12 @@ impl<S> Backend<S> for ImpersonateBackend {
                 body: Vec::new(),
                 alpn: AlpnPolicy::Profile,
             };
-            let Ok(permit) = self.client.try_reserve_owned() else {
-                return Err(checked.refused(cx, "the impersonate backend is busy"));
+            // bn-8og9q: a place on the request's host, in flight or waiting
+            // for a turn. Only a full queue refuses, here, before the final
+            // spend and before any byte is sent.
+            let permit = match self.client.reserve_owned(&request.scope) {
+                Ok(permit) => permit,
+                Err(why) => return Err(checked.refused(cx, why)),
             };
             #[cfg_attr(not(feature = "test-hooks"), allow(unused_mut))]
             let mut stream = ImpersonateStream::new(

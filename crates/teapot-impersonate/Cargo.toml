@@ -24,7 +24,7 @@ test-hooks = []
 
 [dependencies]
 futures-util = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["sync"] }
 url = { workspace = true, optional = true }
 wreq = { workspace = true, optional = true }
 wreq-util = { workspace = true, optional = true }

@@ -24,8 +24,8 @@ upstream-proxy mode. See
 
 The impersonate backend is a reachability aid with narrow limits: GET, HEAD,
 POST, PUT, PATCH and DELETE only, request bodies up to the proxy buffer limit
-(`buffer-limit-bytes`), one request at a time per engine, and 10 seconds for a
-whole exchange. It offers HTTP/2 with the profile's fingerprint only when the
+(`buffer-limit-bytes`), up to `[jobs] concurrency` requests at once to one host
+with the rest queued (at most 64 waiting), and 10 seconds for a whole exchange. It offers HTTP/2 with the profile's fingerprint only when the
 Host field is the TLS name (with the port unless it is 443); any other Host
 field gets HTTP/1.1. A repeated header name (`Cookie`) keeps every value in
 order. It refuses a repeated framing header, chunk extensions, request trailers

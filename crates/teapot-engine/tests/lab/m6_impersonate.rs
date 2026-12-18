@@ -100,7 +100,7 @@ const REPLAY_TIME: RequestTime = RequestTime {
 /// a test barrier. A test that stops or revokes at that barrier must not race
 /// it: `gate.recheck()` alone waits out hallpass's 250 ms settle period for a
 /// pass file written just before, longer than [`REPLAY_TIME`]'s 100 ms.
-const DORMANT_TIME: RequestTime = RequestTime {
+pub(super) const DORMANT_TIME: RequestTime = RequestTime {
     connect: Duration::from_secs(2),
     head: Duration::from_secs(30),
     body_idle: Duration::from_secs(2),
@@ -165,7 +165,7 @@ impl Drop for AuditStore {
     }
 }
 
-fn backend_choice() -> Arc<BackendChoice> {
+pub(super) fn backend_choice() -> Arc<BackendChoice> {
     let config = Config::parse_with(
         std::path::Path::new("config.toml"),
         &format!("[upstream.backend]\n\"{HOST}\" = \"impersonate\""),
@@ -437,7 +437,7 @@ fn replay_client_with_stop(
     replay_client_with_stop_and_time(clock, gate, backends, backend, address, REPLAY_TIME)
 }
 
-fn replay_client_with_stop_and_time(
+pub(super) fn replay_client_with_stop_and_time(
     clock: teapot_engine::clock::SharedClock,
     gate: &Arc<Gate>,
     backends: Arc<BackendChoice>,
@@ -905,7 +905,7 @@ fn default_config_challenge_keeps_the_host_native_and_advises_the_switch_command
     for limit in [
         "GET, HEAD, POST, PUT, PATCH and DELETE",
         "request bodies up to the proxy buffer limit",
-        "one request at a time",
+        "up to `[jobs] concurrency` requests at once to one host",
     ] {
         assert!(
             advice.message.contains(limit),
@@ -3127,96 +3127,24 @@ fn complete_logged_out_impersonate_response_still_enters_relogin_policy() {
     peer.join().expect("peer");
 }
 
-#[test]
-fn backend_capacity_refuses_a_second_replay_before_peer_or_send_accounting() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
-    let address = listener.local_addr().expect("peer address");
-    let (first_head_tx, first_head_rx) = mpsc::sync_channel(1);
-    let (release_tx, release_rx) = mpsc::sync_channel(0);
-    let (second_peer_tx, second_peer_rx) = mpsc::sync_channel(1);
-    let peer = thread::spawn(move || {
-        let (stream, _) = listener.accept().expect("first checked connection");
-        let mut stream = bounded_within(stream, Duration::from_secs(2));
-        let mut request = Vec::new();
-        let mut piece = [0_u8; 1024];
-        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-            let read = stream.read(&mut piece).expect("read first request");
-            assert_ne!(read, 0, "first request ended before its head");
-            request.extend_from_slice(&piece[..read]);
-        }
-        stream
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n")
-            .expect("write held response head");
-        first_head_tx.send(()).expect("first response head");
-        release_rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("release held response body");
-        listener
-            .set_nonblocking(true)
-            .expect("nonblocking listener");
-        let no_second_peer = listener
-            .accept()
-            .expect_err("busy refusal must not make a second connection")
-            .kind()
-            == io::ErrorKind::WouldBlock;
-        second_peer_tx
-            .send(no_second_peer)
-            .expect("second peer result");
-        stream.write_all(b"ok").expect("finish first response");
-    });
-
-    let clock = LabClock::default().shared();
-    let gate = unbound(clock.clone());
-    let backend = ImpersonateBackend::spawn("chrome-149", &[]).expect("backend");
-    let first = replay_client(
-        clock.clone(),
-        &gate,
-        backend_choice(),
-        Arc::clone(&backend),
-        address,
-    );
-    let second = replay_client(clock, &gate, backend_choice(), backend, address);
-    let first_request = replay_request(address, Scheme::Http);
-    let (first_result_tx, first_result_rx) = mpsc::sync_channel(1);
-    let first_send = thread::spawn(move || {
-        let result = on_runtime(move |cx| async move { first.send(&cx, &first_request).await });
-        first_result_tx.send(result).expect("first replay result");
-    });
-
-    first_head_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("first response body remains held");
-    let second_request = replay_request(address, Scheme::Http);
-    let error = on_runtime(move |cx| async move {
-        second
-            .send(&cx, &second_request)
-            .await
-            .expect_err("owned backend capacity refuses before replay admission")
-    });
-    assert!(
-        error.to_string().contains("impersonate backend is busy"),
-        "{error}"
-    );
-    release_tx.send(()).expect("release first response");
-    assert!(
-        second_peer_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("second peer assertion")
-    );
-    first_result_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("first replay finishes")
-        .expect("first replay succeeds");
-    first_send.join().expect("first replay thread");
-    peer.join().expect("held response peer");
+/// bn-8og9q: what happens to a second job request to a host whose one turn
+/// (`per_host` 1) is held by the first.
+#[derive(Clone, Copy, Debug)]
+enum BehindHeld {
+    /// No room to wait (`queue` 0): refused before the spend.
+    QueueFull,
+    /// It waits for a turn, and the job's stop ends it.
+    JobStop,
 }
 
-#[test]
+/// How long a test waits for what its controls have already decided.
+const HANG_GUARD: Duration = Duration::from_secs(30);
+
 #[allow(
     clippy::too_many_lines,
     reason = "two concurrent job-listener exchanges and byte-counting peer form one accounting witness"
 )]
-fn backend_capacity_refuses_a_second_job_request_without_spending_its_budget() {
+fn job_request_behind_a_held_request(mode: BehindHeld) {
     let peer_listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
     let address = peer_listener.local_addr().expect("peer address");
     let (first_head_tx, first_head_rx) = mpsc::sync_channel(1);
@@ -3224,7 +3152,7 @@ fn backend_capacity_refuses_a_second_job_request_without_spending_its_budget() {
     let (no_second_peer_tx, no_second_peer_rx) = mpsc::sync_channel(1);
     let peer = thread::spawn(move || {
         let (stream, _) = peer_listener.accept().expect("first checked connection");
-        let mut stream = bounded_within(stream, Duration::from_secs(2));
+        let mut stream = bounded_within(stream, HANG_GUARD);
         let mut request = Vec::new();
         let mut piece = [0_u8; 1024];
         while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -3237,20 +3165,21 @@ fn backend_capacity_refuses_a_second_job_request_without_spending_its_budget() {
             .expect("write held response head");
         first_head_tx.send(()).expect("first response head");
         release_rx
-            .recv_timeout(Duration::from_secs(3))
+            .recv_timeout(HANG_GUARD)
             .expect("release held response body");
         peer_listener
             .set_nonblocking(true)
             .expect("nonblocking listener");
         let no_second_peer = peer_listener
             .accept()
-            .expect_err("busy job refusal must not make a second connection")
+            .expect_err("the second request must not make a connection")
             .kind()
             == io::ErrorKind::WouldBlock;
         no_second_peer_tx
             .send(no_second_peer)
             .expect("second peer result");
-        stream.write_all(b"ok").expect("finish first response");
+        // The first request may have been stopped already.
+        let _ = stream.write_all(b"ok");
     });
 
     let clock = LabClock::default().shared();
@@ -3260,7 +3189,7 @@ fn backend_capacity_refuses_a_second_job_request_without_spending_its_budget() {
     let allocator = Allocator::off();
     let jobs = Jobs::new(JobsParts {
         stop: stop.clone(),
-        window: Window::new((*gate).clone(), stop.clone(), clock.clone(), REPLAY_TIME),
+        window: Window::new((*gate).clone(), stop.clone(), clock.clone(), DORMANT_TIME),
         allocator: allocator.clone(),
         clock: clock.clone(),
         gate: (*gate).clone(),
@@ -3277,8 +3206,21 @@ fn backend_capacity_refuses_a_second_job_request_without_spending_its_budget() {
     ));
     let net = Arc::new(VirtualNet::new());
     let inbound = net.listen("127.0.0.1:18084".parse().expect("virtual listener"));
-    let backend = ImpersonateBackend::spawn("chrome-149", &[]).expect("backend");
-    let settings = ConnSettings::new(Duration::from_secs(2), Duration::from_secs(2));
+    let backend = ImpersonateBackend::spawn_with_limits(
+        "chrome-149",
+        &[],
+        1024 * 1024,
+        teapot_impersonate::Concurrency {
+            per_host: 1,
+            queue: match mode {
+                BehindHeld::QueueFull => 0,
+                BehindHeld::JobStop => 1,
+            },
+        },
+    )
+    .expect("backend");
+    let watch = Arc::clone(&backend);
+    let settings = ConnSettings::new(HANG_GUARD, HANG_GUARD);
     let mut relay = RelayParts::new(Arc::clone(&gate), vec![inbound.addr()]);
     relay.backends = backend_choice();
     relay.impersonate = Some(backend);
@@ -3303,15 +3245,13 @@ fn backend_capacity_refuses_a_second_job_request_without_spending_its_budget() {
             "GET /held HTTP/1.1\r\nHost: {HOST}:{}\r\nUser-Agent: {FIREFOX_UA}\r\nConnection: close\r\n\r\n",
             address.port()
         );
-        let mut first_client = run_net.client(inbound.addr()).expect("first job client");
-        let (first_server, _) = inbound.accept().await.expect("accept first job client");
-        let first_ctx = Arc::clone(&ctx);
-        let mut first_relay = cx
-            .spawn(move |cx| async move {
+        let serve = |server| {
+            let ctx = Arc::clone(&ctx);
+            cx.spawn(move |cx| async move {
                 Box::pin(serve_http1(
                     &cx,
-                    &first_ctx,
-                    first_server,
+                    &ctx,
+                    server,
                     ConnInfo {
                         facts: ConnectionFacts::default(),
                         role: ListenerRole::Job(Origin::Crawl),
@@ -3321,7 +3261,11 @@ fn backend_capacity_refuses_a_second_job_request_without_spending_its_budget() {
                 ))
                 .await
             })
-            .expect("first relay task");
+            .expect("relay task")
+        };
+        let mut first_client = run_net.client(inbound.addr()).expect("first job client");
+        let (first_server, _) = inbound.accept().await.expect("accept first job client");
+        let mut first_relay = serve(first_server);
         first_client
             .write_all(request.as_bytes())
             .await
@@ -3329,10 +3273,7 @@ fn backend_capacity_refuses_a_second_job_request_without_spending_its_budget() {
         let mut first_response = cx
             .spawn(move |_cx| async move {
                 let mut response = Vec::new();
-                first_client
-                    .read_to_end(&mut response)
-                    .await
-                    .expect("read first job response");
+                let _ = first_client.read_to_end(&mut response).await;
                 response
             })
             .expect("first response task");
@@ -3350,60 +3291,86 @@ fn backend_capacity_refuses_a_second_job_request_without_spending_its_budget() {
 
         let mut second_client = run_net.client(inbound.addr()).expect("second job client");
         let (second_server, _) = inbound.accept().await.expect("accept second job client");
-        let second_ctx = Arc::clone(&ctx);
-        let mut second_relay = cx
-            .spawn(move |cx| async move {
-                Box::pin(serve_http1(
-                    &cx,
-                    &second_ctx,
-                    second_server,
-                    ConnInfo {
-                        facts: ConnectionFacts::default(),
-                        role: ListenerRole::Job(Origin::Crawl),
-                        first: Vec::new(),
-                        inside_tunnel: false,
-                    },
-                ))
-                .await
-            })
-            .expect("second relay task");
+        let mut second_relay = serve(second_server);
         second_client
             .write_all(request.as_bytes())
             .await
             .expect("write second job request");
+        if matches!(mode, BehindHeld::JobStop) {
+            // The second request waits in the transport for the host's one
+            // turn; the job's stop must end it there.
+            assert!(
+                watch.wait_until_waiting_for_turn(1, HANG_GUARD),
+                "the second request waits for a turn"
+            );
+            assert!(
+                run_jobs
+                    .stop_job(job.id(), "stop while a request waits for a turn")
+                    .is_some(),
+                "the job was running"
+            );
+        }
         let mut second_response = Vec::new();
         second_client
             .read_to_end(&mut second_response)
             .await
-            .expect("read busy refusal");
+            .expect("read the second answer");
         second_relay.join(&cx).await.expect("second relay ends");
+        let second = String::from_utf8_lossy(&second_response).into_owned();
+        match mode {
+            BehindHeld::QueueFull => {
+                assert!(second.starts_with("HTTP/1.1 403"), "{second}");
+                assert!(second.contains("backend-refused"), "{second}");
+                let counters = job.counters();
+                assert_eq!(
+                    (counters.sent, counters.units),
+                    (1, 1),
+                    "a full queue refuses before the second request's budget and pass unit"
+                );
+            }
+            BehindHeld::JobStop => {
+                assert!(!second.starts_with("HTTP/1.1 200"), "{second}");
+                assert!(second.contains("stop"), "the stop ended it: {second}");
+            }
+        }
         assert!(
-            second_response.starts_with(b"HTTP/1.1 403"),
-            "{second_response:?}"
-        );
-        let counters = job.counters();
-        assert_eq!(
-            (counters.sent, counters.units),
-            (1, 1),
-            "busy refusal preserves the second request budget and pass unit"
+            watch.wait_until_waiting_for_turn(0, HANG_GUARD),
+            "nothing waits for a turn"
         );
 
         release_tx.send(()).expect("release first response");
         assert!(
             no_second_peer_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("second peer assertion")
+                .recv_timeout(HANG_GUARD)
+                .expect("second peer assertion"),
+            "the second request reached no host"
         );
         let first_bytes = first_response.join(&cx).await.expect("first response ends");
         first_relay.join(&cx).await.expect("first relay ends");
-        assert!(first_bytes.starts_with(b"HTTP/1.1 200"), "{first_bytes:?}");
-
-        let outcome = handle.finish(json!({}));
-        assert_eq!((outcome.counters.sent, outcome.counters.units), (1, 1));
+        if matches!(mode, BehindHeld::QueueFull) {
+            assert!(first_bytes.starts_with(b"HTTP/1.1 200"), "{first_bytes:?}");
+            let outcome = handle.finish(json!({}));
+            assert_eq!((outcome.counters.sent, outcome.counters.units), (1, 1));
+        }
         run_jobs.shutdown("capacity test complete");
         peers.stop(&cx).await;
     });
     peer.join().expect("held job peer");
+}
+
+/// bn-8og9q: with no room to wait, a second request to a host whose turns
+/// are all taken is refused with the reason, before its budget and pass
+/// unit are spent and before any byte is sent.
+#[test]
+fn a_full_queue_refuses_a_job_request_without_spending_its_budget() {
+    job_request_behind_a_held_request(BehindHeld::QueueFull);
+}
+
+/// bn-8og9q: a job's stop ends its request waiting for a turn there and
+/// then, with nothing sent; the wait does not run out its head timer.
+#[test]
+fn a_job_stop_ends_its_request_waiting_for_a_turn_with_nothing_sent() {
+    job_request_behind_a_held_request(BehindHeld::JobStop);
 }
 
 // ---- bn-3a3c (review cr-11s8az, th-1daphz): the sandbox gate takes part in

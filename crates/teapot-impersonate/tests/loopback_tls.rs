@@ -13,8 +13,9 @@ use rcgen::{
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use teapot_impersonate::{
-    AlpnPolicy, AuthorizationGate, BodyFraming, BrowserProfile, ImpersonateClient, Method,
-    Protocol, Request, RequestScope,
+    AddressEvidence, AlpnPolicy, AuthorizationGate, BodyFraming, BrowserProfile, DEFAULT_PER_HOST,
+    ImpersonateClient, Method, Protocol, Request, RequestCancellation, RequestScope,
+    TransactionEvidence,
 };
 use teapot_test_support::sock::bounded_within;
 
@@ -283,10 +284,11 @@ fn send_with_trust(
     let (address, server) = serve_tls_once(server);
     let gate = AuthorizationGate::new();
     let client = ImpersonateClient::spawn(gate.clone(), trust).expect("spawn trusted worker");
+    let request = request(&gate, address, insecure);
     let result = client
-        .try_reserve()
+        .reserve(&request.scope)
         .expect("reserve trusted worker")
-        .send(request(&gate, address, insecure))
+        .send(request)
         .and_then(|response| response.body.collect_limited(2));
     let reached_http = server.join().expect("join TLS server");
     (result, reached_http)
@@ -444,7 +446,7 @@ fn checked_address_and_profile_control_the_client_hello() {
             alpn: AlpnPolicy::Profile,
         };
         let error = client
-            .try_reserve()
+            .reserve(&request.scope)
             .expect("reserve backend")
             .send(request)
             .expect_err("capture peer closes during TLS handshake");
@@ -479,7 +481,7 @@ fn checked_address_and_profile_control_the_client_hello() {
             alpn: AlpnPolicy::Profile,
         };
         client
-            .try_reserve()
+            .reserve(&request.scope)
             .expect("reserve Chrome backend")
             .send(request)
             .expect_err("capture peer closes during Chrome TLS handshake");
@@ -572,7 +574,7 @@ fn send_recorded(
         alpn,
     };
     let response = client
-        .try_reserve()
+        .reserve(&request.scope)
         .expect("reserve backend")
         .send(request)
         .expect("response head");
@@ -697,4 +699,306 @@ fn http1_only_server_still_works_and_http1_only_policy_offers_http1() {
             "{head}"
         );
     }
+}
+
+/// bn-8og9q: what an HTTP/2 lab server saw over its one connection.
+#[derive(Debug, Default)]
+struct Streams {
+    /// Request streams opened.
+    opened: usize,
+    /// The most request streams open at once.
+    most_open: usize,
+    /// Streams answered.
+    answered: usize,
+    /// The streams held and never answered.
+    held: Vec<u32>,
+    /// `RST_STREAM`s from the client: stream and error code.
+    resets: Vec<(u32, u32)>,
+    /// Another connection was made to the server.
+    second_connection: bool,
+}
+
+/// bn-8og9q: one HTTP/2 lab connection. A stream whose `:path` is `/warm`
+/// is answered at once; one whose `:path` is `/hold` is never answered;
+/// every other stream is held until `gate` streams are
+/// open at once, then answered, as is every later one. Once `done` holds
+/// of what it saw, it reports it, then reads the connection out.
+fn serve_h2_streams(
+    server: Arc<ServerConfig>,
+    gate: usize,
+    done: fn(&Streams) -> bool,
+) -> (
+    SocketAddr,
+    std::sync::mpsc::Receiver<Streams>,
+    std::sync::mpsc::Receiver<u32>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind h2 listener");
+    let address = listener.local_addr().expect("h2 listener address");
+    let (report, reported) = std::sync::mpsc::sync_channel(1);
+    let (holding, held) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept the h2 client");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let stream = bounded_within(stream, Duration::from_secs(30));
+        let connection = ServerConnection::new(server).expect("server connection");
+        let mut tls = StreamOwned::new(connection, stream);
+        let mut preface = [0_u8; 24];
+        tls.read_exact(&mut preface).expect("HTTP/2 preface");
+        assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        tls.write_all(&h2_frame(4, 0, 0, &[]))
+            .expect("server SETTINGS");
+        let mut decoder = asupersync::http::h2::HpackDecoder::new();
+        let mut seen = Streams::default();
+        // Streams never answered, and streams answered once the gate opens.
+        let (mut kept, mut waiting): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
+        let mut open = false;
+        let answer = |tls: &mut StreamOwned<ServerConnection, _>, id: u32| {
+            tls.write_all(&h2_frame(1, 0x4, id, &[0x88]))
+                .expect("response HEADERS");
+            tls.write_all(&h2_frame(0, 0x1, id, b"ok"))
+                .expect("response DATA");
+            tls.flush().expect("flush response");
+        };
+        loop {
+            let mut header = [0_u8; 9];
+            if tls.read_exact(&mut header).is_err() {
+                break;
+            }
+            let len = usize::try_from(u32::from_be_bytes([0, header[0], header[1], header[2]]))
+                .expect("frame length");
+            let (kind, flags) = (header[3], header[4]);
+            let id = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff;
+            let mut payload = vec![0_u8; len];
+            tls.read_exact(&mut payload).expect("frame payload");
+            match kind {
+                4 if flags & 1 == 0 => {
+                    tls.write_all(&h2_frame(4, 1, 0, &[]))
+                        .expect("SETTINGS ACK");
+                }
+                6 if flags & 1 == 0 => {
+                    tls.write_all(&h2_frame(6, 1, 0, &payload))
+                        .expect("PING ACK");
+                }
+                3 => {
+                    let code = u32::from_be_bytes(payload[..4].try_into().expect("code"));
+                    seen.resets.push((id, code));
+                    kept.retain(|stream| *stream != id);
+                    waiting.retain(|stream| *stream != id);
+                }
+                1 => {
+                    let path = request_path(&mut decoder, flags, &payload);
+                    seen.opened += 1;
+                    if path == "/warm" {
+                        answer(&mut tls, id);
+                        seen.answered += 1;
+                        continue;
+                    }
+                    if path == "/hold" {
+                        kept.push(id);
+                        seen.held.push(id);
+                        let _ = holding.send(id);
+                    } else {
+                        waiting.push(id);
+                    }
+                    seen.most_open = seen.most_open.max(kept.len() + waiting.len());
+                    open |= kept.len() + waiting.len() >= gate;
+                    if open {
+                        for stream in std::mem::take(&mut waiting) {
+                            answer(&mut tls, stream);
+                            seen.answered += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            seen.second_connection |= listener.accept().is_ok();
+            if done(&seen) {
+                break;
+            }
+        }
+        let mut goaway = 0x7fff_ffff_u32.to_be_bytes().to_vec();
+        goaway.extend_from_slice(&[0, 0, 0, 0]);
+        let _ = tls.write_all(&h2_frame(7, 0, 0, &goaway));
+        let _ = tls.flush();
+        report.send(seen).expect("report what the server saw");
+        let mut rest = [0_u8; 1024];
+        while matches!(tls.read(&mut rest), Ok(count) if count > 0) {}
+    });
+    (address, reported, held)
+}
+
+/// The `:path` of a request HEADERS frame (one frame carries the block).
+fn request_path(
+    decoder: &mut asupersync::http::h2::HpackDecoder,
+    flags: u8,
+    payload: &[u8],
+) -> String {
+    assert_ne!(flags & 0x4, 0, "one HEADERS frame carries the block");
+    let mut block = payload;
+    let pad = if flags & 0x8 == 0 {
+        0
+    } else {
+        let pad = usize::from(block[0]);
+        block = &block[1..];
+        pad
+    };
+    if flags & 0x20 != 0 {
+        block = &block[5..];
+    }
+    let mut bytes = asupersync::bytes::Bytes::copy_from_slice(&block[..block.len() - pad]);
+    decoder
+        .decode(&mut bytes)
+        .expect("HPACK header block")
+        .into_iter()
+        .find(|h| h.name == ":path")
+        .map_or_else(String::new, |h| h.value)
+}
+
+/// A GET of `path` to `parity.test` at `address`, its Host field the TLS
+/// name and port, so the hello offers h2.
+fn h2_request(gate: &AuthorizationGate, address: SocketAddr, path: &str) -> Request {
+    let scope = RequestScope {
+        profile: BrowserProfile::Chrome(149),
+        method: Method::Get,
+        framing: BodyFraming::None,
+        scheme: "https".to_owned(),
+        tls_server_name: "parity.test".to_owned(),
+        checked_addr: address,
+        host_header: format!("parity.test:{}", address.port()),
+        path_and_query: path.to_owned(),
+        user_agent: CHROME_UA.to_owned(),
+        headers: Vec::new(),
+        accept_invalid_certificate: false,
+    };
+    Request {
+        authorization: gate
+            .authorize_for(Duration::from_secs(30), &scope)
+            .expect("authorize h2 request"),
+        scope,
+        body: Vec::new(),
+        alpn: AlpnPolicy::Profile,
+    }
+}
+
+/// One request alone first, so the pool knows the host speaks h2: wreq
+/// dials once per request that starts before the first handshake has
+/// negotiated ALPN, then keeps the first h2 connection.
+fn warm(client: &ImpersonateClient, gate: &AuthorizationGate, address: SocketAddr) {
+    let request = h2_request(gate, address, "/warm");
+    let response = client
+        .reserve(&request.scope)
+        .expect("reserve")
+        .send(request)
+        .expect("the warming request");
+    assert_eq!(response.protocol, Protocol::Http2);
+    assert_eq!(response.address_evidence, AddressEvidence::FreshCheckedDial);
+    assert_eq!(response.body.collect_limited(2).expect("body"), b"ok");
+}
+
+/// How long a test waits for what its lab has already decided.
+const HANG_GUARD: Duration = Duration::from_secs(30);
+
+/// bn-8og9q: eight GETs at once to one HTTP/2 host all succeed over one
+/// connection, and the host never has more streams open than the per-host
+/// limit. The lab holds each stream until the limit is open at once.
+#[test]
+fn concurrent_gets_over_h2_share_one_connection_up_to_the_per_host_limit() {
+    let fixture = tls_fixture_with_alpn("parity.test", &[b"h2"]);
+    let (address, seen, _held) =
+        serve_h2_streams(fixture.server, DEFAULT_PER_HOST, |seen| seen.answered == 9);
+    let gate = AuthorizationGate::new();
+    let client = Arc::new(
+        ImpersonateClient::spawn(gate.clone(), &[fixture.root]).expect("spawn private worker"),
+    );
+    warm(&client, &gate, address);
+    let senders: Vec<_> = (0..8)
+        .map(|_| {
+            let (client, request) = (Arc::clone(&client), h2_request(&gate, address, "/"));
+            thread::spawn(move || {
+                let response = client.reserve(&request.scope)?.send(request)?;
+                assert_eq!(response.protocol, Protocol::Http2);
+                response.body.collect_limited(2)
+            })
+        })
+        .collect();
+    for sender in senders {
+        assert_eq!(
+            sender.join().expect("sender").expect("a GET over h2"),
+            b"ok"
+        );
+    }
+    let seen = seen.recv_timeout(HANG_GUARD).expect("the lab's report");
+    assert_eq!((seen.opened, seen.answered), (9, 9), "{seen:?}");
+    assert_eq!(
+        seen.most_open, DEFAULT_PER_HOST,
+        "streams open at once: {seen:?}"
+    );
+    assert!(!seen.second_connection, "one connection: {seen:?}");
+    assert!(seen.resets.is_empty(), "{seen:?}");
+}
+
+/// bn-8og9q: cancelling one request resets its own stream (`RST_STREAM`,
+/// `CANCEL`). The request beside it completes on the same connection, and
+/// the next request reuses that connection: the client is not dropped.
+#[test]
+fn cancelling_one_h2_request_resets_its_stream_and_the_connection_goes_on() {
+    let fixture = tls_fixture_with_alpn("parity.test", &[b"h2"]);
+    let (address, seen, holding) = serve_h2_streams(fixture.server, 1, |seen| {
+        seen.answered == 3 && !seen.resets.is_empty()
+    });
+    let gate = AuthorizationGate::new();
+    let client = Arc::new(
+        ImpersonateClient::spawn(gate.clone(), &[fixture.root]).expect("spawn private worker"),
+    );
+    warm(&client, &gate, address);
+    let cancellation = RequestCancellation::new();
+    let held = {
+        let (client, cancellation) = (Arc::clone(&client), cancellation.clone());
+        let request = h2_request(&gate, address, "/hold");
+        thread::spawn(move || {
+            client
+                .reserve(&request.scope)?
+                .send_controlled(request, &cancellation)
+                .map(|_| ())
+        })
+    };
+    let beside = h2_request(&gate, address, "/beside");
+    let beside = client
+        .reserve(&beside.scope)
+        .expect("reserve")
+        .send(beside)
+        .expect("the request beside it");
+    assert_eq!(beside.body.collect_limited(2).expect("body"), b"ok");
+    // The lab holds the stream: cut it.
+    holding
+        .recv_timeout(HANG_GUARD)
+        .expect("the lab holds the stream");
+    assert_eq!(cancellation.cancel(), TransactionEvidence::Started);
+    let error = held
+        .join()
+        .expect("held sender")
+        .expect_err("the cancelled request ends");
+    assert!(error.contains("cancelled"), "{error}");
+
+    let next = h2_request(&gate, address, "/next");
+    let next = client
+        .reserve(&next.scope)
+        .expect("reserve")
+        .send(next)
+        .expect("the next request");
+    assert_eq!(next.protocol, Protocol::Http2);
+    assert_eq!(next.address_evidence, AddressEvidence::ReusedExactTransport);
+    assert_eq!(next.body.collect_limited(2).expect("body"), b"ok");
+
+    let seen = seen.recv_timeout(HANG_GUARD).expect("the lab's report");
+    assert_eq!((seen.opened, seen.answered), (4, 3), "{seen:?}");
+    assert_eq!(seen.held.len(), 1, "{seen:?}");
+    assert_eq!(
+        seen.resets,
+        [(seen.held[0], 0x8)],
+        "only the held stream, CANCEL: {seen:?}"
+    );
+    assert!(!seen.second_connection, "one connection: {seen:?}");
 }

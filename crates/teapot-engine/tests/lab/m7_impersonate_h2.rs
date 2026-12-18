@@ -746,3 +746,43 @@ fn chunk_extensions_and_trailers_bound_for_h2_are_refused_never_dropped() {
         wrong.join("\n")
     );
 }
+
+/// bn-8og9q (from bn-2xtfq): the replay path has no driver that refuses
+/// request trailers first, as the relay's does, so this pins the backend's
+/// own refusal (`checked_scope`) on its own. A replayed POST with trailers,
+/// bound for an h2-offering https host, is refused before the dial with
+/// the scope check's reason, and the origin never sees a connection.
+#[test]
+fn a_replayed_h2_bound_request_with_trailers_is_refused_by_the_backend_before_the_dial() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback origin");
+    let address = listener.local_addr().expect("origin address");
+    let clock = LabClock::default().shared();
+    let replay = tcp_replay_client(
+        clock.clone(),
+        &unbound(clock),
+        impersonate_choice(),
+        ImpersonateBackend::spawn("chrome-149", &[]).expect("backend"),
+        address,
+    );
+    let mut post = replay_post(address.port(), b"abc");
+    if let Message::Request { request, .. } = &mut post.message {
+        let mut trailers = teapot_core::flow::Headers::default();
+        trailers.push("x-approval", "yes");
+        request.trailers = Some(trailers);
+    }
+    let error = on_runtime(move |cx| async move { replay.send(&cx, &post).await })
+        .expect_err("refused before the dial");
+    let error = error.to_string();
+    assert!(
+        error.contains("request trailers cannot be sent without changing them"),
+        "{error}"
+    );
+    listener.set_nonblocking(true).expect("nonblocking origin");
+    assert_eq!(
+        listener
+            .accept()
+            .expect_err("the origin is never reached")
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}

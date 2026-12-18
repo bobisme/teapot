@@ -4,38 +4,289 @@
 //! every `wreq` type stay below the worker thread entry point.
 
 use std::{
-    collections::HashSet,
+    cell::{Cell, RefCell},
+    collections::{HashMap, HashSet},
     fmt,
     future::poll_fn,
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    rc::Rc,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
-    task::{Poll, Waker},
+    task::{Context, Poll, Waker},
     thread,
     time::{Duration, Instant},
 };
 
 use futures_util::StreamExt;
 
+/// The limit for one exchange, from its turn to the end of its body. The
+/// wait for a turn is cut by the request's own deadlines instead.
 const MAX_REQUEST_DURATION: Duration = Duration::from_secs(10);
 const RESPONSE_CHUNKS: usize = 4;
 const MAX_CHUNK_BYTES: usize = 64 * 1024;
+/// bn-8og9q: transport clients kept for reuse, one per exact transport
+/// identity. Past this an arbitrary one is dropped; its requests in flight
+/// keep their own handle.
+const MAX_CACHED_CLIENTS: usize = 64;
 static NEXT_GATE_ID: AtomicU64 = AtomicU64::new(1);
+
+tokio::task_local! {
+    /// bn-8og9q: how many times the checked resolver ran inside one
+    /// request's task, so that each request's address evidence is its own
+    /// even while other requests dial through the same client.
+    static REQUEST_DIALS: Cell<usize>;
+}
+
+/// bn-8og9q: the default requests in flight at once to one host, as
+/// `[jobs] concurrency`.
+pub const DEFAULT_PER_HOST: usize = 4;
+/// bn-8og9q: the default requests that may wait for a turn, all hosts
+/// together.
+pub const DEFAULT_QUEUE: usize = 64;
+
+/// bn-8og9q: how many requests the transport runs at once.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Concurrency {
+    /// Requests in flight at once to one host (scheme, TLS name and port).
+    /// At least one.
+    pub per_host: usize,
+    /// Requests that may wait for a turn, all hosts together. A request
+    /// past this is refused when it is reserved, before anything is sent.
+    pub queue: usize,
+}
+
+impl Default for Concurrency {
+    fn default() -> Self {
+        Self {
+            per_host: DEFAULT_PER_HOST,
+            queue: DEFAULT_QUEUE,
+        }
+    }
+}
+
+/// The host a request counts against: scheme, TLS name and port.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct HostKey {
+    scheme: String,
+    name: String,
+    port: u16,
+}
+
+impl From<&RequestScope> for HostKey {
+    fn from(scope: &RequestScope) -> Self {
+        Self {
+            scheme: scope.scheme.clone(),
+            name: scope.tls_server_name.clone(),
+            port: scope.checked_addr.port(),
+        }
+    }
+}
+
+struct HostSlots {
+    /// Reservations held for this host: in flight, waiting for a turn, or
+    /// not yet handed to the worker.
+    reserved: usize,
+    /// The host's turns, `per_host` of them, taken first come first served.
+    turns: Arc<tokio::sync::Semaphore>,
+}
+
+#[derive(Default)]
+struct AdmissionState {
+    hosts: HashMap<HostKey, HostSlots>,
+    /// Reservations past their host's `per_host`, all hosts together.
+    waiting: usize,
+    /// Requests in the worker waiting for a turn now.
+    turn_waits: usize,
+}
+
+/// bn-8og9q: the per-host limit and the bounded queue, shared by the
+/// callers (who reserve) and the worker (which takes a turn).
+struct Admission {
+    limits: Concurrency,
+    state: Mutex<AdmissionState>,
+    /// Signalled when `turn_waits` changes.
+    turn_waits_changed: std::sync::Condvar,
+}
+
+impl Admission {
+    fn new(limits: Concurrency) -> Self {
+        Self {
+            limits: Concurrency {
+                per_host: limits.per_host.max(1),
+                queue: limits.queue,
+            },
+            state: Mutex::new(AdmissionState::default()),
+            turn_waits_changed: std::sync::Condvar::new(),
+        }
+    }
+
+    fn add_turn_waits(&self, delta: isize) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.turn_waits = state.turn_waits.saturating_add_signed(delta);
+        drop(state);
+        self.turn_waits_changed.notify_all();
+    }
+
+    fn reserve(self: &Arc<Self>, key: HostKey) -> Result<Reservation, String> {
+        let Concurrency { per_host, queue } = self.limits;
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let AdmissionState { hosts, waiting, .. } = &mut *state;
+        let reserved = hosts.get(&key).map_or(0, |host| host.reserved);
+        let queued = reserved >= per_host;
+        if queued && *waiting >= queue {
+            return Err(format!(
+                "the impersonate backend's queue is full: {waiting} requests already wait for a turn ({per_host} at once to one host, at most {queue} waiting); retry when one ends"
+            ));
+        }
+        let host = hosts.entry(key.clone()).or_insert_with(|| HostSlots {
+            reserved: 0,
+            turns: Arc::new(tokio::sync::Semaphore::new(per_host)),
+        });
+        host.reserved += 1;
+        let turns = Arc::clone(&host.turns);
+        if queued {
+            *waiting += 1;
+        }
+        drop(state);
+        Ok(Reservation {
+            admission: Arc::clone(self),
+            turns,
+            key,
+        })
+    }
+
+    fn release(&self, key: &HostKey) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let AdmissionState { hosts, waiting, .. } = &mut *state;
+        if let Some(host) = hosts.get_mut(key) {
+            if host.reserved > self.limits.per_host {
+                *waiting -= 1;
+            }
+            host.reserved -= 1;
+            if host.reserved == 0 {
+                hosts.remove(key);
+            }
+        }
+        drop(state);
+    }
+}
+
+/// bn-8og9q: one request's place in the backend, from its reservation to
+/// the end of its response body. Dropping it frees the place.
+struct Reservation {
+    admission: Arc<Admission>,
+    turns: Arc<tokio::sync::Semaphore>,
+    key: HostKey,
+}
+
+impl fmt::Debug for Reservation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Reservation").finish_non_exhaustive()
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.admission.release(&self.key);
+    }
+}
+
+/// bn-8og9q (review cr-1roen9): wakers of the futures that wait on one
+/// signal. A wait registers through a [`WaitSlot`], and the slot removes its
+/// waker when the wait ends, however it ends: ready, or its future dropped
+/// by a `select!`, a cancel, a deadline or a panic of its task. So a signal
+/// that lives as long as the worker (stop, revocation) holds one waker per
+/// wait in progress, never one per request that ever waited.
+#[derive(Debug, Default)]
+struct Waiters {
+    inner: Mutex<WaiterMap>,
+}
+
+#[derive(Debug, Default)]
+struct WaiterMap {
+    next: u64,
+    wakers: HashMap<u64, Waker>,
+}
+
+impl Waiters {
+    fn lock(&self) -> std::sync::MutexGuard<'_, WaiterMap> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Wakes every wait in progress. Each stays registered until it ends or
+    /// polls again, so a wait woken for nothing waits on.
+    fn wake_all(&self) {
+        let wakers: Vec<Waker> = self.lock().wakers.values().cloned().collect();
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    /// Waits in progress.
+    fn len(&self) -> usize {
+        self.lock().wakers.len()
+    }
+}
+
+/// One wait's place in [`Waiters`], removed on drop.
+struct WaitSlot<'a> {
+    waiters: &'a Waiters,
+    id: Option<u64>,
+}
+
+impl<'a> WaitSlot<'a> {
+    const fn new(waiters: &'a Waiters) -> Self {
+        Self { waiters, id: None }
+    }
+
+    /// Ready once `ready` holds. `ready` is checked under the set's lock,
+    /// and a signal changes its state before it takes that lock to wake, so
+    /// a change between the check and the registration is not missed.
+    fn poll(&mut self, cx: &Context<'_>, ready: impl Fn() -> bool) -> Poll<()> {
+        if ready() {
+            return Poll::Ready(());
+        }
+        let mut map = self.waiters.lock();
+        if ready() {
+            return Poll::Ready(());
+        }
+        let id = *self.id.get_or_insert_with(|| {
+            let id = map.next;
+            map.next = map.next.wrapping_add(1);
+            id
+        });
+        match map.wakers.get_mut(&id) {
+            Some(waker) => waker.clone_from(cx.waker()),
+            None => {
+                map.wakers.insert(id, cx.waker().clone());
+            }
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for WaitSlot<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            self.waiters.lock().wakers.remove(&id);
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 struct WakeFlag {
     set: AtomicBool,
-    waiters: Mutex<Vec<Waker>>,
+    waiters: Waiters,
 }
 
 impl WakeFlag {
     fn set(&self) {
         self.set.store(true, Ordering::SeqCst);
-        self.wake_waiters();
+        self.waiters.wake_all();
     }
 
     fn is_set(&self) -> bool {
@@ -43,35 +294,15 @@ impl WakeFlag {
     }
 
     async fn wait(self: Arc<Self>) {
-        poll_fn(move |cx| {
-            if self.is_set() {
-                return Poll::Ready(());
-            }
-            let mut waiters = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
-            if self.is_set() {
-                return Poll::Ready(());
-            }
-            if !waiters.iter().any(|waker| waker.will_wake(cx.waker())) {
-                waiters.push(cx.waker().clone());
-            }
-            Poll::Pending
-        })
-        .await;
-    }
-
-    fn wake_waiters(&self) {
-        let waiters =
-            std::mem::take(&mut *self.waiters.lock().unwrap_or_else(PoisonError::into_inner));
-        for waker in waiters {
-            waker.wake();
-        }
+        let mut slot = WaitSlot::new(&self.waiters);
+        poll_fn(|cx| slot.poll(cx, || self.is_set())).await;
     }
 }
 
 #[derive(Debug, Default)]
 struct RevisionSignal {
     value: AtomicU64,
-    waiters: Mutex<Vec<Waker>>,
+    waiters: Waiters,
 }
 
 impl RevisionSignal {
@@ -81,33 +312,17 @@ impl RevisionSignal {
 
     fn advance(&self) {
         self.value.fetch_add(1, Ordering::SeqCst);
-        let waiters =
-            std::mem::take(&mut *self.waiters.lock().unwrap_or_else(PoisonError::into_inner));
-        for waker in waiters {
-            waker.wake();
-        }
+        self.waiters.wake_all();
     }
 
     async fn changed_from(self: Arc<Self>, observed: u64) {
-        poll_fn(move |cx| {
-            if self.current() != observed {
-                return Poll::Ready(());
-            }
-            let mut waiters = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
-            if self.current() != observed {
-                return Poll::Ready(());
-            }
-            if !waiters.iter().any(|waker| waker.will_wake(cx.waker())) {
-                waiters.push(cx.waker().clone());
-            }
-            Poll::Pending
-        })
-        .await;
+        let mut slot = WaitSlot::new(&self.waiters);
+        poll_fn(|cx| slot.poll(cx, || self.current() != observed)).await;
     }
 }
 
 /// A browser family and major version chosen to agree with a client User-Agent.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum BrowserProfile {
     Chrome(u16),
     Firefox(u16),
@@ -688,8 +903,6 @@ pub enum AddressEvidence {
 pub struct ResponseBody {
     rx: mpsc::Receiver<Vec<u8>>,
     terminal: Arc<Mutex<Option<String>>>,
-    busy: Arc<AtomicBool>,
-    released: AtomicBool,
 }
 
 impl ResponseBody {
@@ -702,7 +915,6 @@ impl ResponseBody {
     pub fn recv(&self) -> Result<Option<Vec<u8>>, String> {
         self.rx.recv().map_or_else(
             |_| {
-                self.release();
                 self.terminal
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -744,18 +956,6 @@ impl ResponseBody {
         }
         Ok(body)
     }
-
-    fn release(&self) {
-        if !self.released.swap(true, Ordering::AcqRel) {
-            self.busy.store(false, Ordering::Release);
-        }
-    }
-}
-
-impl Drop for ResponseBody {
-    fn drop(&mut self) {
-        self.release();
-    }
 }
 
 struct ResponseHead {
@@ -766,31 +966,51 @@ struct ResponseHead {
     protocol: Protocol,
 }
 
+struct SendCommand {
+    request: Box<Request>,
+    cancellation: RequestCancellation,
+    /// Held by the request's task until it ends; its turn is taken there.
+    reservation: Reservation,
+    head: mpsc::SyncSender<Result<ResponseHead, String>>,
+    body: mpsc::SyncSender<Vec<u8>>,
+    terminal: Arc<Mutex<Option<String>>>,
+}
+
 enum Command {
-    Send {
-        request: Box<Request>,
-        cancellation: RequestCancellation,
-        head: mpsc::SyncSender<Result<ResponseHead, String>>,
-        body: mpsc::SyncSender<Vec<u8>>,
-        terminal: Arc<Mutex<Option<String>>>,
-    },
+    Send(Box<SendCommand>),
     Shutdown,
 }
 
-/// Synchronous facade over a `wreq` client owned by one private Tokio thread.
+/// Synchronous facade over `wreq` clients owned by one private Tokio thread.
+///
+/// bn-8og9q: the worker runs every request as its own task, at most
+/// [`Concurrency::per_host`] at once to one host; the others wait for a
+/// turn, and at most [`Concurrency::queue`] wait in all.
 pub struct ImpersonateClient {
-    tx: mpsc::SyncSender<Command>,
+    tx: tokio::sync::mpsc::UnboundedSender<Command>,
     gate_id: u64,
     generation: Arc<RevisionSignal>,
-    busy: Arc<AtomicBool>,
+    admission: Arc<Admission>,
     stop: Arc<WakeFlag>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
-/// Exclusive backend capacity acquired before the final authorization/spend.
+/// Waits registered on a client's long-lived signals: see
+/// [`ImpersonateClient::control_waiters`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ControlWaiters {
+    /// On the gate's revocation generation.
+    pub revocation: usize,
+    /// On the client's stop.
+    pub stop: usize,
+}
+
+/// A request's place in the backend, reserved before the caller's final
+/// authorization and spend: one in flight to its host, or one waiting for a
+/// turn. Dropping it unused frees the place.
 pub struct SendPermit<'a> {
     client: PermitClient<'a>,
-    release_on_drop: bool,
+    reservation: Reservation,
 }
 
 enum PermitClient<'a> {
@@ -934,7 +1154,6 @@ impl RequestCancellation {
 struct WirePauseState {
     arrived: bool,
     released: bool,
-    waiters: Vec<Waker>,
 }
 
 /// One-shot test barrier at a named worker dispatch seam.
@@ -942,35 +1161,30 @@ struct WirePauseState {
 #[doc(hidden)]
 #[derive(Clone, Debug, Default)]
 pub struct WireDispatchPause {
-    shared: Arc<(std::sync::Condvar, Mutex<WirePauseState>)>,
+    shared: Arc<(std::sync::Condvar, Mutex<WirePauseState>, Waiters)>,
 }
 
 #[cfg(feature = "test-hooks")]
 impl WireDispatchPause {
     async fn arrive_and_wait(&self) {
-        let (changed, state) = &*self.shared;
+        let (changed, state, waiters) = &*self.shared;
         state.lock().unwrap_or_else(PoisonError::into_inner).arrived = true;
         changed.notify_all();
+        let mut slot = WaitSlot::new(waiters);
         poll_fn(|cx| {
-            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.released {
-                return Poll::Ready(());
-            }
-            if !state
-                .waiters
-                .iter()
-                .any(|waker| waker.will_wake(cx.waker()))
-            {
-                state.waiters.push(cx.waker().clone());
-            }
-            Poll::Pending
+            slot.poll(cx, || {
+                state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .released
+            })
         })
         .await;
     }
 
     /// Waits until the worker reaches the configured dispatch seam.
     pub fn wait_until_arrived(&self) {
-        let (changed, state) = &*self.shared;
+        let (changed, state, _) = &*self.shared;
         let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
         while !state.arrived {
             state = changed.wait(state).unwrap_or_else(PoisonError::into_inner);
@@ -980,16 +1194,13 @@ impl WireDispatchPause {
 
     /// Releases the worker from the configured dispatch seam.
     pub fn release(&self) {
-        let (changed, state) = &*self.shared;
-        let waiters = {
-            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.released = true;
-            std::mem::take(&mut state.waiters)
-        };
+        let (changed, state, waiters) = &*self.shared;
+        state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .released = true;
         changed.notify_all();
-        for waker in waiters {
-            waker.wake();
-        }
+        waiters.wake_all();
     }
 }
 
@@ -1011,10 +1222,25 @@ impl ImpersonateClient {
     /// Returns an error when an anchor cannot be used or the OS thread or
     /// Tokio runtime cannot start.
     pub fn spawn(gate: AuthorizationGate, trust_anchors: &[Vec<u8>]) -> Result<Self, String> {
+        Self::spawn_with(gate, trust_anchors, Concurrency::default())
+    }
+
+    /// [`Self::spawn`] with the requests it runs at once (bn-8og9q).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when an anchor cannot be used or the OS thread or
+    /// Tokio runtime cannot start.
+    pub fn spawn_with(
+        gate: AuthorizationGate,
+        trust_anchors: &[Vec<u8>],
+        concurrency: Concurrency,
+    ) -> Result<Self, String> {
         let trust = explicit_cert_store(trust_anchors)?;
         Self::spawn_inner(
             gate,
             trust,
+            concurrency,
             #[cfg(feature = "test-hooks")]
             WorkerPauses::default(),
         )
@@ -1030,6 +1256,7 @@ impl ImpersonateClient {
         let client = Self::spawn_inner(
             gate,
             explicit_cert_store(&[])?,
+            Concurrency::default(),
             WorkerPauses {
                 before_connect: Some(pause.clone()),
                 ..WorkerPauses::default()
@@ -1049,6 +1276,7 @@ impl ImpersonateClient {
         let client = Self::spawn_inner(
             gate,
             explicit_cert_store(&[])?,
+            Concurrency::default(),
             WorkerPauses {
                 before_start: Some(pause.clone()),
                 ..WorkerPauses::default()
@@ -1068,6 +1296,7 @@ impl ImpersonateClient {
         let client = Self::spawn_inner(
             gate,
             explicit_cert_store(&[])?,
+            Concurrency::default(),
             WorkerPauses {
                 after_response_head: Some(pause.clone()),
                 ..WorkerPauses::default()
@@ -1079,9 +1308,10 @@ impl ImpersonateClient {
     fn spawn_inner(
         gate: AuthorizationGate,
         trust: wreq::tls::trust::CertStore,
+        concurrency: Concurrency,
         #[cfg(feature = "test-hooks")] pauses: WorkerPauses,
     ) -> Result<Self, String> {
-        let (tx, rx) = mpsc::sync_channel(0);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let gate_id = gate.gate_id;
         let generation = gate.generation;
@@ -1111,44 +1341,91 @@ impl ImpersonateClient {
             tx,
             gate_id,
             generation,
-            busy: Arc::new(AtomicBool::new(false)),
+            admission: Arc::new(Admission::new(concurrency)),
             stop,
             worker: Some(worker),
         })
     }
 
-    /// Acquires the sole request slot before the caller performs its final spend.
+    /// The requests this transport runs at once.
+    #[must_use]
+    pub fn concurrency(&self) -> Concurrency {
+        self.admission.limits
+    }
+
+    /// bn-8og9q (review cr-1roen9): the waits registered now on the
+    /// revocation signal and on the client's stop, both of which live as
+    /// long as the client. One per request in the worker at most, so 0 at
+    /// rest.
+    #[must_use]
+    pub fn control_waiters(&self) -> ControlWaiters {
+        ControlWaiters {
+            revocation: self.generation.waiters.len(),
+            stop: self.stop.waiters.len(),
+        }
+    }
+
+    /// Requests in the worker waiting for a turn on their host now.
+    #[must_use]
+    pub fn waiting_for_turn(&self) -> usize {
+        self.admission
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .turn_waits
+    }
+
+    /// Waits at most `bound` until `count` requests wait for a turn, and
+    /// says whether they do. For tests that act on a waiting request.
+    #[doc(hidden)]
+    #[must_use]
+    #[allow(
+        clippy::significant_drop_tightening,
+        reason = "the guard moves into the condition wait"
+    )]
+    pub fn wait_until_waiting_for_turn(&self, count: usize, bound: Duration) -> bool {
+        let state = self
+            .admission
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (state, _) = self
+            .admission
+            .turn_waits_changed
+            .wait_timeout_while(state, bound, |state| state.turn_waits != count)
+            .unwrap_or_else(PoisonError::into_inner);
+        let waiting = state.turn_waits;
+        drop(state);
+        waiting == count
+    }
+
+    /// Reserves a place for a request with `scope` before the caller
+    /// performs its final spend: in flight to its host, or waiting for a
+    /// turn. It never waits.
     ///
     /// # Errors
     ///
-    /// Returns an error while another response is still in flight or undrained.
-    pub fn try_reserve(&self) -> Result<SendPermit<'_>, String> {
-        self.busy
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| {
-                "impersonate backend busy; re-enter the gate before retrying".to_owned()
-            })?;
+    /// The queue is full: [`Concurrency::queue`] requests already wait.
+    pub fn reserve(&self, scope: &RequestScope) -> Result<SendPermit<'_>, String> {
         Ok(SendPermit {
+            reservation: self.admission.reserve(HostKey::from(scope))?,
             client: PermitClient::Borrowed(self),
-            release_on_drop: true,
         })
     }
 
-    /// Acquires an owned sole request slot that can be carried by a dormant
-    /// transaction before its caller performs final accounting spends.
+    /// [`Self::reserve`], owned, so that a dormant transaction can carry it
+    /// to its final accounting spends.
     ///
     /// # Errors
     ///
-    /// Returns an error while another response is still in flight or undrained.
-    pub fn try_reserve_owned(self: &Arc<Self>) -> Result<SendPermit<'static>, String> {
-        self.busy
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| {
-                "impersonate backend busy; re-enter the gate before retrying".to_owned()
-            })?;
+    /// The queue is full: [`Concurrency::queue`] requests already wait.
+    pub fn reserve_owned(
+        self: &Arc<Self>,
+        scope: &RequestScope,
+    ) -> Result<SendPermit<'static>, String> {
         Ok(SendPermit {
+            reservation: self.admission.reserve(HostKey::from(scope))?,
             client: PermitClient::Owned(Arc::clone(self)),
-            release_on_drop: true,
         })
     }
 }
@@ -1190,61 +1467,60 @@ impl SendPermit<'_> {
 
     /// Dispatches one fully authorized request with per-transaction
     /// cancellation. Cancellation and every authorization deadline remain
-    /// live through the complete transport send and response-head wait.
+    /// live through the wait for a turn on the request's host (bn-8og9q),
+    /// the complete transport send and the response-head wait. A request
+    /// cut while it waits for a turn never started: its evidence stays
+    /// [`TransactionEvidence::Dormant`].
     ///
     /// # Errors
     ///
     /// Returns an authorization, worker, connection, TLS, response-head, or
     /// cancellation error.
     pub fn send_controlled(
-        mut self,
+        self,
         request: Request,
         cancellation: &RequestCancellation,
     ) -> Result<Response, String> {
-        let client = self.client.get();
+        let Self {
+            client,
+            reservation,
+        } = self;
+        let client = client.get();
+        if reservation.key != HostKey::from(&request.scope) {
+            return Err("the request is not for the host its place was reserved for".to_owned());
+        }
         validate_authorization(&request, &client.generation, client.gate_id, true)?;
-        let busy = Arc::clone(&client.busy);
         let (head_tx, head_rx) = mpsc::sync_channel(1);
         let (body_tx, body_rx) = mpsc::sync_channel(RESPONSE_CHUNKS);
         let terminal = Arc::new(Mutex::new(None));
         if cancellation.is_cancelled() {
             return Err("impersonate request was cancelled before dispatch".to_owned());
         }
-        if let Err(error) = client.tx.send(Command::Send {
-            request: Box::new(request),
-            cancellation: cancellation.clone(),
-            head: head_tx,
-            body: body_tx,
-            terminal: terminal.clone(),
-        }) {
-            let error = format!("impersonate worker stopped: {error}");
-            return Err(error);
-        }
+        client
+            .tx
+            .send(Command::Send(Box::new(SendCommand {
+                request: Box::new(request),
+                cancellation: cancellation.clone(),
+                reservation,
+                head: head_tx,
+                body: body_tx,
+                terminal: terminal.clone(),
+            })))
+            .map_err(|_| "impersonate worker stopped".to_owned())?;
         let head = head_rx
             .recv()
             .map_err(|error| format!("impersonate worker dropped response head: {error}"))??;
-        self.release_on_drop = false;
         Ok(Response {
             status: head.status,
             headers: head.headers,
             body: ResponseBody {
                 rx: body_rx,
                 terminal,
-                busy,
-                released: AtomicBool::new(false),
             },
             address_evidence: head.address_evidence,
             worker_thread: head.worker_thread,
             protocol: head.protocol,
         })
-    }
-}
-
-impl Drop for SendPermit<'_> {
-    fn drop(&mut self) {
-        if self.release_on_drop {
-            self.client.get().busy.store(false, Ordering::Release);
-        }
     }
 }
 
@@ -1258,9 +1534,21 @@ impl Drop for ImpersonateClient {
     }
 }
 
+/// What the private worker thread owns: the controls every request watches
+/// and the transport clients requests share.
+struct Worker {
+    generation: Arc<RevisionSignal>,
+    gate_id: u64,
+    stop: Arc<WakeFlag>,
+    trust: wreq::tls::trust::CertStore,
+    clients: RefCell<ClientCache>,
+    #[cfg(feature = "test-hooks")]
+    pauses: WorkerPauses,
+}
+
 #[allow(clippy::needless_pass_by_value)]
 fn worker_main(
-    rx: mpsc::Receiver<Command>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<Command>,
     ready_tx: mpsc::SyncSender<Result<(), String>>,
     generation: Arc<RevisionSignal>,
     gate_id: u64,
@@ -1277,38 +1565,36 @@ fn worker_main(
         return;
     };
     let _ = ready_tx.send(Ok(()));
-    let mut cached_client = None;
+    let worker = Rc::new(Worker {
+        generation,
+        gate_id,
+        stop,
+        trust,
+        clients: RefCell::new(ClientCache::default()),
+        #[cfg(feature = "test-hooks")]
+        pauses,
+    });
 
-    while let Ok(command) = rx.recv() {
-        match command {
-            Command::Send {
-                request,
-                cancellation,
-                head,
-                body,
-                terminal,
-            } => {
-                runtime.block_on(deliver_one(
-                    *request,
-                    cancellation,
-                    generation.clone(),
-                    gate_id,
-                    stop.clone(),
-                    &trust,
-                    &mut cached_client,
-                    head,
-                    body,
-                    terminal,
-                    #[cfg(feature = "test-hooks")]
-                    pauses.clone(),
-                ));
+    // bn-8og9q: every request is its own task, so requests run at once;
+    // each waits for a turn on its host inside its task.
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&runtime, async {
+        while let Some(command) = rx.recv().await {
+            match command {
+                Command::Send(send) => {
+                    tokio::task::spawn_local(deliver_one(Rc::clone(&worker), *send));
+                }
+                Command::Shutdown => break,
             }
-            Command::Shutdown => break,
         }
-    }
+    });
+    // The stop flag is set before Shutdown: every request still running
+    // ends promptly with an error its caller sees, never with a body cut
+    // short that would read as complete.
+    runtime.block_on(local);
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 struct TransportIdentity {
     profile: BrowserProfile,
     scheme: String,
@@ -1335,9 +1621,20 @@ impl From<&RequestScope> for TransportIdentity {
     }
 }
 
+/// bn-8og9q: one transport client per exact transport identity, shared by
+/// the requests that run at once.
+#[derive(Default)]
+struct ClientCache {
+    next_id: u64,
+    clients: HashMap<TransportIdentity, CachedClient>,
+}
+
 struct CachedClient {
-    identity: TransportIdentity,
+    /// Which client this is, so that a request forgets only the client it
+    /// used, never a newer one built for the same identity.
+    id: u64,
     client: wreq::Client,
+    /// Every checked-resolver call of this client, all requests together.
     resolver_calls: Arc<AtomicUsize>,
 }
 
@@ -1353,6 +1650,11 @@ struct CheckedResolver {
 impl wreq::dns::Resolve for CheckedResolver {
     fn resolve(&self, name: wreq::dns::Name) -> wreq::dns::Resolving {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        // bn-8og9q: also the calling request's own count. wreq starts a
+        // dial inside the poll of the request that needs it, so the call
+        // lands in that request's task; one made outside any request (a
+        // dial wreq finishes in the background) counts for the client only.
+        let _ = REQUEST_DIALS.try_with(|dials| dials.set(dials.get() + 1));
         if name.as_str() == self.expected_name {
             let checked_addr = self.checked_addr;
             #[cfg(feature = "test-hooks")]
@@ -1379,39 +1681,33 @@ impl wreq::dns::Resolve for CheckedResolver {
 }
 
 #[allow(
-    clippy::too_many_arguments,
-    reason = "one worker command is unpacked at the private runtime boundary"
+    clippy::future_not_send,
+    reason = "a request's task runs on the worker's LocalSet and shares its Rc state"
 )]
-async fn deliver_one(
-    request: Request,
-    cancellation: RequestCancellation,
-    generation: Arc<RevisionSignal>,
-    gate_id: u64,
-    stop: Arc<WakeFlag>,
-    trust: &wreq::tls::trust::CertStore,
-    cached_client: &mut Option<CachedClient>,
-    head: mpsc::SyncSender<Result<ResponseHead, String>>,
-    body: mpsc::SyncSender<Vec<u8>>,
-    terminal: Arc<Mutex<Option<String>>>,
-    #[cfg(feature = "test-hooks")] pauses: WorkerPauses,
-) {
-    let mut head = Some(head);
-    let result = send_one_with_options(
+async fn deliver_one(worker: Rc<Worker>, command: SendCommand) {
+    let SendCommand {
         request,
-        MAX_REQUEST_DURATION,
         cancellation,
-        generation,
-        gate_id,
-        stop,
-        trust,
-        cached_client,
-        false,
-        &mut head,
-        &body,
-        #[cfg(feature = "test-hooks")]
-        pauses,
-    )
-    .await;
+        reservation,
+        head,
+        body,
+        terminal,
+    } = command;
+    let mut head = Some(head);
+    let result = REQUEST_DIALS
+        .scope(
+            Cell::new(0),
+            send_one(
+                &worker,
+                *request,
+                MAX_REQUEST_DURATION,
+                cancellation,
+                &reservation,
+                &mut head,
+                &body,
+            ),
+        )
+        .await;
     if let Err(error) = result {
         if let Some(head) = head.take() {
             let _ = head.send(Err(error));
@@ -1419,72 +1715,124 @@ async fn deliver_one(
             *terminal.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
         }
     }
+    // The request's place is free once its exchange ended.
+    drop(reservation);
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn send_one_with_options(
+/// bn-8og9q: counts one request as waiting for a turn while it lives.
+struct TurnWait<'a>(&'a Admission);
+
+impl<'a> TurnWait<'a> {
+    fn new(admission: &'a Admission) -> Self {
+        admission.add_turn_waits(1);
+        Self(admission)
+    }
+}
+
+impl Drop for TurnWait<'_> {
+    fn drop(&mut self) {
+        self.0.add_turn_waits(-1);
+    }
+}
+
+/// How an exchange that started ended early.
+enum Ended {
+    /// This request alone was cut (its cancellation or a deadline): wreq
+    /// drops its response future, which resets its HTTP/2 stream
+    /// (`RST_STREAM`, `CANCEL`) or closes its HTTP/1 connection. The
+    /// client and every other request on it go on.
+    Cut(String),
+    /// Revocation, the client's stop or a transport error: the client this
+    /// request used is not reused.
+    Failed(String),
+}
+
+#[allow(
+    clippy::future_not_send,
+    reason = "a request's task runs on the worker's LocalSet and shares its Rc state"
+)]
+async fn send_one(
+    worker: &Worker,
     request: Request,
     max_duration: Duration,
     cancellation: RequestCancellation,
-    generation: Arc<RevisionSignal>,
-    gate_id: u64,
-    stop: Arc<WakeFlag>,
-    trust: &wreq::tls::trust::CertStore,
-    cached_client: &mut Option<CachedClient>,
-    claim: bool,
+    reservation: &Reservation,
     head: &mut Option<mpsc::SyncSender<Result<ResponseHead, String>>>,
     body: &mpsc::SyncSender<Vec<u8>>,
-    #[cfg(feature = "test-hooks")] pauses: WorkerPauses,
 ) -> Result<(), String> {
-    if let Err(error) = validate_authorization(&request, &generation, gate_id, claim) {
-        cached_client.take();
-        return Err(error);
-    }
-    let now = Instant::now();
-    let Some(configured_deadline) = now.checked_add(max_duration) else {
-        cached_client.take();
-        return Err("request deadline overflow".to_owned());
-    };
-    let absolute_deadline = request.authorization.valid_until.min(configured_deadline);
+    validate_authorization(&request, &worker.generation, worker.gate_id, false)?;
+    let valid_until = request.authorization.valid_until;
     let dispatch_deadline = request.authorization.dispatch_deadline.clone();
     let approved_generation = request.authorization.generation;
-    let result = tokio::select! {
+
+    // bn-8og9q: the wait for a turn on the host. Every control cuts it,
+    // and a request cut here never reached the start decision, so its
+    // evidence stays dormant: nothing was sent.
+    let waiting = TurnWait::new(&reservation.admission);
+    let _turn = tokio::select! {
         biased;
-        () = watch_dispatch_deadline(dispatch_deadline) => {
-            Err("request authorization dispatch deadline expired during transport".to_owned())
+        () = watch_dispatch_deadline(dispatch_deadline.clone()) => {
+            return Err(
+                "request authorization dispatch deadline expired while it waited for a turn"
+                    .to_owned(),
+            );
         }
-        () = tokio::time::sleep_until(tokio::time::Instant::from_std(absolute_deadline)) => {
-            Err("request exceeded its single absolute authorization deadline".to_owned())
+        () = tokio::time::sleep_until(tokio::time::Instant::from_std(valid_until)) => {
+            return Err("request authorization deadline expired while it waited for a turn".to_owned());
         }
-        () = Arc::clone(&generation).changed_from(approved_generation) => {
-            Err("request authorization was revoked during execution".to_owned())
+        () = Arc::clone(&worker.generation).changed_from(approved_generation) => {
+            return Err("request authorization was revoked while it waited for a turn".to_owned());
         }
-        () = Arc::clone(&stop).wait() => {
-            Err("impersonate client stopped during execution".to_owned())
+        () = Arc::clone(&worker.stop).wait() => {
+            return Err("impersonate client stopped while the request waited for a turn".to_owned());
         }
         () = cancellation.clone().cancelled() => {
-            Err("impersonate request was cancelled during execution".to_owned())
+            return Err("impersonate request was cancelled while it waited for a turn".to_owned());
         }
-        result = send_one_inner(
-            request,
-            cancellation,
-            generation,
-            WorkerTransport {
-                gate_id,
-                stop: &stop,
-                trust,
-                cached_client: &mut *cached_client,
-            },
-            head,
-            body,
-            #[cfg(feature = "test-hooks")]
-            pauses,
-        ) => result,
+        turn = Arc::clone(&reservation.turns).acquire_owned() => {
+            turn.map_err(|_| "the host's turns were closed".to_owned())?
+        }
     };
-    if result.is_err() {
-        cached_client.take();
+
+    drop(waiting);
+    let Some(exchange_deadline) = Instant::now().checked_add(max_duration) else {
+        return Err("request deadline overflow".to_owned());
+    };
+    let absolute_deadline = valid_until.min(exchange_deadline);
+    let mut used = None;
+    let result = tokio::select! {
+        biased;
+        () = watch_dispatch_deadline(dispatch_deadline) => Err(Ended::Cut(
+            "request authorization dispatch deadline expired during transport".to_owned(),
+        )),
+        () = tokio::time::sleep_until(tokio::time::Instant::from_std(absolute_deadline)) => {
+            Err(Ended::Cut(
+                "request exceeded its single absolute authorization deadline".to_owned(),
+            ))
+        }
+        () = Arc::clone(&worker.generation).changed_from(approved_generation) => Err(
+            Ended::Failed("request authorization was revoked during execution".to_owned()),
+        ),
+        () = Arc::clone(&worker.stop).wait() => Err(Ended::Failed(
+            "impersonate client stopped during execution".to_owned(),
+        )),
+        () = cancellation.clone().cancelled() => Err(Ended::Cut(
+            "impersonate request was cancelled during execution".to_owned(),
+        )),
+        result = send_one_inner(request, cancellation, worker, &mut used, head, body) => {
+            result.map_err(Ended::Failed)
+        }
+    };
+    match result {
+        Ok(()) => Ok(()),
+        Err(Ended::Cut(why)) => Err(why),
+        Err(Ended::Failed(why)) => {
+            if let Some((identity, id)) = used {
+                worker.forget(&identity, id);
+            }
+            Err(why)
+        }
     }
-    result
 }
 
 async fn watch_dispatch_deadline(deadline: Option<DispatchDeadline>) {
@@ -1493,13 +1841,6 @@ async fn watch_dispatch_deadline(deadline: Option<DispatchDeadline>) {
         return;
     };
     tokio::time::sleep_until(tokio::time::Instant::from_std(deadline.valid_until)).await;
-}
-
-struct WorkerTransport<'a> {
-    gate_id: u64,
-    stop: &'a WakeFlag,
-    trust: &'a wreq::tls::trust::CertStore,
-    cached_client: &'a mut Option<CachedClient>,
 }
 
 /// The wreq request for `request`: method, URI, body under its framing, and
@@ -1547,27 +1888,24 @@ fn wreq_request(
     Ok((builder, order))
 }
 
+#[allow(
+    clippy::future_not_send,
+    reason = "a request's task runs on the worker's LocalSet and shares its Rc state"
+)]
 async fn send_one_inner(
     mut request: Request,
     cancellation: RequestCancellation,
-    generation: Arc<RevisionSignal>,
-    transport: WorkerTransport<'_>,
+    worker: &Worker,
+    used: &mut Option<(TransportIdentity, u64)>,
     head: &mut Option<mpsc::SyncSender<Result<ResponseHead, String>>>,
     body: &mpsc::SyncSender<Vec<u8>>,
-    #[cfg(feature = "test-hooks")] pauses: WorkerPauses,
 ) -> Result<(), String> {
     validate_request_scope(&request.scope)?;
     validate_body(&request)?;
-    validate_authorization(&request, &generation, transport.gate_id, false)?;
+    validate_authorization(&request, &worker.generation, worker.gate_id, false)?;
     let http2 = request.offers_http2();
-    let (client, resolver_calls, resolver_calls_before, reused_identity) = exact_transport_client(
-        &request.scope,
-        http2,
-        transport.trust,
-        transport.cached_client,
-        #[cfg(feature = "test-hooks")]
-        pauses.before_connect.clone(),
-    )?;
+    let (client, client_dials, identity, id) = worker.client_for(&request.scope, http2)?;
+    *used = Some((identity, id));
 
     // Pass the exact URI validated before authorization. Passing a String lets
     // wreq fall back to url::Url and silently rewrite invalid raw paths.
@@ -1576,7 +1914,7 @@ async fn send_one_inner(
     let (builder, order) = wreq_request(&client, &mut request, url, http2)?;
 
     #[cfg(feature = "test-hooks")]
-    if let Some(pause) = pauses.before_start {
+    if let Some(pause) = &worker.pauses.before_start {
         pause.arrive_and_wait().await;
     }
     cancellation.authorize_transport_start(|| {
@@ -1584,10 +1922,10 @@ async fn send_one_inner(
         // the watchers around this future. A client stop that lands while
         // this poll is already past them must still leave the request
         // dormant.
-        if transport.stop.is_set() {
+        if worker.stop.is_set() {
             return Err("impersonate client stopped before dispatch".to_owned());
         }
-        validate_authorization(&request, &generation, transport.gate_id, false)
+        validate_authorization(&request, &worker.generation, worker.gate_id, false)
     })?;
 
     let response = builder
@@ -1597,7 +1935,7 @@ async fn send_one_inner(
         .map_err(|error| format!("send wreq request: {}", wreq_error_kind(&error)))?;
     cancellation.mark_response_head();
     #[cfg(feature = "test-hooks")]
-    if let Some(pause) = pauses.after_response_head {
+    if let Some(pause) = &worker.pauses.after_response_head {
         pause.arrive_and_wait().await;
     }
     let protocol = match response.version() {
@@ -1607,22 +1945,7 @@ async fn send_one_inner(
     };
     let status = response.status().as_u16();
     let headers = filtered_response_headers(response.headers())?;
-    let resolver_calls_after = resolver_calls.load(Ordering::SeqCst);
-    let resolver_delta = resolver_calls_after
-        .checked_sub(resolver_calls_before)
-        .ok_or_else(|| "checked resolver call counter moved backwards".to_owned())?;
-    let address_evidence = match (reused_identity, resolver_delta) {
-        (_, 1) => AddressEvidence::FreshCheckedDial,
-        (true, 0) => AddressEvidence::ReusedExactTransport,
-        (false, 0) => {
-            return Err("fresh impersonate client did not use the checked resolver".to_owned());
-        }
-        (_, calls) => {
-            return Err(format!(
-                "checked resolver was called {calls} times for one transaction"
-            ));
-        }
-    };
+    let address_evidence = request_evidence(&client_dials)?;
     let response_head = ResponseHead {
         status,
         headers,
@@ -1646,32 +1969,58 @@ async fn send_one_inner(
     Ok(())
 }
 
-fn exact_transport_client(
-    scope: &RequestScope,
-    http2: bool,
-    trust: &wreq::tls::trust::CertStore,
-    cached_client: &mut Option<CachedClient>,
-    #[cfg(feature = "test-hooks")] wire_pause: Option<WireDispatchPause>,
-) -> Result<(wreq::Client, Arc<AtomicUsize>, usize, bool), String> {
-    let identity = TransportIdentity {
-        http2,
-        ..TransportIdentity::from(scope)
-    };
-    let reused_identity = cached_client
-        .as_ref()
-        .is_some_and(|cached| cached.identity == identity);
-    if !reused_identity {
-        // A client owns its connection pool. Never let one survive an exact
-        // transport-identity change: wreq keys a pool by URI authority, not by
-        // teapot's separately checked address and Host-field policy.
-        cached_client.take();
+/// bn-8og9q: this request's address evidence, from the checked-resolver
+/// calls made in its own task. Exactly one: it dialled, and the resolver
+/// gave only the checked address. None: it rode a connection of its exact
+/// transport identity, which some earlier call of the same client dialled
+/// the same way. Any other count is refused.
+fn request_evidence(client_dials: &AtomicUsize) -> Result<AddressEvidence, String> {
+    let dials = REQUEST_DIALS
+        .try_with(Cell::get)
+        .map_err(|_| "the request's checked-resolver count is missing".to_owned())?;
+    match dials {
+        1 => Ok(AddressEvidence::FreshCheckedDial),
+        0 if client_dials.load(Ordering::SeqCst) > 0 => Ok(AddressEvidence::ReusedExactTransport),
+        0 => Err("the impersonate client did not use the checked resolver".to_owned()),
+        calls => Err(format!(
+            "checked resolver was called {calls} times for one request"
+        )),
+    }
+}
+
+impl Worker {
+    /// The transport client for `scope`'s exact transport identity, built
+    /// on first use: the client, its resolver-call counter, the identity
+    /// and the client's id.
+    fn client_for(
+        &self,
+        scope: &RequestScope,
+        http2: bool,
+    ) -> Result<(wreq::Client, Arc<AtomicUsize>, TransportIdentity, u64), String> {
+        let identity = TransportIdentity {
+            http2,
+            ..TransportIdentity::from(scope)
+        };
+        let mut cache = self.clients.borrow_mut();
+        if let Some(cached) = cache.clients.get(&identity) {
+            return Ok((
+                cached.client.clone(),
+                Arc::clone(&cached.resolver_calls),
+                identity,
+                cached.id,
+            ));
+        }
+        // A client owns its connection pool, and clients are kept per exact
+        // transport identity: wreq keys a pool by URI authority, not by
+        // teapot's separately checked address and Host-field policy, so two
+        // identities never share one.
         let resolver_calls = Arc::new(AtomicUsize::new(0));
         let resolver = CheckedResolver {
             expected_name: scope.tls_server_name.clone(),
             checked_addr: scope.checked_addr,
-            calls: resolver_calls.clone(),
+            calls: Arc::clone(&resolver_calls),
             #[cfg(feature = "test-hooks")]
-            wire_pause,
+            wire_pause: self.pauses.before_connect.clone(),
         };
         let builder = wreq::Client::builder().emulation(wreq_profile(scope.profile)?);
         // wreq 6.0.0-rc.31 cannot decouple HTTP/2 :authority from the URI
@@ -1689,27 +2038,41 @@ fn exact_transport_client(
             .no_zstd()
             .no_deflate()
             .redirect(wreq::redirect::Policy::none())
-            .tls_cert_store(trust.clone())
+            .tls_cert_store(self.trust.clone())
             .tls_cert_verification(!scope.accept_invalid_certificate)
             .connect_timeout(Duration::from_secs(5))
             .build()
             .map_err(|error| format!("build wreq client: {}", wreq_error_kind(&error)))?;
-        *cached_client = Some(CachedClient {
-            identity,
-            client,
-            resolver_calls,
-        });
+        if cache.clients.len() >= MAX_CACHED_CLIENTS
+            && let Some(evicted) = cache.clients.keys().next().cloned()
+        {
+            cache.clients.remove(&evicted);
+        }
+        cache.next_id += 1;
+        let id = cache.next_id;
+        cache.clients.insert(
+            identity.clone(),
+            CachedClient {
+                id,
+                client: client.clone(),
+                resolver_calls: Arc::clone(&resolver_calls),
+            },
+        );
+        Ok((client, resolver_calls, identity, id))
     }
-    let cached = cached_client
-        .as_ref()
-        .expect("the exact transport client was built");
-    let resolver_calls_before = cached.resolver_calls.load(Ordering::SeqCst);
-    Ok((
-        cached.client.clone(),
-        cached.resolver_calls.clone(),
-        resolver_calls_before,
-        reused_identity,
-    ))
+
+    /// Stops reusing client `id` of `identity`. Requests in flight on it
+    /// keep their own handle; the next request builds a fresh client.
+    fn forget(&self, identity: &TransportIdentity, id: u64) {
+        let mut cache = self.clients.borrow_mut();
+        if cache
+            .clients
+            .get(identity)
+            .is_some_and(|cached| cached.id == id)
+        {
+            cache.clients.remove(identity);
+        }
+    }
 }
 
 /// Removes every response field scoped to the wreq-to-origin connection.
@@ -2233,7 +2596,7 @@ mod tests {
     }
 
     fn send(client: &ImpersonateClient, request: Request) -> Result<Response, String> {
-        client.try_reserve()?.send(request)
+        client.reserve(&request.scope)?.send(request)
     }
 
     fn authorization(gate: &AuthorizationGate, scope: &RequestScope) -> Authorization {
@@ -2573,7 +2936,7 @@ mod tests {
             };
             let cancellation = RequestCancellation::new();
             let response = client
-                .try_reserve()
+                .reserve(&request.scope)
                 .expect("reserve invalidating request")
                 .send_controlled(request, &cancellation)
                 .expect("receive invalidating response head");
@@ -2877,8 +3240,6 @@ mod tests {
             body: ResponseBody {
                 rx: body_rx,
                 terminal: Arc::new(Mutex::new(None)),
-                busy: Arc::new(AtomicBool::new(true)),
-                released: AtomicBool::new(false),
             },
             address_evidence: AddressEvidence::FreshCheckedDial,
             worker_thread: "teapot-impersonate-tokio".to_owned(),
@@ -3432,65 +3793,371 @@ mod tests {
         );
     }
 
-    #[test]
-    fn busy_backend_refuses_a_second_request_instead_of_queueing_it() {
-        let first_listener = TcpListener::bind("127.0.0.1:0").expect("bind first listener");
-        let first_address = first_listener.local_addr().expect("first address");
-        let (started_tx, started_rx) = mpsc::sync_channel(1);
-        let (release_tx, release_rx) = mpsc::sync_channel(1);
-        let server = thread::spawn(move || {
-            let mut stream = bounded(first_listener.accept().expect("accept first request").0);
-            let mut bytes = Vec::new();
-            let mut chunk = [0_u8; 1024];
-            while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
-                let count = stream.read(&mut chunk).expect("read first request");
-                bytes.extend_from_slice(&chunk[..count]);
+    /// bn-8og9q: what a [`Lab`] server saw.
+    #[derive(Default)]
+    struct LabCounts {
+        /// Request heads read.
+        seen: usize,
+        /// Requests read but not yet answered.
+        in_flight: usize,
+        /// The most in flight at once.
+        most: usize,
+        /// Responses written.
+        answered: usize,
+        /// Held requests may be answered.
+        open: bool,
+        /// A held request waited past [`HEAD_BOUND`] for the server to open.
+        stuck: bool,
+    }
+
+    /// bn-8og9q: a keep-alive HTTP/1 lab server, one thread per connection,
+    /// that holds every request until it opens: on its own once `gate`
+    /// requests are in flight at once, or when the test calls
+    /// [`Lab::open`]. It answers `ok` with a length, so connections stay.
+    struct Lab {
+        address: SocketAddr,
+        state: Arc<(Mutex<LabCounts>, std::sync::Condvar)>,
+    }
+
+    #[allow(
+        clippy::significant_drop_tightening,
+        reason = "a lab server holds its counts across each condition wait"
+    )]
+    impl Lab {
+        fn start(gate: usize) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind lab server");
+            let address = listener.local_addr().expect("lab address");
+            let state = Arc::new((Mutex::new(LabCounts::default()), std::sync::Condvar::new()));
+            let shared = Arc::clone(&state);
+            // The acceptor and its handlers end with the test process; each
+            // handler's reads are bounded, and every fact the test needs is
+            // in the shared counts.
+            thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(stream) = stream else { return };
+                    let shared = Arc::clone(&shared);
+                    thread::spawn(move || Self::serve(&stream, gate, &shared));
+                }
+            });
+            Self { address, state }
+        }
+
+        fn serve(stream: &TcpStream, gate: usize, shared: &(Mutex<LabCounts>, std::sync::Condvar)) {
+            let (counts, changed) = shared;
+            while read_request_head(stream, HEAD_BOUND).is_ok() {
+                let mut seen = counts.lock().unwrap_or_else(PoisonError::into_inner);
+                seen.seen += 1;
+                seen.in_flight += 1;
+                seen.most = seen.most.max(seen.in_flight);
+                if seen.in_flight >= gate {
+                    seen.open = true;
+                }
+                changed.notify_all();
+                let (mut seen, waited) = changed
+                    .wait_timeout_while(seen, HEAD_BOUND, |seen| !seen.open)
+                    .unwrap_or_else(PoisonError::into_inner);
+                if waited.timed_out() {
+                    seen.stuck = true;
+                }
+                drop(seen);
+                let written = (&*stream)
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .is_ok();
+                let mut seen = counts.lock().unwrap_or_else(PoisonError::into_inner);
+                seen.in_flight -= 1;
+                seen.answered += usize::from(written);
+                changed.notify_all();
+                if !written {
+                    return;
+                }
             }
-            started_tx.send(()).expect("signal first request");
-            release_rx.recv().expect("release first request");
-            let _ = stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
-        });
+        }
 
+        fn open(&self) {
+            let (counts, changed) = &*self.state;
+            counts.lock().unwrap_or_else(PoisonError::into_inner).open = true;
+            changed.notify_all();
+        }
+
+        /// Waits, at most [`HEAD_BOUND`], until `done` holds of the counts.
+        fn wait_for(&self, what: &str, done: impl Fn(&LabCounts) -> bool) {
+            let (counts, changed) = &*self.state;
+            let counts = counts.lock().unwrap_or_else(PoisonError::into_inner);
+            let (_counts, waited) = changed
+                .wait_timeout_while(counts, HEAD_BOUND, |counts| !done(counts))
+                .unwrap_or_else(PoisonError::into_inner);
+            assert!(!waited.timed_out(), "the lab server never saw {what}");
+        }
+
+        fn counts(&self) -> (usize, usize, usize, bool) {
+            let counts = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
+            (counts.seen, counts.most, counts.answered, counts.stuck)
+        }
+    }
+
+    fn limited_client(
+        per_host: usize,
+        queue: usize,
+    ) -> (AuthorizationGate, Arc<ImpersonateClient>) {
         let gate = AuthorizationGate::new();
-        let client = Arc::new(ImpersonateClient::spawn(gate.clone(), &[]).expect("start worker"));
-        let first_client = client.clone();
-        let first_gate = gate;
-        let first = thread::spawn(move || {
-            let permit = first_client.try_reserve()?;
-            let request = ordinary_request(&first_gate, first_address);
-            permit.send(request)
-        });
-        started_rx.recv().expect("first request started");
+        let client =
+            ImpersonateClient::spawn_with(gate.clone(), &[], Concurrency { per_host, queue })
+                .expect("start worker");
+        (gate, Arc::new(client))
+    }
 
-        let second_listener = TcpListener::bind("127.0.0.1:0").expect("bind second listener");
-        second_listener
-            .set_nonblocking(true)
-            .expect("make second listener nonblocking");
-        let Err(error) = client.try_reserve() else {
-            panic!("busy backend must not reserve a second request");
+    /// bn-8og9q: eight GETs at once to one host all succeed, and the host
+    /// never has more than the per-host limit in flight. The lab holds each
+    /// request until the limit is in flight, so a backend that ran fewer at
+    /// once fails here too.
+    #[test]
+    fn concurrent_gets_to_one_host_run_up_to_the_per_host_limit_and_all_succeed() {
+        let lab = Lab::start(DEFAULT_PER_HOST);
+        let (gate, client) = limited_client(DEFAULT_PER_HOST, DEFAULT_QUEUE);
+        let senders: Vec<_> = (0..8)
+            .map(|_| {
+                let (client, request) = (Arc::clone(&client), ordinary_request(&gate, lab.address));
+                thread::spawn(move || {
+                    send(&client, request).and_then(|response| response.body.collect_limited(2))
+                })
+            })
+            .collect();
+        for sender in senders {
+            assert_eq!(sender.join().expect("sender").expect("a GET"), b"ok");
+        }
+        let (seen, most, answered, stuck) = lab.counts();
+        assert!(!stuck, "the lab never had the per-host limit in flight");
+        assert_eq!((seen, answered), (8, 8));
+        assert_eq!(most, DEFAULT_PER_HOST, "in flight at once to one host");
+    }
+
+    /// bn-8og9q: a full queue refuses when the place is reserved, before
+    /// anything is sent; another host has its own turns; a freed place can
+    /// be reserved again.
+    #[test]
+    fn a_full_queue_refuses_with_its_reason_and_other_hosts_keep_their_turns() {
+        let (_gate, client) = limited_client(1, 1);
+        let address: SocketAddr = "127.0.0.1:41001".parse().expect("address");
+        let scope = ordinary_scope(address);
+        let first = client.reserve(&scope).expect("in flight");
+        let _second = client.reserve(&scope).expect("waits for a turn");
+        let Err(error) = client.reserve(&scope) else {
+            panic!("a full queue must refuse");
         };
-        assert!(error.contains("backend busy"), "{error}");
-        assert_eq!(
-            second_listener
-                .accept()
-                .expect_err("second request must not connect")
-                .kind(),
-            io::ErrorKind::WouldBlock
-        );
+        assert!(error.contains("queue is full"), "{error}");
+        assert!(error.contains("1 at once to one host"), "{error}");
+        let mut other = ordinary_scope("127.0.0.1:41002".parse().expect("address"));
+        other.tls_server_name = "other.invalid".to_owned();
+        let _other = client.reserve(&other).expect("another host's first turn");
+        drop(first);
+        let _third = client.reserve(&scope).expect("a freed place");
+        assert!(client.reserve(&scope).is_err(), "the queue is full again");
+    }
 
-        release_tx.send(()).expect("release server");
-        assert_eq!(
-            first
+    /// bn-8og9q: a request that waits for a turn is cut by each control
+    /// and by its own deadline. It never reaches the host, its evidence
+    /// stays dormant, and the request in flight is untouched by a cut of
+    /// the waiting one alone.
+    #[test]
+    fn controls_and_deadlines_end_a_request_waiting_for_a_turn_with_nothing_sent() {
+        for control in ["cancellation", "deadline", "revocation", "client-stop"] {
+            let lab = Lab::start(usize::MAX);
+            let (gate, client) = limited_client(1, 4);
+            let first = {
+                let (client, request) = (Arc::clone(&client), ordinary_request(&gate, lab.address));
+                thread::spawn(move || {
+                    send(&client, request).and_then(|response| response.body.collect_limited(2))
+                })
+            };
+            lab.wait_for("the first request", |counts| counts.seen == 1);
+
+            let scope = ordinary_scope(lab.address);
+            let valid_for = if control == "deadline" {
+                Duration::from_millis(300)
+            } else {
+                Duration::from_secs(30)
+            };
+            let waiting = Request {
+                authorization: gate.authorize_for(valid_for, &scope).expect("authorize"),
+                scope,
+                body: Vec::new(),
+                alpn: AlpnPolicy::Profile,
+            };
+            let cancellation = RequestCancellation::new();
+            let second = {
+                let (client, cancellation) = (Arc::clone(&client), cancellation.clone());
+                thread::spawn(move || {
+                    client
+                        .reserve_owned(&waiting.scope)
+                        .and_then(|permit| permit.send_controlled(waiting, &cancellation))
+                        .map(|_| ())
+                })
+            };
+            match control {
+                "cancellation" => {
+                    cancellation.cancel();
+                }
+                "revocation" => gate.revoke(),
+                "client-stop" => client.stop.set(),
+                _ => {}
+            }
+            let error = second
                 .join()
-                .expect("join first caller")
-                .expect("first response")
-                .body
-                .collect_limited(2)
-                .expect("collect first body"),
-            b"ok"
+                .expect("waiting sender")
+                .expect_err("the waiting request is cut");
+            let expected = match control {
+                "cancellation" => "cancelled",
+                "deadline" => "deadline",
+                "revocation" => "revoked",
+                _ => "stopped",
+            };
+            assert!(error.contains(expected), "{control}: {error}");
+            assert_eq!(
+                cancellation.evidence(),
+                TransactionEvidence::Dormant,
+                "{control}: nothing was sent"
+            );
+            lab.open();
+            let first = first.join().expect("first sender");
+            if matches!(control, "cancellation" | "deadline") {
+                assert_eq!(first.expect("the request in flight goes on"), b"ok");
+            }
+            let (seen, most, _, _) = lab.counts();
+            assert_eq!(
+                (seen, most),
+                (1, 1),
+                "{control}: only the first reached the host"
+            );
+        }
+    }
+
+    /// bn-8og9q (review cr-1roen9): waits, at most [`HEAD_BOUND`], until
+    /// the client's long-lived signals hold `expected` waits. A request's
+    /// task may still be ending when its caller has the answer.
+    fn assert_control_waiters(client: &ImpersonateClient, expected: ControlWaiters, what: &str) {
+        let deadline = Instant::now() + HEAD_BOUND;
+        while client.control_waiters() != expected && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert_eq!(client.control_waiters(), expected, "{what}");
+    }
+
+    /// bn-8og9q (review cr-1roen9): a finished request leaves no waker on
+    /// the revocation signal or the client's stop, which live as long as
+    /// the client. Before the fix each of 2,000 sequential GETs left one on
+    /// each, and every later wait scanned them all.
+    #[test]
+    fn completed_requests_leave_no_waiter_on_the_long_lived_signals() {
+        let lab = Lab::start(1);
+        let (gate, client) = limited_client(1, 0);
+        for _ in 0..2_000 {
+            let response = send(&client, ordinary_request(&gate, lab.address)).expect("a GET");
+            assert_eq!(response.body.collect_limited(2).expect("body"), b"ok");
+        }
+        assert_control_waiters(&client, ControlWaiters::default(), "at rest");
+        assert_eq!(lab.counts().2, 2_000);
+    }
+
+    /// One request held at the lab and one waiting for its turn behind it,
+    /// each on its own thread with its own cancellation.
+    fn held_and_waiting(
+        gate: &AuthorizationGate,
+        client: &Arc<ImpersonateClient>,
+        lab: &Lab,
+        seen_before: usize,
+    ) -> [(RequestCancellation, thread::JoinHandle<Result<(), String>>); 2] {
+        let start = |request: Request| {
+            let (client, cancellation) = (Arc::clone(client), RequestCancellation::new());
+            let control = cancellation.clone();
+            let sender = thread::spawn(move || {
+                let response = client
+                    .reserve_owned(&request.scope)
+                    .and_then(|permit| permit.send_controlled(request, &control))?;
+                response.body.collect_limited(2).map(|_| ())
+            });
+            (cancellation, sender)
+        };
+        let held = start(ordinary_request(gate, lab.address));
+        lab.wait_for("the held request", |counts| counts.seen == seen_before + 1);
+        let waiting = start(ordinary_request(gate, lab.address));
+        assert!(
+            client.wait_until_waiting_for_turn(1, HEAD_BOUND),
+            "the second request waits for a turn"
         );
-        server.join().expect("join first server");
+        // One wait on each signal per request in the worker.
+        assert_control_waiters(
+            client,
+            ControlWaiters {
+                revocation: 2,
+                stop: 2,
+            },
+            "two requests in the worker",
+        );
+        [held, waiting]
+    }
+
+    /// bn-8og9q (review cr-1roen9): requests cut by a cancel, in flight or
+    /// waiting for a turn, by a revocation and by the client's stop leave
+    /// no waker behind either. Before the fix each cut request left its
+    /// waker on the signal that did not fire.
+    #[test]
+    fn cut_requests_leave_no_waiter_on_the_long_lived_signals() {
+        let lab = Lab::start(usize::MAX);
+        let (gate, client) = limited_client(1, 64);
+        let mut seen = 0;
+        for _ in 0..50 {
+            let [held, waiting] = held_and_waiting(&gate, &client, &lab, seen);
+            seen += 1;
+            for (cancellation, sender) in [waiting, held] {
+                cancellation.cancel();
+                let error = sender.join().expect("sender").expect_err("cancelled");
+                assert!(error.contains("cancelled"), "{error}");
+            }
+            assert_control_waiters(&client, ControlWaiters::default(), "after cancels");
+        }
+
+        for _ in 0..20 {
+            let requests = held_and_waiting(&gate, &client, &lab, seen);
+            seen += 1;
+            gate.revoke();
+            for (_, sender) in requests {
+                let error = sender.join().expect("sender").expect_err("revoked");
+                assert!(error.contains("revoked"), "{error}");
+            }
+            assert_control_waiters(&client, ControlWaiters::default(), "after a revocation");
+        }
+
+        let requests = held_and_waiting(&gate, &client, &lab, seen);
+        client.stop.set();
+        for (_, sender) in requests {
+            let error = sender.join().expect("sender").expect_err("stopped");
+            assert!(error.contains("stopped"), "{error}");
+        }
+        assert_control_waiters(&client, ControlWaiters::default(), "after the stop");
+        lab.open();
+    }
+
+    /// bn-8og9q: a request waiting for a turn runs once the request ahead
+    /// of it ends, and the host never sees more than the limit.
+    #[test]
+    fn a_request_waiting_for_a_turn_runs_when_the_one_ahead_ends() {
+        let lab = Lab::start(usize::MAX);
+        let (gate, client) = limited_client(1, 4);
+        let senders: Vec<_> = (0..3)
+            .map(|_| {
+                let (client, request) = (Arc::clone(&client), ordinary_request(&gate, lab.address));
+                thread::spawn(move || {
+                    send(&client, request).and_then(|response| response.body.collect_limited(2))
+                })
+            })
+            .collect();
+        lab.wait_for("the first request", |counts| counts.seen == 1);
+        lab.open();
+        for sender in senders {
+            assert_eq!(sender.join().expect("sender").expect("a GET"), b"ok");
+        }
+        let (seen, most, answered, _) = lab.counts();
+        assert_eq!((seen, answered, most), (3, 3, 1));
     }
 
     #[test]
@@ -3649,8 +4316,8 @@ mod tests {
         let caller = client;
         let caller_gate = gate.clone();
         let pending = thread::spawn(move || {
-            let permit = caller.try_reserve()?;
             let request = ordinary_request(&caller_gate, address);
+            let permit = caller.reserve(&request.scope)?;
             permit.send(request)
         });
         started_rx.recv().expect("request started");
@@ -3684,7 +4351,7 @@ mod tests {
             let (result_tx, result_rx) = mpsc::sync_channel(1);
             let sending = thread::spawn(move || {
                 let result = caller
-                    .try_reserve_owned()
+                    .reserve_owned(&request.scope)
                     .and_then(|permit| permit.send_controlled(request, &caller_cancellation));
                 result_tx.send(result).expect("send controlled result");
             });
@@ -3748,7 +4415,7 @@ mod tests {
             let (result_tx, result_rx) = mpsc::sync_channel(1);
             let sending = thread::spawn(move || {
                 let result = caller
-                    .try_reserve_owned()
+                    .reserve_owned(&request.scope)
                     .and_then(|permit| permit.send_controlled(request, &caller_cancellation));
                 result_tx.send(result).expect("send controlled result");
             });
@@ -3813,7 +4480,7 @@ mod tests {
         let (result_tx, result_rx) = mpsc::sync_channel(1);
         let sending = thread::spawn(move || {
             let result = caller
-                .try_reserve_owned()
+                .reserve_owned(&request.scope)
                 .and_then(|permit| permit.send(request));
             result_tx.send(result).expect("send deadline result");
         });
@@ -3895,7 +4562,7 @@ mod tests {
     }
 
     #[test]
-    fn response_body_is_chunk_bounded_and_holds_single_flight_capacity() {
+    fn response_body_is_chunk_bounded() {
         let body = vec![b'x'; 1024 * 1024 + 1];
         let mut response = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -3907,10 +4574,6 @@ mod tests {
 
         let (gate, client) = test_client();
         let response = send(&client, ordinary_request(&gate, address)).expect("response head");
-        assert!(
-            client.try_reserve().is_err(),
-            "body retains backend capacity"
-        );
         let mut actual = Vec::new();
         while let Some(chunk) = response.body.recv().expect("stream body") {
             assert!(
@@ -3921,28 +4584,24 @@ mod tests {
             actual.extend_from_slice(&chunk);
         }
         assert_eq!(actual, body);
-        assert!(
-            client.try_reserve().is_ok(),
-            "drained body releases capacity"
-        );
         server.join().expect("join server");
     }
 
     #[test]
-    fn dropping_an_owned_dormant_permit_releases_capacity() {
-        let gate = AuthorizationGate::new();
-        let client = Arc::new(ImpersonateClient::spawn(gate, &[]).expect("start worker"));
+    fn dropping_an_owned_dormant_permit_releases_its_place() {
+        let (_gate, client) = limited_client(1, 0);
+        let scope = ordinary_scope("127.0.0.1:41003".parse().expect("address"));
         let permit = client
-            .try_reserve_owned()
+            .reserve_owned(&scope)
             .expect("reserve dormant transaction");
         assert!(
-            client.try_reserve().is_err(),
-            "owned dormant transaction holds the sole slot"
+            client.reserve(&scope).is_err(),
+            "an owned dormant transaction holds its place"
         );
         drop(permit);
         assert!(
-            client.try_reserve().is_ok(),
-            "dropping before dispatch releases the slot"
+            client.reserve(&scope).is_ok(),
+            "dropping before dispatch frees the place"
         );
     }
 

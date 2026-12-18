@@ -1297,13 +1297,25 @@ pub fn run(
             message,
         })?;
     let backends = Arc::new(crate::upstream::backend::BackendChoice::new(backend_rules));
+    // `[jobs]` was range-checked when the file was read.
+    let job_limits = config
+        .section::<teapot_store::config::jobs::Jobs>()?
+        .resolve()
+        .unwrap_or_default();
+    // bn-8og9q: the impersonate backend runs as many requests at once to
+    // one host as `[jobs] concurrency` allows, the engine's per-host limit;
+    // the rest wait for a turn.
     #[cfg(feature = "impersonate")]
-    let impersonate = crate::upstream::impersonate::ImpersonateBackend::spawn_with_body_limit(
+    let impersonate = crate::upstream::impersonate::ImpersonateBackend::spawn_with_limits(
         upstream_config.impersonate_default_profile(),
         upstream_tls
             .as_ref()
             .map_or(&[], UpstreamTls::trust_anchors),
         proxy.buffer_limit,
+        teapot_impersonate::Concurrency {
+            per_host: usize::try_from(job_limits.concurrency).unwrap_or(usize::MAX),
+            ..teapot_impersonate::Concurrency::default()
+        },
     )
     .map_err(|error| EngineError::Instance(format!("cannot start impersonate backend: {error}")))?;
     // bn-2gv: the replay client (`crate::replay`).
@@ -1406,11 +1418,7 @@ pub fn run(
         gate: gate.clone(),
         scope: gate.scope().clone(),
         instance: instance.clone(),
-        // `[jobs]` was range-checked when the file was read.
-        limits: config
-            .section::<teapot_store::config::jobs::Jobs>()?
-            .resolve()
-            .unwrap_or_default(),
+        limits: job_limits,
         records: match crate::jobs::WriterRecords::start(capture.clone()) {
             Ok(records) => Arc::new(records) as Arc<dyn crate::jobs::JobRecords>,
             Err(e) => {

@@ -58,6 +58,9 @@ mod m7_impersonate_bodies;
 // bn-2xtfq: the impersonate backend negotiates HTTP/2 with the profile's ALPN.
 #[path = "lab/m7_impersonate_h2.rs"]
 mod m7_impersonate_h2;
+// bn-8og9q: the impersonate backend runs requests at once, per host, queued.
+#[path = "lab/m7_impersonate_concurrency.rs"]
+mod m7_impersonate_concurrency;
 #[path = "lab/macros_run.rs"]
 mod macros_run;
 #[path = "lab/minimise.rs"]
