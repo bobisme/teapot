@@ -313,6 +313,86 @@ fn counters_of_a_running_job_is_its_live_account_and_ends_as_its_row() {
 
 // ---- The request budget stops the job at exactly N sends ------------------------------
 
+/// bn-9zzik: a request admitted inside the budget and still waiting for its
+/// host's turn is not cut by another request that finds the budget full of
+/// reservations. That request waits for the reservation to settle; the job
+/// ends on the budget only once it is sent, so it sends exactly N. Before,
+/// the full budget ended the job at once, and the waiting request saw the
+/// end after its turn and sent nothing: N - 1 (the scan on a slow CI box).
+#[test]
+fn a_request_waiting_for_its_turn_inside_the_budget_is_sent_and_the_job_sends_exactly_n() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().to_owned();
+    let run = Lab::new("jobs budget reservation")
+        .workers(2)
+        .max_steps(MAX_STEPS)
+        .run(5, move |cx| async move {
+            // One request at a time to the host, a budget of two.
+            let limits = JobLimits {
+                concurrency: 1,
+                ..JobLimits::default()
+            };
+            let w = world(&path, &pass_text(OPEN, None), limits, false);
+            let job = w
+                .jobs
+                .start(&cx, JobSpec::new("crawl", json!({})).max_requests(2))
+                .await
+                .expect("start");
+            // The first request is written and holds the host's one slot.
+            let mut first = job.admit(&cx, "first", &target()).await.expect("first");
+            first.connected();
+            // The second is admitted (the budget's last unit is reserved)
+            // and waits for the slot.
+            let waiting = job.job_ref();
+            let mut second = cx
+                .spawn(move |tcx| async move {
+                    match waiting.admit(&tcx, "second", &target()).await {
+                        Ok(a) => {
+                            a.sent();
+                            Ok(())
+                        }
+                        Err(e) => Err(e.ended().map(|e| e.state)),
+                    }
+                })
+                .expect("spawn");
+            sleep(cx.now(), Duration::from_millis(50)).await;
+            let reserved = job.admissions().1;
+            // A third finds the budget full of a sent request and a
+            // reservation: it must not end the job while the reservation
+            // may still be sent.
+            let asking = job.job_ref();
+            let mut third = cx
+                .spawn(move |tcx| async move {
+                    asking
+                        .admit(&tcx, "third", &target())
+                        .await
+                        .err()
+                        .and_then(|e| e.ended().map(|e| e.state))
+                })
+                .expect("spawn");
+            sleep(cx.now(), Duration::from_millis(50)).await;
+            let ended_early = job.ending();
+            // The first settles: the second gets the slot and is sent.
+            first.sent();
+            let second = second.join(&cx).await.expect("second");
+            let third = third.join(&cx).await.expect("third");
+            let outcome = job.finish(json!({}));
+            (reserved, ended_early, second, third, outcome)
+        });
+    let (reserved, ended_early, second, third, outcome) = run.output;
+    assert_eq!(reserved, 1, "the second request held a reservation");
+    assert_eq!(ended_early, None, "a reservation did not end the job");
+    assert_eq!(second, Ok(()), "the reserved request was sent");
+    assert_eq!(
+        third,
+        Some(JobState::Budget),
+        "the third saw the budget end"
+    );
+    assert_eq!(outcome.state, JobState::Budget);
+    assert_eq!(outcome.reason.as_deref(), Some("budget-requests"));
+    assert_eq!(outcome.counters.sent, 2, "exactly the budget");
+}
+
 #[test]
 fn the_request_budget_stops_the_job_at_exactly_n_sends() {
     for seed in 0..3 {

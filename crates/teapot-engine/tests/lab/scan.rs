@@ -2159,6 +2159,11 @@ fn a_request_budget_below_the_in_flight_width_stops_exactly_at_the_budget() {
     let mark = peer_flows(&lab, &peer, &["a", "b", "c", "d"]);
     // Four pipelines in flight and a budget of five requests: the units are
     // reserved in `admit` before the dial, so five is what the peer sees.
+    // bn-9zzik: and a fifth still waiting for its turn is sent; the one
+    // that finds the budget full of reservations waits for them to settle
+    // and does not end the scan first (the lab test
+    // `jobs::a_request_waiting_for_its_turn_inside_the_budget_is_sent_and_the_job_sends_exactly_n`
+    // holds that order on virtual time; this one cannot force it).
     let envelope = lab
         .call(
             "scan.start",

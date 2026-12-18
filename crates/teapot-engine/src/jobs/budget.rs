@@ -10,7 +10,10 @@
 //! every rule is a unit test. [`Account::admit`] lets a request in only
 //! while `sent + in_flight < max_requests` and the time budget is not spent,
 //! so concurrent requests never pass the budget: a job with budget N sends
-//! at most N. A refusal releases its slot and spends nothing.
+//! at most N. A refusal releases its slot and spends nothing. A budget full
+//! of reservations is not yet spent ([`Account::requests_spent`]): the job
+//! waits for them to settle (bn-9zzik), so a job with budget N and more
+//! work sends exactly N.
 //!
 //! Owner: bn-1woy (M4, notes/m4-layout.md).
 
@@ -231,6 +234,15 @@ impl Account {
             .saturating_sub(self.counters.sent.saturating_add(self.in_flight))
     }
 
+    /// bn-9zzik: whether the requests sent alone fill the budget. When
+    /// [`Account::admit`] says [`Exhausted::Requests`] and this is false,
+    /// the budget is full of reservations, and one of them may still be
+    /// released instead of sent.
+    #[must_use]
+    pub const fn requests_spent(&self) -> bool {
+        self.counters.sent >= self.budget.max_requests
+    }
+
     /// The refused requests listed so far (at most [`REFUSED_LISTED`]).
     #[must_use]
     pub fn refused_listed(&self) -> &[RefusedRequest] {
@@ -349,6 +361,7 @@ mod tests {
             a.admit(t).expect("admit");
         }
         assert_eq!(a.admit(t), Err(Exhausted::Requests));
+        assert!(!a.requests_spent(), "full of reservations, none sent");
         // One is not sent after all: its slot comes back.
         a.released();
         a.sent(1);
@@ -356,6 +369,7 @@ mod tests {
         a.admit(t).expect("the freed slot");
         a.sent(0);
         assert_eq!(a.admit(t), Err(Exhausted::Requests));
+        assert!(a.requests_spent(), "three sent");
         assert_eq!(a.counters().sent, 3);
         assert_eq!(a.counters().units, 2);
         assert_eq!(a.in_flight(), 0);

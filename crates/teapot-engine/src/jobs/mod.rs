@@ -95,6 +95,13 @@
 //! (refused, dropped) is given back. `proxy status` shows how many requests
 //! of each job wait, and on which hosts.
 //!
+//! A request that finds the request budget full of requests admitted and
+//! not yet settled waits for one of them to settle (bn-9zzik) instead of
+//! ending the job: one may still be given back, and one waiting for its
+//! turn must not be cut by the end. So a job with budget N and more work
+//! sends exactly N. Only a caller holding no admission of the job waits; a
+//! nested request or a timing-lane probe ends the job at a full budget.
+//!
 //! Each job counts blocked responses per host (`challenge::HostBlocks`,
 //! `[challenge] host-limit`, default 3 in a row). A sender reports every
 //! result with [`JobRef::record_block`]; once a host is stopped, `admit()`
@@ -675,6 +682,9 @@ struct Shared {
     end: Mutex<Option<End>>,
     /// Wakes solve waiters immediately when this job ends.
     end_notify: Notify,
+    /// bn-9zzik: wakes requests that found the request budget full of
+    /// reservations, when one settles (sent or given back) or the job ends.
+    settle_notify: Notify,
     /// The end row was written (or queued): it is written once.
     recorded: AtomicBool,
     /// Counted events since the counters were last written.
@@ -830,7 +840,15 @@ impl Shared {
         });
         drop(end);
         self.end_notify.notify_waiters();
+        self.settle_notify.notify_waiters();
         true
+    }
+
+    /// bn-9zzik: an admitted request was not sent; its reservation is free
+    /// again, and a request waiting for one is woken.
+    fn released(&self) {
+        self.account().released();
+        self.settle_notify.notify_waiters();
     }
 
     fn end(&self) -> Option<End> {
@@ -1112,6 +1130,7 @@ impl Jobs {
             account: Mutex::new(Account::new(budget, parts.clock.monotonic())),
             end: Mutex::new(None),
             end_notify: Notify::new(),
+            settle_notify: Notify::new(),
             recorded: AtomicBool::new(false),
             unwritten: AtomicU64::new(0),
             region,
@@ -2356,7 +2375,24 @@ impl JobRef {
             })?),
             None => None,
         };
-        let mut admission = self.admit_now(label).map_err(AdmitError::from)?;
+        // bn-9zzik: a budget full of reservations waits for one to settle.
+        // Only a caller that holds no admission of the job waits: inside a
+        // held admission (`nested_host`) or on a held timing lane (`probe`,
+        // which holds the host the reservations may wait for) the caller
+        // may hold what it would wait for, and the full budget ends the job.
+        let may_wait = self.nested_host.is_none() && probe.is_none();
+        let mut admission = loop {
+            let settled = self.shared.settle_notify.notified();
+            let mut settled = std::pin::pin!(settled);
+            // Armed before the account is read: a settle between the read
+            // and the wait still wakes it.
+            settled.as_mut().enable();
+            match self.admit_now(label.clone(), may_wait) {
+                Ok(Some(admission)) => break admission,
+                Ok(None) => settled.await,
+                Err(ended) => return Err(AdmitError::from(ended).into()),
+            }
+        };
         admission.target = Some(unreachable::target_key(&target.host, target.port));
         admission.since = locked(&self.shared.downs).mark();
         admission.scope = scope;
@@ -2620,12 +2656,33 @@ impl JobRef {
             .cloned()
     }
 
-    fn admit_now(&self, label: impl Into<String>) -> Result<Admission, JobEnded> {
+    /// Admits one request now: the job's end, its budgets, then the window.
+    ///
+    /// bn-9zzik: `Ok(None)` when `may_wait` and the request budget is full
+    /// of reservations, not of sent requests: one of them may still be
+    /// given back, so the budget is not spent yet and the job does not end.
+    /// The caller waits for one to settle ([`Shared::settle_notify`]) and
+    /// asks again. Without `may_wait` (the caller holds admissions of its
+    /// own, which may be the ones it would wait for), a full budget ends
+    /// the job as a spent one does.
+    fn admit_now(
+        &self,
+        label: impl Into<String>,
+        may_wait: bool,
+    ) -> Result<Option<Admission>, JobEnded> {
         let parts = &self.jobs.inner.parts;
         if let Some(ended) = self.shared.ended_error() {
             return Err(ended);
         }
-        let exhausted = self.shared.account().admit(parts.clock.monotonic());
+        let exhausted = {
+            let mut account = self.shared.account();
+            match account.admit(parts.clock.monotonic()) {
+                Err(Exhausted::Requests) if may_wait && !account.requests_spent() => {
+                    return Ok(None);
+                }
+                other => other,
+            }
+        };
         if let Err(exhausted) = exhausted {
             let budget = self.budget();
             let message = match exhausted {
@@ -2651,7 +2708,7 @@ impl JobRef {
         }
         let window = &parts.window;
         match window.admit(self.work(label), window.per_request().needed()) {
-            Ok(ticket) => Ok(Admission {
+            Ok(ticket) => Ok(Some(Admission {
                 jobs: self.jobs.clone(),
                 shared: Arc::clone(&self.shared),
                 ticket,
@@ -2661,9 +2718,9 @@ impl JobRef {
                 scope: None,
                 target: None,
                 since: unreachable::Mark::default(),
-            }),
+            })),
             Err(refused) => {
-                self.shared.account().released();
+                self.shared.released();
                 Err(self.window_refused(&refused))
             }
         }
@@ -2855,6 +2912,9 @@ impl Admission {
         account.sent(UNITS_PER_SEND);
         account.note_sent(now);
         drop(account);
+        // bn-9zzik: a reservation settled; a request waiting on a budget
+        // full of reservations reads the account again.
+        self.shared.settle_notify.notify_waiters();
         self.jobs.counted(&self.shared);
     }
 
@@ -2891,7 +2951,7 @@ impl Admission {
         self.count_connect_failure(reason);
         // Not sent: the host's turn is given back.
         drop(self.slot.take());
-        self.shared.account().released();
+        self.shared.released();
         refusal_counted(&self.jobs, &self.shared, reason, what);
     }
 
@@ -2935,7 +2995,7 @@ impl Admission {
                 slot.sent();
             }
         } else {
-            self.shared.account().released();
+            self.shared.released();
         }
     }
 }

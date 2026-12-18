@@ -2022,8 +2022,12 @@ impl TimingLane {
         for i in 1..=n {
             let admission = self
                 .job
-                .admit_now(format!("{label} ({i} of {n})"))
+                .admit_now(format!("{label} ({i} of {n})"), false)
                 .map_err(|e| ProbeError::from(AdmitError::from(e)))?;
+            // Without `may_wait` an admission or the job's end comes back.
+            let Some(admission) = admission else {
+                return Err(ProbeError::from(AdmitError::from(self.job.ended())).into());
+            };
             admissions.push(admission);
         }
         let job = &self.job;
