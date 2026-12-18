@@ -82,6 +82,13 @@ pub mod reasons {
     /// last one would win in one parser and the first in another, so the
     /// token is refused, by `token decode`, `edit` and `sign` alike.
     pub const DUPLICATE_KEY: &str = "duplicate-key";
+    /// The flow holds no SAML message (`--saml`).
+    pub const NO_SAML: &str = "no-saml";
+    /// The flow holds several SAML messages and no `--occurrence`.
+    pub const AMBIGUOUS_SAML: &str = "ambiguous-saml";
+    /// A SAML message is not base64, not deflate data, not UTF-8 XML, has a
+    /// DOCTYPE, or is over a limit.
+    pub const BAD_SAML: &str = "bad-saml";
     /// The header has `crit`, or `b64` other than `true`: a JWS extension
     /// that is refused, not misread (`token decode`, `edit` and `sign`).
     pub const UNSUPPORTED_HEADER: &str = "unsupported-header";
@@ -118,6 +125,11 @@ pub struct TokenDecodeArgs {
     /// response headers, response body.
     #[serde(default)]
     pub occurrence: Option<u32>,
+    /// With --from: read the flow's SAML message (`SAMLRequest` or
+    /// `SAMLResponse`) even when it also holds a JWT. Without it a flow
+    /// that holds no JWT but a SAML message shows the message.
+    #[serde(default)]
+    pub saml: bool,
 }
 
 impl TokenDecodeArgs {
@@ -163,6 +175,41 @@ pub struct TokenCandidate {
     pub bytes: usize,
     /// Whether this is the token decoded.
     pub selected: bool,
+}
+
+/// A decoded SAML message (`token decode --from FLOW` on a flow that holds
+/// one). Nothing in it was verified: a signature is reported as present or
+/// absent, never checked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each flag is a separate fact of the wire message, output as JSON booleans"
+)]
+pub struct DecodedSaml {
+    /// `SAMLRequest` or `SAMLResponse`.
+    pub parameter: String,
+    /// `redirect` (deflated, in a URL) or `post` (in a form).
+    pub binding: String,
+    /// Where in the flow: `request query`, `request form`,
+    /// `response location` or `response page form`.
+    pub place: String,
+    /// Whether the document was deflated on the wire.
+    pub deflated: bool,
+    /// Whether the query also carries `Signature` and `SigAlg` (the
+    /// redirect binding signs the query, not the document).
+    pub query_signed: bool,
+    /// Whether a `RelayState` stood beside it.
+    pub relay_state: bool,
+    /// Whether any `Signature` element is in the document.
+    pub signed: bool,
+    /// Its number among the flow's SAML messages, from 1.
+    pub occurrence: u32,
+    /// How many SAML messages the flow holds.
+    pub messages: u32,
+    /// What the document says. Strings are cut at 256 characters and pass
+    /// the export rules' redaction; signature values, certificates,
+    /// encrypted blocks and attribute values are never copied.
+    pub message: teapot_core::token::saml::Summary,
 }
 
 /// A decoded token. Nothing in it was verified.
@@ -221,6 +268,10 @@ pub struct DecodedToken {
     /// With --from: what was not searched, in words (empty when complete).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub search_gaps: Vec<String>,
+    /// For a SAML message (`--saml`, or a flow with no JWT): what it says.
+    /// Then `header` and `claims` are null and `alg` and `typ` are null.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saml: Option<DecodedSaml>,
 }
 
 /// `teapot token decode`.
@@ -254,6 +305,14 @@ impl Command for TokenDecode {
          tokens (refused ones count) is refused whole, with or without --occurrence, because \
          the text of every other token is withheld from the output and a longer list cannot \
          be kept. \
+         A SAML message (a `SAMLRequest` or `SAMLResponse` in the query, a URL-encoded form, a \
+         redirect's `Location` or a response page's form) is shown instead, as `saml`, when the \
+         flow holds no JWT, or always with --saml: its binding (redirect: deflated, post: \
+         base64), whether it is signed, and each assertion's subject, conditions and audience, \
+         unverified like a JWT. --occurrence numbers the flow's SAML messages from 1. A DOCTYPE, \
+         an entity declaration, more than 20000 nodes, nesting past 64, an attribute over 16 KiB \
+         or a document over 1 MiB is refused; nothing is fetched. Signature values, \
+         certificates and attribute values are not shown. \
          Limits: 64 KiB of token text, three \
          segments (an encrypted JWT is refused), 16 KiB per decoded segment. A header with \
          crit, or b64 other than true, uses a JWS extension that is not implemented and is \
@@ -272,6 +331,7 @@ impl Command for TokenDecode {
         ArgHint::positional("token").value_name("TOKEN|-|@FILE"),
         ArgHint::flag("from").flow().value_name("FLOW"),
         ArgHint::flag("occurrence").value_name("N"),
+        ArgHint::flag("saml"),
     ])
     .facts_as_lines()
     .examples(&[
@@ -280,6 +340,7 @@ impl Command for TokenDecode {
             "teapot token decode eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsImV4cCI6MTcwMDAwMDAwMH0.c2lnbmF0dXJl",
         ),
         Example::new("The token of the newest flow", "teapot token decode --from @last"),
+        Example::new("The SAML message of flow 77", "teapot token decode --from 77 --saml"),
         Example::new(
             "The second token of flow 412",
             "teapot token decode --from 412 --occurrence 2 --json",

@@ -36,6 +36,7 @@
 
 pub mod attack;
 pub mod crack;
+pub mod saml;
 pub mod select;
 pub mod sign;
 

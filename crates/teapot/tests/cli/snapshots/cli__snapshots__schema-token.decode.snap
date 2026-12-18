@@ -26,6 +26,11 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "saml": {
+            "default": false,
+            "description": "With --from: read the flow's SAML message (`SAMLRequest` or\n`SAMLResponse`) even when it also holds a JWT. Without it a flow\nthat holds no JWT but a SAML message shows the message.",
+            "type": "boolean"
+          },
           "token": {
             "default": null,
             "description": "The token: its text, `-` to read standard input or `@FILE` to read a\nfile (one trailing newline is dropped). Leave it out with --from.\nKept out of the audit log and every log line.",
@@ -228,9 +233,201 @@ expression: pretty(schema)
           }
         ]
       },
+      "AssertionInfo": {
+        "description": "One assertion.",
+        "properties": {
+          "attributes": {
+            "description": "The names of the attributes (never their values).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "audiences": {
+            "description": "The audiences of the audience restrictions.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "authn_instant": {
+            "description": "The `AuthnStatement` `AuthnInstant`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "confirmations": {
+            "description": "The subject confirmations.",
+            "items": {
+              "$ref": "#/$defs/Confirmation"
+            },
+            "type": "array"
+          },
+          "encrypted_name_id": {
+            "description": "Whether the subject is an `EncryptedID` (not readable here).",
+            "type": "boolean"
+          },
+          "id": {
+            "description": "Its `ID`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "issuer": {
+            "description": "Its issuer.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name_id": {
+            "description": "The subject's `NameID`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name_id_format": {
+            "description": "The `NameID`'s `Format`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "not_before": {
+            "description": "`Conditions` `NotBefore`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "not_on_or_after": {
+            "description": "`Conditions` `NotOnOrAfter`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent": {
+            "description": "The element it is a child of (`Response`: where it belongs).",
+            "type": "string"
+          },
+          "signed": {
+            "description": "Whether the assertion carries its own `Signature`.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "parent",
+          "encrypted_name_id",
+          "confirmations",
+          "audiences",
+          "attributes",
+          "signed"
+        ],
+        "type": "object"
+      },
       "CommandLine": {
         "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
         "type": "string"
+      },
+      "Confirmation": {
+        "description": "One `SubjectConfirmation`.",
+        "properties": {
+          "in_response_to": {
+            "description": "The data's `InResponseTo`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "method": {
+            "description": "Its `Method`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "not_on_or_after": {
+            "description": "The data's `NotOnOrAfter`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recipient": {
+            "description": "The data's `Recipient`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "DecodedSaml": {
+        "description": "A decoded SAML message (`token decode --from FLOW` on a flow that holds\none). Nothing in it was verified: a signature is reported as present or\nabsent, never checked.",
+        "properties": {
+          "binding": {
+            "description": "`redirect` (deflated, in a URL) or `post` (in a form).",
+            "type": "string"
+          },
+          "deflated": {
+            "description": "Whether the document was deflated on the wire.",
+            "type": "boolean"
+          },
+          "message": {
+            "$ref": "#/$defs/Summary",
+            "description": "What the document says. Strings are cut at 256 characters and pass\nthe export rules' redaction; signature values, certificates,\nencrypted blocks and attribute values are never copied."
+          },
+          "messages": {
+            "description": "How many SAML messages the flow holds.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "occurrence": {
+            "description": "Its number among the flow's SAML messages, from 1.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "parameter": {
+            "description": "`SAMLRequest` or `SAMLResponse`.",
+            "type": "string"
+          },
+          "place": {
+            "description": "Where in the flow: `request query`, `request form`,\n`response location` or `response page form`.",
+            "type": "string"
+          },
+          "query_signed": {
+            "description": "Whether the query also carries `Signature` and `SigAlg` (the\nredirect binding signs the query, not the document).",
+            "type": "boolean"
+          },
+          "relay_state": {
+            "description": "Whether a `RelayState` stood beside it.",
+            "type": "boolean"
+          },
+          "signed": {
+            "description": "Whether any `Signature` element is in the document.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "parameter",
+          "binding",
+          "place",
+          "deflated",
+          "query_signed",
+          "relay_state",
+          "signed",
+          "occurrence",
+          "messages",
+          "message"
+        ],
+        "type": "object"
       },
       "DecodedToken": {
         "description": "A decoded token. Nothing in it was verified.",
@@ -316,6 +513,17 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "saml": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DecodedSaml"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For a SAML message (`--saml`, or a flow with no JWT): what it says.\nThen `header` and `claims` are null and `alg` and `typ` are null."
+          },
           "search_complete": {
             "description": "With --from: whether every place of the flow was searched whole, so\nthat no token can be missing from `candidates`.",
             "type": [
@@ -363,6 +571,152 @@ expression: pretty(schema)
           "signature_bytes",
           "header",
           "claims"
+        ],
+        "type": "object"
+      },
+      "SignatureInfo": {
+        "description": "One `Signature` element.",
+        "properties": {
+          "digest_method": {
+            "description": "Its first `DigestMethod` algorithm.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "on": {
+            "description": "The element it is a child of (`Response`, `Assertion`, ...).",
+            "type": "string"
+          },
+          "references": {
+            "description": "The `URI` of each `Reference` it signs.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "signature_method": {
+            "description": "Its `SignatureMethod` algorithm.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "on",
+          "references"
+        ],
+        "type": "object"
+      },
+      "Summary": {
+        "description": "What a SAML document says. Strings are cut and redacted.",
+        "properties": {
+          "acs_url": {
+            "description": "An `AuthnRequest`'s `AssertionConsumerServiceURL`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "assertion_count": {
+            "description": "How many `Assertion` elements there are (may exceed the list).",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "assertions": {
+            "description": "The assertions, anywhere in the document.",
+            "items": {
+              "$ref": "#/$defs/AssertionInfo"
+            },
+            "type": "array"
+          },
+          "bytes": {
+            "description": "The size of the document in bytes.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "destination": {
+            "description": "`Destination`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "encrypted_assertions": {
+            "description": "How many `EncryptedAssertion` elements there are.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "description": "The root's `ID`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "in_response_to": {
+            "description": "`InResponseTo`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "issue_instant": {
+            "description": "`IssueInstant`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "issuer": {
+            "description": "The root's issuer.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message_type": {
+            "description": "`AuthnRequest`, `Response`, `LogoutRequest`, `LogoutResponse` or\n`other`.",
+            "type": "string"
+          },
+          "signature_count": {
+            "description": "How many `Signature` elements there are (may exceed the list).",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "signatures": {
+            "description": "Every `Signature` of the document, anywhere.",
+            "items": {
+              "$ref": "#/$defs/SignatureInfo"
+            },
+            "type": "array"
+          },
+          "status": {
+            "description": "The status code's value.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "truncated": {
+            "description": "Whether a list above was cut at 16 items: the document holds\nmore than is listed (the counts say how many signatures and\nassertions).",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "message_type",
+          "signatures",
+          "signature_count",
+          "assertions",
+          "assertion_count",
+          "encrypted_assertions",
+          "bytes",
+          "truncated"
         ],
         "type": "object"
       },

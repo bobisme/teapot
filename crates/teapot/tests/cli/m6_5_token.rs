@@ -25,6 +25,7 @@ pub const SURFACE: Surface = Surface {
         // A scratch project's flows carry no token.
         ("teapot token decode --from @last", 1),
         ("teapot token decode --from 412 --occurrence 2 --json", 1),
+        ("teapot token decode --from 77 --saml", 1),
     ],
     shows_captured: &["token.decode"],
     escape_tested_in: &[(
@@ -50,6 +51,14 @@ pub const SURFACE: Surface = Surface {
         ),
         (
             "teapot token decode --from {} --occurrence {}",
+            "crates/teapot/tests/cli/m6_5_token.rs",
+        ),
+        (
+            "teapot token decode --from {} --saml --occurrence 1",
+            "crates/teapot/tests/cli/m6_5_token.rs",
+        ),
+        (
+            "teapot token decode --from {} --saml",
             "crates/teapot/tests/cli/m6_5_token.rs",
         ),
         (
@@ -732,6 +741,31 @@ fn an_incomplete_search_never_picks_a_token_by_itself() {
         assert!(gaps.contains(why), "{id}: {gaps}");
         assert!(advice(&v, "search-incomplete").is_some(), "{id}: {v}");
     }
+    // An occurrence past what an incomplete search read may exist beyond it
+    // (review cr-jco7cx round 2): not "no such occurrence".
+    let e = error_json(
+        &project_run(
+            &root,
+            &["token", "decode", "--from", "2", "--occurrence", "2"],
+        ),
+        1,
+    );
+    assert_eq!(e["reason"], "token-search-incomplete", "{e}");
+    assert!(
+        e["message"]
+            .as_str()
+            .expect("message")
+            .contains("at least 1"),
+        "{e}"
+    );
+    let e = error_json(
+        &project_run(
+            &root,
+            &["token", "decode", "--from", "4", "--occurrence", "2"],
+        ),
+        1,
+    );
+    assert_eq!(e["reason"], "no-such-occurrence", "{e}");
     // A complete search says so.
     let v = ok_json(&project_run(&root, &["token", "decode", "--from", "4"]));
     assert_eq!(v["token"]["search_complete"], true);
@@ -1573,4 +1607,197 @@ fn a_body_of_one_token_repeated_is_refused_promptly() {
     // The whole process, start-up included; the search itself is timed
     // under 1 s in the core test.
     assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+}
+
+// bn-1hm9b: SAML messages in `token decode --from`.
+
+const SAML_NS: &str = "xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"";
+
+fn saml_response(name: &str) -> String {
+    format!(
+        "<samlp:Response {SAML_NS} ID=\"r1\" Destination=\"https://sp.test/acs\">\
+         <saml:Issuer>https://idp.test</saml:Issuer>\
+         <saml:Assertion ID=\"a1\"><ds:Signature><ds:SignedInfo><ds:Reference URI=\"#a1\"/></ds:SignedInfo><ds:SignatureValue>SIGSECRET</ds:SignatureValue></ds:Signature>\
+         <saml:Subject><saml:NameID>{name}</saml:NameID></saml:Subject>\
+         <saml:Conditions NotOnOrAfter=\"2026-12-01T10:05:00Z\"><saml:AudienceRestriction><saml:Audience>https://sp.test</saml:Audience></saml:AudienceRestriction></saml:Conditions>\
+         </saml:Assertion></samlp:Response>"
+    )
+}
+
+fn url_b64(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .encode(bytes)
+        .bytes()
+        .map(|b| match b {
+            b'+' => "%2B".to_owned(),
+            b'/' => "%2F".to_owned(),
+            b'=' => "%3D".to_owned(),
+            b => char::from(b).to_string(),
+        })
+        .collect()
+}
+
+fn deflated(xml: &str) -> Vec<u8> {
+    let mut e = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+    e.write_all(xml.as_bytes()).expect("write");
+    e.finish().expect("finish")
+}
+
+/// Flow 1: redirect binding in the query. Flow 2: POST binding in a form.
+/// Flow 3: a bearer JWT and a SAML form. Flow 4: a DOCTYPE bomb.
+fn saml_flows() -> Vec<Flow> {
+    let redirect = flow(crate::flows::Spec {
+        path: format!(
+            "/sso?SAMLResponse={}&RelayState=r",
+            url_b64(&deflated(&saml_response("alice")))
+        )
+        .into_bytes(),
+        ..spec("/")
+    });
+    let mut post = flow(crate::flows::Spec {
+        method: b"POST",
+        ..spec("/acs")
+    });
+    post.request.headers.push(
+        b"Content-Type".to_vec(),
+        b"application/x-www-form-urlencoded".to_vec(),
+    );
+    post.request.body = Some(Body::complete_bytes(
+        format!("SAMLResponse={}", url_b64(saml_response("bob").as_bytes())).into_bytes(),
+    ));
+    let jwt = hs256(&json!({"sub": "carol"}), b"S");
+    let mut both = flow(crate::flows::Spec {
+        method: b"POST",
+        request_headers: vec![
+            (b"host".to_vec(), b"api.example.com".to_vec()),
+            (
+                b"Authorization".to_vec(),
+                format!("Bearer {jwt}").into_bytes(),
+            ),
+            (
+                b"Content-Type".to_vec(),
+                b"application/x-www-form-urlencoded".to_vec(),
+            ),
+        ],
+        ..spec("/acs")
+    });
+    both.request.body = Some(Body::complete_bytes(
+        format!("SAMLResponse={}", url_b64(saml_response("dave").as_bytes())).into_bytes(),
+    ));
+    let bomb =
+        "<?xml version=\"1.0\"?><!DOCTYPE r [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><r>&x;</r>";
+    let hostile = flow(crate::flows::Spec {
+        path: format!("/sso?SAMLRequest={}", url_b64(&deflated(bomb))).into_bytes(),
+        ..spec("/")
+    });
+    vec![redirect, post, both, hostile]
+}
+
+#[test]
+fn a_flows_saml_message_is_decoded_in_both_bindings_and_hostile_ones_are_refused() {
+    let (_tmp, root) = store_flows(&saml_flows());
+    for (id, binding, name, deflated) in [
+        ("1", "redirect", "alice", true),
+        ("2", "post", "bob", false),
+    ] {
+        let v = ok_json(&project_run(&root, &["token", "decode", "--from", id]));
+        let d = &v["token"];
+        assert_eq!(d["verified"], false);
+        assert_eq!(d["claims"], Value::Null);
+        let s = &d["saml"];
+        assert_eq!(s["binding"], binding, "{v}");
+        assert_eq!(s["deflated"], deflated);
+        assert_eq!(s["signed"], true);
+        assert_eq!(s["message"]["message_type"], "Response");
+        let a = &s["message"]["assertions"][0];
+        assert_eq!(a["name_id"], name);
+        assert_eq!(a["audiences"][0], "https://sp.test");
+        assert_eq!(a["not_on_or_after"], "2026-12-01T10:05:00Z");
+        assert!(!v.to_string().contains("SIGSECRET"), "{v}");
+    }
+    // A JWT wins without --saml, and says so; --saml shows the message.
+    let v = ok_json(&project_run(&root, &["token", "decode", "--from", "3"]));
+    assert_eq!(v["token"]["claims"]["sub"], "carol", "{v}");
+    assert!(advice(&v, "also-saml").is_some(), "{v}");
+    let v = ok_json(&project_run(
+        &root,
+        &["token", "decode", "--from", "3", "--saml"],
+    ));
+    assert_eq!(
+        v["token"]["saml"]["message"]["assertions"][0]["name_id"],
+        "dave"
+    );
+    // No message: refused with a fix.
+    let e = error_json(
+        &project_run(
+            &root,
+            &[
+                "token",
+                "decode",
+                "--from",
+                "3",
+                "--saml",
+                "--occurrence",
+                "2",
+            ],
+        ),
+        1,
+    );
+    assert_eq!(e["reason"], "no-such-occurrence", "{e}");
+    // A DOCTYPE is refused, and the error does not echo the document.
+    let e = error_json(&project_run(&root, &["token", "decode", "--from", "4"]), 1);
+    assert_eq!(e["reason"], "bad-saml", "{e}");
+    assert!(!e.to_string().contains("passwd"), "{e}");
+}
+
+/// Review cr-jco7cx round 2 (th-knto3p): with the search cut at the cap,
+/// message 9 is not "no such occurrence"; with eight it is.
+#[test]
+fn a_cut_saml_search_never_says_a_message_is_absent() {
+    let message = |i: usize| url_b64(saml_response(&format!("user{i}")).as_bytes());
+    let query = |n: usize| {
+        (0..n)
+            .map(|i| format!("SAMLResponse={}", message(i)))
+            .collect::<Vec<_>>()
+            .join("&")
+    };
+    let nine = flow(crate::flows::Spec {
+        path: format!("/sso?{}", query(9)).into_bytes(),
+        ..spec("/")
+    });
+    let eight = flow(crate::flows::Spec {
+        path: format!("/sso?{}", query(8)).into_bytes(),
+        ..spec("/")
+    });
+    let (_tmp, root) = store_flows(&[nine, eight]);
+    let run = |id: &str, n: &str| {
+        project_run(
+            &root,
+            &["token", "decode", "--from", id, "--saml", "--occurrence", n],
+        )
+    };
+    let e = error_json(&run("1", "9"), 1);
+    assert_eq!(e["reason"], "token-search-incomplete", "{e}");
+    let m = e["message"].as_str().expect("message");
+    assert!(m.contains("at least 8") && m.contains("at most 8"), "{m}");
+    let v = ok_json(&run("1", "8"));
+    assert_eq!(v["token"]["search_complete"], false, "{v}");
+    let e = error_json(
+        &project_run(&root, &["token", "decode", "--from", "1", "--saml"]),
+        1,
+    );
+    assert_eq!(e["reason"], "ambiguous-saml");
+    assert!(
+        e["message"]
+            .as_str()
+            .expect("message")
+            .contains("at least 8"),
+        "{e}"
+    );
+    // Eight is the whole flow: a ninth is absent, and the search is complete.
+    let e = error_json(&run("2", "9"), 1);
+    assert_eq!(e["reason"], "no-such-occurrence", "{e}");
+    let v = ok_json(&run("2", "8"));
+    assert_eq!(v["token"]["search_complete"], true, "{v}");
 }

@@ -129,6 +129,12 @@ sha2 = "0.11.1"
 ring = { version = "0.17.14", default-features = false, features = ["alloc"] }
 x509-parser = "0.18.1"
 
+# bn-1hm9b (M7, plan 5.3): the SAML reader of core/token/saml. roxmltree is a
+# read-only tree parser with no dependencies: a DOCTYPE is an error by default
+# (so no entity is ever declared or expanded), no external entity is fetched
+# (no resolver is set), and `nodes_limit` bounds memory. MIT OR Apache-2.0.
+roxmltree = { version = "=0.21.3", default-features = false, features = ["std"] }
+
 # HTTP/1 codec, decoders, names, filter (teapot-core).
 httparse = "1.10.1"
 memchr = "2.8.3"

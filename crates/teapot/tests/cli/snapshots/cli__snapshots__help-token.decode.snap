@@ -17,6 +17,10 @@ Options:
       --occurrence <N>  Which token of the flow, from 1, when it holds more than
                         one. The order: request headers, request path and query,
                         request body, response headers, response body.
+      --saml            With --from: read the flow's SAML message (`SAMLRequest`
+                        or `SAMLResponse`) even when it also holds a JWT.
+                        Without it a flow that holds no JWT but a SAML message
+                        shows the message.
   -h, --help            Print help
 
 Global options:
@@ -70,6 +74,17 @@ still open. A flow with more than 32 tokens (refused ones count) is refused
 whole, with or without --occurrence, because the text of every other token is
 withheld from the output and a longer list cannot be kept.
 
+A SAML message (a `SAMLRequest` or `SAMLResponse` in the query, a URL-encoded
+form, a redirect's `Location` or a response page's form) is shown instead, as
+`saml`, when the flow holds no JWT, or always with --saml: its binding
+(redirect: deflated, post: base64), whether it is signed, and each assertion's
+subject, conditions and audience, unverified like a JWT.
+
+--occurrence numbers the flow's SAML messages from 1. A DOCTYPE, an entity
+declaration, more than 20000 nodes, nesting past 64, an attribute over 16 KiB or
+a document over 1 MiB is refused; nothing is fetched. Signature values,
+certificates and attribute values are not shown.
+
 Limits: 64 KiB of token text, three segments (an encrypted JWT is refused), 16
 KiB per decoded segment. A header with crit, or b64 other than true, uses a JWS
 extension that is not implemented and is refused (unsupported-header) rather
@@ -96,6 +111,9 @@ Examples:
 
   # The token of the newest flow
   teapot token decode --from @last
+
+  # The SAML message of flow 77
+  teapot token decode --from 77 --saml
 
   # The second token of flow 412
   teapot token decode --from 412 --occurrence 2 --json

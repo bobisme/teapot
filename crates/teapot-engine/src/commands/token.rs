@@ -16,12 +16,13 @@ use std::fmt::Write as _;
 use std::future::Future;
 
 use teapot_api::commands::token::{
-    self as api, DecodedToken, TokenCandidate, TokenDecode, TokenDecodeArgs, TokenInput,
-    UNVERIFIED, reasons,
+    self as api, DecodedSaml, DecodedToken, TokenCandidate, TokenDecode, TokenDecodeArgs,
+    TokenInput, UNVERIFIED, reasons,
 };
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, CommandLine, Handler, Reply};
 use teapot_core::codec_text::jwt::Jwt;
 use teapot_core::flow::{Completeness, FlowId};
+use teapot_core::token::saml;
 use teapot_core::token::select::{self, Found, Gap, MAX_BODY_SCAN, Message, SelectError};
 use teapot_core::token::sign::json::JsonError;
 use teapot_core::token::{self, TokenError};
@@ -215,6 +216,15 @@ fn select_error(error: SelectError, id: FlowId, found: &Found) -> CommandError {
             ),
         )
         .with_fix(pick_first()),
+        SelectError::OutOfRange { given, count } if !found.complete() => CommandError::usage(
+            reasons::TOKEN_SEARCH_INCOMPLETE,
+            format!(
+                "flow {id} holds at least {count} tokens but not every token could be checked ({}), so token {given} may exist beyond what was read: {}",
+                gaps(found).join("; "),
+                listed(found)
+            ),
+        )
+        .with_fix(pick_first()),
         SelectError::OutOfRange { given, count } => CommandError::usage(
             reasons::NO_SUCH_OCCURRENCE,
             format!(
@@ -293,38 +303,68 @@ impl RequestView {
     }
 }
 
+/// A stored flow with its bodies read as the token search reads them.
+struct Loaded {
+    id: FlowId,
+    flow: teapot_core::flow::Flow,
+    request: RequestView,
+    response_body: Option<Vec<u8>>,
+    response_whole: bool,
+}
+
+impl Loaded {
+    async fn open(ctx: &(impl ProjectCtx + Settle), from: &str) -> Result<Self, CommandError> {
+        let written = written(ctx).await?;
+        let reader = open_reader(ctx)?;
+        let selector: Selector = from.parse().map_err(|e| selector_error(&e, "show"))?;
+        let id = written
+            .resolve(&reader, selector)
+            .map_err(|e| selector_error(&e, "show"))?;
+        let flow = reader.get(id).map_err(query_error)?.ok_or_else(|| {
+            CommandError::usage("no-such-flow", format!("flow {id} does not exist"))
+                .with_fix("teapot flows list")
+        })?;
+        let request = RequestView::of(&reader, id, &flow)?;
+        let (response_body, response_whole) = match flow.response {
+            Some(_) => body(&reader, id, MessageKind::Response)?,
+            None => (None, true),
+        };
+        Ok(Self {
+            id,
+            flow,
+            request,
+            response_body,
+            response_whole,
+        })
+    }
+
+    /// The flow's two messages as the searches read them.
+    fn messages(&self) -> (Message<'_>, Option<Message<'_>>) {
+        let flow = &self.flow;
+        let target = flow.request.line.as_ref().map(|l| l.target.as_bytes());
+        let open = !flow.state.is_final();
+        (
+            self.request.message(&flow.request.headers, target),
+            flow.response.as_ref().map(|r| Message {
+                headers: &r.headers,
+                target: None,
+                body: self.response_body.as_deref(),
+                body_whole: self.response_whole,
+                pending: open || (r.body.is_some() && self.response_body.is_none()),
+            }),
+        )
+    }
+}
+
 async fn from_flow(
     ctx: &(impl ProjectCtx + Settle),
     from: &str,
     occurrence: Option<u32>,
 ) -> Result<Taken, CommandError> {
-    let written = written(ctx).await?;
-    let reader = open_reader(ctx)?;
-    let selector: Selector = from.parse().map_err(|e| selector_error(&e, "show"))?;
-    let id = written
-        .resolve(&reader, selector)
-        .map_err(|e| selector_error(&e, "show"))?;
-    let flow = reader.get(id).map_err(query_error)?.ok_or_else(|| {
-        CommandError::usage("no-such-flow", format!("flow {id} does not exist"))
-            .with_fix("teapot flows list")
-    })?;
-    let request = RequestView::of(&reader, id, &flow)?;
-    let (response_body, response_whole) = match flow.response {
-        Some(_) => body(&reader, id, MessageKind::Response)?,
-        None => (None, true),
-    };
-    let target = flow.request.line.as_ref().map(|l| l.target.as_bytes());
-    let open = !flow.state.is_final();
-    let found = select::find(
-        request.message(&flow.request.headers, target),
-        flow.response.as_ref().map(|r| Message {
-            headers: &r.headers,
-            target: None,
-            body: response_body.as_deref(),
-            body_whole: response_whole,
-            pending: open || (r.body.is_some() && response_body.is_none()),
-        }),
-    );
+    let loaded = Loaded::open(ctx, from).await?;
+    let (id, flow) = (loaded.id, &loaded.flow);
+    let (request, response) = loaded.messages();
+    let found = select::find(request, response);
     let picked = select::pick(&found, occurrence).map_err(|e| select_error(e, id, &found))?;
     // Every other token of the flow is withheld from the output, the ones
     // the decoder refused as well: each is a credential.
@@ -423,6 +463,7 @@ fn decoded(taken: Taken) -> Reply<DecodedToken> {
         candidates: Vec::new(),
         search_complete: None,
         search_gaps: Vec::new(),
+        saml: None,
     };
     let mut advice = vec![Advice::new(AdviceLevel::Warn, "unverified", UNVERIFIED)];
     if let Origin::Flow {
@@ -476,11 +517,234 @@ fn decoded(taken: Taken) -> Reply<DecodedToken> {
     reply
 }
 
+/// `1 request query SAMLRequest (redirect, 220 bytes); 2 ...`: never the
+/// text.
+fn saml_listed(search: &saml::Search) -> String {
+    search
+        .candidates
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            format!(
+                "{} {} {} ({}, {} bytes)",
+                i + 1,
+                c.place.label(),
+                c.param.name(),
+                c.place.binding().label(),
+                c.raw.len()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Which of the flow's SAML messages `occurrence` names (from 1).
+fn saml_number(
+    id: FlowId,
+    search: &saml::Search,
+    occurrence: Option<u32>,
+) -> Result<u32, CommandError> {
+    let count = search.candidates.len();
+    let pick_first = || {
+        CommandLine::with_ids(
+            "teapot token decode --from {} --saml --occurrence 1",
+            &[&id],
+        )
+    };
+    if count == 0 {
+        return Err(CommandError::usage(
+            reasons::NO_SAML,
+            if search.gaps.is_empty() {
+                format!("flow {id} holds no SAMLRequest or SAMLResponse in its query, forms, redirects or pages")
+            } else {
+                format!(
+                    "no SAML message was found in the parts of flow {id} that could be checked ({})",
+                    search.gaps.join("; ")
+                )
+            },
+        )
+        .with_fix(CommandLine::with_ids("teapot flows show {}", &[&id])));
+    }
+    // A search that stopped (the cap, a body not read whole, a flow still
+    // open) read at least `count` messages: say so, and never call a number
+    // past them absent.
+    let cut = !search.gaps.is_empty();
+    let held = if cut {
+        format!("at least {count}")
+    } else {
+        count.to_string()
+    };
+    let number = match occurrence {
+        None if count == 1 && !cut => 1,
+        None => {
+            return Err(CommandError::usage(
+                reasons::AMBIGUOUS_SAML,
+                format!(
+                    "flow {id} holds {held} SAML messages{}; say which with --occurrence N: {}",
+                    if cut { " (the search was cut)" } else { "" },
+                    saml_listed(search)
+                ),
+            )
+            .with_fix(pick_first()));
+        }
+        Some(n) if (1..=count).contains(&(n as usize)) => n,
+        Some(n) if cut => {
+            return Err(CommandError::usage(
+                reasons::TOKEN_SEARCH_INCOMPLETE,
+                format!(
+                    "flow {id} holds at least {count} SAML messages but the search was cut ({}), so message {n} may exist beyond what was read; at most {} are listed: {}",
+                    search.gaps.join("; "),
+                    saml::MAX_MESSAGES,
+                    saml_listed(search)
+                ),
+            )
+            .with_fix(pick_first()));
+        }
+        Some(n) => {
+            return Err(CommandError::usage(
+                reasons::NO_SUCH_OCCURRENCE,
+                format!(
+                    "flow {id} holds {count} SAML messages, so --occurrence takes 1 to {count}, not {n}: {}",
+                    saml_listed(search)
+                ),
+            )
+            .with_fix(pick_first()));
+        }
+    };
+    Ok(number)
+}
+
+/// The SAML message of a flow, shown as a decoded token with `saml` set.
+fn saml_reply(
+    id: FlowId,
+    search: &saml::Search,
+    occurrence: Option<u32>,
+) -> Result<Reply<DecodedToken>, CommandError> {
+    let count = search.candidates.len();
+    let number = saml_number(id, search, occurrence)?;
+    let picked = &search.candidates[number as usize - 1];
+    let bad = |e: saml::SamlError| {
+        CommandError::usage(reasons::BAD_SAML, format!("flow {id}: {e}"))
+            .with_fix("teapot guide tokens")
+    };
+    let message = picked.decode().map_err(bad)?;
+    let summary = message.summary().map_err(bad)?;
+    // A cap reached in the document is a gap of the read, as one of the
+    // search is.
+    let mut gaps = search.gaps.clone();
+    if summary.truncated {
+        gaps.push(format!(
+            "the message holds more than {} items of a list; only that many are shown (see signature_count and assertion_count)",
+            saml::MAX_ITEMS
+        ));
+    }
+    let trust = format!(
+        "{UNVERIFIED}. A SAML signature is reported as present or absent, never checked here"
+    );
+    let candidates = search
+        .candidates
+        .iter()
+        .enumerate()
+        .map(|(i, c)| TokenCandidate {
+            occurrence: u32::try_from(i + 1).unwrap_or(u32::MAX),
+            location: format!("{} {}", c.place.label(), c.param.name()),
+            alg: None,
+            bytes: c.raw.len(),
+            selected: i + 1 == number as usize,
+        })
+        .collect();
+    let out = DecodedToken {
+        verified: false,
+        trust: trust.clone(),
+        source: "flow".to_owned(),
+        flow: Some(id.0),
+        location: Some(format!("{} {}", picked.place.label(), picked.param.name())),
+        occurrence: Some(number),
+        alg: None,
+        typ: None,
+        exp: None,
+        expires_at: None,
+        issued_at: None,
+        not_before: None,
+        expired_when_sent: None,
+        signature_bytes: 0,
+        header: serde_json::Value::Null,
+        claims: serde_json::Value::Null,
+        candidates,
+        search_complete: Some(gaps.is_empty()),
+        search_gaps: gaps.clone(),
+        saml: Some(DecodedSaml {
+            parameter: picked.param.name().to_owned(),
+            binding: message.binding().label().to_owned(),
+            place: picked.place.label().to_owned(),
+            deflated: message.deflated,
+            query_signed: message.query_signed,
+            relay_state: message.relay_state,
+            signed: summary.signature_count > 0,
+            occurrence: number,
+            messages: u32::try_from(count).unwrap_or(u32::MAX),
+            message: summary,
+        }),
+    };
+    let mut reply = Reply::new(out).advise(Advice::new(AdviceLevel::Warn, "unverified", trust));
+    if !gaps.is_empty() {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            "search-incomplete",
+            format!(
+                "not every part of flow {id} could be checked ({}); the list of messages may miss some",
+                gaps.join("; ")
+            ),
+        ));
+    }
+    Ok(reply)
+}
+
 async fn decode(
     ctx: &(impl ProjectCtx + Settle),
     args: TokenDecodeArgs,
 ) -> Result<Reply<DecodedToken>, CommandError> {
-    take(ctx, args.input()).await.map(decoded)
+    let Some(from) = args.from.as_deref().filter(|_| args.token.is_none()) else {
+        if args.saml {
+            return Err(api::input_error(
+                "--saml reads the SAML message of a flow; take it from a flow with --from",
+            ));
+        }
+        return take(ctx, args.input()).await.map(decoded);
+    };
+    let loaded = Loaded::open(ctx, from).await?;
+    let (request, response) = loaded.messages();
+    let search = saml::find(request, response);
+    if args.saml {
+        return saml_reply(loaded.id, &search, args.occurrence);
+    }
+    match take(ctx, args.input()).await {
+        Ok(taken) => {
+            let mut reply = decoded(taken);
+            if !search.candidates.is_empty() {
+                reply = reply.advise(
+                    Advice::new(
+                        AdviceLevel::Info,
+                        "also-saml",
+                        format!(
+                            "flow {} also holds {} SAML message(s); --saml shows one",
+                            loaded.id,
+                            search.candidates.len()
+                        ),
+                    )
+                    .with_command(CommandLine::with_ids(
+                        "teapot token decode --from {} --saml",
+                        &[&loaded.id],
+                    )),
+                );
+            }
+            Ok(reply)
+        }
+        Err(e) if e.reason() == reasons::NO_TOKEN && !search.candidates.is_empty() => {
+            saml_reply(loaded.id, &search, args.occurrence)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 macro_rules! decode_handler {

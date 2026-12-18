@@ -398,6 +398,11 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ("teapot-core/src/token/attack.rs", "maskable", COMPARE),
     // bn-1hvi: splits an EC public point into its x and y halves.
     ("teapot-core/src/token/sign.rs", "public_jwk", SLICE),
+    // bn-1hm9b: SAML parameters: splits a query at `&` and `=`, and the
+    // target at `?`.
+    ("teapot-core/src/token/saml.rs", "pairs", SLICE),
+    ("teapot-core/src/token/saml.rs", "query_of", SLICE),
+    ("teapot-core/src/token/saml.rs", "capped", LIST),
     // bn-1hvi: the flow's method and path, recorded, then fitted to show.
     (
         "teapot-engine/src/commands/token_attack.rs",
