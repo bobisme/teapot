@@ -78,6 +78,16 @@ fn wait_for(shared: &Shared, what: &str, done: impl Fn(&Counts) -> bool) {
     assert!(!waited.timed_out(), "the lab never saw {what}");
 }
 
+/// The counts once every request read is answered and counted: a client
+/// can have its whole answer before the host's thread, back from the
+/// write, counts it.
+fn settled(shared: &Shared) -> Counts {
+    wait_for(shared, "every request answered", |counts| {
+        counts.in_flight == 0
+    });
+    std::mem::take(&mut *lock(shared))
+}
+
 fn open(shared: &Shared) {
     lock(shared).open = true;
     shared.1.notify_all();
@@ -355,7 +365,7 @@ fn eight_at_once(address: SocketAddr, scheme: Scheme) {
 fn eight_replays_at_once_over_h1_stay_within_the_per_host_limit() {
     let (address, lab) = h1_lab(teapot_impersonate::DEFAULT_PER_HOST);
     eight_at_once(address, Scheme::Http);
-    let counts = std::mem::take(&mut *lock(&lab));
+    let counts = settled(&lab);
     assert!(!counts.stuck, "never four in flight: {counts:?}");
     assert_eq!((counts.seen, counts.answered), (8, 8), "{counts:?}");
     assert_eq!(
@@ -371,7 +381,7 @@ fn eight_replays_at_once_over_h1_stay_within_the_per_host_limit() {
 fn eight_replays_at_once_over_h2_share_one_connection_within_the_limit() {
     let (address, lab) = h2_lab(teapot_impersonate::DEFAULT_PER_HOST);
     eight_at_once(address, Scheme::Https);
-    let counts = std::mem::take(&mut *lock(&lab));
+    let counts = settled(&lab);
     assert_eq!((counts.seen, counts.answered), (9, 9), "{counts:?}");
     assert_eq!(
         counts.most,
@@ -396,6 +406,7 @@ fn a_stop_ends_a_replay_waiting_for_a_turn_with_nothing_sent() {
             per_host: 1,
             queue: 4,
         },
+        Duration::from_secs(30),
     )
     .expect("backend");
     let (replay, stop) = replay_client_with_stop_and_time(
@@ -445,7 +456,7 @@ fn a_stop_ends_a_replay_waiting_for_a_turn_with_nothing_sent() {
     let _ = first
         .recv_timeout(HANG_GUARD)
         .expect("the first replay ends");
-    let counts = std::mem::take(&mut *lock(&lab));
+    let counts = settled(&lab);
     assert_eq!((counts.seen, counts.most), (1, 1), "{counts:?}");
 }
 
@@ -464,6 +475,7 @@ fn a_full_queue_refuses_a_replay_with_its_reason_and_nothing_sent() {
             per_host: 1,
             queue: 0,
         },
+        Duration::from_secs(30),
     )
     .expect("backend");
     let replay = Arc::new(tcp_replay_client_with_time(
@@ -497,6 +509,6 @@ fn a_full_queue_refuses_a_replay_with_its_reason_and_nothing_sent() {
             .expect("the first replay"),
         Some(200)
     );
-    let counts = std::mem::take(&mut *lock(&lab));
+    let counts = settled(&lab);
     assert_eq!(counts.seen, 1, "{counts:?}");
 }

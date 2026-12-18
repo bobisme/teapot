@@ -25,14 +25,20 @@ upstream-proxy mode. See
 The impersonate backend is a reachability aid with narrow limits: GET, HEAD,
 POST, PUT, PATCH and DELETE only, request bodies up to the proxy buffer limit
 (`buffer-limit-bytes`), up to `[jobs] concurrency` requests at once to one host
-with the rest queued (at most 64 waiting), and 10 seconds for a whole exchange. It offers HTTP/2 with the profile's fingerprint only when the
+with the rest queued (at most 64 waiting). The response head must come within
+the upstream connect timeout; the body then streams under the same idle
+timeout and body limits as a native upstream's, with no limit on the whole
+exchange. With `event-stream-idle-timeout-secs = 0` an event stream through
+it is still cut after the upstream idle timeout. It offers HTTP/2 with the
+profile's fingerprint only when the
 Host field is the TLS name (with the port unless it is 443); any other Host
 field gets HTTP/1.1. A repeated header name (`Cookie`) keeps every value in
 order. It refuses a repeated framing header, chunk extensions, request trailers
 and upgrades. `[challenge]
 auto-impersonate` is off by default, so a challenge does not switch a host. The
-first challenge prints the command that does. Concurrency for this backend
-(`bn-3v5y`) moved from release 1.1 to M7. See
+first challenge prints the command that does. Concurrency and streamed bodies
+for this backend (`bn-3v5y`) moved from release 1.1 to M7 and are done
+(`bn-8og9q`, `bn-10k0i`). See
 [Bot protection](bot-protection.md).
 
 ## Input and protocol support
@@ -659,8 +665,9 @@ first challenge prints the command that does. Concurrency for this backend
   attach over SSH (`teapot guide remote`) and phone setup by QR
   (`teapot guide phone`). See [CHANGELOG](../CHANGELOG.md),
   [M6.5 exit](../notes/m6-5-exit.md) and [Plan §11](../notes/plan.md#11-milestones).
-- M7 tracks concurrency for the impersonate backend (`bn-3v5y`, moved from
-  release 1.1; request bodies and HTTP/2 are done, `bn-1x3zm`, `bn-2xtfq`)
+- M7 tracks the impersonate backend's last work (`bn-3v5y`, moved from
+  release 1.1; request bodies, HTTP/2, concurrency and streamed response
+  bodies are done, `bn-1x3zm`, `bn-2xtfq`, `bn-8og9q`, `bn-10k0i`)
   and the rest of the
   out-of-band interaction service (its HTTP,
   HTTPS and DNS listeners, its API, the engine binding and the blind

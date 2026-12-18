@@ -135,8 +135,14 @@ whole body before it sends it, so a body larger than the proxy buffer limit
 sent. A header name that repeats (`Cookie`, a custom `X-A`) keeps every value
 in the order given; the profile places the name once, and its values stay
 together there. A repeated `Content-Length` or `Transfer-Encoding` is still
-refused, as are chunk extensions, request trailers and upgrades. One exchange
-is limited to 10 seconds. Its TLS handshake follows the browser
+refused, as are chunk extensions, request trailers and upgrades. The response
+head must come within the upstream connect timeout. The body then streams as
+it arrives, with no limit on the whole exchange, under the same idle timeout
+between reads and the same body limits as a native upstream's; a body cut
+there leaves the flow interrupted, and a stop ends a body still streaming.
+With `event-stream-idle-timeout-secs = 0` an event stream through this backend
+is still cut after the upstream idle timeout.
+Its TLS handshake follows the browser
 profile, and so does its ALPN offer, `h2` then `http/1.1`. Over HTTP/2 it sends
 the profile's SETTINGS, connection window and pseudo-header order; a server
 that picks `http/1.1` gets HTTP/1.1. It offers `h2` only when the Host field

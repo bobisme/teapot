@@ -1316,6 +1316,7 @@ pub fn run(
             per_host: usize::try_from(job_limits.concurrency).unwrap_or(usize::MAX),
             ..teapot_impersonate::Concurrency::default()
         },
+        crate::upstream::impersonate::native_body_idle(&proxy),
     )
     .map_err(|error| EngineError::Instance(format!("cannot start impersonate backend: {error}")))?;
     // bn-2gv: the replay client (`crate::replay`).

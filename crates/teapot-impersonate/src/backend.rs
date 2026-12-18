@@ -23,9 +23,14 @@ use std::{
 
 use futures_util::StreamExt;
 
-/// The limit for one exchange, from its turn to the end of its body. The
-/// wait for a turn is cut by the request's own deadlines instead.
-const MAX_REQUEST_DURATION: Duration = Duration::from_secs(10);
+// bn-10k0i: no limit on a whole exchange. The authorization's deadlines
+// (`Authorization::valid_until`, the connector's connect deadline in the
+// engine, and any dispatch deadline) bound it up to the response head. The
+// body then streams for as long as the consumer reads it: the engine reads
+// it as it reads a native upstream, under the native idle timeout between
+// reads and the native body limits, and drops the stream when one of them
+// ends it, which cancels the request here. Revocation, the client's stop
+// and the request's cancel end a body still streaming.
 const RESPONSE_CHUNKS: usize = 4;
 const MAX_CHUNK_BYTES: usize = 64 * 1024;
 /// bn-8og9q: transport clients kept for reuse, one per exact transport
@@ -777,6 +782,11 @@ pub struct Request {
     /// scope: it can only narrow what the transport offers, never what is
     /// sent or where.
     pub alpn: AlpnPolicy,
+    /// bn-10k0i: the longest the response body may go without a byte from
+    /// the peer. Past it the body ends with an error and the request is
+    /// cut, so no read of the body waits longer than this for the peer.
+    /// Required and above zero: the engine passes its native idle timeout.
+    pub body_idle: Duration,
 }
 
 impl Request {
@@ -804,6 +814,7 @@ impl fmt::Debug for Request {
                 &format_args!("<{} redacted bytes>", self.body.len()),
             )
             .field("alpn", &self.alpn)
+            .field("body_idle", &self.body_idle)
             .finish()
     }
 }
@@ -899,22 +910,51 @@ pub enum AddressEvidence {
 }
 
 /// Receiver for encoded response chunks from the bounded worker channel.
+///
+/// bn-10k0i: the body has no total time limit, but no read of it waits
+/// for the peer longer than the request's [`Request::body_idle`]: past
+/// that the worker ends the body with an error. Dropping the body cancels
+/// the rest of the request. Read it with the `_async` methods inside an
+/// async runtime; the blocking ones block their thread (never panic) and
+/// are for threads that may block.
 #[derive(Debug)]
 pub struct ResponseBody {
-    rx: mpsc::Receiver<Vec<u8>>,
+    /// The worker awaits room here, so a slow reader holds the worker's
+    /// reads (and so the peer) back without the worker polling.
+    rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     terminal: Arc<Mutex<Option<String>>>,
 }
 
 impl ResponseBody {
-    /// Blocks until the next chunk, clean end of body, or terminal error.
+    /// Blocks this thread until the next chunk, clean end of body, or
+    /// terminal error; at most the request's idle bound while the peer is
+    /// silent. Safe from any thread: inside an async runtime it blocks
+    /// that runtime thread (as a blocking read does) without panicking.
+    /// Prefer [`Self::recv_async`] there.
     ///
     /// # Errors
     ///
-    /// Returns a worker, transport, deadline, or cancellation error after all
-    /// already-delivered chunks have been consumed.
-    pub fn recv(&self) -> Result<Option<Vec<u8>>, String> {
-        self.rx.recv().map_or_else(
-            |_| {
+    /// Returns an idle, worker, transport, revocation, stop, or
+    /// cancellation error after all already-delivered chunks have been
+    /// consumed.
+    pub fn recv(&mut self) -> Result<Option<Vec<u8>>, String> {
+        let next = block_on_unconstrained(self.rx.recv());
+        self.after(next)
+    }
+
+    /// [`Self::recv`] without blocking: for a task in any async runtime.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::recv`].
+    pub async fn recv_async(&mut self) -> Result<Option<Vec<u8>>, String> {
+        let next = self.rx.recv().await;
+        self.after(next)
+    }
+
+    fn after(&self, next: Option<Vec<u8>>) -> Result<Option<Vec<u8>>, String> {
+        next.map_or_else(
+            || {
                 self.terminal
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -925,7 +965,8 @@ impl ResponseBody {
         )
     }
 
-    /// Collects at most `max_bytes` of the encoded body.
+    /// Collects at most `max_bytes` of the encoded body, blocking this
+    /// thread as [`Self::recv`] does.
     ///
     /// The limit is enforced incrementally and does not trust `Content-Length`.
     /// Dropping the receiver after a limit or allocation error cancels the worker's
@@ -935,26 +976,70 @@ impl ResponseBody {
     ///
     /// Returns the same terminal error as [`Self::recv`], or an error before
     /// allocating or appending bytes that would exceed `max_bytes`.
-    pub fn collect_limited(self, max_bytes: usize) -> Result<Vec<u8>, String> {
+    pub fn collect_limited(mut self, max_bytes: usize) -> Result<Vec<u8>, String> {
         let mut body = Vec::new();
         while let Some(chunk) = self.recv()? {
-            let observed = body
-                .len()
-                .checked_add(chunk.len())
-                .ok_or_else(|| "response body length overflowed usize".to_owned())?;
-            if observed > max_bytes {
-                return Err(format!(
-                    "response body exceeds {max_bytes}-byte collection limit (observed at least {observed} bytes)"
-                ));
-            }
-            body.try_reserve_exact(chunk.len()).map_err(|error| {
-                format!(
-                    "cannot reserve {observed} bytes within the {max_bytes}-byte response body limit: {error}"
-                )
-            })?;
-            body.extend_from_slice(&chunk);
+            append_limited(&mut body, &chunk, max_bytes)?;
         }
         Ok(body)
+    }
+
+    /// [`Self::collect_limited`] without blocking: for a task in any async
+    /// runtime.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::collect_limited`].
+    pub async fn collect_limited_async(mut self, max_bytes: usize) -> Result<Vec<u8>, String> {
+        let mut body = Vec::new();
+        while let Some(chunk) = self.recv_async().await? {
+            append_limited(&mut body, &chunk, max_bytes)?;
+        }
+        Ok(body)
+    }
+}
+
+fn append_limited(body: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) -> Result<(), String> {
+    let observed = body
+        .len()
+        .checked_add(chunk.len())
+        .ok_or_else(|| "response body length overflowed usize".to_owned())?;
+    if observed > max_bytes {
+        return Err(format!(
+            "response body exceeds {max_bytes}-byte collection limit (observed at least {observed} bytes)"
+        ));
+    }
+    body.try_reserve_exact(chunk.len()).map_err(|error| {
+        format!(
+            "cannot reserve {observed} bytes within the {max_bytes}-byte response body limit: {error}"
+        )
+    })?;
+    body.extend_from_slice(chunk);
+    Ok(())
+}
+
+/// Runs `future` to its end on this thread, parking it while the future
+/// waits. Unlike Tokio's `blocking_recv` it does not panic inside a
+/// runtime, and it runs the future outside Tokio's cooperative budget, so
+/// a task that has spent its budget cannot make it spin.
+fn block_on_unconstrained<F: std::future::Future>(future: F) -> F::Output {
+    struct Unpark(thread::Thread);
+    impl std::task::Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = Waker::from(Arc::new(Unpark(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut future = std::pin::pin!(tokio::task::unconstrained(future));
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return output;
+        }
+        thread::park();
     }
 }
 
@@ -972,7 +1057,7 @@ struct SendCommand {
     /// Held by the request's task until it ends; its turn is taken there.
     reservation: Reservation,
     head: mpsc::SyncSender<Result<ResponseHead, String>>,
-    body: mpsc::SyncSender<Vec<u8>>,
+    body: tokio::sync::mpsc::Sender<Vec<u8>>,
     terminal: Arc<Mutex<Option<String>>>,
 }
 
@@ -1365,6 +1450,37 @@ impl ImpersonateClient {
         }
     }
 
+    /// bn-10k0i: whether no request is left in the transport: no place
+    /// reserved on any host (in flight, streaming its body, or waiting) and
+    /// no wait on the long-lived signals ([`Self::control_waiters`]).
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        let reserved = self
+            .admission
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .hosts
+            .is_empty();
+        reserved && self.control_waiters() == ControlWaiters::default()
+    }
+
+    /// Waits at most `bound` until [`Self::is_idle`] holds, and says
+    /// whether it does. For tests: a request's task may still be ending
+    /// when its reader has the answer.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn wait_until_idle(&self, bound: Duration) -> bool {
+        let deadline = Instant::now() + bound;
+        while !self.is_idle() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
     /// Requests in the worker waiting for a turn on their host now.
     #[must_use]
     pub fn waiting_for_turn(&self) -> usize {
@@ -1489,9 +1605,10 @@ impl SendPermit<'_> {
         if reservation.key != HostKey::from(&request.scope) {
             return Err("the request is not for the host its place was reserved for".to_owned());
         }
+        validate_body(&request)?;
         validate_authorization(&request, &client.generation, client.gate_id, true)?;
         let (head_tx, head_rx) = mpsc::sync_channel(1);
-        let (body_tx, body_rx) = mpsc::sync_channel(RESPONSE_CHUNKS);
+        let (body_tx, body_rx) = tokio::sync::mpsc::channel(RESPONSE_CHUNKS);
         let terminal = Arc::new(Mutex::new(None));
         if cancellation.is_cancelled() {
             return Err("impersonate request was cancelled before dispatch".to_owned());
@@ -1700,7 +1817,6 @@ async fn deliver_one(worker: Rc<Worker>, command: SendCommand) {
             send_one(
                 &worker,
                 *request,
-                MAX_REQUEST_DURATION,
                 cancellation,
                 &reservation,
                 &mut head,
@@ -1754,16 +1870,16 @@ enum Ended {
 async fn send_one(
     worker: &Worker,
     request: Request,
-    max_duration: Duration,
     cancellation: RequestCancellation,
     reservation: &Reservation,
     head: &mut Option<mpsc::SyncSender<Result<ResponseHead, String>>>,
-    body: &mpsc::SyncSender<Vec<u8>>,
+    body: &tokio::sync::mpsc::Sender<Vec<u8>>,
 ) -> Result<(), String> {
     validate_authorization(&request, &worker.generation, worker.gate_id, false)?;
     let valid_until = request.authorization.valid_until;
     let dispatch_deadline = request.authorization.dispatch_deadline.clone();
     let approved_generation = request.authorization.generation;
+    let body_idle = request.body_idle;
 
     // bn-8og9q: the wait for a turn on the host. Every control cuts it,
     // and a request cut here never reached the start decision, so its
@@ -1795,19 +1911,18 @@ async fn send_one(
     };
 
     drop(waiting);
-    let Some(exchange_deadline) = Instant::now().checked_add(max_duration) else {
-        return Err("request deadline overflow".to_owned());
-    };
-    let absolute_deadline = valid_until.min(exchange_deadline);
+    // bn-10k0i: up to the response head, the authorization's deadlines
+    // bound the exchange (the connect deadline it was granted for, and any
+    // dispatch deadline), with every control.
     let mut used = None;
-    let result = tokio::select! {
+    let head_result = tokio::select! {
         biased;
         () = watch_dispatch_deadline(dispatch_deadline) => Err(Ended::Cut(
             "request authorization dispatch deadline expired during transport".to_owned(),
         )),
-        () = tokio::time::sleep_until(tokio::time::Instant::from_std(absolute_deadline)) => {
+        () = tokio::time::sleep_until(tokio::time::Instant::from_std(valid_until)) => {
             Err(Ended::Cut(
-                "request exceeded its single absolute authorization deadline".to_owned(),
+                "request authorization deadline expired before the response head".to_owned(),
             ))
         }
         () = Arc::clone(&worker.generation).changed_from(approved_generation) => Err(
@@ -1819,9 +1934,34 @@ async fn send_one(
         () = cancellation.clone().cancelled() => Err(Ended::Cut(
             "impersonate request was cancelled during execution".to_owned(),
         )),
-        result = send_one_inner(request, cancellation, worker, &mut used, head, body) => {
+        result = send_one_inner(request, cancellation.clone(), worker, &mut used, head) => {
             result.map_err(Ended::Failed)
         }
+    };
+    // bn-10k0i: then the body streams with no limit of its own on time.
+    // The reader bounds each wait (module docs, `ResponseBody`); revocation,
+    // the client's stop and the cancel the reader's drop sends end it.
+    // Every watcher deregisters when this select ends, however it ends.
+    let result = match head_result {
+        Ok(response) => tokio::select! {
+            biased;
+            () = Arc::clone(&worker.generation).changed_from(approved_generation) => Err(
+                Ended::Failed("request authorization was revoked during the response body".to_owned()),
+            ),
+            () = Arc::clone(&worker.stop).wait() => Err(Ended::Failed(
+                "impersonate client stopped during the response body".to_owned(),
+            )),
+            () = cancellation.cancelled() => Err(Ended::Cut(
+                "impersonate request was cancelled during the response body".to_owned(),
+            )),
+            // The reader dropped the body: nobody reads the rest, so the
+            // request ends as cancelled, even while the peer sends nothing.
+            () = body.closed() => Err(Ended::Cut(
+                "the response body's reader went away".to_owned(),
+            )),
+            result = stream_body(response, body, body_idle) => result,
+        },
+        Err(ended) => Err(ended),
     };
     match result {
         Ok(()) => Ok(()),
@@ -1832,6 +1972,48 @@ async fn send_one(
             }
             Err(why)
         }
+    }
+}
+
+/// bn-10k0i: copies the response body to `body` as it arrives, at most
+/// [`MAX_CHUNK_BYTES`] a chunk, waiting for room so that the reader's pace
+/// holds the peer back. Each wait for the peer is at most `idle`: a peer
+/// silent that long cuts this request alone (its HTTP/2 stream is reset,
+/// its HTTP/1 connection closed). A wait for room is the reader's own pace
+/// and has no bound here; the reader's drop ends it.
+async fn stream_body(
+    response: wreq::Response,
+    body: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    idle: Duration,
+) -> Result<(), Ended> {
+    let mut stream = response.bytes_stream();
+    loop {
+        let Ok(next) = tokio::time::timeout(idle, stream.next()).await else {
+            return Err(Ended::Cut(format!(
+                "the response body stopped for {}",
+                duration_text(idle)
+            )));
+        };
+        let Some(chunk) = next else {
+            return Ok(());
+        };
+        let chunk = chunk.map_err(|error| {
+            Ended::Failed(format!("read wreq response: {}", wreq_error_kind(&error)))
+        })?;
+        for bounded in chunk.chunks(MAX_CHUNK_BYTES) {
+            body.send(bounded.to_vec())
+                .await
+                .map_err(|_| Ended::Failed("response body receiver dropped".to_owned()))?;
+        }
+    }
+}
+
+/// A time in words: whole seconds, or milliseconds below a second.
+fn duration_text(limit: Duration) -> String {
+    if limit.subsec_nanos() == 0 {
+        format!("{} s", limit.as_secs())
+    } else {
+        format!("{} ms", limit.as_millis())
     }
 }
 
@@ -1898,8 +2080,7 @@ async fn send_one_inner(
     worker: &Worker,
     used: &mut Option<(TransportIdentity, u64)>,
     head: &mut Option<mpsc::SyncSender<Result<ResponseHead, String>>>,
-    body: &mpsc::SyncSender<Vec<u8>>,
-) -> Result<(), String> {
+) -> Result<wreq::Response, String> {
     validate_request_scope(&request.scope)?;
     validate_body(&request)?;
     validate_authorization(&request, &worker.generation, worker.gate_id, false)?;
@@ -1957,16 +2138,7 @@ async fn send_one_inner(
         .ok_or_else(|| "response head was already delivered".to_owned())?
         .send(Ok(response_head))
         .map_err(|_| "response head receiver dropped".to_owned())?;
-
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk =
-            chunk.map_err(|error| format!("read wreq response: {}", wreq_error_kind(&error)))?;
-        for bounded in chunk.chunks(MAX_CHUNK_BYTES) {
-            send_chunk(body, bounded.to_vec()).await?;
-        }
-    }
-    Ok(())
+    Ok(response)
 }
 
 /// bn-8og9q: this request's address evidence, from the checked-resolver
@@ -2154,21 +2326,6 @@ fn wreq_error_kind(error: &wreq::Error) -> &'static str {
     }
 }
 
-async fn send_chunk(body: &mpsc::SyncSender<Vec<u8>>, mut chunk: Vec<u8>) -> Result<(), String> {
-    loop {
-        match body.try_send(chunk) {
-            Ok(()) => return Ok(()),
-            Err(mpsc::TrySendError::Full(returned)) => {
-                chunk = returned;
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            Err(mpsc::TrySendError::Disconnected(_)) => {
-                return Err("response body receiver dropped".to_owned());
-            }
-        }
-    }
-}
-
 fn validate_authorization(
     request: &Request,
     generation: &RevisionSignal,
@@ -2294,6 +2451,9 @@ fn validate_framing(request: &RequestScope) -> Result<(), String> {
 
 /// bn-1x3zm: the body is the one its approved framing says.
 fn validate_body(request: &Request) -> Result<(), String> {
+    if request.body_idle.is_zero() {
+        return Err("the response body's idle bound must be above zero".to_owned());
+    }
     let matches = match request.scope.framing {
         BodyFraming::None => request.body.is_empty(),
         BodyFraming::Length(length) => {
@@ -2610,6 +2770,7 @@ mod tests {
             scope,
             body: Vec::new(),
             alpn: AlpnPolicy::Profile,
+            body_idle: TEST_IDLE,
         }
     }
 
@@ -2654,6 +2815,8 @@ mod tests {
 
     /// How long a stand-in server waits for a request head (a hang guard).
     const HEAD_BOUND: Duration = Duration::from_secs(30);
+    /// A body's idle bound: long, so only a test that means it is cut by it.
+    const TEST_IDLE: Duration = HEAD_BOUND;
 
     fn serve_one_response(wire_response: Vec<u8>) -> (SocketAddr, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
@@ -2914,26 +3077,16 @@ mod tests {
         assert_eq!(fresh.body.collect_limited(2).expect("fresh body"), b"ok");
     }
 
+    /// bn-10k0i: a deadline no longer cuts a body (it bounds the exchange
+    /// up to the head); a reader that goes away does, as a cancel does.
     #[test]
-    fn cancellation_revocation_and_deadline_drop_the_cached_transport() {
-        for control in ["cancellation", "revocation", "deadline"] {
+    fn cancellation_revocation_and_a_dropped_reader_drop_the_cached_transport() {
+        for control in ["cancellation", "revocation", "reader-drop"] {
             let (address, server) = serve_invalidation_sequence(InvalidationResponse::Stall);
             let (gate, client) = test_client();
             populate_exact_transport(&gate, &client, address);
 
-            let scope = ordinary_scope(address);
-            let request = if control == "deadline" {
-                Request {
-                    authorization: gate
-                        .authorize_for(Duration::from_millis(300), &scope)
-                        .expect("authorize bounded request"),
-                    scope,
-                    body: Vec::new(),
-                    alpn: AlpnPolicy::Profile,
-                }
-            } else {
-                request(&gate, scope)
-            };
+            let request = ordinary_request(&gate, address);
             let cancellation = RequestCancellation::new();
             let response = client
                 .reserve(&request.scope)
@@ -2951,20 +3104,28 @@ mod tests {
                     cancellation.cancel();
                 }
                 "revocation" => gate.revoke(),
-                "deadline" => {}
-                _ => unreachable!(),
+                _ => {}
             }
-            let error = response
-                .body
-                .collect_limited(4)
-                .expect_err("control must stop stalled body");
-            let expected = match control {
-                "cancellation" => "cancelled",
-                "revocation" => "revoked",
-                "deadline" => "deadline",
-                _ => unreachable!(),
-            };
-            assert!(error.contains(expected), "{control}: {error}");
+            if control == "reader-drop" {
+                drop(response);
+                // The worker sees the reader gone with nothing to send: the
+                // request's place and its waits end without a byte read.
+                assert!(
+                    client.wait_until_idle(HEAD_BOUND),
+                    "the dropped reader ends the request"
+                );
+            } else {
+                let error = response
+                    .body
+                    .collect_limited(4)
+                    .expect_err("control must stop stalled body");
+                let expected = match control {
+                    "cancellation" => "cancelled",
+                    "revocation" => "revoked",
+                    _ => unreachable!(),
+                };
+                assert!(error.contains(expected), "{control}: {error}");
+            }
 
             assert_fresh_transport_after_invalidation(&gate, &client, address);
             server.join().expect("join invalidation server");
@@ -3217,6 +3378,7 @@ mod tests {
             scope: scope.clone(),
             body: Vec::new(),
             alpn: AlpnPolicy::Profile,
+            body_idle: TEST_IDLE,
         };
 
         let request_debug =
@@ -3229,7 +3391,7 @@ mod tests {
             "{request_debug}"
         );
 
-        let (body_tx, body_rx) = mpsc::sync_channel(1);
+        let (body_tx, body_rx) = tokio::sync::mpsc::channel(1);
         drop(body_tx);
         let response = Response {
             status: 200,
@@ -3889,7 +4051,12 @@ mod tests {
             assert!(!waited.timed_out(), "the lab server never saw {what}");
         }
 
+        /// The counts once every request read is answered and counted. A
+        /// client can have its whole answer before the server's thread,
+        /// back from the write, counts it (bn-10k0i: seen once the body
+        /// stopped waiting 1 ms for room).
         fn counts(&self) -> (usize, usize, usize, bool) {
+            self.wait_for("every request answered", |counts| counts.in_flight == 0);
             let counts = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
             (counts.seen, counts.most, counts.answered, counts.stuck)
         }
@@ -3982,6 +4149,7 @@ mod tests {
                 scope,
                 body: Vec::new(),
                 alpn: AlpnPolicy::Profile,
+                body_idle: TEST_IDLE,
             };
             let cancellation = RequestCancellation::new();
             let second = {
@@ -4502,48 +4670,209 @@ mod tests {
         sending.join().expect("join deadline sender");
     }
 
-    #[test]
-    fn one_absolute_deadline_covers_response_head_and_body() {
+    /// Accepts one connection, reads its request head, writes `head`, then
+    /// each of `pieces` `gap` apart; then holds the connection open until
+    /// `release` says so (or [`HEAD_BOUND`] passes).
+    fn serve_trickle(
+        head: &'static [u8],
+        pieces: Vec<&'static [u8]>,
+        gap: Duration,
+    ) -> (SocketAddr, mpsc::SyncSender<()>, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
         let address = listener.local_addr().expect("listener address");
+        let (release, released) = mpsc::sync_channel(1);
         let server = thread::spawn(move || {
-            let mut stream = bounded(listener.accept().expect("accept request").0);
-            let mut bytes = Vec::new();
-            let mut chunk = [0_u8; 1024];
-            while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
-                let count = stream.read(&mut chunk).expect("read request");
-                bytes.extend_from_slice(&chunk[..count]);
+            let (stream, _) = listener.accept().expect("accept request");
+            read_request_head(&stream, HEAD_BOUND).expect("read request");
+            let mut stream = bounded(stream);
+            stream.write_all(head).expect("write head");
+            for piece in pieces {
+                thread::sleep(gap);
+                if stream.write_all(piece).is_err() {
+                    return;
+                }
             }
-            // Each delay alone is under the 4 s deadline; together they are
-            // over it. Only one deadline shared by head and body can fire.
-            // Sleeps only run longer under load, so the body can never
-            // arrive before the deadline, and the head has 1.8 s of slack.
-            thread::sleep(Duration::from_millis(2200));
-            let _ = stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n");
-            thread::sleep(Duration::from_millis(2200));
-            let _ = stream.write_all(b"x");
+            let _ = released.recv_timeout(HEAD_BOUND);
         });
+        (address, release, server)
+    }
 
-        let gate = AuthorizationGate::new();
-        let client = ImpersonateClient::spawn(gate.clone(), &[]).expect("start worker");
+    /// bn-10k0i: the authorization's deadline bounds the exchange up to the
+    /// response head, not the body. The body trickles in for twice as long
+    /// as the authorization lived (the old whole-exchange cap was the
+    /// smaller of that deadline and 10 s), and arrives whole.
+    #[test]
+    fn a_body_streams_past_the_authorization_deadline_and_arrives_whole() {
+        let pieces: Vec<&'static [u8]> = vec![b"ab"; 8];
+        let (address, release, server) = serve_trickle(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\n",
+            pieces,
+            Duration::from_millis(250),
+        );
+        let (gate, client) = test_client();
         let scope = credential_scope(address);
         let request = Request {
             authorization: gate
-                .authorize_for(Duration::from_secs(4), &scope)
+                .authorize_for(Duration::from_secs(1), &scope)
                 .expect("authorize request"),
             scope,
             body: Vec::new(),
             alpn: AlpnPolicy::Profile,
+            body_idle: TEST_IDLE,
         };
-        let response = send(&client, request).expect("receive response head before deadline");
-        let error = response
+        let started = Instant::now();
+        let response = send(&client, request).expect("the head comes before the deadline");
+        let body = response
             .body
-            .collect_limited(1)
-            .expect_err("combined head/body delay must exceed one deadline");
-        assert_no_request_credentials(&error);
-        assert!(error.contains("single absolute"), "{error}");
+            .collect_limited(16)
+            .expect("the body outlives the authorization deadline");
+        assert!(
+            started.elapsed() > Duration::from_secs(1),
+            "the body arrived after the deadline"
+        );
+        assert_eq!(body, b"abababababababab");
+        let _ = release.send(());
         server.join().expect("join server");
+        assert_control_waiters(&client, ControlWaiters::default(), "after the body");
+    }
+
+    /// bn-10k0i (review th-31nv3n): a direct reader of a body whose peer
+    /// goes silent mid-body is not left waiting: the read ends by the
+    /// request's idle bound with that reason, and the request's place and
+    /// waits are freed. Over a fixed length, chunked and until-close body.
+    #[test]
+    fn a_stalled_body_read_ends_by_its_idle_bound() {
+        let heads: [&'static [u8]; 3] = [
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npart",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npart\r\n",
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npart",
+        ];
+        for head in heads {
+            let (address, release, server) = serve_trickle(head, Vec::new(), Duration::ZERO);
+            let (gate, client) = test_client();
+            let mut request = ordinary_request(&gate, address);
+            request.body_idle = Duration::from_millis(500);
+            let response = send(&client, request).expect("response head");
+            let (done, read) = mpsc::sync_channel(1);
+            thread::spawn(move || {
+                let _ = done.send(response.body.collect_limited(100));
+            });
+            let error = read
+                .recv_timeout(HEAD_BOUND)
+                .expect("the read ends by its idle bound, not never")
+                .expect_err("a stalled body is an error");
+            assert!(
+                error.contains("the response body stopped for 500 ms"),
+                "{error}"
+            );
+            assert!(
+                client.wait_until_idle(HEAD_BOUND),
+                "the stalled request is gone"
+            );
+            let _ = release.send(());
+            server.join().expect("join server");
+        }
+    }
+
+    /// A zero idle bound is refused before anything is sent.
+    #[test]
+    fn a_zero_body_idle_is_refused_before_dispatch() {
+        let (gate, client) = test_client();
+        let mut request = ordinary_request(&gate, "127.0.0.1:9".parse().expect("address"));
+        request.body_idle = Duration::ZERO;
+        let Err(error) = send(&client, request) else {
+            panic!("a zero idle bound must be refused");
+        };
+        assert!(error.contains("idle bound"), "{error}");
+    }
+
+    /// bn-10k0i (review th-31nv3n): a body read inside a Tokio task, on a
+    /// multi-thread and on a current-thread runtime, neither panics nor
+    /// hangs: the blocking read blocks only its thread, and the async read
+    /// does not block at all.
+    #[test]
+    fn a_body_read_inside_a_tokio_task_does_not_panic() {
+        let runtimes = [
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("multi-thread runtime"),
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("current-thread runtime"),
+        ];
+        for runtime in runtimes {
+            for blocking in [true, false] {
+                let (address, server) =
+                    serve_one_response(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec());
+                let (gate, client) = test_client();
+                let request = ordinary_request(&gate, address);
+                let task = runtime.spawn(async move {
+                    let response = send(&client, request)?;
+                    if blocking {
+                        response.body.collect_limited(2)
+                    } else {
+                        response.body.collect_limited_async(2).await
+                    }
+                });
+                let body = runtime
+                    .block_on(task)
+                    .expect("the task does not panic")
+                    .expect("the body");
+                assert_eq!(body, b"ok", "blocking {blocking}");
+                server.join().expect("join server");
+            }
+        }
+    }
+
+    /// bn-10k0i: a cancel, a revocation or the client's stop ends a body
+    /// that is still streaming: the reader gets the reason, the request's
+    /// place is freed, and nothing is left waiting on the long-lived
+    /// signals.
+    #[test]
+    fn controls_end_a_streaming_body_and_leave_nothing_registered() {
+        for control in ["cancellation", "revocation", "client-stop"] {
+            let (address, release, server) = serve_trickle(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npart",
+                Vec::new(),
+                Duration::ZERO,
+            );
+            let (gate, client) = test_client();
+            let request = ordinary_request(&gate, address);
+            let cancellation = RequestCancellation::new();
+            let mut response = client
+                .reserve(&request.scope)
+                .and_then(|permit| permit.send_controlled(request, &cancellation))
+                .expect("response head");
+            assert_eq!(
+                response.body.recv().expect("first chunk"),
+                Some(b"part".to_vec()),
+                "{control}"
+            );
+            assert!(!client.is_idle(), "{control}: the body is streaming");
+            match control {
+                "cancellation" => {
+                    cancellation.cancel();
+                }
+                "revocation" => gate.revoke(),
+                _ => client.stop.set(),
+            }
+            let error = response.body.recv().expect_err("the control ends the body");
+            let expected = match control {
+                "cancellation" => "cancelled during the response body",
+                "revocation" => "revoked during the response body",
+                _ => "stopped during the response body",
+            };
+            assert!(error.contains(expected), "{control}: {error}");
+            assert!(
+                client.wait_until_idle(HEAD_BOUND),
+                "{control}: nothing is left registered"
+            );
+            let _ = release.send(());
+            server.join().expect("join server");
+        }
     }
 
     #[test]
@@ -4573,7 +4902,7 @@ mod tests {
         let (address, server) = serve_one_response(response);
 
         let (gate, client) = test_client();
-        let response = send(&client, ordinary_request(&gate, address)).expect("response head");
+        let mut response = send(&client, ordinary_request(&gate, address)).expect("response head");
         let mut actual = Vec::new();
         while let Some(chunk) = response.body.recv().expect("stream body") {
             assert!(
@@ -4727,6 +5056,7 @@ mod tests {
             scope,
             body: body.to_vec(),
             alpn: AlpnPolicy::Profile,
+            body_idle: TEST_IDLE,
         }
     }
 

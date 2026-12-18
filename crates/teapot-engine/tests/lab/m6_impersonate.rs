@@ -3217,6 +3217,7 @@ fn job_request_behind_a_held_request(mode: BehindHeld) {
                 BehindHeld::JobStop => 1,
             },
         },
+        Duration::from_secs(30),
     )
     .expect("backend");
     let watch = Arc::clone(&backend);

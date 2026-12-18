@@ -273,6 +273,7 @@ fn request(gate: &AuthorizationGate, address: SocketAddr, insecure: bool) -> Req
         scope,
         body: Vec::new(),
         alpn: AlpnPolicy::Profile,
+        body_idle: Duration::from_secs(30),
     }
 }
 
@@ -444,6 +445,7 @@ fn checked_address_and_profile_control_the_client_hello() {
             scope,
             body: Vec::new(),
             alpn: AlpnPolicy::Profile,
+            body_idle: Duration::from_secs(30),
         };
         let error = client
             .reserve(&request.scope)
@@ -479,6 +481,7 @@ fn checked_address_and_profile_control_the_client_hello() {
             scope,
             body: Vec::new(),
             alpn: AlpnPolicy::Profile,
+            body_idle: Duration::from_secs(30),
         };
         client
             .reserve(&request.scope)
@@ -572,6 +575,7 @@ fn send_recorded(
         scope,
         body: Vec::new(),
         alpn,
+        body_idle: Duration::from_secs(30),
     };
     let response = client
         .reserve(&request.scope)
@@ -879,6 +883,7 @@ fn h2_request(gate: &AuthorizationGate, address: SocketAddr, path: &str) -> Requ
         scope,
         body: Vec::new(),
         alpn: AlpnPolicy::Profile,
+        body_idle: Duration::from_secs(30),
     }
 }
 

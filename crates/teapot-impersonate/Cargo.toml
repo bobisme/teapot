@@ -34,6 +34,8 @@ wreq-util = { workspace = true, optional = true }
 asupersync.workspace = true
 # bn-2x8ek: a test's socket reads end at one deadline (sock::bounded).
 teapot-test-support.workspace = true
+# bn-10k0i: a body is read inside tasks of both runtime flavours.
+tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
 flate2.workspace = true
 rcgen.workspace = true
 rustls.workspace = true

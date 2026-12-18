@@ -34,6 +34,24 @@ use crate::pipeline::headers_phase::DEFAULT_BUFFER_LIMIT;
 
 const RESPONSE_QUEUE: usize = 4;
 
+/// bn-10k0i: the impersonate backend's body idle bound under `proxy`.
+///
+/// It is the longest silence the native path allows a response body, the
+/// upstream idle timeout or the event-stream one, whichever is longer. With the
+/// event stream's limit off (`0`) an event stream through this backend is
+/// still cut after the upstream idle timeout: the transport's reads are
+/// always bounded.
+#[must_use]
+pub fn native_body_idle(proxy: &teapot_store::config::proxy::ProxySettings) -> std::time::Duration {
+    proxy
+        .upstream_idle_timeout
+        .max(proxy.event_stream_idle_timeout.unwrap_or_default())
+}
+
+fn default_body_idle() -> std::time::Duration {
+    native_body_idle(&teapot_store::config::proxy::ProxySettings::default())
+}
+
 /// Engine-lifetime owner of the optional wreq worker and its authorization gate.
 pub struct ImpersonateBackend {
     gate: AuthorizationGate,
@@ -42,6 +60,11 @@ pub struct ImpersonateBackend {
     /// bn-1x3zm: the most body bytes one request may carry. The stream holds
     /// the whole body before the transport sends it.
     body_limit: u64,
+    /// bn-10k0i: the longest a response body may go without a byte from
+    /// the peer ([`native_body_idle`]). The engine's reader of the body
+    /// applies its own idle timeout too; this bounds the transport's body
+    /// for itself.
+    body_idle: std::time::Duration,
     #[cfg(feature = "test-hooks")]
     dispatch_pause: Option<DispatchPause>,
     #[cfg(feature = "test-hooks")]
@@ -133,13 +156,15 @@ impl ImpersonateBackend {
             trust_anchors,
             body_limit,
             Concurrency::default(),
+            default_body_idle(),
         )
     }
 
     /// [`Self::spawn_with_body_limit`] with the requests it runs at once
     /// (bn-8og9q): `per_host` is `[jobs] concurrency`, the engine's limit of
     /// requests at once to one host; past it a request waits for a turn,
-    /// and past `queue` waiting requests one is refused.
+    /// and past `queue` waiting requests one is refused. `body_idle` bounds
+    /// each wait for a response body's next byte ([`native_body_idle`]).
     ///
     /// # Errors
     ///
@@ -149,6 +174,7 @@ impl ImpersonateBackend {
         trust_anchors: &[Vec<u8>],
         body_limit: u64,
         concurrency: Concurrency,
+        body_idle: std::time::Duration,
     ) -> Result<Arc<Self>, String> {
         let default_profile = BrowserProfile::parse_configured(default_profile)?;
         let gate = AuthorizationGate::new();
@@ -162,6 +188,7 @@ impl ImpersonateBackend {
             client,
             default_profile,
             body_limit,
+            body_idle,
             #[cfg(feature = "test-hooks")]
             dispatch_pause: None,
             #[cfg(feature = "test-hooks")]
@@ -189,6 +216,7 @@ impl ImpersonateBackend {
                 client,
                 default_profile,
                 body_limit: DEFAULT_BUFFER_LIMIT,
+                body_idle: default_body_idle(),
                 dispatch_pause: Some(pause.clone()),
                 stream_pauses: StreamPauses::default(),
             }),
@@ -212,6 +240,7 @@ impl ImpersonateBackend {
                 client: Arc::new(client),
                 default_profile,
                 body_limit: DEFAULT_BUFFER_LIMIT,
+                body_idle: default_body_idle(),
                 dispatch_pause: None,
                 stream_pauses: StreamPauses::default(),
             }),
@@ -236,6 +265,7 @@ impl ImpersonateBackend {
                 client: Arc::new(client),
                 default_profile,
                 body_limit: DEFAULT_BUFFER_LIMIT,
+                body_idle: default_body_idle(),
                 dispatch_pause: None,
                 stream_pauses: StreamPauses::default(),
             }),
@@ -259,6 +289,7 @@ impl ImpersonateBackend {
                 client: Arc::new(client),
                 default_profile,
                 body_limit: DEFAULT_BUFFER_LIMIT,
+                body_idle: default_body_idle(),
                 dispatch_pause: None,
                 stream_pauses: StreamPauses::default(),
             }),
@@ -275,6 +306,15 @@ impl ImpersonateBackend {
     #[must_use]
     pub fn wait_until_waiting_for_turn(&self, count: usize, bound: std::time::Duration) -> bool {
         self.client.wait_until_waiting_for_turn(count, bound)
+    }
+
+    /// bn-10k0i: waits at most `bound` until no request is left in the
+    /// transport: no wait registered on its revocation or stop signals and
+    /// no place reserved on any host. Says whether that holds.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn wait_until_idle(&self, bound: std::time::Duration) -> bool {
+        self.client.wait_until_idle(bound)
     }
 
     /// bn-3a3c: the same backend, its streams paused at `pauses`.
@@ -334,6 +374,7 @@ impl<S> Backend<S> for ImpersonateBackend {
                 scope,
                 body: Vec::new(),
                 alpn: AlpnPolicy::Profile,
+                body_idle: self.body_idle,
             };
             // bn-8og9q: a place on the request's host, in flight or waiting
             // for a turn. Only a full queue refuses, here, before the final
@@ -1138,7 +1179,7 @@ fn deliver(
     dispatch: &Arc<SharedDispatch>,
 ) {
     let response = permit.send_controlled(request, cancellation);
-    let response = match response {
+    let mut response = match response {
         Ok(response) => {
             match response.address_evidence {
                 AddressEvidence::FreshCheckedDial | AddressEvidence::ReusedExactTransport => {}
@@ -1168,6 +1209,10 @@ fn deliver(
         .unwrap_or_else(PoisonError::into_inner)
         .protocol = Some(response.protocol);
     finish_dispatch(dispatch, Ok(()));
+    // bn-10k0i: the body has no total time limit. It streams through to the
+    // reader of this stream, which reads it as a native upstream's body:
+    // under the native idle timeout between reads and the native body
+    // limits. The reader's drop cancels the request, which ends this loop.
     let result = (|| {
         while let Some(chunk) = response.body.recv()? {
             push(&dispatch.response, chunk)?;
