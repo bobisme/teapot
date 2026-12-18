@@ -4,9 +4,9 @@
 //!
 //! With `[challenge] auto-impersonate` on, the first challenge a job meets on
 //! a native host switches that exact host to the impersonate backend for the
-//! rest of the engine's life, on every port. The impersonate backend sends
-//! GET and HEAD only, so a later request with a body to that host is refused
-//! before anything is sent. These commands show those runtime overrides and
+//! rest of the engine's life, on every port. A later request to that host
+//! that the impersonate backend cannot send unchanged (a raw send, a race, a
+//! body past its limit) is refused before anything is sent. These commands show those runtime overrides and
 //! return one host to native without a restart. They never touch
 //! `config.toml`: `upstream backend set|unset` edit the persistent map.
 

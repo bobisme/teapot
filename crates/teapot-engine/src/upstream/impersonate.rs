@@ -20,13 +20,14 @@ use teapot_core::names::canonical::WireHost;
 #[cfg(feature = "test-hooks")]
 use teapot_impersonate::WireDispatchPause;
 use teapot_impersonate::{
-    AddressEvidence, AuthorizationGate, BrowserProfile, ImpersonateClient, RequestCancellation,
-    RequestScope, SendPermit, TransactionEvidence, profile_for_request,
+    AddressEvidence, AuthorizationGate, BodyFraming, BrowserProfile, ImpersonateClient, Method,
+    RequestCancellation, RequestScope, SendPermit, TransactionEvidence, profile_for_request,
 };
 
 use super::backend::{Backend, BackendOpen};
 use super::connector::CheckedRequest;
 use crate::clock::SharedClock;
+use crate::pipeline::headers_phase::DEFAULT_BUFFER_LIMIT;
 
 const RESPONSE_QUEUE: usize = 4;
 
@@ -35,6 +36,9 @@ pub struct ImpersonateBackend {
     gate: AuthorizationGate,
     client: Arc<ImpersonateClient>,
     default_profile: BrowserProfile,
+    /// bn-1x3zm: the most body bytes one request may carry. The stream holds
+    /// the whole body before the transport sends it.
+    body_limit: u64,
     #[cfg(feature = "test-hooks")]
     dispatch_pause: Option<DispatchPause>,
     #[cfg(feature = "test-hooks")]
@@ -106,6 +110,21 @@ impl ImpersonateBackend {
     ///
     /// The profile is unavailable or the worker cannot start.
     pub fn spawn(default_profile: &str, trust_anchors: &[Vec<u8>]) -> Result<Arc<Self>, String> {
+        Self::spawn_with_body_limit(default_profile, trust_anchors, DEFAULT_BUFFER_LIMIT)
+    }
+
+    /// [`Self::spawn`] with the request-body limit: the proxy's buffer limit
+    /// (`buffer-limit-bytes`), so that a body the relay would hold whole is
+    /// the largest this backend sends (bn-1x3zm).
+    ///
+    /// # Errors
+    ///
+    /// The profile is unavailable or the worker cannot start.
+    pub fn spawn_with_body_limit(
+        default_profile: &str,
+        trust_anchors: &[Vec<u8>],
+        body_limit: u64,
+    ) -> Result<Arc<Self>, String> {
         let default_profile = BrowserProfile::parse_configured(default_profile)?;
         let gate = AuthorizationGate::new();
         let client = Arc::new(ImpersonateClient::spawn(gate.clone(), trust_anchors)?);
@@ -113,6 +132,7 @@ impl ImpersonateBackend {
             gate,
             client,
             default_profile,
+            body_limit,
             #[cfg(feature = "test-hooks")]
             dispatch_pause: None,
             #[cfg(feature = "test-hooks")]
@@ -139,6 +159,7 @@ impl ImpersonateBackend {
                 gate,
                 client,
                 default_profile,
+                body_limit: DEFAULT_BUFFER_LIMIT,
                 dispatch_pause: Some(pause.clone()),
                 stream_pauses: StreamPauses::default(),
             }),
@@ -161,6 +182,7 @@ impl ImpersonateBackend {
                 gate,
                 client: Arc::new(client),
                 default_profile,
+                body_limit: DEFAULT_BUFFER_LIMIT,
                 dispatch_pause: None,
                 stream_pauses: StreamPauses::default(),
             }),
@@ -184,6 +206,7 @@ impl ImpersonateBackend {
                 gate,
                 client: Arc::new(client),
                 default_profile,
+                body_limit: DEFAULT_BUFFER_LIMIT,
                 dispatch_pause: None,
                 stream_pauses: StreamPauses::default(),
             }),
@@ -206,6 +229,7 @@ impl ImpersonateBackend {
                 gate,
                 client: Arc::new(client),
                 default_profile,
+                body_limit: DEFAULT_BUFFER_LIMIT,
                 dispatch_pause: None,
                 stream_pauses: StreamPauses::default(),
             }),
@@ -237,6 +261,22 @@ impl<S> Backend<S> for ImpersonateBackend {
                 Ok(value) => value,
                 Err(reason) => return Err(checked.refused(cx, reason)),
             };
+            // bn-1x3zm: the stream holds the whole body before the transport
+            // sends it, so a body past the limit is refused before a dial. A
+            // chunked one is stopped at the limit as it is written, still
+            // before any byte is sent.
+            if let BodyFraming::Length(length) = scope.framing
+                && length > self.body_limit
+            {
+                return Err(checked.refused(
+                    cx,
+                    format!(
+                        "the request body ({length} bytes) is larger than the impersonate backend's request-body limit ({} bytes, `buffer-limit-bytes`)",
+                        self.body_limit
+                    ),
+                ));
+            }
+            let framing = scope.framing;
             let profile = scope.profile.label();
             let authorization = match self.gate.authorize_for(checked.remaining(cx), &scope) {
                 Ok(authorization) => authorization,
@@ -252,12 +292,18 @@ impl<S> Backend<S> for ImpersonateBackend {
             let request = teapot_impersonate::Request {
                 authorization,
                 scope,
+                body: Vec::new(),
             };
             let Ok(permit) = self.client.try_reserve_owned() else {
                 return Err(checked.refused(cx, "the impersonate backend is busy"));
             };
             #[cfg_attr(not(feature = "test-hooks"), allow(unused_mut))]
-            let mut stream = ImpersonateStream::new(permit, request, expected);
+            let mut stream = ImpersonateStream::new(
+                permit,
+                request,
+                expected,
+                BodyIntake::new(framing, self.body_limit),
+            );
             #[cfg(feature = "test-hooks")]
             {
                 stream.pauses = self.stream_pauses.clone();
@@ -278,22 +324,27 @@ fn checked_scope(
     let request = checked
         .request()
         .ok_or("the selected backend requires a final HTTP request")?;
-    strict_request(request)?;
+    if !request.anomalies.is_empty() {
+        return Err("an anomalous request cannot be rebuilt safely");
+    }
     let line = request
         .line
         .as_ref()
         .ok_or("the request line is malformed")?;
-    if !matches!(line.method.as_bytes(), b"GET" | b"HEAD") {
-        return Err("only bodyless GET and HEAD requests are supported");
-    }
+    let method = Method::parse(line.method.as_bytes())
+        .ok_or("only GET, HEAD, POST, PUT, PATCH and DELETE requests are supported")?;
+    let framing = body_framing(request)?;
     if request.headers.count(b"upgrade") > 0
         || header_has_token(request, b"connection", b"upgrade")
         || header_has_token(request, b"proxy-connection", b"upgrade")
     {
         return Err("Upgrade requests require the native upstream backend");
     }
-    if request.body.is_some() || request.trailers.is_some() {
-        return Err("request content cannot be represented without changing it");
+    // bn-1x3zm: the body itself is what the adapter writes after the head
+    // (the stream reads it by `framing`); a request's trailers cannot be
+    // sent unchanged.
+    if request.trailers.is_some() {
+        return Err("request trailers cannot be sent without changing them");
     }
     let path_and_query = std::str::from_utf8(line.target.as_bytes())
         .map_err(|_| "the request target is not UTF-8")?;
@@ -343,7 +394,8 @@ fn checked_scope(
         .map_err(|_| "User-Agent or client hints name an unavailable browser profile")?;
     let scope = RequestScope {
         profile,
-        head: line.method.as_bytes() == b"HEAD",
+        method,
+        framing,
         scheme: match checked.target().scheme {
             Scheme::Http => "http",
             Scheme::Https => "https",
@@ -361,16 +413,28 @@ fn checked_scope(
     Ok((scope, request.raw_head.as_bytes().to_vec()))
 }
 
-fn strict_request(request: &Request) -> Result<(), &'static str> {
-    if !request.anomalies.is_empty() {
-        return Err("an anomalous request cannot be rebuilt safely");
+/// bn-1x3zm: the body framing the head declares, when the transport can send
+/// it unchanged: one decimal `Content-Length`, or one `Transfer-Encoding:
+/// chunked`. The header stays in the rebuilt request at its own place.
+fn body_framing(request: &Request) -> Result<BodyFraming, &'static str> {
+    let lengths: Vec<&[u8]> = request.headers.get_all(b"content-length").collect();
+    let codings: Vec<&[u8]> = request.headers.get_all(b"transfer-encoding").collect();
+    match (lengths.as_slice(), codings.as_slice()) {
+        ([], []) => Ok(BodyFraming::None),
+        ([length], []) => {
+            if length.is_empty() || !length.iter().all(u8::is_ascii_digit) {
+                return Err("Content-Length is not a decimal number");
+            }
+            std::str::from_utf8(length)
+                .ok()
+                .and_then(|length| length.parse().ok())
+                .map(BodyFraming::Length)
+                .ok_or("Content-Length is too large")
+        }
+        ([], [coding]) if coding.eq_ignore_ascii_case(b"chunked") => Ok(BodyFraming::Chunked),
+        ([], [_]) => Err("only Transfer-Encoding: chunked can be sent without changing it"),
+        _ => Err("the request body framing is ambiguous"),
     }
-    if request.headers.count(b"content-length") > 0
-        || request.headers.count(b"transfer-encoding") > 0
-    {
-        return Err("request framing headers cannot be rebuilt safely");
-    }
-    Ok(())
 }
 
 fn header_has_token(request: &Request, name: &[u8], token: &[u8]) -> bool {
@@ -423,6 +487,8 @@ struct SharedDispatch {
 pub struct ImpersonateStream {
     expected: Vec<u8>,
     written: usize,
+    /// bn-1x3zm: the body the adapter writes after the head.
+    body: BodyIntake,
     permit: Option<SendPermit<'static>>,
     request: Option<teapot_impersonate::Request>,
     cancellation: RequestCancellation,
@@ -497,6 +563,7 @@ impl ImpersonateStream {
         permit: SendPermit<'static>,
         request: teapot_impersonate::Request,
         expected: Vec<u8>,
+        body: BodyIntake,
     ) -> Self {
         let cancellation = RequestCancellation::new();
         let dispatch_cancel: crate::stop::DispatchCancelHandle = Arc::new(cancellation.clone());
@@ -513,6 +580,7 @@ impl ImpersonateStream {
         Self {
             expected,
             written: 0,
+            body,
             permit: Some(permit),
             request: Some(request),
             cancellation,
@@ -564,10 +632,11 @@ impl ImpersonateStream {
             .permit
             .take()
             .ok_or_else(|| io::Error::other("impersonate dispatch permit is unavailable"))?;
-        let request = self
+        let mut request = self
             .request
             .take()
             .ok_or_else(|| io::Error::other("impersonate dispatch request is unavailable"))?;
+        request.body = self.body.take();
         let shared = Arc::new(SharedDispatch {
             state: Mutex::new(DispatchState {
                 result: None,
@@ -646,6 +715,148 @@ impl ImpersonateStream {
     }
 }
 
+/// bn-1x3zm: the request body the HTTP adapter writes after the checked
+/// head, read by the head's own framing and held whole, at most `limit`
+/// bytes, until the transport sends it. A chunked body is kept de-chunked
+/// (the transport chunks it again); chunk extensions and trailers cannot be
+/// sent unchanged, so they are refused before anything is sent.
+struct BodyIntake {
+    limit: u64,
+    bytes: Vec<u8>,
+    state: Intake,
+}
+
+enum Intake {
+    /// Bodyless: any byte after the head is refused.
+    None,
+    /// So many bytes of a `Content-Length` body to go.
+    Length(u64),
+    /// A chunk-size line read so far, up to its LF.
+    Size(Vec<u8>),
+    /// So many data bytes of the current chunk to go.
+    Data(u64),
+    /// The CRLF after a chunk's data: how many of its bytes were read.
+    DataEnd(usize),
+    /// The CRLF after the last chunk: how many of its bytes were read.
+    End(usize),
+    /// The whole body was read.
+    Done,
+}
+
+/// The longest chunk-size line taken: 16 hex digits and its CRLF.
+const MAX_SIZE_LINE: usize = 18;
+
+impl BodyIntake {
+    fn new(framing: BodyFraming, limit: u64) -> Self {
+        let (state, capacity) = match framing {
+            BodyFraming::None => (Intake::None, 0),
+            BodyFraming::Length(length) => (
+                Intake::Length(length),
+                usize::try_from(length.min(limit)).unwrap_or(0),
+            ),
+            BodyFraming::Chunked => (Intake::Size(Vec::new()), 0),
+        };
+        Self {
+            limit,
+            bytes: Vec::with_capacity(capacity),
+            state,
+        }
+    }
+
+    const fn is_complete(&self) -> bool {
+        matches!(self.state, Intake::None | Intake::Length(0) | Intake::Done)
+    }
+
+    /// The body read so far (all of it once complete).
+    fn take(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.bytes)
+    }
+
+    fn write(&mut self, mut buf: &[u8]) -> Result<(), &'static str> {
+        while let Some((&byte, rest)) = buf.split_first() {
+            match &mut self.state {
+                Intake::None => {
+                    return Err("the HTTP adapter wrote bytes outside the authorized head");
+                }
+                Intake::Length(0) | Intake::Done => {
+                    return Err("the HTTP adapter wrote bytes after the request body");
+                }
+                Intake::Length(left) => {
+                    let n = buf.len().min(usize::try_from(*left).unwrap_or(usize::MAX));
+                    self.bytes.extend_from_slice(&buf[..n]);
+                    *left -= n as u64;
+                    buf = &buf[n..];
+                    continue;
+                }
+                Intake::Data(left) => {
+                    let n = buf.len().min(usize::try_from(*left).unwrap_or(usize::MAX));
+                    self.bytes.extend_from_slice(&buf[..n]);
+                    *left -= n as u64;
+                    if *left == 0 {
+                        self.state = Intake::DataEnd(0);
+                    }
+                    buf = &buf[n..];
+                    continue;
+                }
+                Intake::Size(line) if byte == b'\n' => {
+                    let digits = line
+                        .strip_suffix(b"\r")
+                        .filter(|digits| !digits.is_empty())
+                        .ok_or("the chunked request body is malformed")?;
+                    if digits.contains(&b';') {
+                        return Err("chunk extensions cannot be sent without changing them");
+                    }
+                    let size = std::str::from_utf8(digits)
+                        .ok()
+                        .filter(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .and_then(|digits| u64::from_str_radix(digits, 16).ok())
+                        .ok_or("the chunked request body is malformed")?;
+                    let total = (self.bytes.len() as u64).saturating_add(size);
+                    if total > self.limit {
+                        return Err(
+                            "the chunked request body is larger than the impersonate backend's request-body limit (`buffer-limit-bytes`)",
+                        );
+                    }
+                    self.state = if size == 0 {
+                        Intake::End(0)
+                    } else {
+                        Intake::Data(size)
+                    };
+                }
+                Intake::Size(line) => {
+                    if line.len() >= MAX_SIZE_LINE {
+                        return Err(if line.contains(&b';') {
+                            "chunk extensions cannot be sent without changing them"
+                        } else {
+                            "the chunked request body is malformed"
+                        });
+                    }
+                    line.push(byte);
+                }
+                Intake::DataEnd(seen) | Intake::End(seen) => {
+                    let at = *seen;
+                    let end = matches!(self.state, Intake::End(_));
+                    if byte != b"\r\n"[at] {
+                        return Err(if end && at == 0 {
+                            "request trailers cannot be sent without changing them"
+                        } else {
+                            "the chunked request body is malformed"
+                        });
+                    }
+                    self.state = match (end, at) {
+                        (true, 0) => Intake::End(1),
+                        (false, 0) => Intake::DataEnd(1),
+                        (true, _) => Intake::Done,
+                        (false, _) => Intake::Size(Vec::new()),
+                    };
+                }
+            }
+            buf = rest;
+        }
+        Ok(())
+    }
+}
+
 impl crate::stop::DispatchCancel for RequestCancellation {
     fn cancel_dispatch(&self) -> bool {
         self.cancel().may_have_emitted()
@@ -669,22 +880,27 @@ impl AsyncWrite for ImpersonateStream {
         _cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let end = match self.written.checked_add(buf.len()) {
-            Some(end) if end <= self.expected.len() => end,
-            _ => {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "the HTTP adapter wrote bytes outside the authorized head",
-                )));
-            }
-        };
-        if self.expected[self.written..end] != *buf {
+        // bn-1x3zm: the authorized head first, byte for byte; what follows
+        // it is the body, read by the head's own framing.
+        let (head, body) = buf.split_at(buf.len().min(self.expected.len() - self.written));
+        let end = self.written + head.len();
+        if self.expected[self.written..end] != *head {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "the HTTP adapter changed the authorized rebuilt head",
             )));
         }
         self.written = end;
+        if !body.is_empty() {
+            let taken = if self.dispatch.is_some() {
+                Err("the HTTP adapter wrote bytes after the request was dispatched")
+            } else {
+                self.body.write(body)
+            };
+            if let Err(why) = taken {
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, why)));
+            }
+        }
         Poll::Ready(Ok(buf.len()))
     }
 
@@ -699,6 +915,11 @@ impl AsyncWrite for ImpersonateStream {
             )));
         }
         if self.dispatched {
+            return Poll::Ready(Ok(()));
+        }
+        // bn-1x3zm: the transport sends the body whole, so a flush before
+        // its last byte holds what was written and dispatches nothing.
+        if self.dispatch.is_none() && !self.body.is_complete() {
             return Poll::Ready(Ok(()));
         }
         // bn-23vf: the gate's close cancelled this transaction (or would
@@ -952,7 +1173,184 @@ fn rebuilt_response_head(status: u16, headers: &[(String, Vec<u8>)]) -> Vec<u8> 
 mod tests {
     use std::sync::Arc;
 
-    use super::{RequestCancellation, TransactionEvidence, bind_ticket_control};
+    use super::{
+        BodyFraming, BodyIntake, RequestCancellation, TransactionEvidence, bind_ticket_control,
+    };
+
+    /// Feeds `wire` one byte at a time and then whole, so a split anywhere
+    /// reads the same.
+    fn intake(framing: BodyFraming, limit: u64, wire: &[u8]) -> Result<Vec<u8>, &'static str> {
+        let mut whole = BodyIntake::new(framing, limit);
+        let mut bytewise = BodyIntake::new(framing, limit);
+        let one = whole.write(wire);
+        let each = wire.iter().try_for_each(|byte| bytewise.write(&[*byte]));
+        assert_eq!(one, each, "{:?}", String::from_utf8_lossy(wire));
+        one?;
+        assert_eq!(whole.is_complete(), bytewise.is_complete());
+        if !whole.is_complete() {
+            return Err("incomplete");
+        }
+        let body = whole.take();
+        assert_eq!(body, bytewise.take());
+        Ok(body)
+    }
+
+    /// bn-1x3zm with bn-11fnb: repeated header names are sent, but a
+    /// repeated framing header is still refused (exactly one, or none).
+    #[test]
+    fn a_repeated_framing_header_is_refused_though_other_names_may_repeat() {
+        use teapot_core::flow::{Headers, Request, Timing, WireBytes};
+        let framing = |fields: &[(&str, &str)]| {
+            let mut headers = Headers::default();
+            headers.push("cookie", "a=1");
+            headers.push("cookie", "b=2");
+            for (name, value) in fields {
+                headers.push(*name, value.as_bytes());
+            }
+            super::body_framing(&Request {
+                line: None,
+                headers,
+                body: None,
+                trailers: None,
+                raw_head: WireBytes::default(),
+                anomalies: Vec::new(),
+                timing: Timing::starting(time::macros::datetime!(2030-01-01 0:00 UTC)),
+            })
+        };
+        assert_eq!(framing(&[]), Ok(BodyFraming::None));
+        assert_eq!(
+            framing(&[("content-length", "5")]),
+            Ok(BodyFraming::Length(5))
+        );
+        assert_eq!(
+            framing(&[("transfer-encoding", "Chunked")]),
+            Ok(BodyFraming::Chunked)
+        );
+        let ambiguous = Err("the request body framing is ambiguous");
+        for fields in [
+            [("content-length", "5"), ("content-length", "5")],
+            [
+                ("transfer-encoding", "chunked"),
+                ("transfer-encoding", "chunked"),
+            ],
+            [("content-length", "5"), ("transfer-encoding", "chunked")],
+        ] {
+            assert_eq!(framing(&fields), ambiguous, "{fields:?}");
+        }
+        assert_eq!(
+            framing(&[("content-length", "05x")]),
+            Err("Content-Length is not a decimal number")
+        );
+        assert_eq!(
+            framing(&[("transfer-encoding", "gzip, chunked")]),
+            Err("only Transfer-Encoding: chunked can be sent without changing it")
+        );
+    }
+
+    #[test]
+    fn a_body_is_read_by_its_framing_and_nothing_past_it_is_taken() {
+        assert_eq!(
+            intake(BodyFraming::Length(5), 64, b"hello"),
+            Ok(b"hello".to_vec())
+        );
+        assert_eq!(
+            intake(BodyFraming::Length(5), 64, b"hell"),
+            Err("incomplete")
+        );
+        assert_eq!(
+            intake(BodyFraming::Length(5), 64, b"hello!"),
+            Err("the HTTP adapter wrote bytes after the request body")
+        );
+        assert_eq!(
+            intake(BodyFraming::None, 64, b"x"),
+            Err("the HTTP adapter wrote bytes outside the authorized head")
+        );
+        assert_eq!(
+            intake(
+                BodyFraming::Chunked,
+                64,
+                b"5\r\nhello\r\nA\r\n0123456789\r\n0\r\n\r\n"
+            ),
+            Ok(b"hello0123456789".to_vec())
+        );
+        assert_eq!(
+            intake(BodyFraming::Chunked, 64, b"0\r\n\r\n"),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            intake(BodyFraming::Chunked, 64, b"5\r\nhello\r\n"),
+            Err("incomplete")
+        );
+        assert_eq!(
+            intake(BodyFraming::Chunked, 64, b"0\r\n\r\nGET"),
+            Err("the HTTP adapter wrote bytes after the request body")
+        );
+    }
+
+    #[test]
+    fn a_chunked_body_that_cannot_be_sent_unchanged_is_refused() {
+        let malformed = Err("the chunked request body is malformed");
+        for wire in [
+            b"\r\n".as_slice(),
+            b"x\r\n",
+            b"5\nhello\r\n0\r\n\r\n",
+            b"5\r\nhelloXY0\r\n\r\n",
+            b" 5\r\nhello\r\n0\r\n\r\n",
+            b"+5\r\nhello\r\n0\r\n\r\n",
+            b"00000000000000000005\r\nhello\r\n0\r\n\r\n",
+        ] {
+            assert_eq!(
+                intake(BodyFraming::Chunked, 64, wire),
+                malformed,
+                "{:?}",
+                String::from_utf8_lossy(wire)
+            );
+        }
+        assert_eq!(
+            intake(
+                BodyFraming::Chunked,
+                64,
+                b"5;name=value\r\nhello\r\n0\r\n\r\n"
+            ),
+            Err("chunk extensions cannot be sent without changing them")
+        );
+        assert_eq!(
+            intake(
+                BodyFraming::Chunked,
+                64,
+                b"5;a-longer-extension\r\nhello\r\n0\r\n\r\n"
+            ),
+            Err("chunk extensions cannot be sent without changing them")
+        );
+        assert_eq!(
+            intake(
+                BodyFraming::Chunked,
+                64,
+                b"5\r\nhello\r\n0\r\nX-Sum: 1\r\n\r\n"
+            ),
+            Err("request trailers cannot be sent without changing them")
+        );
+        let limit = Err(
+            "the chunked request body is larger than the impersonate backend's request-body limit (`buffer-limit-bytes`)",
+        );
+        assert_eq!(intake(BodyFraming::Chunked, 8, b"9\r\n"), limit);
+        assert_eq!(
+            intake(BodyFraming::Chunked, 8, b"5\r\nhello\r\n4\r\n"),
+            limit
+        );
+        assert_eq!(
+            intake(BodyFraming::Chunked, 8, b"ffffffffffffffff\r\n"),
+            limit
+        );
+        assert_eq!(
+            intake(
+                BodyFraming::Chunked,
+                8,
+                b"5\r\nhello\r\n3\r\nabc\r\n0\r\n\r\n"
+            ),
+            Ok(b"helloabc".to_vec())
+        );
+    }
     use crate::clock::SystemClock;
     use crate::gate::{Gate, GateSettings, RelayPolicy};
     use crate::stop::{StopController, StopReason, Work, WorkKind};

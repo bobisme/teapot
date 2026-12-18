@@ -453,6 +453,10 @@ pub struct Exchange {
     request_framing: Option<Framing>,
     request_stream: Streamed,
     request_done: bool,
+    /// bn-1x3zm: why the request body, as the client framed it, cannot be
+    /// rebuilt unchanged by a backend that re-encodes it (chunk extensions,
+    /// trailers); set when the body ends.
+    body_not_rebuildable: Option<&'static str>,
     sent_request: Option<Request>,
     client_asked_close: bool,
     // Response.
@@ -523,6 +527,7 @@ impl Exchange {
             request_framing: None,
             request_stream: Streamed::EMPTY,
             request_done: false,
+            body_not_rebuildable: None,
             sent_request: None,
             client_asked_close: false,
             received_response: None,
@@ -1105,6 +1110,7 @@ impl Exchange {
 
     fn request_buffered_end(&mut self, bytes: Vec<u8>, end: &End) {
         self.request_done = true;
+        self.body_not_rebuildable = not_rebuildable(end);
         let has_body = !matches!(self.request_framing, Some(Framing::Empty) | None);
         let trailers = end.trailers.as_ref().map(|t| t.headers.clone());
         let now = self.now();
@@ -1745,6 +1751,10 @@ impl Exchange {
     #[allow(clippy::too_many_lines)] // The two framing modes intentionally remain side by side.
     fn connected(&mut self, next: OnConnect, upstream: Upstream) {
         self.record_upstream(upstream);
+        // bn-1x3zm: a buffered body has ended already; nothing is written.
+        if self.refuse_unrebuildable_body() {
+            return;
+        }
         let Some(mut working) = self.working.clone() else {
             return self.fail_closed("connected without a request");
         };
@@ -1854,6 +1864,21 @@ impl Exchange {
         }
     }
 
+    /// bn-1x3zm: refuses, before the request's last byte is written, a
+    /// request bound for the impersonate backend whose client body framing
+    /// held what that backend's rebuild would drop. True when it refused.
+    fn refuse_unrebuildable_body(&mut self) -> bool {
+        let rebuilt = self.parts.facts.upstream_backend
+            == Some(teapot_core::flow::connection::UpstreamBackend::Impersonate);
+        let Some(reason) = self.body_not_rebuildable.filter(|_| rebuilt) else {
+            return false;
+        };
+        let text =
+            format!("the impersonate backend refused the request: {reason}; nothing was sent");
+        self.refuse_request(403, "Forbidden", FlowState::Error, &text);
+        true
+    }
+
     fn unsendable_request(&mut self, reason: &str) {
         let text = format!("the request cannot be forwarded: {reason}");
         self.refuse_request(400, "Bad Request", FlowState::Malformed, &text);
@@ -1890,6 +1915,18 @@ impl Exchange {
                 self.phase = Phase::ReqStream(writer);
             }
             Event::End(end) => {
+                // bn-1x3zm: a rebuilt request whose client framing carried
+                // what the rebuild drops is refused before its last byte,
+                // so the backend never dispatches it.
+                self.body_not_rebuildable = not_rebuildable(&end);
+                if self.refuse_unrebuildable_body() {
+                    self.close_streamed_request(
+                        Completeness::Interrupted,
+                        end.trailers.as_ref().map(|t| &t.headers),
+                        None,
+                    );
+                    return;
+                }
                 let mut bytes = Vec::new();
                 let received = end.trailers.as_ref().map(|t| &t.headers);
                 let sent = match self.upstream_trailers(received, false) {
@@ -3327,4 +3364,24 @@ const fn phase_name(phase: &Phase) -> &'static str {
         Phase::Hooked(_) => "the hook wait",
         Phase::Done => "a finished exchange",
     }
+}
+
+/// bn-1x3zm: what in a request body's client framing a rebuild would drop:
+/// a chunk extension (the decoder notes it as an anomaly of the body), or a
+/// trailer section with any line in it. `None` when the body can be
+/// rebuilt unchanged.
+fn not_rebuildable(end: &End) -> Option<&'static str> {
+    if let Some(anomaly) = end.anomalies.first() {
+        return Some(
+            if anomaly.kind == teapot_core::flow::AnomalyKind::ChunkExtension {
+                "chunk extensions cannot be sent without changing them"
+            } else {
+                "the request body framing cannot be sent without changing it"
+            },
+        );
+    }
+    end.trailers
+        .as_ref()
+        .filter(|t| t.raw.as_slice() != b"\r\n" || !t.headers.is_empty())
+        .map(|_| "request trailers cannot be sent without changing them")
 }

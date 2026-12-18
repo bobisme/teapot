@@ -1298,11 +1298,12 @@ pub fn run(
         })?;
     let backends = Arc::new(crate::upstream::backend::BackendChoice::new(backend_rules));
     #[cfg(feature = "impersonate")]
-    let impersonate = crate::upstream::impersonate::ImpersonateBackend::spawn(
+    let impersonate = crate::upstream::impersonate::ImpersonateBackend::spawn_with_body_limit(
         upstream_config.impersonate_default_profile(),
         upstream_tls
             .as_ref()
             .map_or(&[], UpstreamTls::trust_anchors),
+        proxy.buffer_limit,
     )
     .map_err(|error| EngineError::Instance(format!("cannot start impersonate backend: {error}")))?;
     // bn-2gv: the replay client (`crate::replay`).

@@ -442,17 +442,73 @@ fn token_major(value: &str, token: &str) -> Option<u16> {
     (digits > 0).then(|| rest[..digits].parse().ok()).flatten()
 }
 
+/// The request methods this transport sends (bn-1x3zm).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Method {
+    Get,
+    Head,
+    Post,
+    Put,
+    Patch,
+    Delete,
+}
+
+impl Method {
+    /// The method named exactly by `name` (methods are case-sensitive), or
+    /// `None` when this transport does not send it.
+    #[must_use]
+    pub const fn parse(name: &[u8]) -> Option<Self> {
+        Some(match name {
+            b"GET" => Self::Get,
+            b"HEAD" => Self::Head,
+            b"POST" => Self::Post,
+            b"PUT" => Self::Put,
+            b"PATCH" => Self::Patch,
+            b"DELETE" => Self::Delete,
+            _ => return None,
+        })
+    }
+
+    /// The method's wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Head => "HEAD",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
+        }
+    }
+}
+
+/// How the request body is framed on the wire (bn-1x3zm). The framing
+/// header itself stays in [`RequestScope::headers`], at its own place.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum BodyFraming {
+    /// No body and no framing header.
+    #[default]
+    None,
+    /// `Content-Length: n`, and exactly `n` body bytes.
+    Length(u64),
+    /// `Transfer-Encoding: chunked`; the body is sent chunked.
+    Chunked,
+}
+
 /// The complete, ordered request and TLS policy approved by an authorization gate.
 ///
-/// The HTTP method is structurally limited to bodyless GET or HEAD by this
-/// transport implementation.
+/// The body bytes travel beside the scope, in [`Request::body`]; the scope
+/// pins their framing, and the worker refuses bytes that do not match it.
 /// Debug output redacts every target and header value.
 #[derive(Clone, Eq, PartialEq)]
 pub struct RequestScope {
     /// Browser profile used for the TLS and HTTP/1 fingerprint.
     pub profile: BrowserProfile,
-    /// `true` for HEAD; `false` for GET.
-    pub head: bool,
+    /// The request method.
+    pub method: Method,
+    /// The body's framing, matching the framing header in `headers`.
+    pub framing: BodyFraming,
     pub scheme: String,
     pub tls_server_name: String,
     pub checked_addr: SocketAddr,
@@ -468,7 +524,8 @@ impl fmt::Debug for RequestScope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RequestScope")
             .field("profile", &self.profile)
-            .field("head", &self.head)
+            .field("method", &self.method)
+            .field("framing", &self.framing)
             .field("scheme", &self.scheme)
             .field("tls_server_name", &"<redacted>")
             .field("checked_addr", &self.checked_addr)
@@ -498,6 +555,9 @@ impl fmt::Debug for RedactedHeaders {
 pub struct Request {
     pub authorization: Authorization,
     pub scope: RequestScope,
+    /// The whole body, de-chunked; empty without one. Its length must match
+    /// `scope.framing` (bn-1x3zm).
+    pub body: Vec<u8>,
 }
 
 impl fmt::Debug for Request {
@@ -505,6 +565,10 @@ impl fmt::Debug for Request {
         f.debug_struct("Request")
             .field("authorization", &self.authorization)
             .field("scope", &self.scope)
+            .field(
+                "body",
+                &format_args!("<{} redacted bytes>", self.body.len()),
+            )
             .finish()
     }
 }
@@ -1359,7 +1423,7 @@ struct WorkerTransport<'a> {
 }
 
 async fn send_one_inner(
-    request: Request,
+    mut request: Request,
     cancellation: RequestCancellation,
     generation: Arc<RevisionSignal>,
     transport: WorkerTransport<'_>,
@@ -1368,6 +1432,7 @@ async fn send_one_inner(
     #[cfg(feature = "test-hooks")] pauses: WorkerPauses,
 ) -> Result<(), String> {
     validate_request_scope(&request.scope)?;
+    validate_body(&request)?;
     validate_authorization(&request, &generation, transport.gate_id, false)?;
     let (client, resolver_calls, resolver_calls_before, reused_identity) = exact_transport_client(
         &request.scope,
@@ -1382,10 +1447,20 @@ async fn send_one_inner(
     let url = checked_wire_uri(&request.scope)?;
 
     let mut order = wreq::header::OrigHeaderMap::new();
-    let builder = if request.scope.head {
-        client.head(url)
-    } else {
-        client.get(url)
+    let method = wreq::Method::from_bytes(request.scope.method.as_str().as_bytes())
+        .map_err(|_| "the request method is not valid".to_owned())?;
+    let builder = client.request(method, url);
+    // bn-1x3zm: the framing header is in `headers` at its own place, so the
+    // HTTP/1 encoder frames the body by it: an explicit Content-Length (the
+    // body must match it) or chunked. A chunked body is a stream, so that an
+    // empty one is still sent as its last chunk.
+    let content = std::mem::take(&mut request.body);
+    let builder = match request.scope.framing {
+        BodyFraming::None => builder,
+        BodyFraming::Length(_) => builder.body(content),
+        BodyFraming::Chunked => builder.body(wreq::Body::wrap_stream(futures_util::stream::iter(
+            (!content.is_empty()).then_some(Ok::<_, io::Error>(content)),
+        ))),
     };
     let mut builder = builder
         .default_headers(false)
@@ -1692,8 +1767,6 @@ fn validate_request_scope(request: &RequestScope) -> Result<(), String> {
             "connection",
             "proxy-connection",
             "keep-alive",
-            "transfer-encoding",
-            "content-length",
             "trailer",
             "upgrade",
             "te",
@@ -1710,7 +1783,53 @@ fn validate_request_scope(request: &RequestScope) -> Result<(), String> {
         wreq::header::HeaderValue::from_bytes(value.as_bytes())
             .map_err(|error| format!("the value of header {name:?} is not valid ({error})"))?;
     }
-    Ok(())
+    validate_framing(request)
+}
+
+/// bn-1x3zm: the framing header in `headers` is exactly the one
+/// `framing` names, so the encoder frames the body as approved.
+fn validate_framing(request: &RequestScope) -> Result<(), String> {
+    let values = |field: &str| -> Vec<&str> {
+        request
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(field))
+            .map(|(_, value)| value.as_str())
+            .collect()
+    };
+    let lengths = values("content-length");
+    let codings = values("transfer-encoding");
+    let matches = match (request.framing, lengths.as_slice(), codings.as_slice()) {
+        (BodyFraming::None, [], []) => true,
+        (BodyFraming::Length(length), [value], []) => {
+            !value.is_empty()
+                && value.bytes().all(|byte| byte.is_ascii_digit())
+                && value.parse::<u64>() == Ok(length)
+        }
+        (BodyFraming::Chunked, [], [value]) => value.eq_ignore_ascii_case("chunked"),
+        _ => false,
+    };
+    if matches {
+        Ok(())
+    } else {
+        Err("the framing header does not match the approved body framing".to_owned())
+    }
+}
+
+/// bn-1x3zm: the body is the one its approved framing says.
+fn validate_body(request: &Request) -> Result<(), String> {
+    let matches = match request.scope.framing {
+        BodyFraming::None => request.body.is_empty(),
+        BodyFraming::Length(length) => {
+            u64::try_from(request.body.len()).is_ok_and(|len| len == length)
+        }
+        BodyFraming::Chunked => true,
+    };
+    if matches {
+        Ok(())
+    } else {
+        Err("the request body does not match its approved framing".to_owned())
+    }
 }
 
 fn validate_client_hints(
@@ -2003,13 +2122,15 @@ mod tests {
         Request {
             authorization: authorization(gate, &scope),
             scope,
+            body: Vec::new(),
         }
     }
 
     fn ordinary_scope(address: SocketAddr) -> RequestScope {
         RequestScope {
             profile: BrowserProfile::Firefox(151),
-            head: false,
+            method: Method::Get,
+            framing: BodyFraming::None,
             scheme: "http".to_owned(),
             tls_server_name: "does-not-exist.invalid".to_owned(),
             checked_addr: address,
@@ -2240,7 +2361,8 @@ mod tests {
         }
 
         let request_only_changes = RequestScope {
-            head: true,
+            method: Method::Head,
+            framing: BodyFraming::None,
             path_and_query: "/different?query=yes".to_owned(),
             user_agent: "different user agent".to_owned(),
             headers: vec![("X-Request-Only".to_owned(), "yes".to_owned())],
@@ -2319,6 +2441,7 @@ mod tests {
                         .authorize_for(Duration::from_millis(300), &scope)
                         .expect("authorize bounded request"),
                     scope,
+                    body: Vec::new(),
                 }
             } else {
                 request(&gate, scope)
@@ -2604,6 +2727,7 @@ mod tests {
         let request = Request {
             authorization: authorization.clone(),
             scope: scope.clone(),
+            body: Vec::new(),
         };
 
         let request_debug =
@@ -2692,7 +2816,8 @@ mod tests {
                 &gate,
                 RequestScope {
                     profile: BrowserProfile::Firefox(151),
-                    head: false,
+                    method: Method::Get,
+                    framing: BodyFraming::None,
                     scheme: "http".to_owned(),
                     tls_server_name: "does-not-exist.invalid".to_owned(),
                     checked_addr: address,
@@ -2821,7 +2946,8 @@ mod tests {
         let address = "127.0.0.1:9".parse().expect("literal address");
         let scope = RequestScope {
             profile: BrowserProfile::Firefox(151),
-            head: false,
+            method: Method::Get,
+            framing: BodyFraming::None,
             scheme: "http".to_owned(),
             tls_server_name: "bad.invalid".to_owned(),
             checked_addr: address,
@@ -3038,7 +3164,8 @@ mod tests {
         ] {
             let scope = RequestScope {
                 profile: BrowserProfile::Firefox(151),
-                head: false,
+                method: Method::Get,
+                framing: BodyFraming::None,
                 scheme: "http".to_owned(),
                 tls_server_name: "approved.invalid".to_owned(),
                 checked_addr: address,
@@ -3071,8 +3198,9 @@ mod tests {
             "Connection",
             "Proxy-Connection",
             "Keep-Alive",
-            "Transfer-Encoding",
-            "content-length",
+            // bn-1x3zm: Content-Length and Transfer-Encoding are checked
+            // against the approved framing instead (see
+            // a_body_or_framing_header_that_does_not_match_the_framing_..).
             "Trailer",
             "Upgrade",
             "TE",
@@ -3081,7 +3209,8 @@ mod tests {
         ] {
             let scope = RequestScope {
                 profile: BrowserProfile::Firefox(151),
-                head: false,
+                method: Method::Get,
+                framing: BodyFraming::None,
                 scheme: "http".to_owned(),
                 tls_server_name: "reserved.invalid".to_owned(),
                 checked_addr: address,
@@ -3610,6 +3739,7 @@ mod tests {
                 .authorize_for(Duration::from_secs(4), &scope)
                 .expect("authorize request"),
             scope,
+            body: Vec::new(),
         };
         let response = send(&client, request).expect("receive response head before deadline");
         let error = response
@@ -3734,7 +3864,8 @@ mod tests {
         ] {
             let scope = RequestScope {
                 profile: BrowserProfile::Firefox(151),
-                head: false,
+                method: Method::Get,
+                framing: BodyFraming::None,
                 scheme: "http".to_owned(),
                 tls_server_name: name.to_owned(),
                 checked_addr,
@@ -3749,5 +3880,214 @@ mod tests {
                 .expect_err("an IP-literal or authority URI host must not be authorized");
             assert!(error.contains("DNS"), "{name}: {error}");
         }
+    }
+
+    /// bn-1x3zm: one request read whole (its head, then the body its own
+    /// framing header names), answered with a bodyless 204.
+    fn serve_one_body_request() -> (SocketAddr, thread::JoinHandle<Vec<u8>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let address = listener.local_addr().expect("listener address");
+        let server = thread::spawn(move || {
+            let mut stream = bounded(listener.accept().expect("accept client").0);
+            let mut request = Vec::new();
+            let mut chunk = vec![0_u8; 64 * 1024];
+            let complete = |request: &[u8]| -> bool {
+                let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    return false;
+                };
+                let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                let body = &request[end + 4..];
+                if head.contains("\r\ntransfer-encoding: chunked") {
+                    return body.ends_with(b"0\r\n\r\n");
+                }
+                let length = head
+                    .split("\r\n")
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .map_or(0, |value| value.parse::<usize>().expect("length"));
+                body.len() >= length
+            };
+            while !complete(&request) {
+                let count = stream.read(&mut chunk).expect("read request");
+                assert_ne!(count, 0, "the request ended early");
+                request.extend_from_slice(&chunk[..count]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .expect("answer");
+            request
+        });
+        (address, server)
+    }
+
+    fn body_request(
+        gate: &AuthorizationGate,
+        address: SocketAddr,
+        method: Method,
+        framing: (BodyFraming, &str, &str),
+        body: &[u8],
+    ) -> Request {
+        let (framing, name, value) = framing;
+        let mut scope = ordinary_scope(address);
+        scope.method = method;
+        scope.framing = framing;
+        scope.headers = vec![
+            ("Content-Type".to_owned(), "application/json".to_owned()),
+            (name.to_owned(), value.to_owned()),
+            ("Accept".to_owned(), "*/*".to_owned()),
+        ];
+        Request {
+            authorization: authorization(gate, &scope),
+            scope,
+            body: body.to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_body_is_sent_exactly_under_its_own_framing_header_in_place() {
+        let (gate, client) = test_client();
+        for (method, framing, body, wire_body) in [
+            (
+                Method::Post,
+                (BodyFraming::Length(13), "Content-Length", "13"),
+                br#"{"tea":"hot"}"#.as_slice(),
+                br#"{"tea":"hot"}"#.to_vec(),
+            ),
+            (
+                Method::Put,
+                (BodyFraming::Length(0), "Content-Length", "0"),
+                b"".as_slice(),
+                Vec::new(),
+            ),
+            (
+                Method::Patch,
+                (BodyFraming::Chunked, "Transfer-Encoding", "chunked"),
+                b"steep".as_slice(),
+                b"5\r\nsteep\r\n0\r\n\r\n".to_vec(),
+            ),
+            (
+                Method::Delete,
+                (BodyFraming::Chunked, "Transfer-Encoding", "chunked"),
+                b"".as_slice(),
+                b"0\r\n\r\n".to_vec(),
+            ),
+        ] {
+            let (address, server) = serve_one_body_request();
+            let (_, name, value) = framing;
+            let response = send(&client, body_request(&gate, address, method, framing, body))
+                .unwrap_or_else(|error| panic!("{method:?}: {error}"));
+            assert_eq!(response.status, 204);
+            let wire = server.join().expect("server");
+            let end = wire
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("head")
+                + 4;
+            let head = String::from_utf8(wire[..end].to_vec()).expect("ASCII head");
+            assert!(
+                head.starts_with(&format!("{} / HTTP/1.1\r\n", method.as_str())),
+                "{head}"
+            );
+            assert!(
+                head.contains(&format!(
+                    "\r\nContent-Type: application/json\r\n{name}: {value}\r\nAccept: */*\r\n"
+                )),
+                "the framing header keeps its place and spelling: {head}"
+            );
+            assert_eq!(
+                head.to_ascii_lowercase().matches("content-length").count()
+                    + head
+                        .to_ascii_lowercase()
+                        .matches("transfer-encoding")
+                        .count(),
+                1,
+                "exactly one framing header: {head}"
+            );
+            assert_eq!(wire[end..], wire_body, "{method:?} body");
+        }
+    }
+
+    #[test]
+    fn a_body_or_framing_header_that_does_not_match_the_framing_is_refused_before_connect() {
+        let (gate, client) = test_client();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let address = listener.local_addr().expect("listener address");
+        // A body of the wrong length is refused by the worker.
+        let short = body_request(
+            &gate,
+            address,
+            Method::Post,
+            (BodyFraming::Length(5), "Content-Length", "5"),
+            b"four",
+        );
+        let error = send(&client, short).expect_err("a short body");
+        assert!(
+            error.contains("does not match its approved framing"),
+            "{error}"
+        );
+        let mut bodyless = ordinary_request(&gate, address);
+        bodyless.body = b"x".to_vec();
+        let error = send(&client, bodyless).expect_err("a body without framing");
+        assert!(
+            error.contains("does not match its approved framing"),
+            "{error}"
+        );
+        // A framing header that is not the approved framing is never approved.
+        for (framing, name, value) in [
+            (BodyFraming::Length(5), "Content-Length", "6"),
+            (BodyFraming::Length(5), "Content-Length", "+5"),
+            (BodyFraming::Length(5), "Transfer-Encoding", "chunked"),
+            (BodyFraming::Chunked, "Transfer-Encoding", "gzip, chunked"),
+            (BodyFraming::None, "content-length", "0"),
+            (BodyFraming::None, "Transfer-Encoding", "chunked"),
+        ] {
+            let mut scope = ordinary_scope(address);
+            scope.method = Method::Post;
+            scope.framing = framing;
+            scope.headers = vec![(name.to_owned(), value.to_owned())];
+            let error = gate
+                .authorize_for(Duration::from_secs(30), &scope)
+                .expect_err("a mismatched framing header");
+            assert!(
+                error.contains("does not match the approved body framing"),
+                "{name}: {value}: {error}"
+            );
+        }
+        let mut twice = ordinary_scope(address);
+        twice.method = Method::Post;
+        twice.framing = BodyFraming::Length(1);
+        twice.headers = vec![
+            ("Content-Length".to_owned(), "1".to_owned()),
+            ("Content-Length".to_owned(), "1".to_owned()),
+        ];
+        let error = gate
+            .authorize_for(Duration::from_secs(30), &twice)
+            .expect_err("two Content-Length fields");
+        assert!(
+            error.contains("does not match the approved body framing"),
+            "{error}"
+        );
+        // bn-11fnb lets other names repeat; a repeated framing header never.
+        twice.framing = BodyFraming::Chunked;
+        twice.headers = vec![
+            ("Cookie".to_owned(), "a=1".to_owned()),
+            ("Transfer-Encoding".to_owned(), "chunked".to_owned()),
+            ("Cookie".to_owned(), "b=2".to_owned()),
+            ("Transfer-Encoding".to_owned(), "chunked".to_owned()),
+        ];
+        let error = gate
+            .authorize_for(Duration::from_secs(30), &twice)
+            .expect_err("two Transfer-Encoding fields");
+        assert!(
+            error.contains("does not match the approved body framing"),
+            "{error}"
+        );
+        twice.headers.pop();
+        gate.authorize_for(Duration::from_secs(30), &twice)
+            .expect("repeated Cookie with one framing header");
+        assert_eq!(
+            listener.accept().expect_err("nothing connected").kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 }

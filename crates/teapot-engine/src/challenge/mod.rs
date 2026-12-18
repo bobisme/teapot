@@ -135,7 +135,7 @@ pub const AUTO_IMPERSONATE_OFF: &str = "teapot config set challenge.auto-imperso
 
 /// What the impersonate backend can and cannot do, for the first-challenge
 /// advice on a host that stayed native.
-pub const IMPERSONATE_LIMITS: &str = "The impersonate backend is a reachability aid: GET and HEAD only, no request bodies, HTTP/1 only, one request at a time per engine";
+pub const IMPERSONATE_LIMITS: &str = "The impersonate backend is a reachability aid: GET, HEAD, POST, PUT, PATCH and DELETE, request bodies up to the proxy buffer limit (`buffer-limit-bytes`), HTTP/1 only, one request at a time per engine";
 
 /// The command that returns one host from its runtime override to native.
 ///
@@ -215,7 +215,7 @@ impl SwitchNotice {
     pub fn message(&self) -> String {
         match self.outcome {
             SwitchOutcome::Switched => format!(
-                "{} is behind {} bot protection; teapot now presents a browser fingerprint with the impersonate backend for this host on every port until the engine stops. {IMPERSONATE_LIMITS}, so a request with a body is refused. To send it with native again, run `{}`; to stop automatic switching for every host, run `{AUTO_IMPERSONATE_OFF}` and restart the engine",
+                "{} is behind {} bot protection; teapot now presents a browser fingerprint with the impersonate backend for this host on every port until the engine stops. {IMPERSONATE_LIMITS}, so a request it cannot send unchanged is refused. To send it with native again, run `{}`; to stop automatic switching for every host, run `{AUTO_IMPERSONATE_OFF}` and restart the engine",
                 self.host,
                 self.vendor,
                 override_clear_command(&self.host),

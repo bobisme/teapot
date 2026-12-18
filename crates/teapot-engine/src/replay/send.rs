@@ -927,11 +927,12 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             Box::pin(self.connect_http2(cx, leg, &target, ticket, units, permit, expected_backend))
                 .await?
         } else {
+            let head = prepared.alternate_head();
             let connect = self.connector.connect_request(
                 cx,
                 &target,
                 permit,
-                RequestHead::Prepared(&prepared.sent),
+                RequestHead::Prepared(&head),
                 purpose,
                 false,
                 expected_backend,
@@ -1451,6 +1452,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 opened.release,
             ));
         }
+        let head = prepared.alternate_head();
         let connected = ticket
             .cut(
                 cx,
@@ -1458,7 +1460,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                     cx,
                     target,
                     permit,
-                    RequestHead::Prepared(&prepared.sent),
+                    RequestHead::Prepared(&head),
                     headers.authority(),
                     expected_backend,
                 ),

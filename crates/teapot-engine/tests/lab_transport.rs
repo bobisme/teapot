@@ -51,6 +51,10 @@ mod m6_socks;
 mod m6_socks_containment;
 #[path = "lab/m6_ws_inject.rs"]
 mod m6_ws_inject;
+// bn-1x3zm: the impersonate backend sends request bodies.
+#[cfg(feature = "impersonate")]
+#[path = "lab/m7_impersonate_bodies.rs"]
+mod m7_impersonate_bodies;
 #[path = "lab/macros_run.rs"]
 mod macros_run;
 #[path = "lab/minimise.rs"]

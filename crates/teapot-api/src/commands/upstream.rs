@@ -100,8 +100,8 @@ impl Command for UpstreamBackendSet {
          internationalized labels as `xn--`); a `*.example.com` pattern is allowed, a \
          scheme, port or path is not. Edits config.toml atomically and keeps your \
          comments. A running engine reads the map at start, so restart it to apply. The \
-         impersonate backend sends GET and HEAD only, no request bodies, HTTP/1 only, \
-         one request at a time per engine.",
+         impersonate backend sends GET, HEAD, POST, PUT, PATCH and DELETE, request bodies \
+         up to the proxy buffer limit, HTTP/1 only, one request at a time per engine.",
     )
     .mutating()
     .offline()

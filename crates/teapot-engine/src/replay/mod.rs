@@ -836,6 +836,24 @@ pub(crate) struct Prepared {
     raw: bool,
 }
 
+impl Prepared {
+    /// bn-1x3zm: the head an alternate backend checks. The HTTP/1 writer
+    /// sends no trailers, so a given request's non-empty trailers stay on
+    /// it: the impersonate backend then refuses the request before it dials
+    /// instead of sending it without them.
+    pub(crate) fn alternate_head(&self) -> std::borrow::Cow<'_, Request> {
+        self.given
+            .trailers
+            .as_ref()
+            .filter(|t| !t.is_empty())
+            .map_or(std::borrow::Cow::Borrowed(&self.sent), |trailers| {
+                let mut head = self.sent.clone();
+                head.trailers = Some(trailers.clone());
+                std::borrow::Cow::Owned(head)
+            })
+    }
+}
+
 impl std::fmt::Debug for Prepared {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Prepared")

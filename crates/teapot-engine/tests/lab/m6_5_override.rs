@@ -1,10 +1,11 @@
 //! bn-2zg9: recovery from a runtime impersonate override, on loopback.
 //!
 //! A job's first native challenge switches the exact host to the
-//! impersonate backend, on every port. A POST with a body to that host is
-//! then refused before any peer sees a byte, on both ports, through replay
-//! and through the relay, and the refusal names the backend, the host and
-//! `teapot upstream override clear HOST`. After the clear the same POST goes
+//! impersonate backend, on every port. A POST whose body the backend refuses
+//! (here: one past a small request-body limit, bn-1x3zm; the backend sends
+//! bodies since then) is refused before any peer sees a byte, on both ports,
+//! through replay and through the relay, and the refusal names the backend,
+//! the host and `teapot upstream override clear HOST`. After the clear the same POST goes
 //! native on both ports; a later challenge is reported once and switches
 //! nothing back. No refusal falls back to native on its own.
 
@@ -206,6 +207,10 @@ fn challenged_job(jobs: &Jobs, sender: &Sender, port: u16) -> Vec<SwitchNotice> 
 
 type Sender = SessionSend<ScriptedResolver, TcpDialer>;
 
+/// bn-1x3zm: a request-body limit below every POST body here, so the
+/// backend refuses those POSTs before it connects.
+const SMALL_BODY_LIMIT: u64 = 4;
+
 fn assert_override_refusal(error: &SendError) {
     let SendError::BackendRefused { code, message, fix } = error else {
         panic!("not a backend refusal: {error:?}");
@@ -213,6 +218,7 @@ fn assert_override_refusal(error: &SendError) {
     assert_eq!(*code, "backend-refused");
     for needle in [
         "the impersonate backend refused the request to profile.example.test",
+        "request-body limit",
         "nothing was sent",
         "because a challenge switched it",
         CLEAR,
@@ -243,7 +249,8 @@ fn a_switched_host_refuses_a_post_on_every_port_and_its_clear_sends_it_native() 
         clock.clone(),
         &gate,
         Arc::clone(&backends),
-        ImpersonateBackend::spawn("chrome-149", &[]).expect("impersonate backend"),
+        ImpersonateBackend::spawn_with_body_limit("chrome-149", &[], SMALL_BODY_LIMIT)
+            .expect("impersonate backend"),
         first.local_addr().expect("first"),
     );
     let rows = Arc::new(Rows::default());
@@ -273,7 +280,8 @@ fn a_switched_host_refuses_a_post_on_every_port_and_its_clear_sends_it_native() 
     assert_eq!(notices[0].outcome, SwitchOutcome::Switched);
     assert_eq!(backends.for_host(&host), UpstreamBackend::Impersonate);
 
-    // A POST with a body is refused before any byte, on both ports.
+    // A POST with a body past the limit is refused before any byte, on both
+    // ports.
     for port in [one, two] {
         let error = on_runtime({
             let replay = replay.clone();
@@ -345,7 +353,10 @@ fn the_relay_refusal_of_a_post_to_a_switched_host_names_the_clear() {
     let gate = unbound(clock.clone());
     let mut relay = RelayParts::new(Arc::clone(&gate), vec![inbound.addr()]);
     relay.backends = backends;
-    relay.impersonate = Some(ImpersonateBackend::spawn("chrome-149", &[]).expect("backend"));
+    relay.impersonate = Some(
+        ImpersonateBackend::spawn_with_body_limit("chrome-149", &[], SMALL_BODY_LIMIT)
+            .expect("backend"),
+    );
     let settings = ConnSettings::new(Duration::from_secs(5), Duration::from_secs(5));
     let ctx = ConnContext::new(clock, Arc::new(resolver), Arc::new(net.clone()), settings)
         .with_relay(relay);
@@ -388,7 +399,12 @@ fn the_relay_refusal_of_a_post_to_a_switched_host_names_the_clear() {
     });
     let text = String::from_utf8_lossy(&response);
     assert!(text.starts_with("HTTP/1.1 403"), "{text}");
-    for needle in ["impersonate backend refused", "nothing was sent", CLEAR] {
+    for needle in [
+        "impersonate backend refused",
+        "request-body limit",
+        "nothing was sent",
+        CLEAR,
+    ] {
         assert!(text.contains(needle), "{needle:?} in {text}");
     }
     untouched(&listener);

@@ -11,7 +11,8 @@
 //! - a challenge on an address host switches nothing (`AddressHost`), and
 //!   the crawl goes on natively: no refusal at all;
 //! - on a named host the switch holds, the crawl's POST form is refused
-//!   before any byte (the backend carries no bodies), and the summary says
+//!   before any byte (its body is past the backend's request-body limit,
+//!   set small here; bn-1x3zm), and the summary says
 //!   how many, which, why and the exact `upstream override clear` command
 //!   the send path prints, in `refused_by_reason`, `backend_refused` and the
 //!   advice built from them;
@@ -185,11 +186,14 @@ fn crawl(listener: &TcpListener, seed_host: &str) -> Crawled {
     let clock = LabClock::default().shared();
     let gate = unbound(clock.clone());
     let backends = Arc::new(BackendChoice::default());
+    // bn-1x3zm: a body limit below the form's `text=tea`, so the backend
+    // refuses the POST before it connects.
     let replay = tcp_replay_client(
         clock.clone(),
         &gate,
         Arc::clone(&backends),
-        ImpersonateBackend::spawn("chrome-149", &[]).expect("impersonate backend"),
+        ImpersonateBackend::spawn_with_body_limit("chrome-149", &[], 4)
+            .expect("impersonate backend"),
         address,
     );
     // The client scoped the named host; the crawl's frontier reads this
@@ -366,7 +370,7 @@ fn a_switched_crawl_lists_the_post_it_refused_with_the_clear_command() {
     );
     for needle in [
         "the impersonate backend refused the request to profile.example.test",
-        "request framing headers cannot be rebuilt safely",
+        "request-body limit",
         "nothing was sent",
         "because a challenge switched it",
         CLEAR,

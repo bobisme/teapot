@@ -948,6 +948,15 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
         "a secret name made from a parameter name: letters, digits, `-` and `_`",
     ),
     ("teapot-engine/src/challenge/mod.rs", "decode_prefix", CAP),
+    // bn-1x3zm: splits what the HTTP adapter wrote at the end of the checked
+    // head, and a body at its declared length or chunk size; no message
+    // quotes a part.
+    (
+        "teapot-engine/src/upstream/impersonate.rs",
+        "poll_write",
+        SLICE,
+    ),
+    ("teapot-engine/src/upstream/impersonate.rs", "write", SLICE),
     ("teapot-engine/src/obs/mask.rs", "fmt", SLICE),
     ("teapot-engine/src/obs/mask.rs", "path", SLICE),
     ("teapot-engine/src/obs/log_file.rs", "write_line", LOG),

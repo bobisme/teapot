@@ -1764,7 +1764,7 @@ pub const TOPICS: &[Topic] = &[
             ),
             // bn-2zg9: recover from a host-wide runtime override.
             step(
-                "With [challenge] auto-impersonate on, a challenge switches its host to impersonate on every port until the engine stops, and a later send with a body to it is refused before anything is sent. See each switched host and what switched it",
+                "With [challenge] auto-impersonate on, a challenge switches its host to impersonate on every port until the engine stops, and a later send to it that the backend cannot make unchanged (a raw send, a race, a body past the buffer limit) is refused before anything is sent. See each switched host and what switched it",
                 "teapot upstream override list",
             ),
             step(

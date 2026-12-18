@@ -3,7 +3,9 @@
 //!
 //! With `challenge.auto-impersonate` on, a scan's challenge switches the
 //! testbed host (`127.0.0.1`) to the impersonate backend on every port. A
-//! POST to it is then refused before anything is sent, on both ports, and the
+//! POST whose body is past the request-body limit (the proxy buffer limit,
+//! set to its 1 KiB minimum here; the backend sends smaller bodies since
+//! bn-1x3zm) is then refused before anything is sent, on both ports, and the
 //! refusal names the backend, the host and the exact clear command. After
 //! `upstream override clear`, the same POST goes native on both ports. A
 //! later challenge does not switch the host back; scope and a stop still
@@ -86,6 +88,8 @@ mod live {
             &[
                 ("challenge.auto-impersonate", "true"),
                 ("challenge.solve", "false"),
+                // bn-1x3zm: below the POST body of `post`.
+                ("proxy.buffer-limit-bytes", "1024"),
             ],
         );
         let (exit, value) = w.json(&["hosts", "add", &format!("{HOST}={ADDRESS}")]);
@@ -144,7 +148,7 @@ mod live {
             "--header",
             &format!("Authorization: Bearer {SECRET}"),
             "--body",
-            &format!("token={SECRET}"),
+            &format!("token={SECRET}&pad={}", "x".repeat(1100)),
         ])
     }
 
@@ -155,6 +159,7 @@ mod live {
         let message = error["message"].as_str().expect("message");
         for needle in [
             "the impersonate backend refused the request to profile.example.test",
+            "request-body limit",
             "nothing was sent",
             "because a challenge switched it",
             CLEAR,

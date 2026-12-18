@@ -1,9 +1,9 @@
 //! The runtime override offer (bn-2zg9).
 //!
 //! With `challenge.auto-impersonate` on, a challenge can switch a host to the
-//! impersonate backend for the rest of the engine's life. That backend sends
-//! GET and HEAD only, so the engine refuses a later send with a body to the
-//! host before anything is sent (`backend-refused`, or `native-required` for
+//! impersonate backend for the rest of the engine's life. The engine refuses a
+//! later send to the host that this backend cannot make unchanged before
+//! anything is sent (`backend-refused`, or `native-required` for
 //! a raw send or a race). Its fix is `teapot upstream override clear HOST`.
 //!
 //! When a send is refused that way, the TUI asks "Clear the override?". Yes
@@ -61,8 +61,8 @@ pub fn offer(app: &mut App, error: &CommandError) -> bool {
 /// Asks "Clear the override?" for `host`.
 pub fn offer_host(app: &mut App, host: String) {
     let question = format!(
-        "A challenge switched {host} to the impersonate backend, which sends GET and HEAD only, \
-         so this request was not sent. Clear the override? {host} then uses native on every \
+        "A challenge switched {host} to the impersonate backend, which cannot send this \
+         request unchanged, so it was not sent. Clear the override? {host} then uses native on every \
          port, and automatic switching stays off for it until the engine stops. The request is \
          not sent again: send it again after."
     );

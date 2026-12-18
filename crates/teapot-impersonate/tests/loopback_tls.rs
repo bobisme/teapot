@@ -13,7 +13,8 @@ use rcgen::{
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use teapot_impersonate::{
-    AuthorizationGate, BrowserProfile, ImpersonateClient, Request, RequestScope,
+    AuthorizationGate, BodyFraming, BrowserProfile, ImpersonateClient, Method, Request,
+    RequestScope,
 };
 use teapot_test_support::sock::bounded_within;
 
@@ -93,7 +94,8 @@ fn serve_tls_once(server: Arc<ServerConfig>) -> (SocketAddr, thread::JoinHandle<
 fn request(gate: &AuthorizationGate, address: SocketAddr, insecure: bool) -> Request {
     let scope = RequestScope {
         profile: BrowserProfile::Chrome(149),
-        head: false,
+        method: Method::Get,
+        framing: BodyFraming::None,
         scheme: "https".to_owned(),
         tls_server_name: "parity.test".to_owned(),
         checked_addr: address,
@@ -108,6 +110,7 @@ fn request(gate: &AuthorizationGate, address: SocketAddr, insecure: bool) -> Req
             .authorize_for(Duration::from_secs(5), &scope)
             .expect("authorize TLS request"),
         scope,
+        body: Vec::new(),
     }
 }
 
@@ -260,7 +263,8 @@ fn checked_address_and_profile_control_the_client_hello() {
         let client = ImpersonateClient::spawn(gate.clone(), &[]).expect("spawn private worker");
         let scope = RequestScope {
             profile: BrowserProfile::Firefox(151),
-            head: false,
+            method: Method::Get,
+            framing: BodyFraming::None,
             scheme: "https".to_owned(),
             tls_server_name: "sni.test".to_owned(),
             checked_addr,
@@ -275,6 +279,7 @@ fn checked_address_and_profile_control_the_client_hello() {
                 .authorize_for(Duration::from_secs(2), &scope)
                 .expect("authorize checked request"),
             scope,
+            body: Vec::new(),
         };
         let error = client
             .try_reserve()
@@ -292,7 +297,8 @@ fn checked_address_and_profile_control_the_client_hello() {
         let client = ImpersonateClient::spawn(gate.clone(), &[]).expect("spawn Chrome worker");
         let scope = RequestScope {
             profile: BrowserProfile::Chrome(149),
-            head: false,
+            method: Method::Get,
+            framing: BodyFraming::None,
             scheme: "https".to_owned(),
             tls_server_name: "sni.test".to_owned(),
             checked_addr,
@@ -307,6 +313,7 @@ fn checked_address_and_profile_control_the_client_hello() {
                 .authorize_for(Duration::from_secs(2), &scope)
                 .expect("authorize checked Chrome request"),
             scope,
+            body: Vec::new(),
         };
         client
             .try_reserve()

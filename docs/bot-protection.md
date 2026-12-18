@@ -119,12 +119,17 @@ any result as an observation of that exchange. Manual clearance is scoped to
 its exact host and recorded identity. The target owner can allowlist an
 authorized test source.
 
-The impersonate backend is a reachability aid. It sends GET and HEAD only, with
-no request bodies, over HTTP/1, one request at a time per engine. It rejects
-`Content-Length`, `Transfer-Encoding` and upgrades. A header name that
-repeats (`Cookie`, a custom `X-A`) keeps every value in the order given; the
-profile places the name once, and its values stay together there. It
-limits one exchange to 10 seconds. Its TLS handshake follows the browser
+The impersonate backend is a reachability aid. It sends GET, HEAD, POST, PUT,
+PATCH and DELETE over HTTP/1, one request at a time per engine. A request body
+goes out whole: under the request's own `Content-Length`, or chunked when the
+request is chunked, with the framing header in its place. Teapot holds the
+whole body before it sends it, so a body larger than the proxy buffer limit
+(`[proxy] buffer-limit-bytes`, 8 MiB by default) is refused before anything is
+sent. A header name that repeats (`Cookie`, a custom `X-A`) keeps every value
+in the order given; the profile places the name once, and its values stay
+together there. A repeated `Content-Length` or `Transfer-Encoding` is still
+refused, as are chunk extensions, request trailers and upgrades. One exchange
+is limited to 10 seconds. Its TLS handshake follows the browser
 profile, but it does not speak HTTP/2. It carries a DNS name only: the name is
 the TLS server name, so a host that is an IP address (`127.0.0.1`,
 `192.0.2.10`) cannot use it. A challenge from an address is reported and
@@ -143,8 +148,9 @@ that host's entry only; other hosts keep their backends. Restart the engine to
 apply it. `teapot upstream backend list` shows the entries, and
 `teapot upstream backend unset app.example.test` removes one (the host uses
 native again after a restart). `teapot config set upstream.backend ...` still
-works, but it replaces the whole map. A switched host serves only GET and
-HEAD, on every port, until you remove the entry and restart.
+works, but it replaces the whole map. A switched host goes through the
+impersonate backend, with its limits, on every port, until you remove the entry
+and restart.
 
 To get the old behaviour, set `teapot config set challenge.auto-impersonate true`
 and restart. The first challenge then switches the exact host for the engine's
@@ -153,8 +159,9 @@ this key keep their value.
 
 ### Recover a host that a challenge switched
 
-A switched host sends GET and HEAD only, so a later edited POST, a replay with
-a body, a raw send or a race to that host is refused before anything is sent.
+A switched host goes through the impersonate backend, so a later request it
+cannot send unchanged (a raw send, a race, a body past the buffer limit) is
+refused before anything is sent.
 Nothing falls back to native on its own. The refusal (exit 4,
 `backend-refused` or `native-required`) names the backend, the host and the
 command that returns the host to native, for example

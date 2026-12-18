@@ -953,7 +953,10 @@ impl<'a> RequestHead<'a> {
                 request.headers = written.headers;
                 request.raw_head = WireBytes(head);
                 request.body = None;
-                request.trailers = None;
+                // bn-1x3zm: trailers are not part of the head, but a
+                // non-empty set stays so that a backend which cannot send
+                // them refuses the request instead of dropping them.
+                request.trailers = request.trailers.filter(|t| !t.is_empty());
                 Some(Cow::Owned(request))
             }
         }

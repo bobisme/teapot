@@ -150,7 +150,7 @@ impl Section for Challenge {
             "boolean",
             Some("false"),
             AtStart,
-            "Switch an in-scope host from native to impersonate after its first challenge (GET and HEAD only, no bodies, HTTP/1); off by default, the first challenge prints the command for one host; restart the engine after changing it",
+            "Switch an in-scope host from native to impersonate after its first challenge (GET, HEAD, POST, PUT, PATCH and DELETE, HTTP/1); off by default, the first challenge prints the command for one host; restart the engine after changing it",
         ),
         KeyInfo::new(
             "challenge.solve",
