@@ -36,6 +36,9 @@ asupersync.workspace = true
 teapot-test-support.workspace = true
 # bn-10k0i: a body is read inside tasks of both runtime flavours.
 tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
+# bn-2jf84: captured browser-profile hellos, read by the testbed's own parser
+# and judged by its fingerprint fixture.
+teapot-testbed.workspace = true
 flate2.workspace = true
 rcgen.workspace = true
 rustls.workspace = true

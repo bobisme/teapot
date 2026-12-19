@@ -94,8 +94,10 @@ fn client_config(
 }
 
 /// Rustls randomizes otherwise order-insensitive extensions. Seed 4 gives the
-/// fixture's documented browser-shaped relation: SNI < ALPN < versions < key
-/// share. This is synthetic test data, not a browser impersonation facility.
+/// fixture's one admitted order (`BROWSER_SHAPE` in the fixture: SNI, groups,
+/// session ticket, signature algorithms, ALPN, point formats, status request,
+/// versions, PSK modes, key share, extended master secret; bn-2jf84). This is
+/// synthetic test data, not a browser impersonation facility.
 #[derive(Debug)]
 struct SeedRandom {
     calls: AtomicUsize,

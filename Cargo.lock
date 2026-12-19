@@ -3674,6 +3674,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "teapot-test-support",
+ "teapot-testbed",
  "tokio",
  "url",
  "wreq",

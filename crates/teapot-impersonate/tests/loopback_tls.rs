@@ -513,6 +513,130 @@ fn checked_address_and_profile_control_the_client_hello() {
     );
 }
 
+/// A User-Agent of `profile`'s family and major.
+fn user_agent_of(profile: BrowserProfile) -> String {
+    match profile {
+        BrowserProfile::Chrome(n) => format!(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{n}.0.0.0 Safari/537.36"
+        ),
+        BrowserProfile::Firefox(n) => {
+            format!("Mozilla/5.0 (X11; Linux x86_64; rv:{n}.0) Gecko/20100101 Firefox/{n}.0")
+        }
+        BrowserProfile::Safari(n) => format!(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{n}.0 Safari/605.1.15"
+        ),
+        BrowserProfile::SafariIos(n) => format!(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{n}.0 Mobile/15E148 Safari/604.1"
+        ),
+    }
+}
+
+/// The hello `profile` sends to a `sni.test` whose Host field is its TLS
+/// name and port, so `h2` is offered as in the doctor's trial.
+fn profile_hello(profile: BrowserProfile) -> Vec<u8> {
+    let user_agent = user_agent_of(profile);
+    assert_eq!(
+        teapot_impersonate::profile_for_user_agent(&user_agent),
+        Ok(profile),
+        "the User-Agent selects the profile under test"
+    );
+    capture_client_hello(|checked_addr| {
+        let gate = AuthorizationGate::new();
+        let client = ImpersonateClient::spawn(gate.clone(), &[]).expect("spawn worker");
+        let scope = RequestScope {
+            profile,
+            method: Method::Get,
+            framing: BodyFraming::None,
+            scheme: "https".to_owned(),
+            tls_server_name: "sni.test".to_owned(),
+            checked_addr,
+            host_header: format!("sni.test:{}", checked_addr.port()),
+            path_and_query: "/app/challenge/fingerprint".to_owned(),
+            user_agent,
+            headers: Vec::new(),
+            accept_invalid_certificate: true,
+        };
+        let request = Request {
+            authorization: gate
+                .authorize_for(Duration::from_secs(2), &scope)
+                .expect("authorize checked request"),
+            scope,
+            body: Vec::new(),
+            alpn: AlpnPolicy::Profile,
+            body_idle: Duration::from_secs(30),
+        };
+        client
+            .reserve(&request.scope)
+            .expect("reserve backend")
+            .send(request)
+            .expect_err("capture peer closes during the TLS handshake");
+    })
+}
+
+/// bn-2jf84: the testbed's fingerprint fixture challenges every browser
+/// profile this backend can present, on every hello. The fixture admits one
+/// exact extension list (its seeded rustls client's, `BROWSER_SHAPE`), so a
+/// hello with any extension outside that list is refused in every order. A
+/// shuffle changes a hello's order, not which extensions the profile's
+/// configuration emits. Captured, every profile sends ones rustls does not:
+/// renegotiation info (65281) in all; certificate compression (27), ALPS
+/// (17513 or 17613) and SCT (18) in Chrome's; record size limit (28) and
+/// delegated credentials (34) in Firefox's. Only padding (21) and ECH GREASE
+/// (65037) come and go between one hello and the next, with its size and
+/// randomness. So each profile's hellos, read by the testbed's own parser,
+/// must share an extension outside the list (the configured ones), and none
+/// may pass.
+#[test]
+fn every_browser_profile_is_challenged_by_the_testbed_fingerprint_fixture() {
+    use teapot_testbed::endpoints::app::challenge::{BROWSER_SHAPE, fingerprint_admits};
+    use teapot_testbed::server::ClientHelloFacts;
+
+    let families: [fn(u16) -> BrowserProfile; 4] = [
+        BrowserProfile::Chrome,
+        BrowserProfile::Firefox,
+        BrowserProfile::Safari,
+        BrowserProfile::SafariIos,
+    ];
+    // Every profile the backend accepts: it refuses a fallback that is not
+    // compiled in.
+    let profiles: Vec<BrowserProfile> = families
+        .iter()
+        .flat_map(|family| (0..=400).map(family))
+        .filter(|&p| teapot_impersonate::profile_for_user_agent_or("curl/8", p).is_ok())
+        .collect();
+    assert!(
+        profiles.len() >= 60,
+        "the profile walk found the compiled profiles: {profiles:?}"
+    );
+    for profile in profiles {
+        let mut always_outside: Option<Vec<u16>> = None;
+        for _ in 0..4 {
+            let facts = ClientHelloFacts::from_wire(&profile_hello(profile));
+            assert!(
+                !fingerprint_admits(Some(&facts)),
+                "{profile:?} passed the fingerprint fixture: {facts:?}"
+            );
+            let Some(extensions) = facts.extensions() else {
+                panic!("{profile:?}: the testbed could not read the hello");
+            };
+            let outside: Vec<u16> = extensions
+                .iter()
+                .copied()
+                .filter(|e| !BROWSER_SHAPE.contains(e))
+                .collect();
+            always_outside = Some(match always_outside {
+                None => outside,
+                Some(before) => before.into_iter().filter(|e| outside.contains(e)).collect(),
+            });
+        }
+        let always_outside = always_outside.unwrap_or_default();
+        assert!(
+            always_outside.contains(&65281),
+            "{profile:?}: every hello carries renegotiation_info, outside the fixture's list: {always_outside:?}"
+        );
+    }
+}
+
 #[test]
 fn explicit_startup_roots_control_verified_tls_and_insecure_remains_explicit() {
     let trusted = tls_fixture("parity.test");

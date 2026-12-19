@@ -153,8 +153,17 @@ pub fn crawl_browser(ctx: &EngineCtx, headless: bool) -> Result<CrawlBrowser, Co
         )
     })?;
     let swept = profile::sweep(&cache);
-    if !swept.is_empty() {
-        tracing::info!(count = swept.len(), "removed stale browser profiles");
+    if !swept.removed.is_empty() {
+        tracing::info!(
+            count = swept.removed.len(),
+            "removed stale browser profiles"
+        );
+    }
+    if !swept.left.is_empty() {
+        tracing::warn!(
+            count = swept.left.len(),
+            "left stale browser profiles (each is named above with its reason)"
+        );
     }
     let mut extra_env = Vec::new();
     if !headless
@@ -378,8 +387,17 @@ fn prepare(
         )
     })?;
     let swept = profile::sweep(&cache);
-    if !swept.is_empty() {
-        tracing::info!(count = swept.len(), "removed stale browser profiles");
+    if !swept.removed.is_empty() {
+        tracing::info!(
+            count = swept.removed.len(),
+            "removed stale browser profiles"
+        );
+    }
+    if !swept.left.is_empty() {
+        tracing::warn!(
+            count = swept.left.len(),
+            "left stale browser profiles (each is named above with its reason)"
+        );
     }
     let profile = Profile::create(&cache).map_err(|e| {
         system(

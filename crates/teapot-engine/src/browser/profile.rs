@@ -240,18 +240,297 @@ fn outer_text(token: &str, dir: &Path) -> String {
     format!("{token}\n{}\n", hex_of(dir))
 }
 
-/// Reads a regular file of at most 4 KiB, not through a link.
-fn read_plain_file(path: &Path) -> Option<String> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > 4096 {
-        return None;
-    }
-    fs::read_to_string(path).ok()
+// ---- removal through held directory handles (bn-2jf84) -------------------
+//
+// What is checked is what is removed: a directory is opened without following
+// a link (`O_NOFOLLOW`), checked through that handle (its owner, its marker or
+// lock), and emptied relative to the handle (`unlinkat`), never through a
+// path again. A same-user process that renames the directory away and puts a
+// link or another directory at its name after the check gains nothing: the
+// emptying stays in the checked directory, a subdirectory is opened the same
+// way, nothing crosses into another file system, and the name is removed only
+// while it still names the held directory.
+
+fn dir_open_flags() -> rustix::fs::OFlags {
+    use rustix::fs::OFlags;
+    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
 }
 
-/// The outside directory a profile recorded, when it wrote one.
-fn recorded_outer(root: &Path) -> Option<Outer> {
-    let text = read_plain_file(&root.join(OUTER_FILE))?;
+/// Opens the directory `name` in `at` without following a link.
+fn open_dir_at<P: rustix::path::Arg>(
+    at: impl std::os::fd::AsFd,
+    name: P,
+) -> rustix::io::Result<std::os::fd::OwnedFd> {
+    rustix::fs::openat(at, name, dir_open_flags(), rustix::fs::Mode::empty())
+}
+
+fn is_dir_stat(stat: &rustix::fs::Stat) -> bool {
+    rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::Directory
+}
+
+const fn same_inode(a: &rustix::fs::Stat, b: &rustix::fs::Stat) -> bool {
+    a.st_dev == b.st_dev && a.st_ino == b.st_ino
+}
+
+/// Reads the regular file `name` (at most 4 KiB) in the held directory `at`,
+/// not through a link.
+fn read_plain_at(at: impl std::os::fd::AsFd, name: &str) -> Option<String> {
+    use rustix::fs::{FileType, Mode, OFlags};
+    use std::io::Read as _;
+    let fd = rustix::fs::openat(
+        at,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let stat = rustix::fs::fstat(&fd).ok()?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || stat.st_size > 4096 {
+        return None;
+    }
+    let mut text = String::new();
+    File::from(fd).take(4097).read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
+/// Writes a new private file `name` in the held directory `at` (an existing
+/// one is left as it is).
+fn put_private_at(at: impl std::os::fd::AsFd, name: &str, text: &str) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Write as _;
+    match rustix::fs::openat(
+        at,
+        name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    ) {
+        Ok(fd) => File::from(fd).write_all(text.as_bytes()),
+        Err(rustix::io::Errno::EXIST) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// A directory's identity: device and inode.
+type Ident = (u64, u64);
+
+const fn ident(stat: &rustix::fs::Stat) -> Ident {
+    (stat.st_dev, stat.st_ino)
+}
+
+/// How many times one directory is read to confirm it empty, after the
+/// walk went below it, before the removal gives up (a writer that keeps
+/// adding to it).
+const MAX_CONFIRM_READS: u32 = 4;
+
+#[cfg(test)]
+thread_local! {
+    /// How many times each directory was read by [`read_level`] (bn-2jf84:
+    /// the walk reads each directory a bounded number of times).
+    static READS: std::cell::RefCell<std::collections::HashMap<Ident, u32>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// One directory on the walk's path: its identity, its name in the
+/// directory above (none at the top), and the subdirectories still to go.
+struct Level {
+    me: Ident,
+    name: Option<std::ffi::CString>,
+    subdirs: Vec<(std::ffi::CString, Ident)>,
+    /// The walk went below since this directory was last read, so it is read
+    /// once more to confirm it is empty.
+    went_below: bool,
+    confirm_reads: u32,
+}
+
+/// Reads the held directory `cur` once to the end: an entry that is not a
+/// directory is unlinked at once, a subdirectory is noted (name and identity)
+/// for the walk. A subdirectory on another device (a mount) is refused, not
+/// noted. `keep` is skipped.
+fn read_level(
+    cur: &std::os::fd::OwnedFd,
+    me: Ident,
+    dev: u64,
+    keep: Option<&str>,
+    subdirs: &mut Vec<(std::ffi::CString, Ident)>,
+) -> io::Result<()> {
+    use rustix::fs::AtFlags;
+    use rustix::io::Errno;
+    #[cfg(test)]
+    READS.with(|reads| *reads.borrow_mut().entry(me).or_default() += 1);
+    #[cfg(not(test))]
+    let _ = me;
+    for entry in rustix::fs::Dir::read_from(cur)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let bytes = name.to_bytes();
+        if bytes == b"." || bytes == b".." || keep.is_some_and(|k| k.as_bytes() == bytes) {
+            continue;
+        }
+        let stat = match rustix::fs::statat(cur, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(Errno::NOENT) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if is_dir_stat(&stat) {
+            if stat.st_dev != dev {
+                return Err(io::Error::other(
+                    "a mount inside the directory; not crossing it",
+                ));
+            }
+            subdirs.push((name.to_owned(), ident(&stat)));
+            continue;
+        }
+        match rustix::fs::unlinkat(cur, name, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Empties the held directory `dir`, all but `keep` (at its top level),
+/// through descriptors only, in time linear in the tree and with a constant
+/// number of descriptors at any depth (bn-2jf84). The walk holds one
+/// directory open and keeps, for each directory on its path, the identity
+/// and name of that directory and the subdirectories it still has to remove:
+///
+/// - A directory is read once when the walk enters it: what is not a
+///   directory is unlinked at once, subdirectories are noted.
+/// - Down: each noted subdirectory is opened in the current one without
+///   following a link, and must be the entry that was noted.
+/// - Up: once a directory's noted subdirectories are gone (and, when the walk
+///   went below it, one more read finds it empty), its parent is opened as
+///   `..` of it and must be the directory the walk came from; the emptied one
+///   is removed from it only while its name there still holds the same inode.
+///
+/// Anything that does not match stops the walk with an error: nothing outside
+/// the tree is reached, and a caller keeps its marker or record for a retry.
+/// A directory something keeps writing to fails after a bounded number of
+/// reads. Nothing on another device is entered.
+fn empty_dir(dir: &std::os::fd::OwnedFd, keep: Option<&str>) -> io::Result<()> {
+    use rustix::fs::AtFlags;
+    use rustix::io::Errno;
+    let top = rustix::fs::fstat(dir)?;
+    let dev = top.st_dev;
+    let mut cur = dir.try_clone()?;
+    let mut first = Level {
+        me: ident(&top),
+        name: None,
+        subdirs: Vec::new(),
+        went_below: false,
+        confirm_reads: 0,
+    };
+    read_level(&cur, first.me, dev, keep, &mut first.subdirs)?;
+    let mut path = vec![first];
+    loop {
+        let depth = path.len();
+        let Some(level) = path.last_mut() else {
+            return Ok(());
+        };
+        if let Some((name, noted)) = level.subdirs.pop() {
+            let sub = match open_dir_at(&cur, name.as_c_str()) {
+                Ok(sub) => sub,
+                Err(Errno::NOENT) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if ident(&rustix::fs::fstat(&sub)?) != noted {
+                return Err(io::Error::other("a directory changed while it was removed"));
+            }
+            level.went_below = true;
+            let mut next = Level {
+                me: noted,
+                name: Some(name),
+                subdirs: Vec::new(),
+                went_below: false,
+                confirm_reads: 0,
+            };
+            read_level(&sub, next.me, dev, None, &mut next.subdirs)?;
+            path.push(next);
+            cur = sub;
+            continue;
+        }
+        if level.went_below {
+            if level.confirm_reads >= MAX_CONFIRM_READS {
+                return Err(io::Error::other(
+                    "a directory kept filling while it was removed",
+                ));
+            }
+            level.confirm_reads += 1;
+            level.went_below = false;
+            let keep_here = if depth == 1 { keep } else { None };
+            read_level(&cur, level.me, dev, keep_here, &mut level.subdirs)?;
+            continue;
+        }
+        // This directory is empty.
+        let Some(done) = path.pop() else {
+            return Ok(());
+        };
+        let (Some(name), Some(above)) = (done.name, path.last()) else {
+            // The top: the caller removes it.
+            return Ok(());
+        };
+        let parent = open_dir_at(&cur, "..")?;
+        if ident(&rustix::fs::fstat(&parent)?) != above.me {
+            return Err(io::Error::other("a directory moved while it was removed"));
+        }
+        match rustix::fs::statat(&parent, name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(named) if ident(&named) == done.me => {}
+            Ok(_) | Err(Errno::NOENT) => {
+                return Err(io::Error::other(
+                    "a directory was replaced under its name while it was removed",
+                ));
+            }
+            Err(e) => return Err(e.into()),
+        }
+        match rustix::fs::unlinkat(&parent, name.as_c_str(), AtFlags::REMOVEDIR) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(e) => return Err(e.into()),
+        }
+        cur = parent;
+    }
+}
+
+/// Removes `name` from the held directory `parent` when it still names the
+/// held (and emptied) directory `dir`. A name that now holds something else
+/// (a link, another directory) is left: `Err`. A name that is gone: `Ok`.
+fn remove_held_dir(
+    parent: &std::os::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+    dir: &std::os::fd::OwnedFd,
+) -> io::Result<()> {
+    use rustix::fs::AtFlags;
+    use rustix::io::Errno;
+    let held = rustix::fs::fstat(dir)?;
+    match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(named) if same_inode(&held, &named) => {}
+        Ok(_) => {
+            return Err(io::Error::other(
+                "the directory was replaced under its name; not removing the replacement",
+            ));
+        }
+        Err(Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    }
+    // A swap after the check is a rename inside the parent: `rmdir` of a
+    // link fails, and of another directory removes it only when it is empty.
+    match rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR) {
+        Ok(()) | Err(Errno::NOENT) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Empties and removes the held directory `dir`, named `name` in `parent`.
+fn remove_tree_at(
+    parent: &std::os::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+    dir: &std::os::fd::OwnedFd,
+) -> io::Result<()> {
+    empty_dir(dir, None)?;
+    remove_held_dir(parent, name, dir)
+}
+
+/// What a profile's `outer` record says.
+fn parse_outer(text: &str) -> Option<Outer> {
     let (token, dir) = text.split_once('\n')?;
     let dir = dir.strip_suffix('\n')?;
     let dir = path_of_hex(dir)?;
@@ -261,61 +540,150 @@ fn recorded_outer(root: &Path) -> Option<Outer> {
     })
 }
 
+/// The outside directory a profile recorded, when it wrote one.
+#[cfg(test)]
+fn recorded_outer(root: &Path) -> Option<Outer> {
+    parse_outer(&read_plain_at(
+        open_dir_at(rustix::fs::CWD, root).ok()?,
+        OUTER_FILE,
+    )?)
+}
+
+/// A test's step at a point inside a removal.
+#[cfg(test)]
+type TestHook = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs in `remove_outer` after the directory is proven and held, before
+    /// anything in it is removed (bn-2jf84: the swap test).
+    static AFTER_OUTER_PROOF: std::cell::RefCell<Option<TestHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The outside directory, proven and held.
+enum OuterProof {
+    Absent,
+    NotProven,
+    Held {
+        parent: std::os::fd::OwnedFd,
+        dir: std::os::fd::OwnedFd,
+    },
+}
+
+/// Opens and proves a profile's outside temp directory: its parent, opened
+/// without following a link, is a private directory (a real directory, ours,
+/// mode 0700, checked through the handle) on a safe path ([`check_path_safe`]);
+/// the directory, opened in that handle without following a link, is ours;
+/// and its marker, read through the directory's handle (a regular file, not a
+/// link), names this profile's token and path.
+fn prove_outer(root: &Path, outer: &Outer) -> io::Result<OuterProof> {
+    use rustix::io::Errno;
+    let mine = my_uid()?;
+    let (Some(parent_path), Some(name)) = (outer.dir.parent(), outer.dir.file_name()) else {
+        return Ok(OuterProof::NotProven);
+    };
+    let parent = match open_dir_at(rustix::fs::CWD, parent_path) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(OuterProof::Absent),
+        Err(Errno::LOOP | Errno::NOTDIR) => return Ok(OuterProof::NotProven),
+        Err(e) => return Err(e.into()),
+    };
+    let held = rustix::fs::fstat(&parent)?;
+    if !is_dir_stat(&held)
+        || held.st_uid != mine
+        || held.st_mode & 0o7777 != 0o700
+        || check_path_safe(parent_path, mine).is_err()
+    {
+        return Ok(OuterProof::NotProven);
+    }
+    let dir = match open_dir_at(&parent, name) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(OuterProof::Absent),
+        Err(Errno::LOOP | Errno::NOTDIR) => return Ok(OuterProof::NotProven),
+        Err(e) => return Err(e.into()),
+    };
+    if rustix::fs::fstat(&dir)?.st_uid != mine
+        || read_plain_at(&dir, OUTER_MARKER)
+            .is_none_or(|text| text != marker_text(&outer.token, root))
+    {
+        return Ok(OuterProof::NotProven);
+    }
+    Ok(OuterProof::Held { parent, dir })
+}
+
 /// Removes a profile's outside temp directory.
 ///
-/// A name proves nothing, so it is removed only when all hold: its parent is
-/// a private directory (real, ours, mode 0700) on a safe path (see
-/// [`check_path_safe`]), it is a real directory
-/// (`symlink_metadata`, no follow) owned by this user, and the
-/// marker inside it is a regular file (not a link) that names this profile's
-/// token and this profile's path. `remove_dir_all` does not follow links
-/// inside it.
+/// A name proves nothing, so it is removed only when [`prove_outer`] holds,
+/// and then through the handles it opened, never by its path again
+/// (bn-2jf84): the marker goes last ([`remove_marked`]).
 ///
 /// - Absent: nothing to do. `Ok`.
 /// - Not proven ours: left alone with a warning, `Ok`. Nothing more can ever
 ///   prove it, so it must not hold the profile for ever.
-/// - Ours, but not removable: `Err`; the caller keeps the profile, whose
-///   record lets the next sweep try again.
+/// - Ours, but not removable (or replaced under its name meanwhile): `Err`;
+///   the caller keeps the profile, whose record lets the next sweep try
+///   again.
 fn remove_outer(root: &Path, outer: &Outer) -> io::Result<()> {
-    use std::os::unix::fs::MetadataExt as _;
-    let meta = match fs::symlink_metadata(&outer.dir) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
+    let (parent, dir) = match prove_outer(root, outer)? {
+        OuterProof::Absent => return Ok(()),
+        OuterProof::NotProven => {
+            tracing::warn!(
+                dir = %outer.dir.display(),
+                profile = %root.display(),
+                "not removing a temp directory that is not proven to be this profile's"
+            );
+            return Ok(());
+        }
+        OuterProof::Held { parent, dir } => (parent, dir),
     };
-    let mine = my_uid()?;
-    let marked = read_plain_file(&outer.dir.join(OUTER_MARKER))
-        .is_some_and(|text| text == marker_text(&outer.token, root));
-    // Its parent must be a private one: only this user can rename entries
-    // into or out of it, so what was checked below is what is removed.
-    let private = outer
-        .dir
-        .parent()
-        .is_some_and(|parent| verify_private_parent(parent, mine).is_ok());
-    if !meta.is_dir() || meta.uid() != mine || !marked || !private {
+    #[cfg(test)]
+    AFTER_OUTER_PROOF.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook(&outer.dir);
+        }
+    });
+    remove_marked(root, outer, &parent, &dir).inspect_err(|e| {
+        tracing::warn!(profile = %root.display(), error = %e, "cannot remove the browser temp directory");
+    })
+}
+
+/// Removes a proven and held outside directory with its marker last. A
+/// removal that fails part way leaves the marker, so the retry can still
+/// prove the directory is this profile's (with one `remove_dir_all` the
+/// marker went whenever the directory listed it before the entry that failed:
+/// on ext4 a hash order; on tmpfs newest first, which hid it).
+fn remove_marked(
+    root: &Path,
+    outer: &Outer,
+    parent: &std::os::fd::OwnedFd,
+    dir: &std::os::fd::OwnedFd,
+) -> io::Result<()> {
+    let name = outer.dir.file_name().unwrap_or_default();
+    let removed = (|| {
+        empty_dir(dir, Some(OUTER_MARKER))?;
+        match rustix::fs::unlinkat(dir, OUTER_MARKER, rustix::fs::AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+            Err(e) => return Err(e.into()),
+        }
+        remove_held_dir(parent, name, dir)
+    })();
+    // Something was made in it since it was emptied (the browser is still
+    // running), or its name now holds something else: put the marker back,
+    // in the held directory, so the retry can prove it. A marker that cannot
+    // be put back leaves a directory a later sweep cannot prove (a follow-up
+    // of bn-2jf84 tracks keeping such a profile pinned); say so.
+    if removed.is_err()
+        && let Err(e) = put_private_at(dir, OUTER_MARKER, &marker_text(&outer.token, root))
+    {
         tracing::warn!(
             dir = %outer.dir.display(),
             profile = %root.display(),
-            "not removing a temp directory that is not proven to be this profile's"
+            error = %e,
+            "cannot put back the temp directory's marker; a later sweep will leave the directory"
         );
-        return Ok(());
     }
-    // Sound because of the checks above: the parent is private (ours, 0700)
-    // and every directory from `/` down to it is a real directory (no link)
-    // owned by root or us, and either not writable by group or others or
-    // sticky. So no other user can rename the parent, or any directory above
-    // it, or the directory below it, between those checks and this removal:
-    // in a sticky directory only the entry's owner, the directory's owner or
-    // root can rename an entry. `remove_dir_all` does not follow links inside
-    // the directory.
-    match fs::remove_dir_all(&outer.dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => {
-            tracing::warn!(profile = %root.display(), error = %e, "cannot remove the browser temp directory");
-            Err(e)
-        }
-        Ok(()) => Ok(()),
-    }
+    removed
 }
 
 /// Mode of every directory teapot makes here.
@@ -389,6 +757,9 @@ impl Owner {
 #[derive(Debug)]
 pub struct Profile {
     root: PathBuf,
+    /// The device and inode of `root` when this profile made it: removal
+    /// empties only that directory (bn-2jf84).
+    root_id: Ident,
     removed: bool,
     /// The browser's `TMPDIR`: `root/tmp`, or, when that is too long for
     /// Chromium's singleton socket, the outside directory. Removed with the
@@ -453,14 +824,27 @@ impl Profile {
         let root = parent.join(format!("p-{}-{id}", owner.pid));
         // Not recursive: a name that exists already is an error, never reuse.
         private_dir(&root)?;
-        // Lock first, so the directory is never seen unlocked and owned.
-        let lock = match OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(root.join(LOCK_FILE))
-        {
-            Ok(file) => file,
+        // bn-2jf84: the directory's identity is taken from a handle opened
+        // right after it was made, and the lock is made through that handle,
+        // so both are of the directory this profile made.
+        let made = (|| {
+            let dir = open_dir_at(rustix::fs::CWD, &root)?;
+            let root_id = ident(&rustix::fs::fstat(&dir)?);
+            // Lock first, so the directory is never seen unlocked and owned.
+            let lock = rustix::fs::openat(
+                &dir,
+                LOCK_FILE,
+                rustix::fs::OFlags::WRONLY
+                    | rustix::fs::OFlags::CREATE
+                    | rustix::fs::OFlags::EXCL
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::from_raw_mode(0o600),
+            )?;
+            Ok::<_, io::Error>((root_id, File::from(lock)))
+        })();
+        let (root_id, lock) = match made {
+            Ok(made) => made,
             Err(e) => {
                 let _ = fs::remove_dir_all(&root);
                 return Err(e);
@@ -469,6 +853,7 @@ impl Profile {
         let tmp = root.join("tmp");
         let profile = Self {
             root,
+            root_id,
             removed: false,
             tmp,
             outer: None,
@@ -586,6 +971,44 @@ impl Profile {
         ]
     }
 
+    /// Removes the profile's own directory through held handles (bn-2jf84):
+    /// opened without following a link in its parent, and proven this
+    /// profile's by its device and inode, recorded when it was made. Its lock
+    /// must also be the file this profile holds.
+    fn remove_root(&self) -> io::Result<()> {
+        use rustix::io::Errno;
+        let (Some(parent_path), Some(name)) = (self.root.parent(), self.root.file_name()) else {
+            return Err(io::Error::other("a profile path with no parent"));
+        };
+        let parent = match open_dir_at(rustix::fs::CWD, parent_path) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let root = match open_dir_at(&parent, name) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        if ident(&rustix::fs::fstat(&root)?) != self.root_id {
+            return Err(io::Error::other(
+                "the profile directory was replaced under its name; not removing it",
+            ));
+        }
+        // The lock entry in that directory is the very file this profile
+        // holds open. Its link count does not matter here: a hard link
+        // elsewhere cannot give another directory the recorded inode, and the
+        // browser can add one inside its own profile (cr-19kodb round 3).
+        let held = rustix::fs::fstat(&self.lock)?;
+        let named = rustix::fs::statat(&root, LOCK_FILE, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
+        if !same_inode(&named, &held) {
+            return Err(io::Error::other(
+                "the profile's lock is not the one this profile holds; not removing the profile",
+            ));
+        }
+        remove_tree_at(&parent, name, &root)
+    }
+
     /// Removes the whole profile. True when it is gone.
     pub fn remove(&mut self) -> bool {
         if !self.removed {
@@ -596,9 +1019,8 @@ impl Profile {
             {
                 return false;
             }
-            match fs::remove_dir_all(&self.root) {
+            match self.remove_root() {
                 Ok(()) => self.removed = true,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => self.removed = true,
                 Err(e) => {
                     tracing::warn!(profile = %self.root.display(), error = %e, "cannot remove the browser profile");
                 }
@@ -614,45 +1036,80 @@ impl Drop for Profile {
     }
 }
 
+/// The reason a crashed profile's directory is left when its lock has
+/// another hard link (bn-2jf84).
+pub const LEFT_LINKED_LOCK: &str = "left: its lock has another hard link";
+
+/// What a sweep did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Swept {
+    /// The profile directories removed.
+    pub removed: Vec<PathBuf>,
+    /// Stale profile directories it left, and why.
+    pub left: Vec<Left>,
+}
+
+/// A stale profile directory a sweep left.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Left {
+    /// The directory.
+    pub path: PathBuf,
+    /// Why it was left.
+    pub reason: String,
+}
+
 /// Removes every profile under `cache` whose owner is gone.
 ///
-/// Returns the directories removed. A profile whose lock is held is kept, whatever PID
-/// namespace its owner is in. Only `p-*` directories (not symlinks) are
-/// touched, and `remove_dir_all` does not follow symlinks.
+/// Says which it removed and which stale ones it left, and why: one whose
+/// lock has another hard link may not be a profile this machine made (a
+/// directory moved in with a link to a profile's lock), so it is left and
+/// reported ([`LEFT_LINKED_LOCK`]). A profile whose lock is held is kept,
+/// whatever PID namespace its owner is in. Only `p-*` directories (not
+/// links) are touched: each is opened without following a link, judged by
+/// the lock and owner files read through that handle, and removed through it
+/// ([`remove_tree_at`], bn-2jf84), never by its path again.
 #[must_use]
-pub fn sweep(cache: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(profiles_dir(cache)) else {
-        return Vec::new();
+pub fn sweep(cache: &Path) -> Swept {
+    let mut swept = Swept::default();
+    let dir = profiles_dir(cache);
+    let Ok(profiles) = open_dir_at(rustix::fs::CWD, &dir) else {
+        return swept;
+    };
+    let Ok(entries) = rustix::fs::Dir::read_from(&profiles) else {
+        return swept;
     };
     let here = Owner::this_process().map_or_else(String::new, |o| o.pid_ns);
-    let mut removed = Vec::new();
     for entry in entries.flatten() {
-        let path = entry.path();
-        let is_profile = entry
-            .file_name()
-            .to_str()
-            .is_some_and(|n| n.starts_with("p-"))
-            && fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
-        if !is_profile {
+        let Ok(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !name.starts_with("p-") {
             continue;
         }
+        // A link or anything not a directory is not a profile.
+        let Ok(root) = open_dir_at(&profiles, name.as_str()) else {
+            continue;
+        };
+        let path = dir.join(&name);
         // The lock, when there is one, decides. Held by a live owner: keep.
         // Taken here: the owner is dead and we keep the lock while removing.
-        let lock_path = path.join(LOCK_FILE);
-        let lock = if fs::symlink_metadata(&lock_path).is_ok_and(|m| m.is_file()) {
-            match OpenOptions::new().write(true).open(&lock_path) {
-                Ok(file) => match file.try_lock() {
-                    Ok(()) => Some(file),
-                    Err(_) => continue,
-                },
+        let lock = match open_lock_at(&root) {
+            Ok(Some((file, links))) => match file.try_lock() {
+                Ok(()) if links != 1 => {
+                    tracing::warn!(profile = %path.display(), links, "stale browser profile {LEFT_LINKED_LOCK}");
+                    swept.left.push(Left {
+                        path,
+                        reason: LEFT_LINKED_LOCK.to_owned(),
+                    });
+                    continue;
+                }
+                Ok(()) => Some(file),
                 Err(_) => continue,
-            }
-        } else {
-            None
+            },
+            Ok(None) => None,
+            Err(_) => continue,
         };
-        let recorded = fs::read_to_string(path.join(OWNER_FILE))
-            .ok()
-            .and_then(|t| Owner::parse(&t));
+        let recorded = read_plain_at(&root, OWNER_FILE).and_then(|t| Owner::parse(&t));
         let stale = match recorded {
             _ if lock.is_some() => true,
             // Half-made (no owner file yet) or damaged: nobody can use it.
@@ -663,14 +1120,49 @@ pub fn sweep(cache: &Path) -> Vec<PathBuf> {
         // An outside temp directory that cannot be removed keeps the profile
         // (and so its record of it) for the next sweep.
         if stale
-            && recorded_outer(&path).is_none_or(|outer| remove_outer(&path, &outer).is_ok())
-            && fs::remove_dir_all(&path).is_ok()
+            && read_plain_at(&root, OUTER_FILE)
+                .and_then(|text| parse_outer(&text))
+                .is_none_or(|outer| remove_outer(&path, &outer).is_ok())
         {
-            removed.push(path);
+            match remove_tree_at(&profiles, std::ffi::OsStr::new(&name), &root) {
+                Ok(()) => swept.removed.push(path),
+                Err(e) => {
+                    tracing::warn!(profile = %path.display(), error = %e, "cannot remove a stale browser profile; it is kept");
+                    swept.left.push(Left {
+                        path,
+                        reason: format!("left: cannot remove it: {e}"),
+                    });
+                }
+            }
         }
         drop(lock);
     }
-    removed
+    swept
+}
+
+/// A profile's lock file and its link count, opened in the held profile
+/// directory without following a link, so it is that directory's own entry:
+/// `None` when there is none, or it is not a regular file (a profile made
+/// before the lock existed).
+fn open_lock_at(root: &std::os::fd::OwnedFd) -> io::Result<Option<(File, u64)>> {
+    use rustix::fs::{FileType, Mode, OFlags};
+    use rustix::io::Errno;
+    match rustix::fs::openat(
+        root,
+        LOCK_FILE,
+        OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => {
+            let stat = rustix::fs::fstat(&fd)?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+                return Ok(None);
+            }
+            Ok(Some((File::from(fd), stat.st_nlink)))
+        }
+        Err(Errno::NOENT | Errno::LOOP | Errno::ISDIR | Errno::NXIO) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[cfg(test)]
@@ -881,12 +1373,12 @@ mod tests {
         let cache = tmp.path().to_owned();
         let forged = profiles_dir(&cache).join("p-1-aaaaaaaaaaaa");
         private_dirs(&forged).expect("forged");
-        assert_eq!(sweep(&cache), vec![forged.clone()]);
+        assert_eq!(sweep(&cache).removed, vec![forged.clone()]);
         assert!(keep.join("KEEP").exists(), "the name alone deleted it");
         // The same, with a record that points at it (no marker inside).
         private_dirs(&forged).expect("forged");
         write_private(&forged.join(OUTER_FILE), &outer_text("abc", &keep)).expect("record");
-        assert_eq!(sweep(&cache), vec![forged]);
+        assert_eq!(sweep(&cache).removed, vec![forged]);
         assert!(
             keep.join("KEEP").exists(),
             "an unmarked directory was deleted"
@@ -962,7 +1454,7 @@ mod tests {
         let token = recorded_outer(&root).expect("recorded").token;
         write_private(&root.join(OUTER_FILE), &outer_text(&token, &other)).expect("forge");
         abandon(profile);
-        assert_eq!(sweep(&deep_cache(tmp.path())), vec![root]);
+        assert_eq!(sweep(&deep_cache(tmp.path())).removed, vec![root]);
         assert!(other.join("KEEP").exists(), "the record was trusted");
         assert!(
             dir.join("KEEP").exists(),
@@ -978,7 +1470,7 @@ mod tests {
         let (profile, dir) = outside_profile(tmp.path(), parent_a.path());
         let root = profile.root().to_owned();
         abandon(profile);
-        assert_eq!(sweep(&deep_cache(tmp.path())), vec![root]);
+        assert_eq!(sweep(&deep_cache(tmp.path())).removed, vec![root]);
         assert!(fs::symlink_metadata(&dir).is_err(), "temp directory left");
     }
 
@@ -1167,7 +1659,7 @@ mod tests {
         assert!(dir.starts_with(&odd));
         assert_eq!(recorded_outer(&root).expect("recorded").dir, dir);
         abandon(profile);
-        assert_eq!(sweep(&deep_cache(tmp.path())), vec![root]);
+        assert_eq!(sweep(&deep_cache(tmp.path())).removed, vec![root]);
         assert!(fs::symlink_metadata(&dir).is_err(), "temp directory left");
     }
 
@@ -1193,7 +1685,7 @@ mod tests {
         .expect("profile");
         let root = profile.root().to_owned();
         abandon(profile);
-        assert_eq!(sweep(&deep_cache(tmp.path())), vec![root]);
+        assert_eq!(sweep(&deep_cache(tmp.path())).removed, vec![root]);
         assert!(
             backup.join("KEEP").exists(),
             "an unmarked directory was swept"
@@ -1219,11 +1711,20 @@ mod tests {
 
     /// Makes `tmpdir` impossible to empty (a read-only subdirectory).
     /// False when this user can empty it anyway (root).
+    ///
+    /// The marker is made again after the subdirectory, so it is the newest
+    /// entry: tmpfs lists newest first, so a removal that does not keep the
+    /// marker for last reaches it before the entry that fails (bn-2jf84; on
+    /// ext4, as on CI's /tmp, the order is a hash).
     fn lock_down(tmpdir: &Path) -> bool {
         let nested = tmpdir.join("nested");
         fs::create_dir(&nested).expect("nested");
         fs::write(nested.join("secret"), "x").expect("secret");
         fs::set_permissions(&nested, fs::Permissions::from_mode(0o500)).expect("chmod");
+        let marker = tmpdir.join(OUTER_MARKER);
+        let text = fs::read(&marker).expect("marker");
+        fs::remove_file(&marker).expect("unmark");
+        fs::write(&marker, text).expect("mark again");
         // A user that ignores modes can write here anyway.
         if fs::write(nested.join("probe"), "").is_ok() {
             fs::remove_file(nested.join("probe")).expect("probe");
@@ -1255,10 +1756,270 @@ mod tests {
             "the profile is kept, so the name can be recomputed"
         );
         assert!(tmpdir.join("nested/secret").exists());
+        assert!(
+            tmpdir.join(OUTER_MARKER).exists(),
+            "the marker is kept, so the retry can prove the directory"
+        );
         unlock(&tmpdir);
         assert!(profile.remove(), "the retry succeeds");
         assert!(fs::symlink_metadata(&tmpdir).is_err());
         assert!(fs::symlink_metadata(&root).is_err());
+    }
+
+    /// A victim directory of this user, with a file and a subdirectory.
+    fn victim_dir(base: &Path) -> PathBuf {
+        let victim = base.join("victim");
+        fs::create_dir_all(victim.join("sub")).expect("victim");
+        fs::write(victim.join("KEEP"), "x").expect("keep");
+        fs::write(victim.join("sub/KEEP2"), "x").expect("keep2");
+        victim
+    }
+
+    fn assert_victim_intact(victim: &Path) {
+        assert!(
+            victim.join("KEEP").exists(),
+            "the victim's file was removed"
+        );
+        assert!(
+            victim.join("sub/KEEP2").exists(),
+            "the victim's subdirectory was removed"
+        );
+    }
+
+    /// bn-2jf84 (cr-19kodb): a same-user process (the browser has the temp
+    /// directory as TMPDIR) renames the proven temp directory away and puts
+    /// a link to a victim directory at its name, after the proof and before
+    /// anything is removed. The removal stays in the directory it proved:
+    /// the victim keeps every file, the link is not followed or removed, and
+    /// the profile is kept (reported not removed).
+    #[test]
+    fn a_temp_directory_swapped_for_a_link_after_its_proof_is_not_followed() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let parent = short_parent();
+        let victim = victim_dir(tmp.path());
+        let mut profile =
+            create_with(&deep_cache(tmp.path()), &[parent.path().to_owned()]).expect("profile");
+        let tmpdir = tmpdir_of(&profile);
+        fs::write(tmpdir.join("browser-file"), "x").expect("browser file");
+        let saved = tmpdir.with_extension("saved");
+        let (from, to, target) = (tmpdir.clone(), saved.clone(), victim.clone());
+        AFTER_OUTER_PROOF.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |dir: &Path| {
+                assert_eq!(dir, from);
+                fs::rename(&from, &to).expect("rename the proven directory away");
+                std::os::unix::fs::symlink(&target, &from).expect("link to the victim");
+            }));
+        });
+        let removed = profile.remove();
+        AFTER_OUTER_PROOF.with(|hook| hook.borrow_mut().take());
+        assert_victim_intact(&victim);
+        assert!(!removed, "a replaced temp directory is reported");
+        assert!(
+            fs::symlink_metadata(&tmpdir).is_ok_and(|m| m.is_symlink()),
+            "the link at the name is left alone"
+        );
+        assert!(
+            !saved.join("browser-file").exists(),
+            "the proven directory itself was emptied"
+        );
+        assert!(saved.join(OUTER_MARKER).is_file(), "its marker is put back");
+        fs::remove_file(&tmpdir).expect("clean link");
+        fs::remove_dir_all(&saved).expect("clean saved");
+    }
+
+    /// Links the browser leaves inside its temp directory are removed as
+    /// links: only names inside the held directory go, never through a link.
+    #[test]
+    fn a_link_inside_the_temp_directory_is_removed_not_followed() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let parent = short_parent();
+        let victim = victim_dir(tmp.path());
+        let mut profile =
+            create_with(&deep_cache(tmp.path()), &[parent.path().to_owned()]).expect("profile");
+        let tmpdir = tmpdir_of(&profile);
+        std::os::unix::fs::symlink(&victim, tmpdir.join("to-victim")).expect("dir link");
+        std::os::unix::fs::symlink(victim.join("KEEP"), tmpdir.join("to-keep")).expect("file link");
+        assert!(profile.remove());
+        assert_victim_intact(&victim);
+        assert!(fs::symlink_metadata(&tmpdir).is_err());
+    }
+
+    /// bn-2jf84: the profile's own directory is removed only while its name
+    /// holds the directory whose lock this profile holds. A same-user process
+    /// that moves another directory in at that name loses nothing.
+    #[test]
+    fn a_profile_directory_replaced_under_its_name_is_not_removed() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let victim = victim_dir(tmp.path());
+        let mut profile = Profile::create(tmp.path()).expect("profile");
+        let root = profile.root().to_owned();
+        let saved = root.with_extension("saved");
+        fs::rename(&root, &saved).expect("move the profile away");
+        fs::rename(&victim, &root).expect("move the victim in");
+        assert!(!profile.remove(), "a replaced profile is reported");
+        assert_victim_intact(&root);
+        fs::remove_dir_all(&saved).expect("clean saved");
+    }
+
+    /// Moves `victim` in at the profile's name with a hard link to the
+    /// profile's lock in it, and the profile out of the way (cr-19kodb).
+    fn swap_in_with_linked_lock(root: &Path, victim: &Path) -> PathBuf {
+        fs::hard_link(root.join(LOCK_FILE), victim.join(LOCK_FILE)).expect("link the lock");
+        let saved = root
+            .parent()
+            .expect("parent")
+            .parent()
+            .expect("cache")
+            .join("saved");
+        fs::rename(root, &saved).expect("move the profile away");
+        fs::rename(victim, root).expect("move the victim in");
+        saved
+    }
+
+    /// bn-2jf84 (cr-19kodb): a hard link to the profile's lock does not make
+    /// another directory the profile's. Moved in at the profile's name, the
+    /// victim keeps every file; the profile is reported not removed.
+    #[test]
+    fn a_directory_with_a_hard_linked_lock_is_not_removed_as_the_profile() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let victim = victim_dir(tmp.path());
+        let mut profile = Profile::create(tmp.path()).expect("profile");
+        let root = profile.root().to_owned();
+        let saved = swap_in_with_linked_lock(&root, &victim);
+        assert!(!profile.remove(), "a replaced profile is reported");
+        assert_victim_intact(&root);
+        fs::remove_dir_all(&saved).expect("clean saved");
+    }
+
+    /// The same for the sweep, which has no record in memory: a lock with
+    /// another name is not trusted, so the directory is left.
+    #[test]
+    fn the_sweep_leaves_a_directory_with_a_hard_linked_lock() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let victim = victim_dir(tmp.path());
+        let profile = Profile::create(tmp.path()).expect("profile");
+        let root = profile.root().to_owned();
+        abandon(profile);
+        let saved = swap_in_with_linked_lock(&root, &victim);
+        let swept = sweep(tmp.path());
+        assert_eq!(swept.removed, Vec::<PathBuf>::new());
+        assert_eq!(
+            swept.left,
+            vec![Left {
+                path: root.clone(),
+                reason: LEFT_LINKED_LOCK.to_owned(),
+            }]
+        );
+        assert_victim_intact(&root);
+        fs::remove_dir_all(&saved).expect("clean saved");
+    }
+
+    /// bn-2jf84 (cr-19kodb round 3): the browser hard-links the lock inside
+    /// its own profile. The owner still removes the profile: its proof is the
+    /// directory's recorded inode and the lock entry being the file it holds,
+    /// not the link count. After a crash the sweep cannot tell this from a
+    /// moved-in directory, so it leaves it and says why.
+    #[test]
+    fn a_second_link_to_the_lock_inside_the_profile_does_not_stop_its_removal() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut profile = Profile::create(tmp.path()).expect("profile");
+        let root = profile.root().to_owned();
+        fs::hard_link(root.join(LOCK_FILE), root.join("extra_lock")).expect("extra link");
+        assert!(profile.remove(), "the owner removes its profile");
+        assert!(fs::symlink_metadata(&root).is_err());
+
+        let crashed = Profile::create(tmp.path()).expect("profile");
+        let root = crashed.root().to_owned();
+        fs::hard_link(root.join(LOCK_FILE), root.join("extra_lock")).expect("extra link");
+        abandon(crashed);
+        let swept = sweep(tmp.path());
+        assert_eq!(swept.removed, Vec::<PathBuf>::new());
+        assert_eq!(
+            swept.left,
+            vec![Left {
+                path: root.clone(),
+                reason: LEFT_LINKED_LOCK.to_owned(),
+            }]
+        );
+        assert!(root.join("extra_lock").exists(), "left as it was");
+    }
+
+    /// bn-2jf84 (cr-19kodb round 3): a wide tree is removed in linear time.
+    /// 20,000 sibling directories the browser made go with the profile, and
+    /// no directory is read more than twice (once on entry, once to confirm it
+    /// empty after the walk went below it).
+    #[test]
+    fn a_wide_tree_is_removed_reading_each_directory_at_most_twice() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut profile = Profile::create(tmp.path()).expect("profile");
+        let wide = tmpdir_of(&profile).join("wide");
+        fs::create_dir(&wide).expect("wide");
+        for i in 0..20_000 {
+            fs::create_dir(wide.join(format!("{i}"))).expect("sibling");
+        }
+        fs::write(wide.join("0/leaf"), "x").expect("leaf");
+        READS.with(|reads| reads.borrow_mut().clear());
+        let root = profile.root().to_owned();
+        assert!(profile.remove());
+        assert!(fs::symlink_metadata(&root).is_err());
+        let (most, total) = READS.with(|reads| {
+            let reads = reads.borrow();
+            (
+                reads.values().copied().max().unwrap_or(0),
+                reads.values().sum::<u32>(),
+            )
+        });
+        assert!(most <= 2, "a directory was read {most} times");
+        assert!(
+            total <= 2 * 20_010,
+            "{total} reads for about 20,008 directories"
+        );
+    }
+
+    /// `levels` nested directories, each with a file, under `dir`.
+    fn nest(dir: &Path, levels: usize) {
+        let mut at = dir.to_owned();
+        for _ in 0..levels {
+            at.push("d");
+        }
+        fs::create_dir_all(&at).expect("nested");
+        fs::write(at.join("leaf"), "x").expect("leaf");
+    }
+
+    /// bn-2jf84 (cr-19kodb): no depth stops the removal. 300 nested
+    /// directories the browser made, in its own temp directory and in an
+    /// outside one, go with the profile.
+    #[test]
+    fn a_deep_tree_is_removed_with_the_profile() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut inner = Profile::create(tmp.path()).expect("profile");
+        nest(&tmpdir_of(&inner), 300);
+        let inner_root = inner.root().to_owned();
+        assert!(inner.remove(), "the inner tree is removed");
+        assert!(fs::symlink_metadata(&inner_root).is_err());
+
+        let parent = short_parent();
+        let mut outer =
+            create_with(&deep_cache(tmp.path()), &[parent.path().to_owned()]).expect("profile");
+        let tmpdir = tmpdir_of(&outer);
+        nest(&tmpdir, 300);
+        assert!(outer.remove(), "the outer tree is removed");
+        assert!(fs::symlink_metadata(&tmpdir).is_err());
+    }
+
+    #[test]
+    fn the_sweep_removes_a_deep_tree() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let parent = short_parent();
+        let cache = deep_cache(tmp.path());
+        let profile = create_with(&cache, &[parent.path().to_owned()]).expect("profile");
+        let root = profile.root().to_owned();
+        let tmpdir = tmpdir_of(&profile);
+        nest(&tmpdir, 300);
+        nest(&root.join("profile"), 300);
+        abandon(profile);
+        assert_eq!(sweep(&cache).removed, vec![root]);
+        assert!(fs::symlink_metadata(&tmpdir).is_err());
     }
 
     #[test]
@@ -1275,10 +2036,11 @@ mod tests {
             return; // skip-guard: running as a user that ignores modes
         }
         abandon(profile);
-        assert_eq!(sweep(&cache), Vec::<PathBuf>::new());
+        assert_eq!(sweep(&cache).removed, Vec::<PathBuf>::new());
         assert!(root.exists());
+        assert!(tmpdir.join(OUTER_MARKER).exists(), "the marker is kept");
         unlock(&tmpdir);
-        assert_eq!(sweep(&cache), vec![root]);
+        assert_eq!(sweep(&cache).removed, vec![root]);
         assert!(
             fs::symlink_metadata(&tmpdir).is_err(),
             "temp directory left"
@@ -1296,7 +2058,7 @@ mod tests {
         let outer = tmpdir_of(&profile);
         abandon(profile);
         assert!(outer.is_dir());
-        assert_eq!(sweep(&cache), vec![root]);
+        assert_eq!(sweep(&cache).removed, vec![root]);
         assert!(fs::symlink_metadata(&outer).is_err(), "temp directory left");
     }
 
@@ -1328,7 +2090,7 @@ mod tests {
         let other = parent.join("not-a-profile");
         fs::create_dir(&other).expect("other");
 
-        let mut removed = sweep(&cache);
+        let mut removed = sweep(&cache).removed;
         removed.sort();
         assert_eq!(removed, [dead, broken]);
         assert!(live.root().exists());
@@ -1370,11 +2132,11 @@ mod tests {
             let _ = holder.wait();
             panic!("the holder did not take the lock and say ready: {said:?}");
         }
-        assert_eq!(sweep(&cache), Vec::<PathBuf>::new());
+        assert_eq!(sweep(&cache).removed, Vec::<PathBuf>::new());
         assert!(dir.exists());
         holder.kill().expect("SIGKILL");
         let _ = holder.wait();
-        assert_eq!(sweep(&cache), std::slice::from_ref(&dir));
+        assert_eq!(sweep(&cache).removed, std::slice::from_ref(&dir));
         assert!(!dir.exists());
     }
 

@@ -395,37 +395,42 @@ fn passed(which: &str) -> Out {
     Out::json(200, &json!({ "fixture": which, "passed": true }))
 }
 
-fn position(extensions: &[u16], extension: u16) -> Option<usize> {
-    extensions.iter().position(|v| *v == extension)
-}
+/// The fingerprint fixture's one admitted extension list.
+///
+/// Exactly these extensions, in this order, nothing more and nothing missing
+/// (GREASE values aside, which the parser drops): SNI, groups, session
+/// ticket, signature algorithms, ALPN, point formats, status request,
+/// supported versions, PSK modes, key share, extended master secret. It is
+/// what the testbed's own seeded rustls client sends (`tests/challenge.rs`,
+/// `SeedRandom`).
+pub const BROWSER_SHAPE: [u16; 11] = [0, 10, 35, 13, 16, 11, 5, 43, 45, 51, 23];
 
-/// The synthetic browser profile offers `h2` then `http/1.1`, and orders SNI,
-/// ALPN, supported versions and key share as a browser-shaped deterministic
-/// fixture. It is deliberately not a claim that these few facts identify a
-/// real browser.
-fn browser_like(facts: Option<&ClientHelloFacts>) -> bool {
+/// The fingerprint fixture's verdict: true lets the hello through.
+///
+/// True only for a hello that offers exactly `h2` then `http/1.1` and whose
+/// extension list is exactly [`BROWSER_SHAPE`]. A synthetic fixture shape,
+/// deliberately not a claim that these facts identify a real browser.
+///
+/// The verdict on a client never depends on chance (bn-2jf84). Chrome
+/// shuffles its extensions on each hello, and so does the impersonate
+/// backend's Chrome profile; a shuffle changes their order, not which ones a
+/// profile's configuration sends. Every browser profile sends some that are
+/// not in this list (renegotiation info, 65281, in all of them; captured in
+/// `teapot-impersonate/tests/loopback_tls.rs`,
+/// `every_browser_profile_is_challenged_by_the_testbed_fingerprint_fixture`),
+/// so no hello of theirs is admitted, in any order. The older checks looked
+/// only at the relative order of some extensions, and let a shuffled Chrome
+/// hello through once in 24 (four of them) or once in 11! (eleven).
+#[must_use]
+pub fn fingerprint_admits(facts: Option<&ClientHelloFacts>) -> bool {
     let Some(facts) = facts else {
         return false;
     };
     let (Some(extensions), Some(alpn)) = (facts.extensions(), facts.alpn()) else {
         return false;
     };
-    if !matches!(alpn, [h2, http1, ..] if h2 == b"h2" && http1 == b"http/1.1") {
-        return false;
-    }
-    let (Some(sni), Some(alpn), Some(versions), Some(key_share)) = (
-        position(extensions, 0),
-        position(extensions, 16),
-        position(extensions, 43),
-        position(extensions, 51),
-    ) else {
-        return false;
-    };
-    sni < alpn
-        && alpn < versions
-        && versions < key_share
-        && extensions.contains(&10)
-        && extensions.contains(&13)
+    matches!(alpn, [h2, http1] if h2 == b"h2" && http1 == b"http/1.1")
+        && extensions == BROWSER_SHAPE
 }
 
 fn out_for<S: Stream>(conn: &Conn<S>, req: &Request, call: &Call) -> Out {
@@ -433,7 +438,7 @@ fn out_for<S: Stream>(conn: &Conn<S>, req: &Request, call: &Call) -> Out {
         "clearance" if !enabled(CLEARANCE_BIT) => passed("clearance-bypassed"),
         "clearance" if clearance_ok(conn, req, call) => passed("clearance"),
         "fingerprint" if !enabled(FINGERPRINT_BIT) => passed("fingerprint-bypassed"),
-        "fingerprint" if browser_like(conn.client_hello()) => passed("fingerprint"),
+        "fingerprint" if fingerprint_admits(conn.client_hello()) => passed("fingerprint"),
         "fingerprint" => akamai(),
         "rechallenge" if !enabled(RECHALLENGE_BIT) => passed("rechallenge-bypassed"),
         "rechallenge" if clearance_ok(conn, req, call) => datadome(),
@@ -616,25 +621,95 @@ mod tests {
         assert_eq!(canonical_host(&req).as_deref(), Some("testbed"));
     }
 
+    const H2_H1: [&[u8]; 2] = [b"h2", b"http/1.1"];
+
+    fn hello(extensions: &[u16], alpn: &[&[u8]]) -> ClientHelloFacts {
+        ClientHelloFacts::Parsed {
+            extensions: extensions.to_vec(),
+            alpn: alpn.iter().map(|p| p.to_vec()).collect(),
+        }
+    }
+
     #[test]
-    fn browser_shape_needs_order_and_browser_alpn() {
-        let good = ClientHelloFacts::Parsed {
-            extensions: vec![0, 5, 10, 13, 16, 43, 51],
-            alpn: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+    fn browser_shape_needs_the_exact_list_and_browser_alpn() {
+        assert!(fingerprint_admits(Some(&hello(&BROWSER_SHAPE, &H2_H1))));
+        // bn-2jf84: nothing extra, wherever it is.
+        for at in 0..=BROWSER_SHAPE.len() {
+            let mut extra = BROWSER_SHAPE.to_vec();
+            extra.insert(at, 27);
+            assert!(
+                !fingerprint_admits(Some(&hello(&extra, &H2_H1))),
+                "{extra:?}"
+            );
+        }
+        // Nothing missing.
+        for at in 0..BROWSER_SHAPE.len() {
+            let mut missing = BROWSER_SHAPE.to_vec();
+            missing.remove(at);
+            assert!(
+                !fingerprint_admits(Some(&hello(&missing, &H2_H1))),
+                "{missing:?}"
+            );
+        }
+        let mut repeated = BROWSER_SHAPE.to_vec();
+        repeated.push(0);
+        assert!(!fingerprint_admits(Some(&hello(&repeated, &H2_H1))));
+        // The older check's own example: SNI < ALPN < versions < key share.
+        let ascending = [0, 5, 10, 11, 13, 16, 23, 35, 43, 45, 51];
+        assert!(!fingerprint_admits(Some(&hello(&ascending, &H2_H1))));
+        assert!(!fingerprint_admits(Some(&hello(
+            &BROWSER_SHAPE,
+            &[b"http/1.1"]
+        ))));
+        assert!(!fingerprint_admits(Some(&hello(
+            &BROWSER_SHAPE,
+            &[b"h2", b"http/1.1", b"http/1.0"]
+        ))));
+        assert!(!fingerprint_admits(Some(&ClientHelloFacts::Malformed)));
+        assert!(!fingerprint_admits(None));
+    }
+
+    /// bn-2jf84: whatever order a shuffling client draws, only the one list
+    /// passes. Of every order of the first seven, one passes (the older
+    /// checks passed 2520, then 1, of these 5040); with any extension of a
+    /// browser's set added (certificate compression 27), none does.
+    #[test]
+    fn a_shuffled_hello_passes_only_as_the_one_exact_list() {
+        fn orders(rest: &mut Vec<u16>, done: &mut Vec<u16>, out: &mut Vec<Vec<u16>>) {
+            if rest.is_empty() {
+                out.push(done.clone());
+            }
+            for i in 0..rest.len() {
+                done.push(rest.remove(i));
+                orders(rest, done, out);
+                rest.insert(i, done.pop().expect("pushed"));
+            }
+        }
+        let (first, last) = BROWSER_SHAPE.split_at(7);
+        let mut all = Vec::new();
+        orders(&mut first.to_vec(), &mut Vec::new(), &mut all);
+        assert_eq!(all.len(), 5040);
+        let full = |mut extensions: Vec<u16>| {
+            extensions.extend_from_slice(last);
+            extensions
         };
-        assert!(browser_like(Some(&good)));
-        let wrong_order = ClientHelloFacts::Parsed {
-            extensions: vec![16, 0, 10, 13, 43, 51],
-            alpn: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-        };
-        assert!(!browser_like(Some(&wrong_order)));
-        let rustls_native = ClientHelloFacts::Parsed {
-            extensions: vec![0, 10, 13, 43, 51],
-            alpn: vec![b"http/1.1".to_vec()],
-        };
-        assert!(!browser_like(Some(&rustls_native)));
-        assert!(!browser_like(Some(&ClientHelloFacts::Malformed)));
-        assert!(!browser_like(None));
+        let passing: Vec<_> = all
+            .iter()
+            .cloned()
+            .map(full)
+            .filter(|extensions| fingerprint_admits(Some(&hello(extensions, &H2_H1))))
+            .collect();
+        assert_eq!(passing, vec![BROWSER_SHAPE.to_vec()]);
+        let with_27 = all
+            .into_iter()
+            .map(full)
+            .map(|mut extensions| {
+                extensions.push(27);
+                extensions
+            })
+            .filter(|extensions| fingerprint_admits(Some(&hello(extensions, &H2_H1))))
+            .count();
+        assert_eq!(with_27, 0);
     }
 
     #[test]

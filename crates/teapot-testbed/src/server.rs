@@ -98,6 +98,17 @@ impl ClientHelloFacts {
             Self::Malformed => None,
         }
     }
+
+    /// The facts the testbed takes from these first bytes a client sent on
+    /// a connection (its TLS records), by the same bounded parser a served
+    /// connection uses. `Malformed` when they hold no complete hello. For a
+    /// test that feeds a captured hello to a fixture's verdict (bn-2jf84).
+    #[must_use]
+    pub fn from_wire(bytes: &[u8]) -> Self {
+        let mut capture = HelloCapture::new(());
+        capture.observe(bytes);
+        capture.facts()
+    }
 }
 
 /// Capture only enough pre-TLS bytes to normalize the first `ClientHello`.
