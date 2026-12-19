@@ -4,15 +4,17 @@ on:
   push:
   pull_request:
 
-# One run at a time per branch. On main the running one finishes and only the
-# newest waiting run is kept (GitHub cancels a waiting run when a newer one
-# queues), so a burst of pushes cannot starve a run; on other branches a newer
-# push cancels the run still going. Nothing is lost either way: a cancelled run
-# is not green, so the next run diffs against the last green one and tests
-# every commit since (scripts/ci-changes.sh).
+# One run at a time per branch, and a newer push cancels the run still going,
+# on main too (bn-5g1xr): a lead merge pushes twice (the merge, then its bones
+# commit), and with the older run left to finish the newer one queued for a
+# whole run (~24 min) before it started. Nothing is lost: a cancelled run is
+# not green, so the next run diffs against the last green one and tests every
+# commit since (scripts/ci-changes.sh). The cost: pushes to main closer
+# together than one run, for hours, would leave no run finished; push merges
+# in batches if that ever happens.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
