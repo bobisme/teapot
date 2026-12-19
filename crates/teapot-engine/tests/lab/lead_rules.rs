@@ -193,7 +193,16 @@ fn send(
 }
 
 /// Every lead in the store (every state), best rank first.
+/// The leads of the Lua rules (the engine's cross-flow rules, OAuth among
+/// them, run in a later step of the same pass and are not this file's).
 fn leads(project: &Path) -> Vec<LeadRow> {
+    all_leads(project)
+        .into_iter()
+        .filter(|l| l.source.as_str() == "lua")
+        .collect()
+}
+
+fn all_leads(project: &Path) -> Vec<LeadRow> {
     let conn = open_read(&ProjectDir::new(project)).expect("reader");
     sleads::list(&conn, &LeadQuery::default()).expect("leads")
 }
@@ -293,11 +302,6 @@ fn planted() -> Vec<Plant> {
         ),
         bearer,
         plant("lead.jwt", "", "/app/passive/jwt/alg-none"),
-        plant(
-            "lead.oauth-no-state",
-            "",
-            "/app/vuln/index?response_type=code&client_id=lab",
-        ),
     ]
 }
 
@@ -334,6 +338,10 @@ fn parses(catalog: &Catalog, line: &str) {
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one scenario: clean pages, planted leads, then the OAuth rules in the follower"
+)]
 fn the_rules_are_silent_on_clean_pages_and_raise_exactly_the_planted_leads() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let testbed = Testbed::start().expect("testbed");
@@ -447,7 +455,52 @@ fn the_rules_are_silent_on_clean_pages_and_raise_exactly_the_planted_leads() {
 
     // Passive: the rules sent nothing (the testbed saw only our requests).
     assert_eq!(testbed.recorder().request_count(), flows);
+
+    oauth_runs_in_the_follower(
+        &engine,
+        &project,
+        &catalog,
+        |path| fetch("GET", path, &[], b""),
+        &count,
+    );
     engine.stop();
+}
+
+/// bn-33mr9: the passive follower runs the OAuth rules too. An authorization
+/// request without state is one engine lead (the Lua rule that judged it
+/// alone is retired).
+fn oauth_runs_in_the_follower(
+    engine: &Running,
+    project: &Path,
+    catalog: &Catalog,
+    get: impl Fn(&str) -> u16,
+    count: &std::cell::Cell<u64>,
+) {
+    assert!(
+        !all_leads(project)
+            .iter()
+            .any(|l| l.rule.starts_with("oauth.")),
+        "nothing planted was an OAuth flow"
+    );
+    get(
+        "/app/vuln/index?response_type=code&client_id=lab&redirect_uri=http%3A%2F%2F127.0.0.1%2Fcb",
+    );
+    engine.settle(count.get());
+    let deadline = Instant::now() + GUARD;
+    let oauth = loop {
+        let rows: Vec<LeadRow> = all_leads(project)
+            .into_iter()
+            .filter(|l| l.rule.starts_with("oauth."))
+            .collect();
+        if !rows.is_empty() {
+            break rows;
+        }
+        assert!(Instant::now() < deadline, "no OAuth lead was raised");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(found(&oauth), set(&[("oauth.no-state", "query:state")]));
+    assert_eq!(oauth[0].source.as_str(), "cross");
+    parses(catalog, oauth[0].follow_up.as_deref().expect("a follow-up"));
 }
 
 /// A user script of three lead rules: one that raises an error on every

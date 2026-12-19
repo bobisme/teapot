@@ -252,6 +252,30 @@ expression: pretty(schema)
             "description": "Passive follower state; `not-running` when there is no engine.",
             "type": "string"
           },
+          "oauth_authorizations_dropped": {
+            "description": "OAuth authorizations dropped from memory before their flows ended,\nor null when unavailable. Nonzero: OAuth leads may be missed, and the\n`oauth-incomplete` advice says so.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "oauth_authorizations_limit": {
+            "description": "OAuth authorizations the OAuth rules hold in memory at most.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "oauth_redirects_dropped": {
+            "description": "OAuth redirects (`Location`s) dropped from memory before the browser\nfollowed them, or null when unavailable. Nonzero: as above.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "saturation_policy": {
             "description": "Admission policy when every tracked shape has multiple sessions.",
             "type": "string"
@@ -260,7 +284,8 @@ expression: pretty(schema)
         "required": [
           "follower",
           "endpoints_limit",
-          "saturation_policy"
+          "saturation_policy",
+          "oauth_authorizations_limit"
         ],
         "type": "object"
       }

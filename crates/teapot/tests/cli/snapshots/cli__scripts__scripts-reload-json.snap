@@ -634,12 +634,6 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
             "line": 944,
             "state": "enabled",
             "weight": 4
-          },
-          {
-            "id": "lead.oauth-no-state",
-            "line": 1027,
-            "state": "enabled",
-            "weight": 6
           }
         ],
         "limit_hits": 0,

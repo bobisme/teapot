@@ -2,10 +2,13 @@
 source: crates/teapot/tests/cli/leads.rs
 expression: stdout(&text)
 ---
-endpoints_dropped         -
-endpoints_evicted         -
-endpoints_limit           2000
-endpoints_single_session  -
-endpoints_tracked         -
-follower                  not-running
-saturation_policy         drop-new-endpoints
+endpoints_dropped             -
+endpoints_evicted             -
+endpoints_limit               2000
+endpoints_single_session      -
+endpoints_tracked             -
+follower                      not-running
+oauth_authorizations_dropped  -
+oauth_authorizations_limit    256
+oauth_redirects_dropped       -
+saturation_policy             drop-new-endpoints

@@ -209,9 +209,18 @@ impl<'a> Source<'a> {
         let evidence_total = u64::try_from(evidence_total).unwrap_or(0);
         let rows = findings::evidence(conn, row.id, MAX_EVIDENCE_PER_FINDING)?;
         tally.evidence_omitted += evidence_total.saturating_sub(rows.len() as u64);
+        // bn-33mr9: an OAuth finding's flows carry codes and verifiers under
+        // names the standard rules do not mask everywhere (`code`).
+        let redactor = self.options.redactor.clone().map(|r| {
+            if row.check_id.starts_with(OAUTH_CHECK_PREFIX) {
+                r.with_names(OAUTH_NAMES)
+            } else {
+                r
+            }
+        });
         let evidence = rows
             .iter()
-            .map(|e| self.evidence_view(e, tally))
+            .map(|e| self.evidence_view(e, redactor.as_ref(), tally))
             .collect::<Vec<_>>();
         Ok(Exported {
             row: self.scrub_row(row),
@@ -272,7 +281,12 @@ impl<'a> Source<'a> {
 
     // ---- evidence flows ------------------------------------------------
 
-    fn evidence_view(&self, row: &EvidenceRow, tally: &mut Tally) -> EvidenceView {
+    fn evidence_view(
+        &self,
+        row: &EvidenceRow,
+        redactor: Option<&Redactor>,
+        tally: &mut Tally,
+    ) -> EvidenceView {
         let mut object = serde_json::Map::new();
         object.insert("flow".into(), json!(row.flow.map(|f| f.0)));
         object.insert("role".into(), json!(row.role));
@@ -294,7 +308,7 @@ impl<'a> Source<'a> {
         if let Some(id) = row.flow {
             match self.reader.get(id) {
                 Ok(Some(flow)) => {
-                    self.embed(&flow, &mut object, &mut view, tally);
+                    self.embed(&flow, redactor, &mut object, &mut view, tally);
                 }
                 Ok(None) => {
                     object.insert(
@@ -321,6 +335,7 @@ impl<'a> Source<'a> {
     fn embed(
         &self,
         flow: &teapot_core::flow::Flow,
+        redactor: Option<&Redactor>,
         object: &mut serde_json::Map<String, Value>,
         view: &mut EvidenceView,
         tally: &mut Tally,
@@ -338,10 +353,9 @@ impl<'a> Source<'a> {
         };
         let (mut request, mut response) = msg::exchange(flow, &bodies, msg::View::Upstream);
         let clearance = flow.provenance.clearance_on_sent();
-        let redactor = self
-            .options
-            .redactor
-            .clone()
+        let chosen = redactor;
+        let redactor = redactor
+            .cloned()
             .or_else(|| clearance.then(Redactor::standard));
         if let Some(redactor) = &redactor {
             // bn-1iab: a raw payload request's doubtful query and body are
@@ -362,7 +376,7 @@ impl<'a> Source<'a> {
                 flow.id.0
             ));
         }
-        let (method, address) = self.address(flow, &request);
+        let (method, address) = Self::address(flow, &request, chosen);
         view.method.clone_from(&method);
         view.url.clone_from(&address);
         let mut req = serde_json::Map::new();
@@ -387,9 +401,9 @@ impl<'a> Source<'a> {
 
     /// The method and the URL of the request, redacted as the request is.
     fn address(
-        &self,
         flow: &teapot_core::flow::Flow,
         request: &Msg,
+        redactor: Option<&Redactor>,
     ) -> (Option<String>, Option<String>) {
         let Line::Request { method, target, .. } = &request.line else {
             return (None, None);
@@ -402,11 +416,7 @@ impl<'a> Source<'a> {
             },
             Err(_) => target.clone(),
         };
-        let full = self
-            .options
-            .redactor
-            .as_ref()
-            .map_or_else(|| full.clone(), |r| r.url(&full));
+        let full = redactor.map_or_else(|| full.clone(), |r| r.url(&full));
         (Some(lossy(method)), Some(lossy(&full)))
     }
 

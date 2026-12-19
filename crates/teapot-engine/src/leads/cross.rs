@@ -372,7 +372,7 @@ fn kind_of(value: &str) -> u8 {
 
 /// A word that is safe in a lead and in a command: letters, digits, `_`,
 /// `.` and `-`, 1 to [`MAX_NAME`] bytes.
-fn safe_word(s: &str) -> bool {
+pub(super) fn safe_word(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= MAX_NAME
         && s.bytes()
@@ -413,7 +413,7 @@ fn compare_follow_up(endpoint: &Endpoint, which: &str) -> String {
 /// The leading segments of `path` that are plain words (letters, `_`, `-`,
 /// or a version like `v2`): never an id, a token or a name taken from a
 /// page. At most 8 segments; `None` when the first is not one.
-fn words_prefix(path: &str) -> Option<String> {
+pub(super) fn words_prefix(path: &str) -> Option<String> {
     let mut parts: Vec<&str> = Vec::new();
     for seg in path.split('/').filter(|s| !s.is_empty()) {
         let plain = seg.len() <= 32

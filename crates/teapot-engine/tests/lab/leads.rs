@@ -30,6 +30,10 @@ use teapot_store::project::{Acquired, ProjectDir};
 use teapot_store::writer::WriterConfig;
 use time::OffsetDateTime;
 
+// bn-33mr9: the OAuth flow rules, over the same fixture.
+#[path = "leads_oauth.rs"]
+mod oauth_rules;
+
 const SHAPE_A: &str = "s1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SHAPE_B: &str = "s1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const SHAPE_C: &str = "s1-cccccccccccccccccccccccccccccccc";

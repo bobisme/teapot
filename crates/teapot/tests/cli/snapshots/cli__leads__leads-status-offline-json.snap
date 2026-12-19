@@ -11,6 +11,9 @@ expression: "serde_json::to_string_pretty(&result).expect(\"json\")"
     "endpoints_single_session": null,
     "endpoints_tracked": null,
     "follower": "not-running",
+    "oauth_authorizations_dropped": null,
+    "oauth_authorizations_limit": 256,
+    "oauth_redirects_dropped": null,
     "saturation_policy": "drop-new-endpoints"
   }
 }

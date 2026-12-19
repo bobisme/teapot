@@ -57,6 +57,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use teapot_core::findings::{FindingState, Severity};
 use teapot_core::flow::Headers;
+use teapot_core::redact::{OAUTH_CHECK_PREFIX, OAUTH_NAMES};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 

@@ -30,8 +30,6 @@
 --   lead.file-param         7  a parameter that takes a file name or path
 --   lead.redirect-param     7  a redirect whose target a parameter drives
 --   lead.url-param          6  a parameter that takes a URL
---   lead.oauth-no-state     6  an OAuth authorization request or response
---                              with no `state`
 --   lead.graphql-introspection 7  a GraphQL answer that carries the schema
 --   lead.admin-path         5  admin, debug, internal or old-version paths
 --   lead.upload             5  a file upload
@@ -45,7 +43,9 @@
 -- Not here: "versioned paths when everything else is /v3/" and the rules
 -- that compare flows (a value that differs between sessions, endpoints in a
 -- script bundle never requested) need more than one flow: they are the
--- engine's cross-flow rules (bn-mnn6).
+-- engine's cross-flow rules (bn-mnn6). So are the OAuth rules (no `state`,
+-- a public client without PKCE, a token in a URL): they group the pieces of
+-- one authorization across flows (bn-33mr9, engine leads/oauth.rs).
 
 local t = require("teapot")
 
@@ -1002,66 +1002,5 @@ t.lead{
       end
     end
     return leads
-  end,
-}
-
--- ---- lead.oauth-no-state -------------------------------------------------------------
-
-local function query_names(query)
-  local names = {}
-  if type(query) ~= "string" or #query > 4096 then
-    return names
-  end
-  -- Only the names are kept, lower-cased.
-  for pair in query:gmatch("[^&]+") do
-    local name = pair:match("^([^=]*)")
-    if name and #name <= 64 then
-      names[name:lower()] = true
-    end
-  end
-  return names
-end
-
-local CALLBACK_PATH = { "callback", "oauth", "openid", "oidc", "sso", "/auth" }
-
-t.lead{
-  id = "lead.oauth-no-state",
-  title = "An OAuth flow without a state parameter",
-  weight = 6,
-  follow_up = "teapot flows show {flow}",
-  run = function(flow)
-    local req = flow.request
-    local names = query_names(req.query)
-    -- An authorization request.
-    if names.response_type and names.client_id and not names.state then
-      return {
-        detail = "an authorization request carries no state parameter, so the response cannot be tied to the request that started it (login CSRF, account linking by an attacker).",
-      }
-    end
-    -- An authorization redirect the application sends.
-    local status = status_of(flow)
-    if status ~= nil and REDIRECT[status] then
-      local loc = flow.response.headers:get("location")
-      if loc and #loc <= 4096 then
-        local q = loc:match("%?(.*)$")
-        local lnames = query_names(q)
-        if lnames.response_type and lnames.client_id and not lnames.state then
-          return {
-            detail = "the response redirects to an authorization endpoint with no state parameter, so the answer cannot be tied to the request that started it (login CSRF).",
-          }
-        end
-      end
-    end
-    -- An authorization response (the callback) with a code and no state.
-    local path = (req.path or ""):lower()
-    if names.code and not names.state and not names.response_type then
-      for _, w in ipairs(CALLBACK_PATH) do
-        if path:find(w, 1, true) then
-          return {
-            detail = "a callback received an authorization code with no state parameter: nothing ties it to the request that started the flow.",
-          }
-        end
-      end
-    end
   end,
 }

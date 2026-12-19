@@ -259,6 +259,13 @@ pub struct PassiveStatus {
     pub checks: BTreeMap<String, CheckCounters>,
 }
 
+/// The lead rules' capacity snapshots: the cross-flow rules', the OAuth
+/// rules'.
+type Capacities = (
+    crate::leads::cross::CapacityStatus,
+    crate::leads::oauth::Capacity,
+);
+
 #[derive(Default)]
 struct Shared {
     stop: AtomicBool,
@@ -268,6 +275,8 @@ struct Shared {
     rules: RulesProgress,
     /// The last cross-flow capacity snapshot, available after the follower starts.
     cross_capacity: Mutex<Option<crate::leads::cross::CapacityStatus>>,
+    /// The last OAuth rules' capacity snapshot (bn-33mr9), likewise.
+    oauth_capacity: Mutex<Option<crate::leads::oauth::Capacity>>,
 }
 
 impl Shared {
@@ -281,6 +290,17 @@ impl Shared {
         self.cross_capacity
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn oauth_capacity(&self) -> std::sync::MutexGuard<'_, Option<crate::leads::oauth::Capacity>> {
+        self.oauth_capacity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_capacity(&self, (cross, oauth): Capacities) {
+        *self.cross_capacity() = Some(cross);
+        *self.oauth_capacity() = Some(oauth);
     }
 
     fn health(&self) -> Arc<dyn PassiveHealth> {
@@ -370,6 +390,12 @@ impl Passive {
     #[must_use]
     pub fn cross_capacity(&self) -> Option<crate::leads::cross::CapacityStatus> {
         *self.shared.cross_capacity()
+    }
+
+    /// What the OAuth rules' bounded memory dropped, when the worker exists.
+    #[must_use]
+    pub fn oauth_capacity(&self) -> Option<crate::leads::oauth::Capacity> {
+        *self.shared.oauth_capacity()
     }
 
     /// The runner's numbers.
@@ -798,7 +824,9 @@ async fn follow(
     let mut warned = false;
     // bn-mnn6: the cross-flow lead rules, run once per pass (incremental).
     let cross = Arc::new(crate::leads::cross::Cross::new(project.clone()));
-    *shared.cross_capacity() = Some(cross.capacity_status());
+    // bn-33mr9: the OAuth flow rules, in the same pass.
+    let oauth = Arc::new(crate::leads::oauth::OAuth::new(project.clone()));
+    shared.set_capacity((cross.capacity_status(), oauth.capacity()));
     loop {
         if stopping(&shared) {
             return;
@@ -864,8 +892,8 @@ async fn follow(
         // bn-mnn6: after the site map follower, a bounded pass of the
         // cross-flow lead rules (`crate::leads::cross`): two indexed reads
         // when nothing is new.
-        if let Some((settled, capacity)) = cross_pass(cx, &ctx, &cross, &reader).await {
-            *shared.cross_capacity() = Some(capacity);
+        if let Some((settled, capacity)) = cross_pass(cx, &ctx, &cross, &oauth, &reader).await {
+            shared.set_capacity(capacity);
             shared.rules.cross_reached(settled);
         }
         let idle = retry || rows.is_empty() || done == at;
@@ -885,17 +913,26 @@ async fn cross_pass(
     cx: &Cx,
     ctx: &EngineCtx,
     cross: &Arc<crate::leads::cross::Cross>,
+    oauth: &Arc<crate::leads::oauth::OAuth>,
     reader: &Reader,
-) -> Option<(u64, crate::leads::cross::CapacityStatus)> {
+) -> Option<(u64, Capacities)> {
     let cross = Arc::clone(cross);
+    let oauth = Arc::clone(oauth);
     let leads = Arc::clone(&ctx.leads);
     let scope = ctx.scope.current();
     reader
         .with(cx, move |_| {
-            if let Err(e) = cross.run(&leads, scope) {
+            if let Err(e) = cross.run(&leads, Arc::clone(&scope)) {
                 tracing::debug!(error = %e, "the cross-flow lead rules will try again");
             }
-            (cross.settled(), cross.capacity_status())
+            if let Err(e) = oauth.run(&leads, scope) {
+                tracing::debug!(error = %e, "the OAuth lead rules will try again");
+            }
+            // Settled is where both rule sets have been.
+            (
+                cross.settled().min(oauth.settled()),
+                (cross.capacity_status(), oauth.capacity()),
+            )
         })
         .await
 }

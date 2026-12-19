@@ -10,6 +10,7 @@
 //! |---|---|---|
 //! | `mod.rs` | merge, rank, dismiss, promote | bn-2l53 |
 //! | `cross.rs` | cross-flow rules in the engine | bn-mnn6 |
+//! | `oauth.rs` | OAuth and `OpenID` Connect flows, recognised passively | bn-33mr9 |
 //!
 //! # From a `LeadOut` to a stored lead
 //!
@@ -92,6 +93,7 @@ use crate::findings::Recorder;
 use crate::findings::clean::Cleaner;
 
 pub mod cross;
+pub mod oauth;
 pub mod progress;
 
 pub use teapot_core::findings::{DismissScope, LeadSource};

@@ -845,9 +845,21 @@ async fn promote_reply(
 
 // ---- Handlers -------------------------------------------------------------------
 
+/// bn-33mr9: the advice that says the OAuth rules dropped something from
+/// their bounded memory, so OAuth leads may be missed.
+pub const OAUTH_INCOMPLETE: &str = "oauth-incomplete";
+
+/// The `oauth-incomplete` advice for `oauth`, when it dropped anything.
+fn oauth_advice(oauth: Option<crate::leads::oauth::Capacity>) -> Option<Advice> {
+    oauth
+        .and_then(|c| c.message())
+        .map(|m| Advice::new(AdviceLevel::Warn, OAUTH_INCOMPLETE, m))
+}
+
 fn status_result(
     follower: String,
     capacity: Option<crate::leads::cross::CapacityStatus>,
+    oauth: Option<crate::leads::oauth::Capacity>,
 ) -> LeadsStatusResult {
     LeadsStatusResult {
         follower,
@@ -857,6 +869,23 @@ fn status_result(
         endpoints_evicted: capacity.map(|c| c.evicted),
         endpoints_dropped: capacity.map(|c| c.dropped),
         saturation_policy: "drop-new-endpoints".to_owned(),
+        oauth_authorizations_limit: crate::leads::oauth::MAX_AUTHS,
+        oauth_authorizations_dropped: oauth.map(|c| c.authorizations_dropped),
+        oauth_redirects_dropped: oauth.map(|c| c.locations_dropped),
+    }
+}
+
+/// `leads status` for a running engine: the counts, and the
+/// `oauth-incomplete` advice when the OAuth rules dropped anything.
+fn engine_status(
+    follower: String,
+    capacity: Option<crate::leads::cross::CapacityStatus>,
+    oauth: Option<crate::leads::oauth::Capacity>,
+) -> Reply<LeadsStatusResult> {
+    let reply = Reply::new(status_result(follower, capacity, oauth));
+    match oauth_advice(oauth) {
+        Some(advice) => reply.advise(advice),
+        None => reply,
     }
 }
 
@@ -868,6 +897,7 @@ impl Handler<Offline> for LeadsStatus {
         ready(Ok(Reply::new(status_result(
             "not-running".to_owned(),
             None,
+            None,
         ))))
     }
 }
@@ -877,10 +907,11 @@ impl Handler<EngineCtx> for LeadsStatus {
         ctx: &EngineCtx,
         _: NoArgs,
     ) -> impl Future<Output = Result<Reply<LeadsStatusResult>, CommandError>> + Send {
-        ready(Ok(Reply::new(status_result(
+        ready(Ok(engine_status(
             ctx.passive.status().state,
             ctx.passive.cross_capacity(),
-        ))))
+            ctx.passive.oauth_capacity(),
+        )))
     }
 }
 
@@ -913,7 +944,12 @@ impl Handler<EngineCtx> for LeadsList {
             })
         };
         let conn = reader(ctx)?;
-        list_reply(&conn, &args, caught)
+        let reply = list_reply(&conn, &args, caught)?;
+        // bn-33mr9: the OAuth rules' bounded memory dropped something.
+        Ok(match oauth_advice(ctx.passive.oauth_capacity()) {
+            Some(advice) => reply.advise(advice),
+            None => reply,
+        })
     }
 }
 
@@ -1082,5 +1118,43 @@ mod tests {
         let second = show_reply(&reader, &args).expect("show").value;
         assert_eq!(second.state, "dismissed", "{second:#?}");
         assert_eq!(second.dismissals.len(), 1, "{second:#?}");
+    }
+
+    /// bn-33mr9 (review cr-35rlx8, th-38yyrt): when the OAuth rules dropped
+    /// anything from their bounded memory, `leads status` (and `leads list`,
+    /// through the same advice) says the result is incomplete, in its fields
+    /// and in a warning; when they dropped nothing, neither says anything.
+    #[test]
+    fn a_dropped_oauth_authorization_makes_the_status_incomplete() {
+        use crate::leads::oauth::Capacity;
+        let dropped = Capacity {
+            authorizations_dropped: 3,
+            locations_dropped: 1,
+        };
+        let reply = engine_status("running".to_owned(), None, Some(dropped));
+        let json = serde_json::to_value(&reply.value).expect("json");
+        assert_eq!(json["oauth_authorizations_dropped"], 3);
+        assert_eq!(json["oauth_redirects_dropped"], 1);
+        assert_eq!(json["oauth_authorizations_limit"], 256);
+        let warned: Vec<&Advice> = reply
+            .advice
+            .iter()
+            .filter(|a| a.kind == OAUTH_INCOMPLETE)
+            .collect();
+        assert_eq!(warned.len(), 1, "{:?}", reply.advice);
+        assert_eq!(warned[0].level, AdviceLevel::Warn);
+        assert_eq!(
+            warned[0].message,
+            "3 OAuth authorizations were dropped from memory before their flows ended, and 1 \
+             OAuth redirect was dropped from memory before the browser followed it; OAuth leads \
+             may be missed (the memory holds 256)"
+        );
+
+        let clean = engine_status("running".to_owned(), None, Some(Capacity::default()));
+        assert_eq!(clean.value.oauth_authorizations_dropped, Some(0));
+        assert!(clean.advice.iter().all(|a| a.kind != OAUTH_INCOMPLETE));
+        let unknown = engine_status("running".to_owned(), None, None);
+        assert_eq!(unknown.value.oauth_authorizations_dropped, None);
+        assert!(unknown.advice.iter().all(|a| a.kind != OAUTH_INCOMPLETE));
     }
 }

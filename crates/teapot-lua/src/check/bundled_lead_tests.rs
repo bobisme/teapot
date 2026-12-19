@@ -62,7 +62,6 @@ const RULES: &[(&str, u8)] = &[
     ("lead.verbose-error", 4),
     ("lead.graphql-introspection", 7),
     ("lead.jwt", 4),
-    ("lead.oauth-no-state", 6),
 ];
 
 /// The bundled scripts, loaded as the engine loads them.
@@ -346,7 +345,6 @@ fn the_file_loads_and_registers_each_rule_once_with_a_weight() {
         ("lead.redirect-param", "lead.csrf"),
         ("lead.graphql-introspection", "lead.verbose-error"),
         ("lead.object-id", "lead.reflection"),
-        ("lead.oauth-no-state", "lead.jwt"),
     ] {
         assert!(w(rare) > w(common), "{rare} {common}");
     }
@@ -1046,55 +1044,6 @@ fn a_refused_token_is_a_lead_with_the_readers_word() {
     for case in cases(&once) {
         let raised = judge(&case);
         assert!(of(&raised, "lead.jwt").is_empty(), "{:?}", case.request);
-    }
-}
-
-// ---- lead.oauth-no-state ----------------------------------------------------------------
-
-#[test]
-fn an_oauth_flow_without_state_is_a_lead() {
-    let raised = judge(&Case::get(
-        "/oauth/authorize?response_type=code&client_id=app1&redirect_uri=https%3A%2F%2Fa.example%2Fcb",
-    ));
-    // The redirect_uri is also a parameter that takes a URL.
-    assert_eq!(fired(&raised), ["lead.url-param", "lead.oauth-no-state"]);
-    let l = of(&raised, "lead.oauth-no-state")[0];
-    assert!(l.detail.contains("no state"), "{}", l.detail);
-    assert!(!l.detail.contains("app1") && !l.detail.contains("a.example"));
-
-    // The application's redirect to the authorization endpoint.
-    let hop = Case::get("/login/github").status(302).reply_header(
-        "Location",
-        "https://idp.example/authorize?response_type=code&client_id=app1&scope=openid",
-    );
-    assert_eq!(fired(&judge(&hop)), ["lead.oauth-no-state"]);
-
-    // The callback with a code and no state.
-    let callback = Case::get("/auth/callback?code=abc123");
-    assert_eq!(fired(&judge(&callback)), ["lead.oauth-no-state"]);
-}
-
-#[test]
-fn an_oauth_flow_with_state_and_a_code_that_is_not_oauth_are_not_leads() {
-    for case in [
-        Case::get(
-            "/oauth/authorize?response_type=code&client_id=app1&state=zz1&redirect_uri=https%3A%2F%2Fa.example%2Fcb",
-        ),
-        Case::get("/auth/callback?code=abc123&state=zz1"),
-        // A promo code on a cart is not an authorization code.
-        Case::get("/cart?code=SPRING24"),
-        Case::get("/login?client_id=7"),
-        Case::get("/login/github").status(302).reply_header(
-            "Location",
-            "https://idp.example/authorize?response_type=code&client_id=app1&state=zz1",
-        ),
-    ] {
-        let raised = judge(&case);
-        assert!(
-            of(&raised, "lead.oauth-no-state").is_empty(),
-            "{}",
-            case.target
-        );
     }
 }
 

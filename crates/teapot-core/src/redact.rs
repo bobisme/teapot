@@ -286,7 +286,24 @@ const EXACT: &[&str] = &[
     "card_number",
     "client_secret",
     "private_key",
+    // bn-33mr9: OAuth secrets that hold none of the SUBSTRINGS.
+    "code_verifier",
+    "client_assertion",
 ];
+
+/// bn-33mr9: the check ids of the OAuth lead rules start with this
+/// (`oauth.no-state`); their evidence is redacted with [`OAUTH_NAMES`] too.
+pub const OAUTH_CHECK_PREFIX: &str = "oauth.";
+
+/// bn-33mr9: names that hold an OAuth secret in an OAuth flow.
+///
+/// `code` is too common to mask everywhere (it is also a country, error or
+/// promotion code), and `code_challenge` is the verifier itself under
+/// `plain` PKCE. They are added with [`Redactor::with_names`] where a flow is
+/// known to be an OAuth flow (a promoted OAuth lead's evidence in a findings
+/// export). Tokens, `client_secret`, `code_verifier` and `client_assertion`
+/// are masked everywhere already.
+pub const OAUTH_NAMES: &[&str] = &["code", "code_challenge"];
 
 /// The names [`Redactor::is_sensitive_name`] treats as sensitive by
 /// themselves (lower case, `_` for `-`), for tests that check every layer

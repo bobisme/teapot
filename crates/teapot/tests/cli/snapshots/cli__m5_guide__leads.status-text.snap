@@ -2,10 +2,13 @@
 source: crates/teapot/tests/cli/m5_guide.rs
 expression: body
 ---
-endpoints_dropped         0
-endpoints_evicted         0
-endpoints_limit           2000
-endpoints_single_session  0
-endpoints_tracked         0
-follower                  running
-saturation_policy         drop-new-endpoints
+endpoints_dropped             0
+endpoints_evicted             0
+endpoints_limit               2000
+endpoints_single_session      0
+endpoints_tracked             0
+follower                      running
+oauth_authorizations_dropped  0
+oauth_authorizations_limit    256
+oauth_redirects_dropped       0
+saturation_policy             drop-new-endpoints

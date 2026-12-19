@@ -42,6 +42,10 @@ At the 2,000 endpoint limit the oldest single-session endpoint is evicted; if
 all 2,000 have been seen in multiple sessions they can pin the table, and new
 endpoints are dropped and counted (repeated attempts count again).
 
+The OAuth rules hold at most 256 authorizations and 256 redirects in memory, the
+oldest dropped and counted; when any was dropped, the `oauth-incomplete` advice
+(here and on `leads list`) says OAuth leads may be missed.
+
 On engine restart, counters start from zero and are recomputed as the follower
 processes stored flows. Counts can lag by a follower pass. With no engine, or
 before the worker starts, counts are null. Only aggregate counts are shown.

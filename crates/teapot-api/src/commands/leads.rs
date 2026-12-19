@@ -107,6 +107,15 @@ pub struct LeadsStatusResult {
     pub endpoints_dropped: Option<u64>,
     /// Admission policy when every tracked shape has multiple sessions.
     pub saturation_policy: String,
+    /// OAuth authorizations the OAuth rules hold in memory at most.
+    pub oauth_authorizations_limit: usize,
+    /// OAuth authorizations dropped from memory before their flows ended,
+    /// or null when unavailable. Nonzero: OAuth leads may be missed, and the
+    /// `oauth-incomplete` advice says so.
+    pub oauth_authorizations_dropped: Option<u64>,
+    /// OAuth redirects (`Location`s) dropped from memory before the browser
+    /// followed them, or null when unavailable. Nonzero: as above.
+    pub oauth_redirects_dropped: Option<u64>,
 }
 
 /// `teapot leads status`.
@@ -126,7 +135,10 @@ impl Command for LeadsStatus {
          endpoints eligible for eviction, evictions and drops. At the 2,000 endpoint limit \
          the oldest single-session endpoint is evicted; if all 2,000 have been seen in \
          multiple sessions they can pin the table, and new endpoints are dropped and \
-         counted (repeated attempts count again). On engine restart, counters start from \
+         counted (repeated attempts count again). The OAuth rules hold at most 256 \
+         authorizations and 256 redirects in memory, the oldest dropped and counted; when \
+         any was dropped, the `oauth-incomplete` advice (here and on `leads list`) says \
+         OAuth leads may be missed. On engine restart, counters start from \
          zero and are recomputed as the follower processes stored flows. Counts can lag by a \
          follower pass. With no engine, or before the worker starts, counts are null. \
          Only aggregate counts are shown. Read-only.",

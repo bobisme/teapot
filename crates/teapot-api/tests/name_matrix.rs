@@ -565,6 +565,11 @@ fn every_path_withholds_every_container_value() {
 /// reason a reviewer can check.
 const OTHER_NAME_LISTS: &[(&str, &str, &str)] = &[
     (
+        "teapot-engine/src/leads/oauth.rs",
+        "TOKEN_NAMES",
+        "query names that make a URL carry an OAuth token, to raise a lead; nothing is redacted by it (the lead names the parameter, never its value)",
+    ),
+    (
         "teapot-core/src/baseline.rs",
         "VOLATILE_KEYS",
         "JSON keys whose values vary as a whole, for the baseline comparison; nothing is redacted by it",

@@ -11,6 +11,9 @@ expression: body
     "endpoints_single_session": 0,
     "endpoints_tracked": 0,
     "follower": "running",
+    "oauth_authorizations_dropped": 0,
+    "oauth_authorizations_limit": 256,
+    "oauth_redirects_dropped": 0,
     "saturation_policy": "drop-new-endpoints"
   }
 }
