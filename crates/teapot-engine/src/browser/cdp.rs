@@ -571,6 +571,8 @@ mod tests {
 
     /// A scripted browser on the other ends of the pipes: answers each
     /// command by method, and fires the load event after `Page.navigate`.
+    /// Once it has seen the popup (session S2) resumed, it says so with a
+    /// `Test.popupResumed` event.
     fn fake_browser(pipes: Pipes, nav_error: Option<&'static str>) -> JoinHandle<Vec<Value>> {
         let Pipes {
             child_commands,
@@ -591,6 +593,8 @@ mod tests {
                 seen.push(msg.clone());
                 let id = msg["id"].clone();
                 let session = msg.get("sessionId").cloned();
+                let popup_resumed = method == "Runtime.runIfWaitingForDebugger"
+                    && session.as_ref().is_some_and(|s| s == "S2");
                 let mut out = Vec::new();
                 let result = match method.as_str() {
                     "Target.getTargets" => json!({"targetInfos": [{
@@ -616,6 +620,9 @@ mod tests {
                     reply["sessionId"] = s;
                 }
                 out.push(reply);
+                if popup_resumed {
+                    out.push(json!({"method": "Test.popupResumed"}));
+                }
                 if method == "Target.setAutoAttach" {
                     out.push(json!({
                         "method": "Target.attachedToTarget",
@@ -712,10 +719,14 @@ mod tests {
         .expect("install capability");
         cdp.enable_capture_for_new_targets("private-capability-marker", Duration::from_secs(30))
             .expect("auto attach");
-        assert!(
-            cdp.next_message(Duration::from_millis(1))
-                .expect("prepare popup")
-                .is_none(),
+        // The popup's event may not be here yet, so wait for the browser to
+        // say it saw the resume; the time limit only stops a hang.
+        let first = cdp
+            .next_message(Duration::from_secs(30))
+            .expect("prepare popup")
+            .expect("the popup was not resumed within 30 s");
+        assert_eq!(
+            first["method"], "Test.popupResumed",
             "the private attached-target event is consumed"
         );
         cdp.close_browser();
