@@ -29,6 +29,7 @@ use teapot_impersonate::{
 
 use super::backend::{Backend, BackendOpen};
 use super::connector::CheckedRequest;
+use crate::browser::gate::CloseStep;
 use crate::clock::SharedClock;
 use crate::pipeline::headers_phase::DEFAULT_BUFFER_LIMIT;
 
@@ -609,8 +610,8 @@ enum GateBinding {
     Bound(#[allow(dead_code, reason = "held for its Drop")] crate::browser::gate::OnClose),
 }
 
-/// bn-3a3c test seams in a gated stream's dispatch (an ungated one never
-/// pauses): before the bridge worker is spawned, after it is spawned (the
+/// bn-3a3c test seams in a gated stream's dispatch (an ungated one pauses
+/// only with [`ungated`](Self::ungated)): before the bridge worker is spawned, after it is spawned (the
 /// polling task still inside its poll), and on the worker before it hands
 /// the request to the transport and after the transport returned.
 #[cfg(feature = "test-hooks")]
@@ -623,15 +624,22 @@ pub struct StreamPauses {
     pub after_spawn: Option<DispatchPause>,
     /// On the worker, before it hands the request to the transport.
     pub worker: Option<DispatchPause>,
-    /// On the worker, after the transport returned (started or not).
+    /// On the worker, after the transport returned (started or not) and,
+    /// for a response, its body ended.
     pub worker_done: Option<DispatchPause>,
+    /// bn-1ek8s: inside a response read's poll, after the response head
+    /// came, that finds nothing yet.
+    pub empty_read: Option<DispatchPause>,
+    /// bn-1ek8s: an ungated stream pauses too.
+    pub ungated: bool,
 }
 
 #[cfg(feature = "test-hooks")]
 impl StreamPauses {
-    /// The seams that apply to `stream`: none unless it is gated.
+    /// The seams that apply to `stream`: none unless it is gated or the
+    /// test asked for ungated ones.
     fn for_stream(&self, stream: &ImpersonateStream) -> Self {
-        if matches!(stream.gate_bound, GateBinding::Bound(_)) {
+        if self.ungated || matches!(stream.gate_bound, GateBinding::Bound(_)) {
             self.clone()
         } else {
             Self::default()
@@ -706,8 +714,11 @@ impl ImpersonateStream {
                 // closes the gate here, and the registration below fails.
                 let _ = ticket.allowed();
                 let cancellation = self.cancellation.clone();
-                let registered = ticket.on_close(Arc::new(move || {
-                    let _ = cancellation.cancel();
+                let registered = ticket.on_close(Arc::new(move |step| match step {
+                    CloseStep::Cancel => {
+                        let _ = cancellation.decide_cancel();
+                    }
+                    CloseStep::Wake => cancellation.wake_cancelled(),
                 }));
                 let Some(registered) = registered else {
                     return Err(crate::browser::gate::refusal());
@@ -984,7 +995,11 @@ impl BodyIntake {
 
 impl crate::stop::DispatchCancel for RequestCancellation {
     fn cancel_dispatch(&self) -> bool {
-        self.cancel().may_have_emitted()
+        self.decide_cancel().may_have_emitted()
+    }
+
+    fn wake_dispatch(&self) {
+        self.wake_cancelled();
     }
 }
 
@@ -1099,7 +1114,9 @@ impl AsyncWrite for ImpersonateStream {
             }
             Some(Err(error)) => {
                 self.dispatch_error = Some(error.clone());
-                Poll::Ready(Err(io::Error::other(error)))
+                // bn-1ek8s: the gate may have closed since the check above.
+                Poll::Ready(Err(crate::browser::gate::refusal_behind_failure()
+                    .unwrap_or_else(|| io::Error::other(error))))
             }
             None => Poll::Pending,
         }
@@ -1130,6 +1147,20 @@ impl AsyncRead for ImpersonateStream {
             }
             return Poll::Ready(Ok(()));
         }
+        #[cfg(feature = "test-hooks")]
+        if let Some(pause) = &self.pauses.for_stream(&self).empty_read {
+            let empty = {
+                let state = self
+                    .response
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                state.queue.is_empty() && !state.done
+            };
+            if empty && self.dispatched {
+                pause.arrive_and_wait();
+            }
+        }
         let next = {
             let mut state = self
                 .response
@@ -1152,7 +1183,10 @@ impl AsyncRead for ImpersonateStream {
                 self.current = Some((chunk, 0));
                 self.poll_read(cx, buf)
             }
-            Some(Err(error)) => Poll::Ready(Err(error)),
+            // bn-1ek8s: the gate may have closed since the check above.
+            Some(Err(error)) => Poll::Ready(Err(
+                crate::browser::gate::refusal_behind_failure().unwrap_or(error)
+            )),
             None => Poll::Pending,
         }
     }
@@ -1534,5 +1568,177 @@ mod tests {
             TransactionEvidence::Dormant,
             "the authoritative stop won before physical dispatch"
         );
+    }
+
+    /// One plain request to `address` through the transport.
+    fn transport_request(
+        gate: &teapot_impersonate::AuthorizationGate,
+        address: std::net::SocketAddr,
+    ) -> teapot_impersonate::Request {
+        let scope = teapot_impersonate::RequestScope {
+            profile: teapot_impersonate::BrowserProfile::parse_configured("chrome-149")
+                .expect("profile"),
+            method: teapot_impersonate::Method::Get,
+            framing: BodyFraming::None,
+            scheme: "http".to_owned(),
+            tls_server_name: "turns.example.test".to_owned(),
+            checked_addr: address,
+            host_header: "turns.example.test".to_owned(),
+            path_and_query: "/".to_owned(),
+            user_agent: String::new(),
+            headers: Vec::new(),
+            accept_invalid_certificate: false,
+        };
+        teapot_impersonate::Request {
+            authorization: gate.authorize_for(HANG_GUARD, &scope).expect("authorize"),
+            scope,
+            body: Vec::new(),
+            alpn: teapot_impersonate::AlpnPolicy::Profile,
+            body_idle: HANG_GUARD,
+        }
+    }
+
+    const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// A host that counts the requests it reads; it answers them, or holds
+    /// them until its test ends.
+    fn lab_host(
+        answers: bool,
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::mpsc::Receiver<std::net::TcpStream>,
+    ) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind lab host");
+        let address = listener.local_addr().expect("lab address");
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let stream = stream.expect("a connection");
+                let mut stream = teapot_test_support::sock::bounded_within(stream, HANG_GUARD);
+                let mut head = Vec::new();
+                let mut byte = [0_u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if stream.read(&mut byte).expect("read the head") == 0 {
+                        break;
+                    }
+                    head.push(byte[0]);
+                }
+                if answers {
+                    let ok = b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+                    stream.write_all(ok).expect("answer");
+                }
+                if seen_tx.send(stream.into_inner()).is_err() {
+                    return;
+                }
+            }
+        });
+        (address, seen_rx)
+    }
+
+    /// Work a stop reaches between two others. While the stop cancels it,
+    /// the transport's one thread runs whole exchanges with another host, so
+    /// whatever the stop already let go on there has gone on.
+    struct TransportCatchesUp {
+        gate: teapot_impersonate::AuthorizationGate,
+        client: Arc<teapot_impersonate::ImpersonateClient>,
+        elsewhere: std::net::SocketAddr,
+    }
+
+    impl crate::stop::DispatchCancel for TransportCatchesUp {
+        fn cancel_dispatch(&self) -> bool {
+            for _ in 0..3 {
+                let request = transport_request(&self.gate, self.elsewhere);
+                let answer = self
+                    .client
+                    .reserve_owned(&request.scope)
+                    .and_then(|permit| permit.send_controlled(request, &RequestCancellation::new()))
+                    .expect("an exchange with another host");
+                assert_eq!(answer.status, 204);
+            }
+            false
+        }
+
+        fn wake_dispatch(&self) {}
+    }
+
+    /// bn-1ek8s: a stop reaches the request that holds its host's one turn,
+    /// then other work, then the request waiting for that turn. The first
+    /// must not give its turn to the last while the stop is on its way:
+    /// that request would be sent by the stop itself.
+    #[test]
+    fn a_stop_never_starts_the_request_waiting_for_a_turn_it_frees() {
+        let clock = SystemClock::shared();
+        let settings = GateSettings {
+            required: false,
+            relay: RelayPolicy::Allow,
+        };
+        let stop = StopController::new(Gate::unbound(settings, clock.clone()), clock);
+        let admit = |label: &str| {
+            stop.admit(Work::new(WorkKind::Replay, label))
+                .expect("admit ticket")
+        };
+        let gate = teapot_impersonate::AuthorizationGate::new();
+        let client = Arc::new(
+            teapot_impersonate::ImpersonateClient::spawn_with(
+                gate.clone(),
+                &[],
+                teapot_impersonate::Concurrency {
+                    per_host: 1,
+                    // Room for the waiting request and for an exchange that
+                    // starts while the one before it is still ending.
+                    queue: 8,
+                },
+            )
+            .expect("transport"),
+        );
+        let (held_host, seen) = lab_host(false);
+        let (elsewhere, _answered) = lab_host(true);
+
+        let start = |label: &str| {
+            let ticket = admit(label);
+            let cancellation = RequestCancellation::new();
+            let cancel: crate::stop::DispatchCancelHandle = Arc::new(cancellation.clone());
+            bind_ticket_control(&cancel, &ticket);
+            let (client, control) = (Arc::clone(&client), cancellation.clone());
+            let request = transport_request(&gate, held_host);
+            let sender = std::thread::spawn(move || {
+                client
+                    .reserve_owned(&request.scope)
+                    .and_then(|permit| permit.send_controlled(request, &control))
+                    .map(|response| response.status)
+            });
+            (ticket, cancel, cancellation, sender)
+        };
+        let first = start("holds the turn");
+        let _held = seen.recv_timeout(HANG_GUARD).expect("the first request");
+        let between = admit("between the two");
+        let catches_up: crate::stop::DispatchCancelHandle = Arc::new(TransportCatchesUp {
+            gate: gate.clone(),
+            client: Arc::clone(&client),
+            elsewhere,
+        });
+        bind_ticket_control(&catches_up, &between);
+        let second = start("waits for the turn");
+        assert!(
+            client.wait_until_waiting_for_turn(1, HANG_GUARD),
+            "the second request waits for the host's one turn"
+        );
+
+        let stopped = stop.stop(StopReason::Operator, "stop with a request in line");
+
+        let known: Vec<_> = stopped
+            .cancelled
+            .iter()
+            .map(|cancelled| cancelled.sent_before_stop_known)
+            .collect();
+        assert_eq!(known, [false, true, true], "only the first was sent");
+        first.3.join().expect("first sender").expect_err("stopped");
+        let error = second.3.join().expect("second sender");
+        let error = error.expect_err("the waiting request is stopped");
+        assert!(error.contains("waited for a turn"), "{error}");
+        assert_eq!(first.2.evidence(), TransactionEvidence::Started);
+        assert_eq!(second.2.evidence(), TransactionEvidence::Dormant);
+        assert!(seen.try_recv().is_err(), "the host saw one request");
     }
 }

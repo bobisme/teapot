@@ -191,6 +191,21 @@ fn gate_cut(ticket: &Ticket, revoked: Revoked) -> Read {
     }
 }
 
+/// The cut behind a failed wait on the stream, if one came (bn-1ek8s).
+///
+/// [`Ticket::cut`] and [`Lease::cut`] ask for a cut before they poll the
+/// stream. A cut that lands during that poll also cancels an alternate
+/// transport, whose own error then ends the wait first. The cut is
+/// published under the lock it cancels the transport under, so asking again
+/// after the failure always finds it.
+fn cut_behind_failure(ticket: &Ticket, pass_lease: &Lease) -> Option<Read> {
+    ticket.interruption().map(Read::Stopped).or_else(|| {
+        pass_lease
+            .revocation()
+            .map(|revoked| gate_cut(ticket, revoked))
+    })
+}
+
 /// Why a request flush failed. The words depend on whether a server can
 /// have been involved, which only the caller knows (bn-6rnb).
 enum Flush {
@@ -2136,7 +2151,8 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             Err(interruption) => Err(Flush::Cut(Read::Stopped(interruption))),
             Ok(Err(revoked)) => Err(Flush::Cut(gate_cut(ticket, revoked))),
             Ok(Ok(Err(_))) => Err(Flush::TimedOut),
-            Ok(Ok(Ok(Err(error)))) => Err(Flush::Failed(error.to_string())),
+            Ok(Ok(Ok(Err(error)))) => Err(cut_behind_failure(ticket, pass_lease)
+                .map_or_else(|| Flush::Failed(error.to_string()), Flush::Cut)),
             Ok(Ok(Ok(Ok(())))) => Ok(()),
         }
     }
@@ -2198,7 +2214,9 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                     0
                 }
                 Ok(Ok(Ok(Err(error)))) => {
-                    return Read::Unknown(format!("the connection was lost: {error}"));
+                    return cut_behind_failure(ticket, pass_lease).unwrap_or_else(|| {
+                        Read::Unknown(format!("the connection was lost: {error}"))
+                    });
                 }
             };
             if n == 0 {

@@ -18,7 +18,7 @@ use teapot_engine::gate::window::RequestTime;
 use teapot_engine::replay::outcome::Outcome;
 use teapot_engine::replay::{Message, Send as Replay};
 use teapot_engine::stop::StopReason;
-use teapot_engine::upstream::impersonate::ImpersonateBackend;
+use teapot_engine::upstream::impersonate::{DispatchPause, ImpersonateBackend, StreamPauses};
 use teapot_impersonate::Concurrency;
 use teapot_lab::clock::LabClock;
 use teapot_test_support::sock::bounded_within;
@@ -458,6 +458,115 @@ fn a_stop_ends_a_replay_waiting_for_a_turn_with_nothing_sent() {
         .expect("the first replay ends");
     let counts = settled(&lab);
     assert_eq!((counts.seen, counts.most), (1, 1), "{counts:?}");
+}
+
+/// bn-1ek8s: a stop that lands while the engine is inside its poll of the
+/// stream also cancels the transport, whose error is then there first. A
+/// request not yet started is still reported as stopped, exactly unsent.
+#[test]
+fn a_stop_inside_the_flush_poll_is_reported_as_the_stop() {
+    let (address, lab) = h1_lab(usize::MAX);
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let (backend, start) = ImpersonateBackend::spawn_start_decision_paused_for_test("chrome-149")
+        .expect("start-decision-paused backend");
+    let pauses = StreamPauses {
+        after_spawn: Some(DispatchPause::default()),
+        worker_done: Some(DispatchPause::default()),
+        ungated: true,
+        ..StreamPauses::default()
+    };
+    let backend = backend.with_stream_pauses_for_test(pauses.clone());
+    let (replay, stop) = replay_client_with_stop_and_time(
+        clock,
+        &gate,
+        backend_choice(),
+        backend,
+        address,
+        DORMANT_TIME,
+    );
+    let request = get(address, Scheme::Http, "/stopped");
+    let sender =
+        thread::spawn(move || on_runtime(async move |cx| replay.send(&cx, &request).await));
+
+    let in_poll = pauses.after_spawn.expect("seam");
+    let transport_ended = pauses.worker_done.expect("seam");
+    in_poll.wait_until_arrived();
+    start.wait_until_arrived();
+    stop.stop(StopReason::Operator, "stop inside the flush's poll");
+    start.release();
+    transport_ended.wait_until_arrived();
+    transport_ended.release();
+    in_poll.release();
+
+    let sent = sender.join().expect("sender");
+    let sent = sent.expect("a stop is a recorded outcome");
+    let hop = sent.hops.first().expect("one hop");
+    let Outcome::Stopped { interruption } = &hop.outcome else {
+        panic!("{hop:?}");
+    };
+    assert_eq!(interruption.reason, StopReason::Operator);
+    assert_eq!(interruption.sent_before_stop, 0);
+    assert!(interruption.sent_before_stop_known, "{hop:?}");
+    assert!(hop.sent_bytes_known, "{hop:?}");
+    assert_eq!(settled(&lab).seen, 0, "the host saw nothing");
+}
+
+/// bn-1ek8s: the same inside a read of the response's body: the request was
+/// sent, so its outcome is unknown, and the reason is the stop.
+#[test]
+fn a_stop_inside_a_body_read_poll_is_reported_as_the_stop() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind lab host");
+    let address = listener.local_addr().expect("lab address");
+    let peer = thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("one connection");
+        let mut stream = bounded_within(stream, HANG_GUARD);
+        assert!(read_head(&mut stream), "one request");
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nok")
+            .expect("a head and a part of the body");
+        // The stop closes the connection.
+        assert!(!read_head(&mut stream), "no second request");
+    });
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let pauses = StreamPauses {
+        worker_done: Some(DispatchPause::default()),
+        empty_read: Some(DispatchPause::default()),
+        ungated: true,
+        ..StreamPauses::default()
+    };
+    let backend = ImpersonateBackend::spawn("chrome-149", &[])
+        .expect("backend")
+        .with_stream_pauses_for_test(pauses.clone());
+    let (replay, stop) = replay_client_with_stop_and_time(
+        clock,
+        &gate,
+        backend_choice(),
+        backend,
+        address,
+        LONG_TIME,
+    );
+    let request = get(address, Scheme::Http, "/stopped");
+    let sender =
+        thread::spawn(move || on_runtime(async move |cx| replay.send(&cx, &request).await));
+
+    let in_poll = pauses.empty_read.expect("seam");
+    let transport_ended = pauses.worker_done.expect("seam");
+    in_poll.wait_until_arrived();
+    stop.stop(StopReason::Operator, "stop inside the body's poll");
+    transport_ended.wait_until_arrived();
+    transport_ended.release();
+    in_poll.release();
+
+    let sent = sender.join().expect("sender").expect("a recorded outcome");
+    let hop = sent.hops.first().expect("one hop");
+    let Outcome::Unknown { reason } = &hop.outcome else {
+        panic!("{hop:?}");
+    };
+    assert!(reason.contains("stop inside the body's poll"), "{reason}");
+    assert!(!hop.sent_bytes_known, "{hop:?}");
+    peer.join().expect("lab host");
 }
 
 /// bn-8og9q: with the host's one turn taken and no room to wait, a replay

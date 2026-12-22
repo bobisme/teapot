@@ -539,12 +539,20 @@ pub enum Resumed {
 pub type OnInterrupt = Box<dyn FnOnce(&Interruption) + Send>;
 
 /// Typed per-transaction cancellation registered with authoritative stop and
-/// pass state. Implementations must be nonblocking: they run while the
-/// authoritative cell lock is held, before interruption/revocation is
-/// published.
+/// pass state. Implementations must be nonblocking.
+///
+/// bn-1ek8s: it has two steps because one stop cancels many transactions.
+/// A transaction that ends frees its host's turn for the next one waiting,
+/// so every transaction a stop reaches is cancelled before any is woken;
+/// else the stop itself would send the one next in line.
 pub(crate) trait DispatchCancel: Send + Sync {
-    /// Cancels the worker and reports whether it may already have emitted.
+    /// Decides the cancellation and reports whether the worker may already
+    /// have emitted. Runs while the authoritative cell lock is held, before
+    /// interruption/revocation is published, and must wake nothing.
     fn cancel_dispatch(&self) -> bool;
+    /// Wakes the worker to end the transaction. Runs outside the cell lock,
+    /// once everything the same stop reaches is cancelled.
+    fn wake_dispatch(&self);
 }
 
 #[cfg(feature = "impersonate")]
@@ -586,8 +594,11 @@ struct Cell {
     state: Mutex<CellState>,
 }
 
+#[must_use = "the work is interrupted, but nothing is woken until `Cell::notify`"]
 struct PendingInterrupt {
     interruption: Interruption,
+    /// The dispatches cancelled and not yet woken (bn-1ek8s).
+    dispatches: Vec<Arc<dyn DispatchCancel>>,
     waker: Option<Waker>,
     on_interrupt: Option<OnInterrupt>,
 }
@@ -612,7 +623,8 @@ impl Cell {
         state.interrupted.clone()
     }
 
-    /// Sets the interruption before any tasks or callbacks are woken.
+    /// Sets the interruption before any tasks, transports or callbacks are
+    /// woken ([`Self::notify`]).
     fn mark_interrupted(
         &self,
         reason: StopReason,
@@ -623,13 +635,15 @@ impl Cell {
         if state.interrupted.is_some() {
             return None;
         }
+        // Nothing registers once `interrupted` is set, so the list ends here.
+        let dispatches: Vec<_> = std::mem::take(&mut state.dispatch_cancels)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
         let mut sent_before_stop_known = true;
-        state.dispatch_cancels.retain(|cancel| {
-            cancel.upgrade().is_some_and(|cancel| {
-                sent_before_stop_known &= !cancel.cancel_dispatch();
-                true
-            })
-        });
+        for dispatch in &dispatches {
+            sent_before_stop_known &= !dispatch.cancel_dispatch();
+        }
         let interruption = Interruption {
             reason,
             message: message.to_owned(),
@@ -640,6 +654,7 @@ impl Cell {
         state.interrupted = Some(interruption.clone());
         Some(PendingInterrupt {
             interruption,
+            dispatches,
             waker: state.waker.take(),
             on_interrupt: state.on_interrupt.take(),
         })
@@ -648,9 +663,13 @@ impl Cell {
     fn notify(&self, pending: PendingInterrupt) -> Cancelled {
         let PendingInterrupt {
             interruption,
+            dispatches,
             waker,
             on_interrupt,
         } = pending;
+        for dispatch in dispatches {
+            dispatch.wake_dispatch();
+        }
         if let Some(waker) = waker {
             waker.wake();
         }
@@ -1388,7 +1407,9 @@ impl Ticket {
     pub(crate) fn bind_dispatch_cancel(&self, cancel: &DispatchCancelHandle) {
         let mut state = self.cell.lock();
         if state.interrupted.is_some() {
+            drop(state);
             let _ = cancel.cancel_dispatch();
+            cancel.wake_dispatch();
         } else {
             state.dispatch_cancels.push(Arc::downgrade(cancel));
         }

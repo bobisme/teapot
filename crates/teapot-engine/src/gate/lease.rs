@@ -158,6 +158,27 @@ impl std::fmt::Debug for CellState {
     }
 }
 
+/// What a revoked lease still has to wake. bn-1ek8s: a sweep revokes every
+/// lease it ends before it wakes any, or the first transaction to end gives
+/// its host's turn to one the sweep has not reached
+/// ([`crate::stop::DispatchCancel`]).
+#[must_use = "the lease is revoked, but its relay sleeps until `notify`"]
+struct PendingRevoke {
+    dispatches: Vec<Arc<dyn crate::stop::DispatchCancel>>,
+    waker: Option<Waker>,
+}
+
+impl PendingRevoke {
+    fn notify(self) {
+        for dispatch in self.dispatches {
+            dispatch.wake_dispatch();
+        }
+        if let Some(waker) = self.waker {
+            waker.wake();
+        }
+    }
+}
+
 impl Cell {
     fn lock(&self) -> MutexGuard<'_, CellState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -175,26 +196,25 @@ impl Cell {
         state.revoked.clone()
     }
 
-    /// Revokes; false when it already was.
-    fn revoke(&self, revoked: Revoked) -> bool {
-        let waker = {
-            let mut state = self.lock();
-            if state.revoked.is_some() {
-                return false;
-            }
-            state.dispatch_cancels.retain(|cancel| {
-                cancel.upgrade().is_some_and(|cancel| {
-                    let _ = cancel.cancel_dispatch();
-                    true
-                })
-            });
-            state.revoked = Some(revoked);
-            state.waker.take()
-        };
-        if let Some(waker) = waker {
-            waker.wake();
+    /// Revokes, and wakes nobody yet; `None` when it already was revoked.
+    fn revoke(&self, revoked: Revoked) -> Option<PendingRevoke> {
+        let mut state = self.lock();
+        if state.revoked.is_some() {
+            return None;
         }
-        true
+        // Nothing registers once `revoked` is set, so the list ends here.
+        let dispatches: Vec<_> = std::mem::take(&mut state.dispatch_cancels)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for dispatch in &dispatches {
+            let _ = dispatch.cancel_dispatch();
+        }
+        state.revoked = Some(revoked);
+        Some(PendingRevoke {
+            dispatches,
+            waker: state.waker.take(),
+        })
     }
 
     /// Wakes the relay without revoking (the deadline moved).
@@ -328,7 +348,9 @@ impl Lease {
         };
         let mut state = held.cell.lock();
         if state.revoked.is_some() {
+            drop(state);
             let _ = cancel.cancel_dispatch();
+            cancel.wake_dispatch();
         } else {
             state.dispatch_cancels.push(Arc::downgrade(cancel));
         }
@@ -497,8 +519,10 @@ impl Gate {
                 cell,
             }),
         };
-        if let Some(held) = &lease.held {
-            self.judge_lease(&held.cell, None);
+        if let Some(held) = &lease.held
+            && let Some(pending) = self.judge_lease(&held.cell, None)
+        {
+            pending.notify();
         }
         lease
     }
@@ -544,36 +568,38 @@ impl Gate {
             moved
         };
         let cells: Vec<Arc<Cell>> = self.inner.leases.live().values().cloned().collect();
-        let mut revoked = 0;
+        let mut revoked = Vec::new();
         for cell in &cells {
-            if self.judge_lease(cell, stop.as_ref()) {
-                revoked += 1;
+            if let Some(pending) = self.judge_lease(cell, stop.as_ref()) {
+                revoked.push(pending);
             } else if moved {
                 // `valid_until` moved earlier: the relay re-arms its timer.
                 cell.nudge();
             }
         }
-        revoked
+        let count = revoked.len();
+        for pending in revoked {
+            pending.notify();
+        }
+        count
     }
 
-    /// Revokes `cell` when the live gate no longer admits it; true when it
-    /// did now.
-    fn judge_lease(&self, cell: &Cell, stop: Option<&Stop>) -> bool {
+    /// Revokes `cell` when the live gate no longer admits it, and gives what
+    /// to wake then; `None` when it did not revoke it now.
+    fn judge_lease(&self, cell: &Cell, stop: Option<&Stop>) -> Option<PendingRevoke> {
         let Err(refusal) = self.probe_address(cell.addr, cell.permit.as_ref(), cell.name.as_ref())
         else {
-            return false;
+            return None;
         };
         let stop = stop.cloned().or_else(|| match &*self.lock() {
             State::Bound(bound) => bound.stop.clone(),
             State::Unbound | State::Failed { .. } => None,
         });
         let reason = RevokeReason::of(stop.as_ref());
-        if !cell.revoke(Revoked {
+        let pending = cell.revoke(Revoked {
             reason,
             refusal: Box::new(refusal),
-        }) {
-            return false;
-        }
+        })?;
         tracing::info!(reason = reason.tag(), "connection closed by the pass gate");
         *self
             .inner
@@ -583,7 +609,7 @@ impl Gate {
             .unwrap_or_else(PoisonError::into_inner)
             .entry(reason.tag())
             .or_insert(0) += 1;
-        true
+        Some(pending)
     }
 }
 
@@ -597,6 +623,86 @@ mod tests {
     use crate::gate::refusal::{Refusal, RefusalCode};
     use crate::gate::{Gate, GateSettings, RelayPolicy};
     use crate::stop::{DispatchCancel, DispatchCancelHandle};
+
+    /// Records its steps, by name.
+    struct StepWitness {
+        name: usize,
+        steps: Arc<Mutex<Vec<(&'static str, usize)>>>,
+    }
+
+    impl StepWitness {
+        fn note(&self, step: &'static str) {
+            self.steps.lock().expect("steps").push((step, self.name));
+        }
+    }
+
+    impl DispatchCancel for StepWitness {
+        fn cancel_dispatch(&self) -> bool {
+            self.note("cancel");
+            false
+        }
+
+        fn wake_dispatch(&self) {
+            self.note("wake");
+        }
+    }
+
+    /// bn-1ek8s: a sweep cancels the transactions of every lease it ends
+    /// before it wakes any: the first to end frees its host's turn for the
+    /// next in line.
+    #[test]
+    fn a_sweep_cancels_every_dispatch_before_it_wakes_one() {
+        let gate = Gate::failed(
+            "missing.pass.toml".into(),
+            Refusal::new(RefusalCode::PassRequired, "test refusal"),
+            GateSettings {
+                required: true,
+                relay: RelayPolicy::Block,
+            },
+            SystemClock::shared(),
+        );
+        let steps = Arc::new(Mutex::new(Vec::new()));
+        let held: Vec<_> = (0..3)
+            .map(|name| {
+                let cell = Arc::new(Cell {
+                    addr: "127.0.0.1:443".parse().expect("address"),
+                    permit: None,
+                    name: None,
+                    state: Mutex::new(CellState::default()),
+                });
+                let id = name as u64;
+                gate.inner.leases.live().insert(id, Arc::clone(&cell));
+                let lease = Lease {
+                    held: Some(Held {
+                        gate: gate.clone(),
+                        id,
+                        cell,
+                    }),
+                };
+                let cancel: DispatchCancelHandle = Arc::new(StepWitness {
+                    name,
+                    steps: Arc::clone(&steps),
+                });
+                lease.bind_dispatch_cancel(&cancel);
+                (lease, cancel)
+            })
+            .collect();
+
+        assert_eq!(gate.sweep(), 3, "the gate refuses every lease");
+
+        assert_eq!(
+            *steps.lock().expect("steps"),
+            [
+                ("cancel", 0),
+                ("cancel", 1),
+                ("cancel", 2),
+                ("wake", 0),
+                ("wake", 1),
+                ("wake", 2),
+            ]
+        );
+        assert!(held.iter().all(|(lease, _)| lease.revocation().is_some()));
+    }
 
     struct LockWitness {
         cell: Weak<Cell>,
@@ -615,6 +721,8 @@ mod tests {
                 .store(under_lock, Ordering::Release);
             false
         }
+
+        fn wake_dispatch(&self) {}
     }
 
     #[test]
@@ -647,10 +755,12 @@ mod tests {
         let cancel: DispatchCancelHandle = witness.clone();
         lease.bind_dispatch_cancel(&cancel);
 
-        assert!(cell.revoke(Revoked {
+        cell.revoke(Revoked {
             reason: RevokeReason::Narrowed,
-            refusal: Box::new(Refusal::new(RefusalCode::PassRequired, "test revocation",)),
-        }));
+            refusal: Box::new(Refusal::new(RefusalCode::PassRequired, "test revocation")),
+        })
+        .expect("revoked now")
+        .notify();
 
         assert!(witness.called.load(Ordering::Acquire));
         assert!(

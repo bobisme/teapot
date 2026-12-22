@@ -1176,14 +1176,32 @@ impl RequestCancellation {
     }
 
     /// Cancels the request and any response wait owned by the worker.
+    #[allow(
+        clippy::must_use_candidate,
+        reason = "most callers only want the cancellation"
+    )]
     pub fn cancel(&self) -> TransactionEvidence {
-        let evidence = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.cancelled = true;
-            state.evidence
-        };
-        self.control.set();
+        let evidence = self.decide_cancel();
+        self.wake_cancelled();
         evidence
+    }
+
+    /// The first half of [`Self::cancel`]: from now on the request never
+    /// starts, but the worker is not told yet, so a request in flight still
+    /// holds its host's turn. Follow it with [`Self::wake_cancelled`].
+    ///
+    /// bn-1ek8s: a control that cancels several requests decides all of them
+    /// before it wakes any. The first one woken gives its turn to the next in
+    /// line, which must be cancelled by then or it is sent.
+    pub fn decide_cancel(&self) -> TransactionEvidence {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.cancelled = true;
+        state.evidence
+    }
+
+    /// The second half of [`Self::cancel`]: the worker ends the request.
+    pub fn wake_cancelled(&self) {
+        self.control.set();
     }
 
     /// The strongest physical/action evidence published by the worker.
@@ -1911,6 +1929,11 @@ async fn send_one(
     };
 
     drop(waiting);
+    // bn-1ek8s: a turn freed by a control that is still cancelling others
+    // ([`RequestCancellation::decide_cancel`]) starts nothing it decided.
+    if cancellation.is_cancelled() {
+        return Err("impersonate request was cancelled while it waited for a turn".to_owned());
+    }
     // bn-10k0i: up to the response head, the authorization's deadlines
     // bound the exchange (the connect deadline it was granted for, and any
     // dispatch deadline), with every control.

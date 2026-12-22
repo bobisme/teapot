@@ -159,9 +159,24 @@ impl std::fmt::Display for CloseCause {
     }
 }
 
+/// The two steps of a close's cancellation ([`Ticket::on_close`]).
+///
+/// bn-1ek8s: a close runs the first for every registration before it runs
+/// the second for any. Work that ends can let other work of the same
+/// generation go on (the `impersonate` transport's turns on a host), which
+/// must be cancelled by then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseStep {
+    /// Decide the cancellation; wake nothing. Must not block or call the
+    /// gate: the registrations' lock is held.
+    Cancel,
+    /// Wake the cancelled work so that it ends.
+    Wake,
+}
+
 /// A cancellation a close runs ([`Ticket::on_close`]).
 #[derive(Clone)]
-struct Cancel(Arc<dyn Fn() + Send + Sync>);
+struct Cancel(Arc<dyn Fn(CloseStep) + Send + Sync>);
 
 impl std::fmt::Debug for Cancel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -489,7 +504,25 @@ impl SandboxGate {
                 .clone();
             *record.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((ended, cause.clone()));
         }
-        self.0.state.fetch_and(!1, Ordering::SeqCst);
+        // A registration checks its ticket under this lock: one made before
+        // the flip is cancelled here; one after it is refused. bn-1ek8s: the
+        // flip comes under the lock too, after every cancellation is decided:
+        // a task that sees its ticket revoked drops its request, and what
+        // that lets go on is already cancelled.
+        let cancels = {
+            let mut registered = self
+                .0
+                .cancels
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let cancels = std::mem::take(&mut *registered);
+            for cancel in cancels.values() {
+                (cancel.0)(CloseStep::Cancel);
+            }
+            self.0.state.fetch_and(!1, Ordering::SeqCst);
+            drop(registered);
+            cancels
+        };
         // Every effect that took its permit before the flip has finished
         // once this returns; one after it sees the flip and does nothing.
         self.wait_for_permits();
@@ -497,17 +530,8 @@ impl SandboxGate {
             listener.deactivate();
         }
         drop(listeners);
-        // A registration checks its ticket under this lock: one made before
-        // the flip above is here; one after it was refused.
-        let cancels = std::mem::take(
-            &mut *self
-                .0
-                .cancels
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
         for cancel in cancels.into_values() {
-            (cancel.0)();
+            (cancel.0)(CloseStep::Wake);
         }
         let wakers =
             std::mem::take(&mut *self.0.wakers.lock().unwrap_or_else(PoisonError::into_inner));
@@ -641,13 +665,13 @@ impl Ticket {
     }
 
     /// Registers `cancel` to run, synchronously, in the [`SandboxGate::close`]
-    /// that ends this ticket's generation; `None` (and `cancel` never runs)
+    /// that ends this ticket's generation, once for each [`CloseStep`]; `None` (and `cancel` never runs)
     /// when the ticket is no longer valid. The registration ends when the
     /// returned guard drops. Work that starts on another thread (the
     /// `impersonate` worker) binds its cancellation here, so the close takes
     /// part in that work's own cancel-or-start decision.
     #[must_use]
-    pub fn on_close(&self, cancel: Arc<dyn Fn() + Send + Sync>) -> Option<OnClose> {
+    pub fn on_close(&self, cancel: Arc<dyn Fn(CloseStep) + Send + Sync>) -> Option<OnClose> {
         let mut cancels = self
             .gate
             .0
@@ -892,6 +916,26 @@ pub fn refusal() -> io::Error {
 pub fn refusal_if_revoked() -> Option<io::Error> {
     let revoked = CURRENT.with(|c| c.borrow().as_ref().is_some_and(|t| !t.valid()));
     revoked.then(refusal)
+}
+
+/// [`refusal_if_revoked`] for failed work bound by [`Ticket::on_close`].
+///
+/// bn-1ek8s: a close cancels such work before it revokes the ticket, so
+/// this waits for a close that is between the two. A failure the close
+/// caused always gives its refusal.
+#[must_use]
+pub fn refusal_behind_failure() -> Option<io::Error> {
+    if let Some(ticket) = current_ticket() {
+        drop(
+            ticket
+                .gate
+                .0
+                .cancels
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+    }
+    refusal_if_revoked()
 }
 
 /// Ready with the gate's refusal ([`refusal`]: the polling gated task's
@@ -1383,10 +1427,12 @@ mod tests {
         gate.open();
         let ticket = gate.ticket().expect("open");
         let ran = Arc::new(AtomicU64::new(0));
-        let counter = |ran: &Arc<AtomicU64>| -> Arc<dyn Fn() + Send + Sync> {
+        let counter = |ran: &Arc<AtomicU64>| -> Arc<dyn Fn(CloseStep) + Send + Sync> {
             let ran = Arc::clone(ran);
-            Arc::new(move || {
-                ran.fetch_add(1, Ordering::SeqCst);
+            Arc::new(move |step| {
+                if step == CloseStep::Wake {
+                    ran.fetch_add(1, Ordering::SeqCst);
+                }
             })
         };
         let kept = ticket.on_close(counter(&ran)).expect("valid");
@@ -1402,6 +1448,40 @@ mod tests {
         );
         gate.close();
         assert_eq!(ran.load(Ordering::SeqCst), 1);
+        drop(kept);
+    }
+
+    /// bn-1ek8s: a close cancels everything registered before it wakes any
+    /// of it, and before a task can see its ticket revoked.
+    #[test]
+    fn a_close_cancels_every_registration_before_it_wakes_one() {
+        let gate = SandboxGate::new();
+        gate.open();
+        let ticket = gate.ticket().expect("open");
+        let steps = Arc::new(Mutex::new(Vec::new()));
+        let kept: Vec<_> = (0..3)
+            .map(|n| {
+                let (steps, seen) = (Arc::clone(&steps), ticket.clone());
+                ticket
+                    .on_close(Arc::new(move |step| {
+                        steps.lock().expect("steps").push((step, n, seen.valid()));
+                    }))
+                    .expect("valid")
+            })
+            .collect();
+        gate.close();
+        let (cancel, wake) = (CloseStep::Cancel, CloseStep::Wake);
+        assert_eq!(
+            *steps.lock().expect("steps"),
+            [
+                (cancel, 0, true),
+                (cancel, 1, true),
+                (cancel, 2, true),
+                (wake, 0, false),
+                (wake, 1, false),
+                (wake, 2, false),
+            ]
+        );
         drop(kept);
     }
 

@@ -3374,6 +3374,275 @@ fn a_job_stop_ends_its_request_waiting_for_a_turn_with_nothing_sent() {
     job_request_behind_a_held_request(BehindHeld::JobStop);
 }
 
+/// What cuts a relayed request while the relay is inside a poll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PollCut {
+    /// An operator stop reaches a job's request.
+    JobStop,
+    /// The pass is revoked under an ordinary relayed request, which has no
+    /// stop ticket: only its lease ends it.
+    Revocation,
+}
+
+/// bn-1ek8s: one request through the relay, cut while the relay is
+/// inside its poll of the stream: of the flush (nothing started) or, with
+/// `in_body`, of a body read. The transport's own error is there before the
+/// relay looks again. Returns the client's bytes and the flow's transitions.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the job listener, the paused stream, the stop and the bus form one witness"
+)]
+fn relayed_request_cut_inside_a_poll(cut: PollCut, in_body: bool) -> (String, Vec<FlowTransition>) {
+    use teapot_engine::upstream::impersonate::{DispatchPause, StreamPauses};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let peer = in_body.then(|| {
+        let listener = listener.try_clone().expect("peer handle");
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("one checked connection");
+            let mut stream = bounded_within(stream, HANG_GUARD);
+            let mut request = Vec::new();
+            let mut piece = [0_u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut piece).expect("read request head");
+                assert_ne!(read, 0, "request head ended early");
+                request.extend_from_slice(&piece[..read]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nok")
+                .expect("a head and a part of the body");
+            // The stop closes the connection.
+            let _ = stream.read(&mut piece);
+        })
+    });
+
+    let clock = LabClock::default().shared();
+    let dir = tempfile::tempdir().expect("pass directory");
+    let pass_path = dir.path().join("engagement.pass.toml");
+    let gate = match cut {
+        PollCut::JobStop => unbound(clock.clone()),
+        PollCut::Revocation => {
+            std::fs::write(&pass_path, pass_text(address, false)).expect("pass");
+            std::fs::set_permissions(&pass_path, std::fs::Permissions::from_mode(0o600))
+                .expect("pass permissions");
+            Arc::new(load::open(
+                Some(&PassLocation {
+                    path: pass_path.clone(),
+                    source: PassSource::Flag,
+                }),
+                GateSettings {
+                    required: true,
+                    relay: RelayPolicy::Block,
+                },
+                clock.clone(),
+            ))
+        }
+    };
+    gate.scope().replace(exact_scope());
+    let stop = StopController::new((*gate).clone(), clock.clone());
+    let allocator = Allocator::off();
+    let jobs = Jobs::new(JobsParts {
+        stop: stop.clone(),
+        window: Window::new((*gate).clone(), stop.clone(), clock.clone(), DORMANT_TIME),
+        allocator: allocator.clone(),
+        clock: clock.clone(),
+        gate: (*gate).clone(),
+        scope: gate.scope().clone(),
+        instance: "impersonate-poll-stop-lab".to_owned(),
+        limits: JobLimits::default(),
+        records: MemoryRecords::new() as Arc<dyn JobRecords>,
+        challenge_host_limit: 3,
+        challenge_solve: true,
+    });
+    let pauses = StreamPauses {
+        after_spawn: (!in_body).then(DispatchPause::default),
+        empty_read: in_body.then(DispatchPause::default),
+        worker_done: Some(DispatchPause::default()),
+        ungated: true,
+        ..StreamPauses::default()
+    };
+    let (backend, start) = if in_body {
+        let backend = ImpersonateBackend::spawn("chrome-149", &[]).expect("backend");
+        (backend, None)
+    } else {
+        let (backend, start) =
+            ImpersonateBackend::spawn_start_decision_paused_for_test("chrome-149")
+                .expect("start-decision-paused backend");
+        (backend, Some(start))
+    };
+    let backend = backend.with_stream_pauses_for_test(pauses.clone());
+    let resolver = Arc::new(ScriptedResolver::new().script(HOST, [Step::answer([address.ip()])]));
+    let net = Arc::new(VirtualNet::new());
+    let inbound = net.listen("127.0.0.1:18087".parse().expect("virtual listener"));
+    let mut relay = RelayParts::new(Arc::clone(&gate), vec![inbound.addr()]);
+    relay.backends = backend_choice();
+    relay.impersonate = Some(backend);
+    let counters = Counters::shared();
+    let bus = EventBus::new(BusConfig::default(), counters.clone());
+    let events = bus.subscribe_thread(None);
+    let mut ctx = ConnContext::new(
+        clock,
+        Arc::clone(&resolver),
+        Arc::clone(&net),
+        ConnSettings::new(HANG_GUARD, HANG_GUARD),
+    )
+    .with_relay(relay);
+    ctx.allocator = allocator;
+    ctx.stop = Some(stop.clone());
+    ctx.bus = bus;
+    ctx.counters = counters;
+
+    // On its own thread: the relay's is held inside the poll.
+    let stopper = thread::spawn(move || {
+        let transport_ended = pauses.worker_done.expect("seam");
+        let in_poll = pauses.after_spawn.or(pauses.empty_read).expect("seam");
+        in_poll.wait_until_arrived();
+        if let Some(start) = &start {
+            start.wait_until_arrived();
+        }
+        match cut {
+            PollCut::JobStop => {
+                stop.stop(StopReason::Operator, "stop inside the relay's poll");
+            }
+            PollCut::Revocation => {
+                std::fs::write(&pass_path, pass_text(address, true)).expect("revoke pass");
+                assert!(
+                    !matches!(
+                        gate.recheck(),
+                        teapot_engine::gate::watch::Recheck::Unchanged
+                    ),
+                    "revocation must change the live gate"
+                );
+            }
+        }
+        if let Some(start) = &start {
+            start.release();
+        }
+        transport_ended.wait_until_arrived();
+        transport_ended.release();
+        in_poll.release();
+    });
+
+    let run_net = Arc::clone(&net);
+    let response = on_runtime(move |cx| async move {
+        let peers = run_net.start(&cx).expect("virtual network");
+        let handle = jobs
+            .start(&cx, JobSpec::new("crawl", json!({})).max_requests(1))
+            .await
+            .expect("job starts");
+        let role = match cut {
+            PollCut::JobStop => {
+                ctx.job = Some(Arc::new(JobTraffic::new(handle.job_ref(), Origin::Crawl)));
+                ListenerRole::Job(Origin::Crawl)
+            }
+            PollCut::Revocation => ListenerRole::Main,
+        };
+        let mut client = run_net.client(inbound.addr()).expect("job client");
+        let (server, _) = inbound.accept().await.expect("accept job client");
+        let mut relay_task = cx
+            .spawn(move |cx| async move {
+                Box::pin(serve_http1(
+                    &cx,
+                    &ctx,
+                    server,
+                    ConnInfo {
+                        facts: ConnectionFacts::default(),
+                        role,
+                        first: Vec::new(),
+                        inside_tunnel: false,
+                    },
+                ))
+                .await
+            })
+            .expect("relay task");
+        let request = format!(
+            "GET /stopped HTTP/1.1\r\nHost: {HOST}:{}\r\nUser-Agent: {FIREFOX_UA}\r\nConnection: close\r\n\r\n",
+            address.port()
+        );
+        client
+            .write_all(request.as_bytes())
+            .await
+            .expect("write job request");
+        let mut response = Vec::new();
+        let _ = client.read_to_end(&mut response).await;
+        relay_task.join(&cx).await.expect("relay ends");
+        drop(handle);
+        jobs.shutdown("poll stop test complete");
+        peers.stop(&cx).await;
+        response
+    });
+    stopper.join().expect("stopper");
+    if let Some(peer) = peer {
+        peer.join().expect("peer");
+    } else {
+        assert_no_peer(&listener);
+    }
+
+    events.ack();
+    let mut published = Vec::new();
+    events.drain_into(&mut published, usize::MAX);
+    let transitions = published
+        .into_iter()
+        .filter_map(|item| match item {
+            Item::Event(event) => match event.kind {
+                EventKind::Flow(flow) => Some(flow.transition),
+                _ => None,
+            },
+            Item::Gap(_) => None,
+        })
+        .collect();
+    (String::from_utf8_lossy(&response).into_owned(), transitions)
+}
+
+fn assert_tagged_stopped(transitions: &[FlowTransition]) {
+    assert!(
+        transitions.contains(&FlowTransition::Tagged("operator-stopped".to_owned())),
+        "the flow names the stop: {transitions:?}"
+    );
+}
+
+/// bn-1ek8s: the relay names a stop that landed inside its flush's poll, not
+/// the transport's cancellation error it caused.
+#[test]
+fn a_stop_inside_the_relay_s_flush_poll_is_answered_as_the_stop() {
+    let (response, transitions) = relayed_request_cut_inside_a_poll(PollCut::JobStop, false);
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    assert!(
+        response.contains("stop inside the relay's poll"),
+        "{response}"
+    );
+    assert_tagged_stopped(&transitions);
+}
+
+/// bn-1ek8s: the same for a stop inside a body read's poll.
+#[test]
+fn a_stop_inside_the_relay_s_body_read_poll_ends_the_flow_as_stopped() {
+    let (response, transitions) = relayed_request_cut_inside_a_poll(PollCut::JobStop, true);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert_tagged_stopped(&transitions);
+}
+
+/// bn-1ek8s: a pass revoked inside the relay's poll is named too, in the
+/// flush and in a body read. The request has no stop ticket.
+#[test]
+fn a_revocation_inside_the_relay_s_poll_ends_the_flow_as_revoked() {
+    for in_body in [false, true] {
+        let (response, transitions) =
+            relayed_request_cut_inside_a_poll(PollCut::Revocation, in_body);
+        let status = if in_body {
+            "HTTP/1.1 200"
+        } else {
+            "HTTP/1.1 403"
+        };
+        assert!(response.starts_with(status), "{in_body}: {response}");
+        assert!(
+            transitions.contains(&FlowTransition::Tagged("pass-stopped".to_owned())),
+            "{in_body}: the flow names the revocation: {transitions:?}"
+        );
+    }
+}
+
 // ---- bn-3a3c (review cr-11s8az, th-1daphz): the sandbox gate takes part in
 // the worker's cancel-or-start decision --------------------------------------
 
@@ -3437,6 +3706,7 @@ fn check_gate_cut(cut: GateCut, warm: bool, reopen: bool) {
         after_spawn: Some(DispatchPause::default()),
         worker: matches!(cut, GateCut::BeforeWorker).then(DispatchPause::default),
         worker_done: Some(DispatchPause::default()),
+        ..StreamPauses::default()
     };
     let backend = backend.with_stream_pauses_for_test(pauses.clone());
     let (replay, _stop) = replay_client_with_stop_and_time(

@@ -2056,7 +2056,20 @@ where
             let read = leg
                 .lease
                 .cut(self.cx, read_some(&mut leg.conn.stream, &mut chunk));
-            match watched(self.cx, watch, limit, read).await {
+            let got = watched(self.cx, watch, limit, read).await;
+            // bn-1ek8s: a stop or a revocation that landed during this read's
+            // poll cancelled the alternate transport under it: the cut ended
+            // the read, not the server (see `send`).
+            if matches!(&got, Watched::Done(Ok(Err(error))) if !is_cancelled(error)) {
+                let revoked = leg.lease.revocation();
+                if let Some(stopped) = fl.ticket.as_ref().and_then(|t| t.interruption()) {
+                    return self.stopped(fl, &stopped).await;
+                }
+                if let Some(revoked) = revoked {
+                    return self.revoked(fl, &revoked).await;
+                }
+            }
+            match got {
                 Watched::Done(Err(revoked)) => return self.revoked(fl, &revoked).await,
                 Watched::Done(Ok(Ok(0))) => leg.eof = true,
                 Watched::Done(Ok(Ok(n))) => {
@@ -2875,6 +2888,25 @@ where
             }
         };
         let got = watched(cx, watch, Some(limit), write).await;
+        // bn-1ek8s: a stop or a revocation that landed during the write's
+        // poll also cancels an alternate transport, whose own error then
+        // came first. The cut is published before that error can be seen, so
+        // it is found here and named, not the transport's failure.
+        let failed = matches!(
+            &got,
+            Watched::Done(Ok(Ok(
+                upload::Sent::Written(Err(error)) | upload::Sent::Answer(Err(error))
+            ))) if !is_cancelled(error)
+        );
+        let got = if !failed {
+            got
+        } else if let Some(stopped) = ticket.as_ref().and_then(|t| t.interruption()) {
+            Watched::Done(Err(stopped))
+        } else if let Some(revoked) = leg.lease.revocation() {
+            Watched::Done(Ok(Err(revoked)))
+        } else {
+            got
+        };
         #[cfg(feature = "impersonate")]
         {
             let cut = matches!(
