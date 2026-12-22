@@ -13,11 +13,19 @@
 //! ```text
 //! host (this test)
 //!  └ unshare -Urnpm --fork --kill-child --mount-proc sh lab.sh
-//!     └ ip link set lo up; unshare -U --map-user=UID role      uid UID again
+//!     └ mount --bind LAB/mnt /mnt; ip link set lo up
+//!       unshare -U --map-user=UID role                         uid UID again
 //!        ├ HTTP/1.1 testbed (127.0.0.1) and a decoy testbed
 //!        ├ UDP sinks for STUN and for the Alt-Svc QUIC port
 //!        └ teapot proxy start / browser --headless ... / proxy stop
 //! ```
+//!
+//! In the role's user namespace only UID is mapped, so `/` and `/tmp` belong to
+//! nobody it knows, and teapot refuses a temp directory for the browser there.
+//! The one in the profile must do, and its path has a limit (62 bytes) that the
+//! lab directory's own path is over. So the cache directory is `/mnt/XXXXXX`,
+//! a directory of the lab bound to `/mnt` in the lab's mount namespace
+//! (bn-ljjd8): the mount ends with the namespace, however the run ends.
 //!
 //! The PID namespace ends everything when the role ends (an orphaned
 //! browser included). The role writes what it saw to `result.json`; this
@@ -119,6 +127,49 @@ fn lab_runs_here() -> bool {
     needs(Facility::Chromium, browser).is_some() && has(Facility::PidNamespaces)
 }
 
+/// Where the lab directory's `mnt` is bound in the lab's mount namespace.
+const LAB_MOUNT: &str = "/mnt"; // skip-guard: a mount point, covered only inside the lab
+
+/// The lab's own name under [`LAB_MOUNT`]: the random end of its directory.
+fn lab_id(dir: &Path) -> &str {
+    dir.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.rsplit('-').next())
+        .expect("a lab directory NAME-XXXXXX")
+}
+
+/// `XDG_CACHE_HOME` in the lab: short, and naming this lab only.
+fn lab_cache(dir: &Path) -> PathBuf {
+    Path::new(LAB_MOUNT).join(lab_id(dir))
+}
+
+/// Fails, with the reason, when the lab's mount would hide a file it needs.
+fn assert_not_covered(needed: &[Option<&Path>]) {
+    for path in needed.iter().flatten() {
+        assert!(
+            !path.starts_with(LAB_MOUNT),
+            "the lab mounts over {LAB_MOUNT}, which holds {}",
+            path.display()
+        );
+    }
+}
+
+/// After the lab, on the host: no process names the lab's directory or its
+/// cache, and no browser profile is left.
+fn assert_nothing_left(dir: &Path) {
+    for path in [dir, &lab_cache(dir)] {
+        teapot_test_support::procs::wait_none_left(path, GUARD)
+            .expect("no process of the lab is left");
+    }
+    let cache = dir.join("mnt").join(lab_id(dir)).join("teapot");
+    let profiles = cache.join("browser-profiles");
+    // The browser ran, so its directory is there: the lab used this cache.
+    let left = fs::read_dir(&profiles)
+        .unwrap_or_else(|e| panic!("{}: {e}", profiles.display()))
+        .count();
+    assert_eq!(left, 0, "profiles left in {}", profiles.display());
+}
+
 fn id_of(flag: &str) -> String {
     let out = Command::new("id").arg(flag).output().expect("id");
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
@@ -146,7 +197,10 @@ fn creates_pid_namespace(outer: &[&str]) -> bool {
 fn only_a_lab_in_a_pid_namespace_drops_the_test_owner() {
     let namespaced = ["-Urnpm", "--fork", "--kill-child", "--mount-proc"];
     assert!(creates_pid_namespace(&namespaced), "chromium, chromium-h2");
-    assert!(!creates_pid_namespace(&["-Urn", "--kill-child"]), "playpen");
+    assert!(
+        !creates_pid_namespace(&["-Urnm", "--kill-child"]),
+        "playpen"
+    );
     assert!(creates_pid_namespace(&["--pid", "--fork"]));
     assert!(creates_pid_namespace(&["--pid=/proc/1/ns/pid"]));
     assert!(!creates_pid_namespace(&["--propagation", "private"]));
@@ -154,7 +208,8 @@ fn only_a_lab_in_a_pid_namespace_drops_the_test_owner() {
 
 /// Runs `entry` of this binary as a role in a fresh lab directory under
 /// `name`, inside a private network; returns the directory once the role
-/// wrote `result.json`.
+/// wrote `result.json`. `outer` must make a mount namespace (`-m`), where the
+/// lab's cache directory is mounted ([`lab_cache`]).
 pub fn run_lab(
     name: &str,
     entry: &str,
@@ -169,7 +224,9 @@ pub fn run_lab(
         .expect("tempdir")
         .keep();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod");
+    fs::create_dir_all(dir.join("mnt").join(lab_id(&dir))).expect("cache dir");
     let exe = teapot_test_support::test_binary();
+    assert_not_covered(&[Some(&dir), Some(&exe), chromium().as_deref()]);
     // bn-2sce: each role is bound to this test, except in a pid namespace,
     // where this test's pid means nothing (there `unshare --kill-child` and
     // the namespace's init end the roles).
@@ -203,7 +260,9 @@ pub fn run_lab(
     let script = format!(
         // Not `exec`: the shell stays, so its EXIT trap (the playpen lab's
         // origin) runs, and in a PID namespace it is init and reaps.
-        "set -eu\n{inner_script}\nunshare -U --map-user={} --map-group={} {role}\n",
+        // The mount is in the namespace `outer` made, never on the host.
+        "set -eu\nmount --bind {} {LAB_MOUNT}\n{inner_script}\nunshare -U --map-user={} --map-group={} {role}\n",
+        quote(&[dir.join("mnt").into()]),
         id_of("-u"),
         id_of("-g"),
     );
@@ -617,7 +676,9 @@ fn http2_lab_body(dir: &Path) -> Value {
         .prefix("tpi-h2-")
         .tempdir()
         .expect("runtime dir");
-    let world = World::at(dir).with_runtime(runtime.path());
+    let world = World::at(dir)
+        .with_runtime(runtime.path())
+        .with_cache(&lab_cache(dir));
     let chrome = chromium().expect("chromium");
     // skip-guard: a version for the lab's report
     let version = Command::new(&chrome).arg("--version").output().map_or_else(
@@ -690,7 +751,9 @@ fn lab_body(dir: &Path) -> Value {
         .tempdir()
         .expect("runtime dir");
     fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700)).expect("chmod");
-    let world = World::at(dir).with_runtime(runtime.path());
+    let world = World::at(dir)
+        .with_runtime(runtime.path())
+        .with_cache(&lab_cache(dir));
     let chrome = chromium().expect("chromium");
     // skip-guard: a version for the lab's report
     let version = Command::new(&chrome).arg("--version").output().map_or_else(
@@ -1320,14 +1383,7 @@ fn real_chromium_in_a_private_network() {
     );
 
     // Nothing left: no process of the run, no profile.
-    teapot_test_support::procs::wait_none_left(&dir, GUARD).expect("no process of the lab is left");
-    let profiles = dir.join(".cache/teapot/browser-profiles");
-    assert_eq!(
-        fs::read_dir(&profiles).map_or(0, Iterator::count),
-        0,
-        "profiles left in {}",
-        profiles.display()
-    );
+    assert_nothing_left(&dir);
     assert!(
         !dir.join(".config").exists(),
         "the browser wrote the HOME's .config"
@@ -1460,6 +1516,7 @@ fn real_chromium_http2_in_a_private_network() {
         "Chromium used: {} ({}) verified HTTP/2 on both legs",
         result["version"], result["chromium"]
     );
+    assert_nothing_left(&dir);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1508,7 +1565,9 @@ fn playpen_body(dir: &Path) -> Value {
         .tempdir()
         .expect("runtime dir");
     fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700)).expect("chmod");
-    let world = World::at(dir).with_runtime(runtime.path());
+    let world = World::at(dir)
+        .with_runtime(runtime.path())
+        .with_cache(&lab_cache(dir));
     let playpen = std::env::var_os("TEAPOT_PLAYPEN").expect("TEAPOT_PLAYPEN");
     let pw = playwright_dir().expect("playwright");
     // Playpen keeps the pass directory read-only to the command. The lab
@@ -1609,7 +1668,7 @@ fn real_chromium_under_playpen() {
     let dir = run_lab(
         "playpen",
         "interop_lab::role_playpen_client",
-        &["-Urn", "--kill-child"],
+        &["-Urnm", "--kill-child"],
         |role_of| {
             format!(
                 "ip link set lo up\n\
@@ -1694,12 +1753,6 @@ fn real_chromium_under_playpen() {
             .is_some_and(|e| e.contains("no-display")),
         "{headed:#}"
     );
-    teapot_test_support::procs::wait_none_left(&dir, GUARD).expect("no process of the lab is left");
-    let profiles = dir.join(".cache/teapot/browser-profiles");
-    assert_eq!(
-        fs::read_dir(&profiles).map_or(0, Iterator::count),
-        0,
-        "profiles left"
-    );
+    assert_nothing_left(&dir);
     let _ = fs::remove_dir_all(&dir);
 }

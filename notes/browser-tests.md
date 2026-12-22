@@ -51,6 +51,12 @@ Playwright's install when present).
   recipe also sets `TEAPOT_BROWSER_TESTS=1`, under which a test whose facility of the host is
   missing fails instead of skipping (`teapot_test_support::facility`, bn-1ct1r). A headed test
   with no `DISPLAY` or `WAYLAND_DISPLAY` is reported `cannot run here` the same way.
+- **The labs' cache directory is on `/mnt` (bn-ljjd8).** The three tests of `interop_lab.rs` run
+  teapot in a user namespace that maps only the caller, where `/` and `/tmp` belong to an unmapped
+  user. Teapot rightly refuses to put the browser's temp directory there, so the one inside the
+  profile must fit Chromium's 62 bytes. The lab binds a directory of its own to `/mnt` in its
+  private mount namespace and uses `/mnt/XXXXXX` as `XDG_CACHE_HOME`; the host's `/mnt` is not
+  touched. The checkout and the Chromium must not be under `/mnt` (the lab says so if they are).
 - It needs: Chromium (Playwright's `~/.cache/ms-playwright`, or on `PATH`), cargo-nextest,
   `unshare` and `ip` (util-linux, iproute2), `curl`.
 - **Which Chromium (bn-3lki).** Teapot's discovery (`crates/teapot-engine/src/browser/discover.rs`)

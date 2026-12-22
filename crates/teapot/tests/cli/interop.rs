@@ -101,6 +101,8 @@ pub fn json_lines(text: &str) -> Vec<Value> {
 pub struct World {
     root: PathBuf,
     runtime: PathBuf,
+    /// `XDG_CACHE_HOME`, when it is not `HOME/.cache`.
+    cache: Option<PathBuf>,
     scratch: Option<tempfile::TempDir>,
 }
 
@@ -122,6 +124,7 @@ impl World {
         let world = Self {
             root: root.to_owned(),
             runtime: root.join("run"),
+            cache: None,
             scratch: None,
         };
         world.config("[proxy]\nport = 0\n");
@@ -137,6 +140,13 @@ impl World {
     /// allows.
     pub fn with_runtime(mut self, dir: &Path) -> Self {
         dir.clone_into(&mut self.runtime);
+        self
+    }
+
+    /// Uses `dir` as `XDG_CACHE_HOME` instead of `HOME/.cache`: Chromium's
+    /// temp directory, in the profile, has a length limit too.
+    pub fn with_cache(mut self, dir: &Path) -> Self {
+        self.cache = Some(dir.to_owned());
         self
     }
 
@@ -195,6 +205,9 @@ impl World {
         ] {
             cmd.env_remove(proxy);
         }
+        if let Some(cache) = &self.cache {
+            cmd.env("XDG_CACHE_HOME", cache);
+        }
         cmd
     }
 
@@ -210,7 +223,10 @@ impl World {
     }
 
     pub fn profiles(&self) -> PathBuf {
-        self.root().join(".cache/teapot/browser-profiles")
+        self.cache
+            .clone()
+            .unwrap_or_else(|| self.root().join(".cache"))
+            .join("teapot/browser-profiles")
     }
 
     pub fn engine_gone(&self) {

@@ -58,6 +58,11 @@ pub const LOCK_FILE: &str = "lock";
 /// Unix socket path.
 const TMP_PATH_MAX: usize = 107 - "/org.chromium.Chromium.XXXXXX/SingletonSocket".len();
 
+/// The longest `XDG_CACHE_HOME` that keeps `<profile>/tmp` within
+/// [`TMP_PATH_MAX`], whatever this process's ID is (Linux: up to 7 digits).
+const CACHE_HOME_MAX: usize =
+    TMP_PATH_MAX - "/teapot/browser-profiles/p-4194304-0123456789ab/tmp".len();
+
 /// Name prefix of a temp directory outside the profile.
 const OUTER_TMP_PREFIX: &str = "tp-";
 
@@ -110,6 +115,42 @@ const fn dir_ok(is_dir: bool, owner: u32, mode: u32, me: u32) -> Result<(), &'st
     }
 }
 
+/// Whether `owner`, as `stat` gave it, stands for a user that this process's
+/// user namespace does not map: it is the kernel's overflow ID, and no line of
+/// `uid_map` (first ID here, first ID outside, count) maps an ID to it.
+fn is_unmapped(owner: u32, overflow: &str, uid_map: &str) -> bool {
+    let owner = u64::from(owner);
+    let mapped = uid_map.lines().any(|line| {
+        let mut fields = line.split_whitespace().map(str::parse::<u64>);
+        match (fields.next(), fields.nth(1)) {
+            (Some(Ok(first)), Some(Ok(count))) => (first..first + count).contains(&owner),
+            _ => false,
+        }
+    });
+    overflow.trim().parse() == Ok(owner) && !mapped
+}
+
+/// [`is_unmapped`] in this process's user namespace. It only words a refusal:
+/// an unmapped owner can be any user of the host, so it is never trusted.
+fn unmapped_here(owner: u32) -> bool {
+    let read = |path| fs::read_to_string(path).ok();
+    match (
+        read("/proc/sys/kernel/overflowuid"),
+        read("/proc/self/uid_map"),
+    ) {
+        (Some(overflow), Some(map)) => is_unmapped(owner, &overflow, &map),
+        _ => false,
+    }
+}
+
+/// The reason to refuse a directory whose owner [`is_unmapped`].
+fn unmapped_owner(owner: u32) -> String {
+    format!(
+        "belongs to a user that this user namespace does not map (shown as user ID {owner}), \
+         so it may be anyone's"
+    )
+}
+
 /// Checks the literal path `path` (absolute, with no `.` or `..`) and every
 /// ancestor of it, from `/` down to `path` itself, by [`dir_ok`]. A link
 /// anywhere on it is refused (`symlink_metadata`, no follow; nothing is
@@ -126,8 +167,14 @@ fn check_path_safe(path: &Path, me: u32) -> Result<(), String> {
     }
     for dir in path.ancestors() {
         let meta = fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        dir_ok(meta.is_dir(), meta.uid(), meta.mode(), me)
-            .map_err(|why| format!("{} {why}", dir.display()))?;
+        dir_ok(meta.is_dir(), meta.uid(), meta.mode(), me).map_err(|why| {
+            let owner = meta.uid();
+            if meta.is_dir() && owner != 0 && owner != me && unmapped_here(owner) {
+                format!("{} {}", dir.display(), unmapped_owner(owner))
+            } else {
+                format!("{} {why}", dir.display())
+            }
+        })?;
     }
     Ok(())
 }
@@ -157,13 +204,28 @@ fn private_parent(base: &Path, name: &str, create: bool) -> Result<PathBuf, Stri
     Ok(dir)
 }
 
+/// The private parents that passed their checks, and each one that did not
+/// with its reason, for the error when none can be used.
+#[derive(Clone, Default)]
+struct Parents {
+    usable: Vec<PathBuf>,
+    refused: Vec<String>,
+}
+
 /// The private parents that may hold an outside temp directory, in order:
 /// `$XDG_RUNTIME_DIR/teapot-tp`, `<system temp>/teapot-<uid>`, then
-/// `/tmp/teapot-<uid>` (short, so it fits when the others do not). One that
-/// fails its checks is skipped with a warning.
-fn private_parents() -> Vec<PathBuf> {
-    let Ok(uid) = my_uid() else {
-        return Vec::new();
+/// `/tmp/teapot-<uid>` (short, so it fits when the others do not).
+fn private_parents() -> Parents {
+    let uid = match my_uid() {
+        Ok(uid) => uid,
+        Err(e) => {
+            return Parents {
+                usable: Vec::new(),
+                refused: vec![format!(
+                    "no private directory (cannot read this process's user ID: {e})"
+                )],
+            };
+        }
     };
     let user = format!("teapot-{uid}");
     let mut wanted: Vec<(PathBuf, String)> = Vec::new();
@@ -175,12 +237,21 @@ fn private_parents() -> Vec<PathBuf> {
     if temp != Path::new("/tmp") {
         wanted.push((PathBuf::from("/tmp"), user));
     }
-    let mut parents = Vec::new();
+    check_parents(wanted)
+}
+
+/// Makes and verifies each `base/name`. One that fails its checks is refused,
+/// with a warning.
+fn check_parents(wanted: Vec<(PathBuf, String)>) -> Parents {
+    let mut parents = Parents::default();
     for (base, name) in wanted {
         match private_parent(&base, &name, true) {
-            Ok(dir) => parents.push(dir),
+            Ok(dir) => parents.usable.push(dir),
             Err(why) => {
                 tracing::warn!(reason = %why, "not using this directory for the browser's temp files");
+                parents
+                    .refused
+                    .push(format!("{} ({why})", base.join(&name).display()));
             }
         }
     }
@@ -815,7 +886,7 @@ impl Profile {
         Self::create_in(cache, &|| private_parents())
     }
 
-    fn create_in(cache: &Path, parents: &dyn Fn() -> Vec<PathBuf>) -> io::Result<Self> {
+    fn create_in(cache: &Path, parents: &dyn Fn() -> Parents) -> io::Result<Self> {
         let owner = Owner::this_process()
             .ok_or_else(|| io::Error::other("cannot read this process in /proc"))?;
         let parent = profiles_dir(cache);
@@ -883,16 +954,20 @@ impl Profile {
     /// reused; a new name is drawn), holds a marker with a fresh token and
     /// the profile's path, and is recorded in the profile with the same token.
     /// Cleanup trusts neither alone (see [`remove_outer`]).
-    fn make_tmp(&mut self, parents: &dyn Fn() -> Vec<PathBuf>) -> io::Result<()> {
+    ///
+    /// When none can be used, the error names each one and why.
+    fn make_tmp(&mut self, parents: &dyn Fn() -> Parents) -> io::Result<()> {
         let inner = self.root.join("tmp");
         if inner.as_os_str().len() <= TMP_PATH_MAX {
             return private_dir(&inner);
         }
-        let mut tried = Vec::new();
         let uid = my_uid()?;
-        for parent in &parents() {
+        let parents = parents();
+        let mut tried = vec![format!("{} (too long)", inner.display())];
+        tried.extend(parents.refused);
+        for parent in &parents.usable {
             if let Err(why) = verify_private_parent(parent, uid) {
-                tried.push(why);
+                tried.push(format!("{} ({why})", parent.display()));
                 continue;
             }
             let probe = parent.join(format!("{OUTER_TMP_PREFIX}{}", random_hex::<6>()?));
@@ -907,10 +982,10 @@ impl Profile {
         }
         Err(io::Error::other(format!(
             "no temp directory fits Chromium's socket path limit ({TMP_PATH_MAX} bytes before \
-             /org.chromium.Chromium.XXXXXX/SingletonSocket); tried {}, {}; \
-             set a shorter cache directory",
-            inner.display(),
-            tried.join(", ")
+             /org.chromium.Chromium.XXXXXX/SingletonSocket); tried: {}. \
+             Set a shorter cache directory: XDG_CACHE_HOME, a private directory whose path \
+             is at most {CACHE_HOME_MAX} bytes",
+            tried.join("; ")
         )))
     }
 
@@ -1246,7 +1321,10 @@ mod tests {
     }
 
     fn create_with(cache: &Path, parents: &[PathBuf]) -> io::Result<Profile> {
-        let parents = parents.to_vec();
+        let parents = Parents {
+            usable: parents.to_vec(),
+            refused: Vec::new(),
+        };
         Profile::create_in(cache, &|| parents.clone())
     }
 
@@ -1344,14 +1422,94 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tmp");
         let (_base, long) = parent_of_59_bytes();
         let cache = deep_cache(tmp.path());
-        let error = create_with(&cache, &[long]).expect_err("nothing fits");
+        let error = create_with(&cache, std::slice::from_ref(&long)).expect_err("nothing fits");
         let text = error.to_string();
         assert!(text.contains(&TMP_PATH_MAX.to_string()), "{text}");
-        assert!(text.contains("too long"), "{text}");
+        let tried = tried_of(&text);
+        assert_eq!(tried.len(), 2, "{text}");
+        assert!(tried[1].starts_with(&long.display().to_string()), "{text}");
+        assert!(tried[1].ends_with("(too long)"), "{text}");
         assert_eq!(
             fs::read_dir(profiles_dir(&cache)).expect("dir").count(),
             0,
             "the half-made profile is removed"
+        );
+    }
+
+    /// The items of the "tried" list in [`Profile::make_tmp`]'s error.
+    fn tried_of(text: &str) -> Vec<&str> {
+        let (_, rest) = text.split_once("; tried: ").expect("a tried list");
+        let (list, _) = rest.split_once(". Set a shorter").expect("the remedy");
+        list.split("; ").collect()
+    }
+
+    #[test]
+    fn when_every_private_parent_is_refused_the_error_names_each_one_and_why() {
+        // bn-ljjd8: the refusals were only logged, and the list was empty.
+        let tmp = tempfile::tempdir().expect("tmp");
+        let base = short_parent();
+        let open = base.path().join("open");
+        private_dir(&open).expect("open");
+        chmod(&open, 0o777);
+        let missing = base.path().join("missing");
+        let wanted = vec![
+            (open.clone(), "teapot-tp".to_owned()),
+            (missing.clone(), "teapot-1".to_owned()),
+        ];
+        let cache = deep_cache(tmp.path());
+        let error = Profile::create_in(&cache, &|| check_parents(wanted.clone()))
+            .expect_err("every parent is refused");
+        let text = error.to_string();
+        let tried = tried_of(&text);
+        assert_eq!(tried.len(), 3, "{text}");
+        assert!(tried.iter().all(|item| !item.trim().is_empty()), "{text}");
+        assert!(
+            tried[0].starts_with(&cache.display().to_string()) && tried[0].ends_with("(too long)"),
+            "{text}"
+        );
+        let refused = |dir: PathBuf| format!("{} (", dir.display());
+        assert!(
+            tried[1].starts_with(&refused(open.join("teapot-tp"))),
+            "{text}"
+        );
+        assert!(tried[1].contains("not sticky"), "{text}");
+        assert!(
+            tried[2].starts_with(&refused(missing.join("teapot-1"))),
+            "{text}"
+        );
+        assert!(tried[2].contains("No such file"), "{text}");
+        assert!(text.contains("XDG_CACHE_HOME"), "{text}");
+        chmod(&open, 0o700);
+    }
+
+    #[test]
+    fn a_cache_home_of_the_length_the_error_names_fits() {
+        let home = "c".repeat(CACHE_HOME_MAX);
+        let tmp = profiles_dir(&Path::new(&home).join("teapot"))
+            .join(format!("p-4194304-{}", random_hex::<6>().expect("id")))
+            .join("tmp");
+        assert_eq!(tmp.as_os_str().len(), TMP_PATH_MAX);
+    }
+
+    #[test]
+    fn an_owner_the_user_namespace_does_not_map_is_named_as_such_and_still_refused() {
+        // `unshare -U --map-user=1000`: only 1000 is mapped.
+        let one = "      1000          0          1\n";
+        assert!(is_unmapped(65534, "65534\n", one));
+        assert!(!is_unmapped(4242, "65534\n", one), "not the overflow ID");
+        // The host maps every ID: 65534 there is the user nobody.
+        let host = "         0          0 4294967295\n";
+        assert!(!is_unmapped(65534, "65534\n", host));
+        // A range that ends just before the overflow ID, and one that holds it.
+        assert!(is_unmapped(65534, "65534\n", "0 100000 65534\n"));
+        assert!(!is_unmapped(65534, "65534\n", "0 1000 1\n1 100000 65536\n"));
+        // It words the refusal and never lifts it.
+        assert!(dir_ok(true, 65534, 0o755, 1000).is_err());
+        assert!(dir_ok(true, 65534, 0o1777, 1000).is_err());
+        let why = unmapped_owner(65534);
+        assert!(
+            why.contains("does not map") && why.contains("65534"),
+            "{why}"
         );
     }
 
