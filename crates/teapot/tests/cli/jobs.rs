@@ -776,6 +776,40 @@ impl Engine {
         }
     }
 
+    /// A job whose request budget is spent while its one request is still
+    /// open. It ends once a stop cuts that request.
+    fn hold_spent_job(&self, fx: &Fixture, kind: &'static str) -> u64 {
+        let (tx, rx) = mpsc::channel();
+        let ctx = Arc::clone(&self.started.engine);
+        self.started
+            .engine
+            .tasks
+            .0
+            .try_spawn_with_cx(move |cx| async move {
+                let spec =
+                    teapot_engine::jobs::JobSpec::new(kind, json!({"seed": "https://shop.test/"}))
+                        .max_requests(1);
+                let job = ctx.jobs.start(&cx, spec).await.expect("start");
+                let target = teapot_engine::jobs::RequestTarget::new("https", "shop.test", 443);
+                let mut open = job.admit(&cx, "open", &target).await.expect("admitted");
+                open.connected();
+                assert!(job.admit(&cx, "one more", &target).await.is_err());
+                assert_eq!(job.ending(), Some(JobState::Budget));
+                let _ = tx.send(job.id().0);
+                while open.ticket().interruption().is_none() {
+                    asupersync::time::sleep(cx.now(), Duration::from_millis(20)).await;
+                }
+                drop(open);
+                drop(job);
+            })
+            .expect("spawn");
+        let id = rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the job spent its budget");
+        assert_eq!(row(&fx.json(&["jobs", "list"], 0), id)["live"], true);
+        id
+    }
+
     fn stop(mut self) {
         self.started.shutdown.request();
         if let Some(thread) = self.thread.take() {
@@ -994,6 +1028,54 @@ fn stop_of_unregistered_script_work_reports_only_the_stop_it_made() {
     script_history(&engine, id, StopReason::Operator);
     engine.stop();
     script_audit(&fx, id, StopReason::Operator);
+}
+
+/// bn-2yj11: the job keeps its budget end, and the reply says that the stop
+/// cut its last request.
+#[test]
+fn stop_of_a_job_out_of_budget_says_what_it_cut() {
+    let fx = Fixture::new();
+    let engine = Engine::start(&fx);
+    let note = |reply: &Value, kind: &str| {
+        let advice = reply["advice"].as_array().expect("advice");
+        let found = advice.iter().find(|a| a["type"] == kind);
+        found.map(|a| a["message"].as_str().expect("message").to_owned())
+    };
+
+    let id = engine.hold_spent_job(&fx, "macro");
+    let stopped = fx.json(&["jobs", "stop", &id.to_string()], 0);
+    assert_eq!(
+        jobs_of_stopped(&stopped),
+        &[json!({
+            "id": id, "kind": "macro", "state": "budget", "reason": "budget-requests",
+            "stopped_now": true, "ended": true, "sent": 1,
+        })]
+    );
+    assert_eq!(
+        note(&stopped, "end-kept").as_deref(),
+        Some(
+            format!(
+                "job {id} already had an end, budget (budget-requests), and keeps it; it was \
+                 still finishing work it had admitted, and this stop cut that"
+            )
+            .as_str()
+        ),
+        "{stopped:#}"
+    );
+    let again = fx.json(&["jobs", "stop", &id.to_string()], 0);
+    assert_eq!(jobs_of_stopped(&again)[0]["stopped_now"], false);
+    assert!(note(&again, "already-ended").is_some(), "{again:#}");
+    assert_eq!(note(&again, "end-kept"), None, "{again:#}");
+
+    for kind in ["crawl", "scan", "fuzz"] {
+        let id = engine.hold_spent_job(&fx, kind);
+        let stopped = fx.json(&[kind, "stop", &id.to_string()], 0);
+        assert_eq!(stopped[kind]["state"], "budget", "{stopped:#}");
+        let said = note(&stopped, "end-kept").unwrap_or_else(|| panic!("{stopped:#}"));
+        assert!(said.contains("budget (budget-requests)"), "{said}");
+        assert_eq!(note(&stopped, "still-ending"), None, "{stopped:#}");
+    }
+    engine.stop();
 }
 
 #[test]

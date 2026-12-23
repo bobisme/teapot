@@ -39,7 +39,7 @@ use teapot_engine::lua::ops::http::send_all;
 use teapot_engine::obs::counters::Counters;
 use teapot_engine::pipeline::provenance::ListenerRole;
 use teapot_engine::relay::http1::{ConnInfo, RelayParts, serve_http1};
-use teapot_engine::stop::StopController;
+use teapot_engine::stop::{StopController, StopReason};
 use teapot_engine::tls::client_config::{TrustSettings, UpstreamTls};
 use teapot_engine::tls::intercept::{HTTP_2, Interception};
 use teapot_engine::tls::verify::InsecurePolicy;
@@ -220,6 +220,19 @@ enum JobEnd {
     /// One more request finds the request budget spent. A soft end: what
     /// was admitted is still sent.
     Budget,
+    /// The same, and then a stop reaches the job (bn-2yj11).
+    BudgetThen(HardStop),
+}
+
+/// A stop of a job that already has a soft end.
+#[derive(Clone, Copy, Debug)]
+enum HardStop {
+    /// `jobs stop`.
+    Operator,
+    /// The pass ceiling is reached.
+    Ceiling,
+    /// The engine shuts down.
+    Shutdown,
 }
 
 #[allow(
@@ -248,7 +261,7 @@ fn job_end_with_a_request_in_line(end: JobEnd) {
     let net = Arc::new(VirtualNet::new());
     let inbound = net.listen("127.0.0.1:18091".parse().expect("virtual listener"));
     let mut ctx = relay_context(&clock, &gate, &net, inbound.addr(), address, &backend);
-    ctx.stop = Some(stop);
+    ctx.stop = Some(stop.clone());
     let events = ctx.bus.subscribe_thread(None);
 
     let seen = on_workers(async |cx| {
@@ -298,11 +311,41 @@ fn job_end_with_a_request_in_line(end: JobEnd) {
                 assert_eq!(outcome.state.as_str(), "completed");
             }
             JobEnd::Dropped => drop(handle),
-            JobEnd::Budget => {
+            JobEnd::Budget | JobEnd::BudgetThen(_) => {
                 let target = RequestTarget::new("http", HOST, address.port());
                 let third = handle.admit(&cx, "third", &target).await;
                 let ended = third.err().and_then(|e| e.ended().map(|e| e.state));
                 assert_eq!(ended, Some(JobState::Budget));
+                if let JobEnd::BudgetThen(how) = end {
+                    let id = job.id();
+                    let cut = match how {
+                        HardStop::Operator => jobs.stop_job(id, "stop").is_some(),
+                        HardStop::Ceiling => stop
+                            .stop_job(id, StopReason::CeilingReached, "ceiling")
+                            .is_some(),
+                        HardStop::Shutdown => jobs.shutdown("stopping") == 1,
+                    };
+                    // The host answers the first: its turn is free.
+                    open(&lab);
+                    let seen = seen_once_the_turn_is_free(&cx, &backend, &lab, &unsent_cut).await;
+                    for mut relay in relays {
+                        let _ = relay.join(&cx).await;
+                    }
+                    let outcome = handle.finish(json!({}));
+                    drop(clients);
+                    peers.stop(&cx).await;
+                    assert_eq!(seen, 1, "{how:?}: the stopped job sent the request in line");
+                    assert!(cut, "{how:?}: the stop says it cut nothing");
+                    assert_eq!(outcome.state, JobState::Budget, "{how:?}");
+                    assert_eq!(
+                        outcome.reason.as_deref(),
+                        Some("budget-requests"),
+                        "{how:?}"
+                    );
+                    // As for a stop with no soft end: the transport had both.
+                    assert_eq!(outcome.counters.sent, 2, "{how:?}");
+                    return seen;
+                }
                 unsent_cut.release();
                 open(&lab);
                 for mut relay in relays {
@@ -351,6 +394,16 @@ fn a_dropped_job_never_starts_its_request_waiting_for_a_turn() {
 #[test]
 fn a_job_out_of_budget_still_sends_its_request_waiting_for_a_turn() {
     job_end_with_a_request_in_line(JobEnd::Budget);
+}
+
+/// bn-2yj11: a soft end lets admitted requests finish only until a stop. Then
+/// the one waiting for its turn is not sent, also when the host answers the
+/// first, and the job keeps its first end.
+#[test]
+fn a_job_out_of_budget_that_is_stopped_never_sends_its_request_in_line() {
+    for how in [HardStop::Operator, HardStop::Ceiling, HardStop::Shutdown] {
+        job_end_with_a_request_in_line(JobEnd::BudgetThen(how));
+    }
 }
 
 /// bn-20hlw: `t.http.send_all` has several requests in flight in one task.

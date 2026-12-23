@@ -47,12 +47,15 @@ the job's `state` is `ending` and `ended` is false (it is cut and ends at its
 next step; look at `teapot jobs list`). Only that job stops: relayed traffic,
 other jobs and `teapot stop` are not touched; use --all for every running job.
 
+A job that its request budget, refusal cap or window ended keeps that end; a
+stop while its last requests are open cuts them and says so (advice `end-kept`).
 It only narrows, so it asks for no confirmation and is allowed while the policy
-is locked. Idempotent: a job that already ended is a no-op that exits 0 and says
-how it ended, and with no engine running no job is running, which it says too.
-An id that no job has exits 1 and names the nearest ids.
+is locked.
 
-Recorded in the audit log. Works with or without a running engine.
+Idempotent: a job that already ended is a no-op that exits 0 and says how it
+ended, and with no engine running no job is running, which it says too. An id
+that no job has exits 1 and names the nearest ids. Recorded in the audit log.
+Works with or without a running engine.
 
 Examples:
   # Stop a job

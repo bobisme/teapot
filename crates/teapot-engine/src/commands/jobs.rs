@@ -1065,6 +1065,26 @@ fn already_over(row: &JobListed, engine: bool) -> (JobStopped, Advice) {
     )
 }
 
+/// bn-2yj11: what a stop did to a job that had a soft end (its request
+/// budget, its refusal cap, a window too short for one more request) and was
+/// still finishing what it had admitted: the job keeps that end, so its
+/// state alone would not show that the stop cut anything. `None` when the
+/// stop gave the job its end. `what` names the job (`job 3`).
+pub(super) fn end_kept_advice(what: &str, state: &str, reason: Option<&str>) -> Option<Advice> {
+    if state == "stopped" {
+        return None;
+    }
+    let how = reason.map_or_else(String::new, |r| format!(" ({})", esc(r)));
+    Some(Advice::new(
+        AdviceLevel::Info,
+        "end-kept",
+        format!(
+            "{what} already had an end, {state}{how}, and keeps it; it was still finishing work \
+             it had admitted, and this stop cut that"
+        ),
+    ))
+}
+
 fn no_such_job(conn: &rusqlite_alias::Connection, id: u64) -> CommandError {
     let near = store::nearest_ids(conn, id, NEAREST).unwrap_or_default();
     let message = if near.is_empty() {
@@ -1307,6 +1327,10 @@ fn stop_reply(
             "none-running",
             "no job is running; nothing to stop",
         ));
+    }
+    for job in jobs.iter().filter(|j| j.stopped_now && j.ended) {
+        let what = format!("job {}", job.id);
+        advice.extend(end_kept_advice(&what, &job.state, job.reason.as_deref()));
     }
     for job in jobs.iter().filter(|j| !j.ended) {
         advice.push(

@@ -451,7 +451,9 @@ pub struct JobStopped {
     pub state: String,
     /// Why it ended, as a stable word (`operator`); null while it ends.
     pub reason: Option<String>,
-    /// True when this command stopped it; false when an earlier end or stop won.
+    /// True when this command stopped it, or cut what was left of a job whose
+    /// request budget, refusal cap or window had already ended it; false when
+    /// an earlier end or stop had cut it.
     pub stopped_now: bool,
     /// True when the job row or the script's lifetime confirms it has ended.
     pub ended: bool,
@@ -488,7 +490,9 @@ impl Command for JobsStop {
          command returns when the job has ended, or after at most 10 seconds: then the job's \
          `state` is `ending` and `ended` is false (it is cut and ends at its next step; look \
          at `teapot jobs list`). Only that job stops: relayed traffic, other jobs and \
-         `teapot stop` are not touched; use --all for every running job. It only narrows, so \
+         `teapot stop` are not touched; use --all for every running job. A job that its request \
+         budget, refusal cap or window ended keeps that end; a stop while its last requests are \
+         open cuts them and says so (advice `end-kept`). It only narrows, so \
          it asks for no confirmation and is allowed while the policy is locked. Idempotent: a \
          job that already ended is a no-op that exits 0 and says how it ended, and with no \
          engine running no job is running, which it says too. An id that no job has exits 1 \

@@ -254,7 +254,7 @@ expression: pretty(schema)
             "type": "string"
           },
           "stopped_now": {
-            "description": "True when this command stopped it; false when an earlier end or stop won.",
+            "description": "True when this command stopped it, or cut what was left of a job whose\nrequest budget, refusal cap or window had already ended it; false when\nan earlier end or stop had cut it.",
             "type": "boolean"
           }
         },

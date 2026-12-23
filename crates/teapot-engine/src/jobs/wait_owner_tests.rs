@@ -6,7 +6,8 @@ use super::{
 use crate::allocator::Allocator;
 use crate::clock::{Clock, SharedClock};
 use crate::gate::load;
-use crate::gate::window::{RequestTime, Window};
+use crate::gate::refusal::{Refusal, RefusalCode};
+use crate::gate::window::{Refused, RequestTime, Window, WindowRefused};
 use crate::gate::{GateSettings, RelayPolicy};
 use crate::pipeline::capture::CaptureEvent;
 use crate::stop::{StopController, StopReason, StopRecord};
@@ -418,12 +419,11 @@ async fn assert_competing_stop(
 }
 
 #[test]
-fn caller_loss_after_a_noncancelling_end_emits_no_stop() {
+fn caller_loss_after_the_jobs_own_end_emits_no_stop() {
     for kind in ["scan", "crawl", "fuzz"] {
         for (state, reason) in [
             (JobState::Completed, "completed"),
             (JobState::Failed, "job-failed"),
-            (JobState::Budget, "budget-requests"),
         ] {
             Lab::new("waited job terminal before disconnect").run(0, move |cx| async move {
                 let (jobs, records) = jobs();
@@ -440,12 +440,8 @@ fn caller_loss_after_a_noncancelling_end_emits_no_stop() {
                 let request = job.admit(&cx, "request", &target).await.expect("request");
                 request.sent();
                 let ticket = stop.admit(job.work("remaining ticket")).expect("ticket");
-                if state == JobState::Budget {
-                    assert!(job.admit(&cx, "over budget", &target).await.is_err());
-                } else {
-                    // Interleave between setting the end and recording its row.
-                    assert!(job.shared.end_with(state, reason, ""));
-                }
+                // Interleave between setting the end and recording its row.
+                job.shared.end_itself(state, reason, "");
                 drop(owner);
                 assert!(ticket.interruption().is_none());
                 assert_eq!(stop.status().history, [] as [StopRecord; 0]);
@@ -464,6 +460,127 @@ fn caller_loss_after_a_noncancelling_end_emits_no_stop() {
             });
         }
     }
+}
+
+/// An end that lets admitted requests finish.
+#[derive(Clone, Copy, Debug)]
+enum SoftEnd {
+    Requests,
+    Refusals,
+    Window,
+}
+
+/// Every stop with a job's scope.
+#[derive(Clone, Copy, Debug)]
+enum JobStop {
+    Operator,
+    Caller,
+    TimeBudget,
+    Ceiling,
+    Reserved,
+    Shutdown,
+}
+
+/// bn-2yj11: a soft end lets admitted requests finish only until a stop.
+#[test]
+fn every_job_stop_cuts_what_a_soft_end_left_and_keeps_that_end() {
+    for soft in [SoftEnd::Requests, SoftEnd::Refusals, SoftEnd::Window] {
+        for (how, reason) in [
+            (JobStop::Operator, StopReason::Operator),
+            (JobStop::Caller, StopReason::CallerGone),
+            (JobStop::TimeBudget, StopReason::JobBudget),
+            (JobStop::Ceiling, StopReason::CeilingReached),
+            (JobStop::Reserved, StopReason::CeilingReached),
+            (JobStop::Shutdown, StopReason::EngineStopping),
+        ] {
+            Lab::new("a stop after a soft end").run(0, move |cx| async move {
+                assert_stop_after_a_soft_end(&cx, soft, how, reason).await;
+            });
+        }
+    }
+}
+
+async fn assert_stop_after_a_soft_end(
+    cx: &asupersync::Cx,
+    soft: SoftEnd,
+    how: JobStop,
+    reason: StopReason,
+) {
+    let case = format!("{soft:?} {how:?}");
+    let (jobs, records) = jobs();
+    let stop = &jobs.inner.parts.stop;
+    let spec = JobSpec::new("scan", json!({}))
+        .max_requests(2)
+        .max_time(Duration::from_secs(3));
+    let job = jobs.start(cx, spec).await.expect("job");
+    let id = job.id();
+    let owner = WaitOwner::new(&jobs, id);
+    let target = RequestTarget::new("http", "app.example", 80);
+    let mut sending = job.admit(cx, "in flight", &target).await.expect("request");
+    sending.connected();
+    sending.ticket().sent(23);
+    // Another host: this one has its one turn taken.
+    let other = RequestTarget::new("http", "other.example", 80);
+    let mut waiting = job.admit(cx, "waiting", &other).await.expect("request");
+    // The transport has it, and has written none of it.
+    waiting.connected();
+
+    let end = match soft {
+        SoftEnd::Requests => {
+            assert!(job.admit(cx, "over budget", &target).await.is_err());
+            (JobState::Budget, "budget-requests")
+        }
+        SoftEnd::Refusals => {
+            while job.refuse("out-of-scope", "http://other.example/").is_ok() {}
+            (JobState::RefusedLimit, "refused-limit")
+        }
+        SoftEnd::Window => {
+            let refusal = Box::new(Refusal::new(
+                RefusalCode::Pass(hallpass::RefusalCode::WindowTooShort),
+                "too short",
+            ));
+            job.window_refused(&Refused::Window(WindowRefused { refusal }));
+            (JobState::PassStop, "window-too-short")
+        }
+    };
+    assert_eq!(job.ending(), Some(end.0), "{case}");
+    assert!(sending.ticket().interruption().is_none(), "{case}");
+    assert!(waiting.ticket().interruption().is_none(), "{case}");
+
+    match how {
+        JobStop::Operator => assert!(jobs.stop_job(id, "stop").is_some(), "{case}"),
+        JobStop::Caller => drop(owner),
+        JobStop::TimeBudget => {
+            asupersync::time::sleep(cx.now(), Duration::from_secs(4)).await;
+        }
+        JobStop::Ceiling => {
+            let record = stop.stop_job(id, StopReason::CeilingReached, "ceiling");
+            assert!(record.is_some(), "{case}");
+        }
+        JobStop::Reserved => {
+            let scope = stop.job_stop_scope(id).expect("the job is registered");
+            stop.stop_reserved_job(scope, "ceiling");
+        }
+        JobStop::Shutdown => assert_eq!(jobs.shutdown("stopping"), 1, "{case}"),
+    }
+    let cut = sending.ticket().interruption().expect(&case);
+    assert_eq!((cut.reason, cut.sent_before_stop), (reason, 23), "{case}");
+    let cut = waiting.ticket().interruption().expect(&case);
+    assert_eq!((cut.reason, cut.sent_before_stop), (reason, 0), "{case}");
+    assert!(jobs.stop_job(id, "again").is_none(), "{case}: cut already");
+    let history = stop.status().history;
+    assert_eq!(history.len(), 1, "{case}: {history:?}");
+    // The job itself and its two requests.
+    assert_eq!(history[0].cancelled.len(), 3, "{case}: {history:?}");
+
+    drop((sending, waiting));
+    let _ = job.finish(json!({}));
+    let row = records.get(id.0).expect("row").end.expect("end");
+    assert_eq!(
+        (row.state, row.reason.as_deref()),
+        (end.0, Some(end.1)),
+        "{case}"
+    );
 }
 
 #[test]

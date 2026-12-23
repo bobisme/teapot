@@ -145,7 +145,10 @@
 //! give `pass-stop`; the time budget gives `budget` (a timer in the region
 //! issues the job-scoped `job-budget` stop at the deadline, which cuts the
 //! requests in flight). The request budget and the refusal cap end the job
-//! at its next `admit()` and cut nothing in flight. The first end wins.
+//! at its next `admit()` and cut nothing in flight, as does a window too
+//! short for one more request. The first end wins. After such a soft end a
+//! stop still cuts the admitted requests that are left (bn-2yj11); the job
+//! keeps its first end.
 //! Engine teardown ([`Jobs::shutdown`]) ends every job `stopped` and writes
 //! its row; a handle dropped without `finish` writes its row too (`failed`
 //! unless a stop or budget ended it), so a job cancelled with its region
@@ -879,8 +882,8 @@ impl Shared {
     /// purpose: they admit nothing more, but what was admitted is still
     /// sent, also when it waits for its turn, so a budget of N sends exactly
     /// N. They use [`Self::end_with`]. A job that has a soft end comes here
-    /// too when it is over; the first end stays, and the rule holds from
-    /// then on.
+    /// too when it is over, or a stop reaches it before that (bn-2yj11);
+    /// the first end stays, and the rule holds from then on.
     fn end_itself(&self, state: JobState, reason: &str, message: &str) {
         self.stop.withdraw_job(self.id, || {
             self.end_with(state, reason, message);
@@ -1385,7 +1388,8 @@ impl Jobs {
     }
 
     /// `jobs stop` (bn-19mi): stops one job, cutting its requests in flight;
-    /// its end state is `stopped`. `None` when no such job is running here.
+    /// its end state is `stopped`, or the soft end it already had. `None`
+    /// when no such job is running here, or it was already cut.
     #[allow(
         clippy::must_use_candidate,
         reason = "most callers only want the stop; the record is also in the stop history"

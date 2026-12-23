@@ -1911,6 +1911,13 @@ async fn stop(ctx: &EngineCtx, args: FuzzStopArgs) -> Result<Reply<FuzzReport>, 
     };
     let report = report_of(ctx, id)?;
     let mut reply = Reply::new(report.clone());
+    if stopped && gone {
+        let what = format!("fuzz run {id}");
+        let (state, reason) = (&report.state, report.reason.as_deref());
+        if let Some(note) = super::jobs::end_kept_advice(&what, state, reason) {
+            reply = reply.advise(note);
+        }
+    }
     if !gone {
         reply = reply.advise(Advice::new(
             AdviceLevel::Warn,

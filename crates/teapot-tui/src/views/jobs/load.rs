@@ -270,6 +270,9 @@ pub(super) fn stopped_line(id: u64, value: Value) -> String {
             part.push_str(" (still ending)");
         } else if !job.stopped_now {
             part.push_str(" (had ended already)");
+        } else if job.state != "stopped" {
+            // bn-2yj11: a soft end is kept, and the stop cut what was left.
+            part.push_str(" (what was left was cut)");
         }
         parts.push(part);
     }

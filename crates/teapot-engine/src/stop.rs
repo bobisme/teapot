@@ -727,6 +727,12 @@ impl JobLife {
             |claim| claim(reason, message),
         )
     }
+
+    /// Whether a stop or the job's own end already cut its work.
+    fn cut(&self) -> bool {
+        let state = self.cell.lock();
+        state.interrupted.is_some() || state.withdrawn
+    }
 }
 
 /// The tickets one stop marked, each still to be woken.
@@ -940,8 +946,10 @@ impl StopController {
     }
 
     /// A job-scoped stop (`ceiling-reached`): cancels that job's tickets
-    /// only; the generation is unchanged. An already-ending tracked job
-    /// keeps its original end and returns `None`.
+    /// only; the generation is unchanged. A job that has an end keeps it. A
+    /// soft end lets admitted requests finish only until a stop: this cuts
+    /// them. A tracked job that a stop or its own end already cut returns
+    /// `None`.
     pub fn stop_job(
         &self,
         job: JobId,
@@ -970,7 +978,8 @@ impl StopController {
         drop(reg);
     }
 
-    /// Stops a row-backed job only while its life ticket is registered and it has no end.
+    /// Stops a row-backed job only while its life ticket is registered and
+    /// no stop or end cut it yet ([`Self::stop_job`]).
     pub(crate) fn stop_running_job(
         &self,
         job: JobId,
@@ -983,8 +992,8 @@ impl StopController {
     /// [`Self::stop_running_job`] for several jobs as one stop (bn-20hlw):
     /// every job's end is set and every request cancelled before any is
     /// woken, so the first job to end gives no turn on a host to a request
-    /// of the next. A job that already has its end keeps it and gives no
-    /// record, but none of its requests starts any more either.
+    /// of the next. A job that is already cut gives no record, but none of
+    /// its requests starts any more either.
     pub(crate) fn stop_running_jobs(
         &self,
         jobs: &[JobId],
@@ -1099,6 +1108,12 @@ impl StopController {
 
     /// Claims the job's end for a stop and marks its tickets, waking
     /// nothing; `None` when the stop does not reach the job.
+    ///
+    /// bn-2yj11: a job that has an end keeps it, but only an end that cut
+    /// its work leaves nothing to stop, and such an end shows on the life
+    /// ticket (interrupted by a stop, or withdrawn by the job's own end).
+    /// After a soft end the job still sends what it admitted, so the stop
+    /// marks its tickets as for a job with no end.
     fn mark_scoped(
         reg: &Registry,
         job: JobId,
@@ -1112,7 +1127,7 @@ impl StopController {
             (StopScope::AnyJob, None) => true,
             (StopScope::Tracked, Some(life)) if life.claim_stop.is_none() => false,
             (StopScope::LifeTicket(ticket), Some(life)) if life.cell.id != ticket => false,
-            (_, Some(life)) => life.claim_stop(reason, message),
+            (_, Some(life)) => life.claim_stop(reason, message) || !life.cut(),
             (_, None) => false,
         };
         claimed.then(|| {
@@ -1742,7 +1757,7 @@ mod together_tests {
         job_with(stop, id, steps, true)
     }
 
-    /// The same; unless `runs`, a stop finds it with its end set.
+    /// The same; unless `runs`, a stop finds it with a soft end set.
     fn job_with(stop: &StopController, id: u64, steps: &Steps, runs: bool) -> Job {
         let work = || Work::new(WorkKind::Job, "a job").in_job(JobId(id));
         let life = stop.admit(work()).expect("life ticket");
@@ -1767,15 +1782,27 @@ mod together_tests {
     }
 
     #[test]
-    fn a_stop_of_several_jobs_cancels_the_requests_of_one_that_already_ended() {
+    fn a_stop_of_several_jobs_cuts_one_with_a_soft_end_and_not_one_already_cut() {
         let (stop, steps) = (controller(), Steps::default());
         let _first = job(&stop, 1, &steps);
-        let (_life, request, _dispatch) = job_with(&stop, 2, &steps, false);
-        let ids = [JobId(1), JobId(2)];
+        let (_soft_life, soft, _soft_dispatch) = job_with(&stop, 2, &steps, false);
+        let (_life, ended, _dispatch) = job_with(&stop, 3, &steps, false);
+        stop.withdraw_job(JobId(3), || {});
+        steps.lock().expect("steps").clear();
+        let ids = [JobId(1), JobId(2), JobId(3)];
         let records = stop.stop_running_jobs(&ids, StopReason::EngineStopping, "stopping");
-        assert_eq!(records.len(), 1, "job 2 keeps its end");
-        assert!(request.withdrawn() && request.interruption().is_none());
-        assert_eq!(*steps.lock().expect("steps"), ["cancel", "cancel", "wake"]);
+        let stopped: Vec<_> = records.iter().filter_map(|record| record.job).collect();
+        assert_eq!(stopped, [JobId(1), JobId(2)], "job 3 was already cut");
+        assert_eq!(
+            soft.interruption().map(|i| i.reason),
+            Some(StopReason::EngineStopping)
+        );
+        assert!(ended.withdrawn() && ended.interruption().is_none());
+        // Job 3's request is withdrawn once more, which changes nothing.
+        assert_eq!(
+            *steps.lock().expect("steps"),
+            ["cancel", "cancel", "cancel", "wake", "wake"]
+        );
     }
 
     #[test]

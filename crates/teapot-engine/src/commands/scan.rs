@@ -2517,7 +2517,15 @@ async fn stop(ctx: &EngineCtx, args: ScanStopArgs) -> Result<Reply<ScanReport>, 
         Some(cx) if stopped => wait_end(&cx, &dir, id, STOP_WAIT_SECS).await,
         _ => ended(&dir, id),
     };
-    let mut reply = Reply::new(report_of(ctx, id)?);
+    let report = report_of(ctx, id)?;
+    let mut reply = Reply::new(report.clone());
+    if stopped && gone {
+        let what = format!("scan {id}");
+        let (state, reason) = (&report.state, report.reason.as_deref());
+        if let Some(note) = super::jobs::end_kept_advice(&what, state, reason) {
+            reply = reply.advise(note);
+        }
+    }
     if !gone {
         reply = reply.advise(Advice::new(
             AdviceLevel::Warn,
