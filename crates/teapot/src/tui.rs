@@ -496,18 +496,7 @@ fn run_inner(
             reached.cleanup = false;
             return Ok(());
         }
-        Err(error) => {
-            if reached.owned
-                && let Err(stop_error) = reached.stop(detached::StopPolicy::AbortPaused)
-            {
-                return Err(CommandError::system(
-                    "tui-attach-cleanup-failed",
-                    format!("{error}; the engine could not be stopped: {stop_error}"),
-                )
-                .with_fix("teapot proxy status, then teapot proxy stop"));
-            }
-            return Err(error);
-        }
+        Err(error) => return Err(reached.attach_failed(error)),
     };
     if let Err(error) = attachment.enable_local_refilter() {
         tracing::warn!(%error, "local refilter source unavailable");
