@@ -34,6 +34,7 @@ use crate::pipeline::capture::CaptureEvent;
 use crate::pipeline::headers_phase::authority;
 use crate::pipeline::provenance::ListenerRole;
 use crate::stream::ConnStream;
+use crate::upstream::cut_group::{CutGroup, GroupEnd};
 use crate::upstream::dial::Dial;
 use crate::upstream::resolve::Resolve;
 
@@ -912,6 +913,54 @@ impl<R: Resolve + 'static, D: Dial> Relay<'_, R, D> {
     }
 }
 
+/// Runs the connection, then lets its interrupted exchanges settle. The
+/// streams end with the connection, so none that waits for a turn on its
+/// host starts then (bn-20hlw).
+async fn serve_streams<S, R, D>(
+    relay: &mut Relay<'_, R, D>,
+    driver: &mut Driver<S, ResponseEvidence>,
+    together: &CutGroup,
+) -> Result<ConnectionEnd, DriverError>
+where
+    S: ConnStream,
+    R: Resolve + 'static,
+    D: Dial,
+{
+    let outcome = relay.run(driver).await;
+    // bn-23vf: a connection the gate cut ends its exchanges as the gate's
+    // cut, not as streams the browser reset.
+    let gate_cut = driver.gate_cut();
+    together.end(if gate_cut {
+        GroupEnd::GateCut
+    } else {
+        GroupEnd::ClientGone
+    });
+    relay.pending.clear();
+    for flight in relay.flights.values() {
+        let mut state = state(&flight.input.shared);
+        state.gate_cut = gate_cut;
+        state.fail();
+    }
+    // Give interrupted exchanges the capture queue's usual deadline to
+    // settle their flows and drop intercept holds.
+    let _ = asupersync::time::timeout(
+        relay.cx.now(),
+        relay.ctx.relay.capture_give_up,
+        poll_fn(|task| {
+            relay
+                .flights
+                .retain(|_, f| f.work.as_mut().poll(task).is_pending());
+            if relay.flights.is_empty() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }),
+    )
+    .await;
+    outcome
+}
+
 /// Serve an intercepted TLS connection that selected HTTP/2.
 pub(crate) async fn serve<S, R, D>(
     cx: &Cx,
@@ -946,33 +995,11 @@ where
         blocked: BTreeSet::new(),
         previous: 0,
     };
-    let outcome = relay.run(&mut driver).await;
-    relay.pending.clear();
-    // bn-23vf: a connection the gate cut ends its exchanges as the gate's
-    // cut, not as streams the browser reset.
-    let gate_cut = driver.gate_cut();
-    for flight in relay.flights.values() {
-        let mut state = state(&flight.input.shared);
-        state.gate_cut = gate_cut;
-        state.fail();
-    }
-    // Give interrupted exchanges the capture queue's usual deadline to
-    // settle their flows and drop intercept holds.
-    let _ = asupersync::time::timeout(
-        cx.now(),
-        ctx.relay.capture_give_up,
-        poll_fn(|task| {
-            relay
-                .flights
-                .retain(|_, f| f.work.as_mut().poll(task).is_pending());
-            if relay.flights.is_empty() {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        }),
-    )
-    .await;
+    // bn-20hlw: the connection's streams end together.
+    let together = CutGroup::default();
+    let outcome = together
+        .run(cx, serve_streams(&mut relay, &mut driver, &together))
+        .await;
     match outcome {
         Ok(ConnectionEnd::Clean | ConnectionEnd::LocalShutdown) => Ended::Clean,
         Ok(ConnectionEnd::Cancelled) => Ended::Cancelled,

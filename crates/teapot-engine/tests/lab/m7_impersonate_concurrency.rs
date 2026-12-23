@@ -3,6 +3,10 @@
 //! a queued request with nothing sent. Replayed through the engine.
 
 #![cfg(feature = "impersonate")]
+#![allow(
+    clippy::redundant_pub_crate,
+    reason = "the lab hosts are shared with the sibling cut-together tests"
+)]
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -29,10 +33,10 @@ use super::m6_impersonate::{
 };
 
 /// How long a test waits for what its lab has already decided.
-const HANG_GUARD: Duration = Duration::from_secs(30);
+pub(super) const HANG_GUARD: Duration = Duration::from_secs(30);
 
 /// Every phase long, so a request held at the lab is never cut by a timer.
-const LONG_TIME: RequestTime = RequestTime {
+pub(super) const LONG_TIME: RequestTime = RequestTime {
     connect: HANG_GUARD,
     head: HANG_GUARD,
     body_idle: HANG_GUARD,
@@ -40,9 +44,9 @@ const LONG_TIME: RequestTime = RequestTime {
 
 /// What a lab server saw.
 #[derive(Debug, Default)]
-struct Counts {
+pub(super) struct Counts {
     /// Requests read (HTTP/1 heads, HTTP/2 request streams).
-    seen: usize,
+    pub(super) seen: usize,
     /// Requests read and not yet answered.
     in_flight: usize,
     /// The most in flight at once.
@@ -57,9 +61,9 @@ struct Counts {
     connections: usize,
 }
 
-type Shared = Arc<(Mutex<Counts>, Condvar)>;
+pub(super) type Shared = Arc<(Mutex<Counts>, Condvar)>;
 
-fn lock(shared: &Shared) -> std::sync::MutexGuard<'_, Counts> {
+pub(super) fn lock(shared: &Shared) -> std::sync::MutexGuard<'_, Counts> {
     shared.0.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -68,7 +72,7 @@ fn lock(shared: &Shared) -> std::sync::MutexGuard<'_, Counts> {
     clippy::significant_drop_tightening,
     reason = "the guard moves into the condition wait"
 )]
-fn wait_for(shared: &Shared, what: &str, done: impl Fn(&Counts) -> bool) {
+pub(super) fn wait_for(shared: &Shared, what: &str, done: impl Fn(&Counts) -> bool) {
     let counts = lock(shared);
     let (counts, waited) = shared
         .1
@@ -88,7 +92,7 @@ fn settled(shared: &Shared) -> Counts {
     std::mem::take(&mut *lock(shared))
 }
 
-fn open(shared: &Shared) {
+pub(super) fn open(shared: &Shared) {
     lock(shared).open = true;
     shared.1.notify_all();
 }
@@ -109,7 +113,7 @@ fn read_head(stream: &mut impl Read) -> bool {
 /// A keep-alive HTTP/1 lab host, one thread per connection. It holds each
 /// request until it opens: on its own once `gate` requests are in flight at
 /// once, or when the test calls [`open`].
-fn h1_lab(gate: usize) -> (SocketAddr, Shared) {
+pub(super) fn h1_lab(gate: usize) -> (SocketAddr, Shared) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind lab host");
     let address = listener.local_addr().expect("lab address");
     let shared: Shared = Arc::default();
@@ -208,7 +212,7 @@ fn request_path(
 /// its own thread. A stream for `/warm` is answered at once; every other
 /// stream is held until `gate` are open at once, then answered, as is
 /// every later one.
-fn h2_lab(gate: usize) -> (SocketAddr, Shared) {
+pub(super) fn h2_lab(gate: usize) -> (SocketAddr, Shared) {
     let key = KeyPair::generate().expect("origin key");
     let certificate = CertificateParams::new(vec![HOST.to_owned()])
         .expect("certificate parameters")

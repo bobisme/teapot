@@ -76,6 +76,7 @@ use crate::lua::refusals::{Refusals, Refused};
 use crate::replay::{Hop, Message, Outcome, ReplayClient, Replayed, Send, SendError};
 use crate::sessions::{SessionRequest, SessionSend, SessionSendError};
 use crate::stop::WorkKind;
+use crate::upstream::cut_group::{CutGroup, polled_on_cancel};
 use crate::upstream::dial::Dial;
 use crate::upstream::resolve::Resolve;
 
@@ -421,10 +422,13 @@ async fn send_all_with<R: Resolve + 'static, D: Dial>(
         }
         queue.lock().unwrap_or_else(PoisonError::into_inner).next()
     };
-    let finished: Vec<(usize, OpResult)> = fiber::scope(|scope| async move {
+    // bn-20hlw: a batch that is cancelled or dropped ends its sends one after
+    // the other; none that still waits is sent by that.
+    let together = CutGroup::default();
+    let sends = fiber::scope(|scope| async move {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
-                scope.spawn(async move {
+                scope.spawn(polled_on_cancel(async move {
                     let mut out = Vec::new();
                     while let Some((at, request)) = next() {
                         out.push((
@@ -433,7 +437,7 @@ async fn send_all_with<R: Resolve + 'static, D: Dial>(
                         ));
                     }
                     out
-                })
+                }))
             })
             .collect();
         let mut finished = Vec::with_capacity(total);
@@ -444,8 +448,8 @@ async fn send_all_with<R: Resolve + 'static, D: Dial>(
             }
         }
         finished
-    })
-    .await;
+    });
+    let finished: Vec<(usize, OpResult)> = together.run(cx, sends).await;
     let mut results: Vec<Option<OpResult>> = vec![None; total];
     for (at, result) in finished {
         if let Some(slot) = results.get_mut(at) {

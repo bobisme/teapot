@@ -2904,6 +2904,14 @@ where
             Watched::Done(Err(stopped))
         } else if let Some(revoked) = leg.lease.revocation() {
             Watched::Done(Ok(Err(revoked)))
+        } else if let Some(gone) = crate::upstream::cut_group::CutGroup::current_cut() {
+            // bn-20hlw: the client's connection ended, which cancelled this
+            // request before it started: said here, not waited for on the
+            // client, which may not be read any more.
+            Watched::Gone(gone)
+        } else if ticket.as_ref().is_some_and(|t| t.withdrawn()) {
+            // The same for the job's end, which cancels this task next.
+            Watched::Gone(ClientGone::Cancelled)
         } else {
             got
         };

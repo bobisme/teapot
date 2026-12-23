@@ -3,6 +3,8 @@
 //! Owner: bn-3as, except `resolve.rs` (bn-4nt) and `dial.rs` (bn-1kw).
 
 pub mod connector;
+// bn-20hlw: requests one task carries end together.
+pub(crate) mod cut_group;
 pub mod dial;
 pub mod egress;
 pub mod gate_hook;

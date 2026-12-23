@@ -690,6 +690,8 @@ struct Shared {
     /// Counted events since the counters were last written.
     unwritten: AtomicU64,
     region: JobRegion,
+    /// The stop path its requests' tickets are on.
+    stop: crate::stop::StopController,
     /// What it may use of each host.
     lane: JobLane,
     /// Blocked responses per host, and the hosts stopped.
@@ -866,6 +868,25 @@ impl Shared {
         })
     }
 
+    /// The job ends by itself, no stop ended it: [`Self::end_with`], with
+    /// its requests withdrawn in the same step (bn-20hlw,
+    /// [`crate::stop::StopController::withdraw_job`]).
+    ///
+    /// The rule: once a job has an end that cuts its work, none of its
+    /// requests starts. Such an end is set here or by a stop, which cancels
+    /// the requests itself. The soft ends (the request budget, the refusal
+    /// cap, a window too short for one more request) are the exception on
+    /// purpose: they admit nothing more, but what was admitted is still
+    /// sent, also when it waits for its turn, so a budget of N sends exactly
+    /// N. They use [`Self::end_with`]. A job that has a soft end comes here
+    /// too when it is over; the first end stays, and the rule holds from
+    /// then on.
+    fn end_itself(&self, state: JobState, reason: &str, message: &str) {
+        self.stop.withdraw_job(self.id, || {
+            self.end_with(state, reason, message);
+        });
+    }
+
     /// A stop reached the job's life ticket (module docs, "Stops and ends").
     /// Never blocks: it runs inside the stop.
     fn stop_reached(&self, interruption: &Interruption) {
@@ -905,7 +926,7 @@ impl JobChargeWriter {
             if let Err(error) = &result
                 && let Some(shared) = shared.upgrade()
             {
-                shared.end_with(
+                shared.end_itself(
                     JobState::Failed,
                     "charge-unrecorded",
                     "a Hallpass debit could not be recorded in the job row; no request was sent",
@@ -1136,6 +1157,7 @@ impl Jobs {
             recorded: AtomicBool::new(false),
             unwritten: AtomicU64::new(0),
             region,
+            stop: parts.stop.clone(),
             lane,
             blocks: Mutex::new(HostBlocks::new(parts.challenge_host_limit)),
             downs: Mutex::new(unreachable::HostDowns::new(
@@ -1391,11 +1413,13 @@ impl Jobs {
     /// it ended.
     pub fn shutdown(&self, message: &str) -> usize {
         let running: Vec<Arc<Shared>> = locked(&self.inner.active).values().cloned().collect();
+        // bn-20hlw: one stop for all of them, before any row is written.
+        let ids: Vec<JobId> = running.iter().map(|shared| shared.id).collect();
+        self.inner
+            .parts
+            .stop
+            .stop_running_jobs(&ids, StopReason::EngineStopping, message);
         for shared in &running {
-            self.inner
-                .parts
-                .stop
-                .stop_running_job(shared.id, StopReason::EngineStopping, message);
             self.end_job(shared, json!({}));
         }
         if !running.is_empty() && !self.inner.parts.records.flush(FLUSH_AT_STOP) {
@@ -1520,7 +1544,7 @@ impl Jobs {
 
     /// Writes the end row once: the end set so far, else `completed`.
     fn end_job(&self, shared: &Shared, result: Value) -> JobOutcome {
-        shared.end_with(JobState::Completed, "completed", "");
+        shared.end_itself(JobState::Completed, "completed", "");
         let end = shared.end().unwrap_or_else(|| End {
             state: JobState::Completed,
             reason: "completed".to_owned(),
@@ -1680,7 +1704,9 @@ impl JobHandle {
     #[must_use = "the outcome is what the command reports"]
     pub fn fail(mut self, reason: &str, message: &str, result: Value) -> JobOutcome {
         self.check_life();
-        self.job.shared.end_with(JobState::Failed, reason, message);
+        self.job
+            .shared
+            .end_itself(JobState::Failed, reason, message);
         let outcome = self.job.jobs.end_job(&self.job.shared, result);
         self.life = None;
         outcome
@@ -1691,7 +1717,7 @@ impl Drop for JobHandle {
     fn drop(&mut self) {
         if !self.job.shared.recorded.load(Ordering::Acquire) {
             self.check_life();
-            self.job.shared.end_with(
+            self.job.shared.end_itself(
                 JobState::Failed,
                 "abandoned",
                 "the job ended without a result",

@@ -61,6 +61,10 @@ mod m7_impersonate_h2;
 // bn-8og9q: the impersonate backend runs requests at once, per host, queued.
 #[path = "lab/m7_impersonate_concurrency.rs"]
 mod m7_impersonate_concurrency;
+// bn-20hlw: one event that ends several requests never starts one of them.
+#[cfg(feature = "impersonate")]
+#[path = "lab/m7_impersonate_cut_together.rs"]
+mod m7_impersonate_cut_together;
 // bn-10k0i: the impersonate backend streams response bodies under the
 // native idle timeout and body limits, with no whole-exchange cap.
 #[path = "lab/m7_impersonate_streaming.rs"]

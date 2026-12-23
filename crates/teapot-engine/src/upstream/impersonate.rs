@@ -111,6 +111,16 @@ impl DispatchPause {
         drop(state);
     }
 
+    /// Whether something is, or was, held here.
+    #[must_use]
+    pub fn has_arrived(&self) -> bool {
+        self.shared
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .arrived
+    }
+
     /// Lets the dormant stream return to the caller's final control checks.
     pub fn release(&self) {
         let (state, changed) = &*self.shared;
@@ -573,6 +583,10 @@ struct SharedDispatch {
 /// A duplex facade: writes prove the existing adapter emitted exactly the
 /// authorized rebuilt head; reads carry the transport response back through
 /// the existing response phases.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent once-only steps of the dispatch"
+)]
 pub struct ImpersonateStream {
     expected: Vec<u8>,
     written: usize,
@@ -585,6 +599,8 @@ pub struct ImpersonateStream {
     dispatch: Option<Arc<SharedDispatch>>,
     dispatched: bool,
     dispatch_error: Option<String>,
+    /// bn-20hlw: joined the group of requests that end with its task.
+    group_bound: bool,
     ticket_bound: bool,
     lease_bound: bool,
     response: Arc<SharedResponse>,
@@ -630,6 +646,9 @@ pub struct StreamPauses {
     /// bn-1ek8s: inside a response read's poll, after the response head
     /// came, that finds nothing yet.
     pub empty_read: Option<DispatchPause>,
+    /// bn-20hlw: before a request that has not started is cut by its own
+    /// owner (dropped, or its wait ended), as opposed to by a control.
+    pub before_unsent_cut: Option<DispatchPause>,
     /// bn-1ek8s: an ungated stream pauses too.
     pub ungated: bool,
 }
@@ -687,6 +706,7 @@ impl ImpersonateStream {
             dispatch: None,
             dispatched: false,
             dispatch_error: None,
+            group_bound: false,
             ticket_bound: false,
             lease_bound: false,
             response,
@@ -803,6 +823,13 @@ impl ImpersonateStream {
     }
 
     pub(super) fn cancel_transaction(&self) -> TransactionEvidence {
+        #[cfg(feature = "test-hooks")]
+        if self.dispatch.is_some()
+            && self.cancellation.evidence() == TransactionEvidence::Dormant
+            && let Some(pause) = &self.pauses.for_stream(self).before_unsent_cut
+        {
+            pause.arrive_and_wait();
+        }
         self.cancellation.cancel()
     }
 
@@ -815,6 +842,10 @@ impl ImpersonateStream {
         ticket: Option<&crate::stop::Ticket>,
         lease: &crate::gate::lease::Lease,
     ) {
+        if !self.group_bound {
+            super::cut_group::CutGroup::join_current(&self.dispatch_cancel);
+            self.group_bound = true;
+        }
         if !self.ticket_bound
             && let Some(ticket) = ticket
         {
@@ -1014,6 +1045,16 @@ fn bind_lease_control(
     lease.bind_dispatch_cancel(cancel);
 }
 
+/// bn-20hlw: the error of a wait on the transport once its task is
+/// cancelled, as asupersync's `TcpStream` gives it (`crate::stream`). A
+/// timeout around the wait does not end on a cancel, so without this a
+/// cancelled request goes on to its own deadline.
+fn task_cancelled() -> Option<io::Error> {
+    Cx::with_current(|cx| cx.checkpoint().is_err())
+        .unwrap_or(false)
+        .then(|| io::Error::new(io::ErrorKind::Interrupted, "cancelled"))
+}
+
 impl AsyncWrite for ImpersonateStream {
     fn poll_write(
         mut self: Pin<&mut Self>,
@@ -1067,6 +1108,9 @@ impl AsyncWrite for ImpersonateStream {
         // refusal, not the cancellation's error.
         if let Some(refused) = crate::browser::gate::refusal_if_revoked() {
             return Poll::Ready(Err(refused));
+        }
+        if let Some(cancelled) = task_cancelled() {
+            return Poll::Ready(Err(cancelled));
         }
         if let Some(error) = &self.dispatch_error {
             return Poll::Ready(Err(io::Error::other(error.clone())));
@@ -1137,6 +1181,9 @@ impl AsyncRead for ImpersonateStream {
         if let Some(refused) = crate::browser::gate::refusal_if_revoked() {
             return Poll::Ready(Err(refused));
         }
+        if let Some(cancelled) = task_cancelled() {
+            return Poll::Ready(Err(cancelled));
+        }
         if let Some((chunk, offset)) = &mut self.current {
             let len = (chunk.len() - *offset).min(buf.remaining());
             buf.put_slice(&chunk[*offset..*offset + len]);
@@ -1194,7 +1241,7 @@ impl AsyncRead for ImpersonateStream {
 
 impl Drop for ImpersonateStream {
     fn drop(&mut self) {
-        self.cancellation.cancel();
+        let _ = self.cancel_transaction();
         let mut state = self
             .response
             .state

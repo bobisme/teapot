@@ -568,6 +568,10 @@ struct CellState {
     on_interrupt: Option<OnInterrupt>,
     /// Worker start controls set under the same lock as `interrupted`.
     dispatch_cancels: Vec<Weak<dyn DispatchCancel>>,
+    /// bn-20hlw: its job ended, so none of its requests starts any more
+    /// ([`StopController::withdraw_job`]). Not an interruption: what is in
+    /// flight ends as its task does.
+    withdrawn: bool,
     /// bn-1968: this work's own absolute deadline (runtime time) and the
     /// message its interruption carries.
     deadline: Option<(asupersync::types::Time, String)>,
@@ -580,6 +584,7 @@ impl std::fmt::Debug for CellState {
             .field("waker", &self.waker)
             .field("on_interrupt", &self.on_interrupt.is_some())
             .field("dispatch_cancels", &self.dispatch_cancels.len())
+            .field("withdrawn", &self.withdrawn)
             .field("deadline", &self.deadline)
             .finish()
     }
@@ -660,6 +665,17 @@ impl Cell {
         })
     }
 
+    /// Decides the cancellation of its requests and wakes none
+    /// ([`StopController::withdraw_job`]). They stay registered: a stop that
+    /// comes later still reads what each may have sent.
+    fn withdraw(&self) {
+        let mut state = self.lock();
+        state.withdrawn = true;
+        for dispatch in state.dispatch_cancels.iter().filter_map(Weak::upgrade) {
+            let _ = dispatch.cancel_dispatch();
+        }
+    }
+
     fn notify(&self, pending: PendingInterrupt) -> Cancelled {
         let PendingInterrupt {
             interruption,
@@ -713,6 +729,10 @@ impl JobLife {
     }
 }
 
+/// The tickets one stop marked, each still to be woken.
+type Marked = Vec<(Arc<Cell>, PendingInterrupt)>;
+
+#[derive(Clone, Copy)]
 enum StopScope {
     AnyJob,
     Tracked,
@@ -728,7 +748,7 @@ impl Registry {
         message: &str,
         at: &str,
         job: Option<JobId>,
-    ) -> Vec<(Arc<Cell>, PendingInterrupt)> {
+    ) -> Marked {
         self.live
             .values()
             .filter(|cell| job.is_none() || cell.work.job == job)
@@ -737,6 +757,13 @@ impl Registry {
                     .map(|marked| (Arc::clone(cell), marked))
             })
             .collect()
+    }
+
+    /// From now on none of the job's requests starts ([`Cell::withdraw`]).
+    fn withdraw(&self, job: JobId) {
+        for cell in self.live.values().filter(|cell| cell.work.job == Some(job)) {
+            cell.withdraw();
+        }
     }
 }
 
@@ -844,7 +871,9 @@ impl StopController {
         }
         let cell = {
             let mut reg = locked(&self.inner.registry);
-            let interrupted = work.job.and_then(|id| reg.jobs.get(&id)).and_then(|life| {
+            let life = work.job.and_then(|id| reg.jobs.get(&id));
+            let withdrawn = life.is_some_and(|life| life.cell.lock().withdrawn);
+            let interrupted = life.and_then(|life| {
                 life.cell.interrupted().map(|mut interruption| {
                     interruption.sent_before_stop = 0;
                     interruption.sent_before_stop_known = true;
@@ -859,6 +888,7 @@ impl StopController {
                 sent: AtomicU64::new(0),
                 state: Mutex::new(CellState {
                     interrupted,
+                    withdrawn,
                     ..CellState::default()
                 }),
             });
@@ -921,6 +951,25 @@ impl StopController {
         self.stop_scoped(job, reason, message.into(), StopScope::AnyJob)
     }
 
+    /// The job ends by itself: from now on none of its requests starts, and
+    /// then `set_end` gives it its end.
+    ///
+    /// bn-20hlw: one step under the registry lock, in this order, so nobody
+    /// sees a job with such an end that can still start a request, and a
+    /// stop comes wholly before it or after it. In the `impersonate`
+    /// transport any request that ends frees its host's turn for the next in
+    /// line, which may be this job's. This interrupts nothing and wakes
+    /// nothing: a request in flight ends with its task, and is recorded as
+    /// before. `set_end` may take the job's own locks, never the registry's.
+    /// Not for a job's soft ends (the request budget, the refusal cap, a
+    /// window too short for one more), which let admitted requests finish.
+    pub(crate) fn withdraw_job(&self, job: JobId, set_end: impl FnOnce()) {
+        let reg = locked(&self.inner.registry);
+        reg.withdraw(job);
+        set_end();
+        drop(reg);
+    }
+
     /// Stops a row-backed job only while its life ticket is registered and it has no end.
     pub(crate) fn stop_running_job(
         &self,
@@ -929,6 +978,40 @@ impl StopController {
         message: &str,
     ) -> Option<StopRecord> {
         self.stop_scoped(job, reason, message.to_owned(), StopScope::Tracked)
+    }
+
+    /// [`Self::stop_running_job`] for several jobs as one stop (bn-20hlw):
+    /// every job's end is set and every request cancelled before any is
+    /// woken, so the first job to end gives no turn on a host to a request
+    /// of the next. A job that already has its end keeps it and gives no
+    /// record, but none of its requests starts any more either.
+    pub(crate) fn stop_running_jobs(
+        &self,
+        jobs: &[JobId],
+        reason: StopReason,
+        message: &str,
+    ) -> Vec<StopRecord> {
+        let at = stamp(self.now());
+        let marked: Vec<_> = {
+            let reg = locked(&self.inner.registry);
+            jobs.iter()
+                .filter_map(|&job| {
+                    let marked =
+                        Self::mark_scoped(&reg, job, reason, message, &at, StopScope::Tracked);
+                    if marked.is_none() {
+                        reg.withdraw(job);
+                    }
+                    marked.map(|(generation, pending)| (job, generation, pending))
+                })
+                .collect()
+        };
+        marked
+            .into_iter()
+            .map(|(job, generation, pending)| {
+                let (message, at) = (message.to_owned(), at.clone());
+                self.record_stop(reason, message, at, generation, Some(job), pending)
+            })
+            .collect()
     }
 
     /// Selects and stops a standalone script under the same registry lock. A
@@ -1009,21 +1092,33 @@ impl StopController {
         let at = stamp(self.now());
         let (generation, pending) = {
             let reg = locked(&self.inner.registry);
-            let life = reg.jobs.get(&job);
-            let claimed = match (scope, life) {
-                (StopScope::AnyJob, None) => true,
-                (StopScope::Tracked, Some(life)) if life.claim_stop.is_none() => false,
-                (StopScope::LifeTicket(ticket), Some(life)) if life.cell.id != ticket => false,
-                (_, Some(life)) => life.claim_stop(reason, &message),
-                (_, None) => false,
-            };
-            if !claimed {
-                return None;
-            }
-            let pending = reg.mark_interrupted(reason, &message, &at, Some(job));
-            (reg.generation, pending)
+            Self::mark_scoped(&reg, job, reason, &message, &at, scope)?
         };
         Some(self.record_stop(reason, message, at, generation, Some(job), pending))
+    }
+
+    /// Claims the job's end for a stop and marks its tickets, waking
+    /// nothing; `None` when the stop does not reach the job.
+    fn mark_scoped(
+        reg: &Registry,
+        job: JobId,
+        reason: StopReason,
+        message: &str,
+        at: &str,
+        scope: StopScope,
+    ) -> Option<(u64, Marked)> {
+        let life = reg.jobs.get(&job);
+        let claimed = match (scope, life) {
+            (StopScope::AnyJob, None) => true,
+            (StopScope::Tracked, Some(life)) if life.claim_stop.is_none() => false,
+            (StopScope::LifeTicket(ticket), Some(life)) if life.cell.id != ticket => false,
+            (_, Some(life)) => life.claim_stop(reason, message),
+            (_, None) => false,
+        };
+        claimed.then(|| {
+            let pending = reg.mark_interrupted(reason, message, at, Some(job));
+            (reg.generation, pending)
+        })
     }
 
     fn record_stop(
@@ -1033,7 +1128,7 @@ impl StopController {
         at: String,
         generation: u64,
         job: Option<JobId>,
-        pending: Vec<(Arc<Cell>, PendingInterrupt)>,
+        pending: Marked,
     ) -> StopRecord {
         // Every ticket is cancelled; internal work is not reported.
         let cancelled: Vec<Cancelled> = pending
@@ -1411,8 +1506,17 @@ impl Ticket {
             let _ = cancel.cancel_dispatch();
             cancel.wake_dispatch();
         } else {
+            if state.withdrawn {
+                let _ = cancel.cancel_dispatch();
+            }
             state.dispatch_cancels.push(Arc::downgrade(cancel));
         }
+    }
+
+    /// Whether its job ended by itself ([`StopController::withdraw_job`]): a
+    /// request that failed unsent under it was cut by that end.
+    pub(crate) fn withdrawn(&self) -> bool {
+        self.cell.lock().withdrawn
     }
 
     /// Runs `f` once, when a stop reaches this work: at once (here) if one
@@ -1602,4 +1706,99 @@ pub fn start(
         tracing::warn!(error = ?e, "the stop watch did not start");
     }
     controller
+}
+
+#[cfg(all(test, feature = "impersonate"))]
+mod together_tests {
+    //! bn-20hlw: the requests one event ends are all cancelled first.
+    use super::*;
+    use crate::gate::GateSettings;
+
+    type Steps = Arc<Mutex<Vec<&'static str>>>;
+
+    struct Dispatch(Steps);
+
+    impl DispatchCancel for Dispatch {
+        fn cancel_dispatch(&self) -> bool {
+            self.0.lock().expect("steps").push("cancel");
+            false
+        }
+
+        fn wake_dispatch(&self) {
+            self.0.lock().expect("steps").push("wake");
+        }
+    }
+
+    fn controller() -> StopController {
+        let clock: SharedClock = Arc::new(crate::clock::SystemClock::new());
+        StopController::new(Gate::unbound(GateSettings::default(), clock.clone()), clock)
+    }
+
+    /// A job's life ticket, its request's ticket and that request.
+    type Job = (Ticket, Ticket, DispatchCancelHandle);
+
+    /// A running job with one request.
+    fn job(stop: &StopController, id: u64, steps: &Steps) -> Job {
+        job_with(stop, id, steps, true)
+    }
+
+    /// The same; unless `runs`, a stop finds it with its end set.
+    fn job_with(stop: &StopController, id: u64, steps: &Steps, runs: bool) -> Job {
+        let work = || Work::new(WorkKind::Job, "a job").in_job(JobId(id));
+        let life = stop.admit(work()).expect("life ticket");
+        life.bind_job_end(Box::new(move |_, _| runs));
+        let request = stop.admit(work()).expect("request ticket");
+        let dispatch: DispatchCancelHandle = Arc::new(Dispatch(Arc::clone(steps)));
+        request.bind_dispatch_cancel(&dispatch);
+        (life, request, dispatch)
+    }
+
+    #[test]
+    fn jobs_stopped_together_cancel_every_request_before_one_is_woken() {
+        let (stop, steps) = (controller(), Steps::default());
+        let _jobs = [job(&stop, 1, &steps), job(&stop, 2, &steps)];
+        let ids = [JobId(1), JobId(2), JobId(3)];
+        let records = stop.stop_running_jobs(&ids, StopReason::EngineStopping, "stopping");
+        assert_eq!(records.len(), 2, "job 3 does not run");
+        assert_eq!(
+            *steps.lock().expect("steps"),
+            ["cancel", "cancel", "wake", "wake"]
+        );
+    }
+
+    #[test]
+    fn a_stop_of_several_jobs_cancels_the_requests_of_one_that_already_ended() {
+        let (stop, steps) = (controller(), Steps::default());
+        let _first = job(&stop, 1, &steps);
+        let (_life, request, _dispatch) = job_with(&stop, 2, &steps, false);
+        let ids = [JobId(1), JobId(2)];
+        let records = stop.stop_running_jobs(&ids, StopReason::EngineStopping, "stopping");
+        assert_eq!(records.len(), 1, "job 2 keeps its end");
+        assert!(request.withdrawn() && request.interruption().is_none());
+        assert_eq!(*steps.lock().expect("steps"), ["cancel", "cancel", "wake"]);
+    }
+
+    #[test]
+    fn a_withdrawn_job_starts_no_request_and_interrupts_none() {
+        let (stop, steps) = (controller(), Steps::default());
+        let (_life, request, _dispatch) = job(&stop, 1, &steps);
+        let (_other_life, other, _other_dispatch) = job(&stop, 2, &steps);
+        stop.withdraw_job(JobId(1), || {
+            assert_eq!(*steps.lock().expect("steps"), ["cancel"], "before its end");
+        });
+        assert_eq!(*steps.lock().expect("steps"), ["cancel"]);
+        assert!(request.withdrawn() && request.interruption().is_none());
+        assert!(!other.withdrawn());
+
+        // A request the ending job still makes is cancelled as it is bound.
+        let (late, _late_dispatch) = {
+            let work = Work::new(WorkKind::Job, "late").in_job(JobId(1));
+            let ticket = stop.admit(work).expect("late ticket");
+            let dispatch: DispatchCancelHandle = Arc::new(Dispatch(Arc::clone(&steps)));
+            ticket.bind_dispatch_cancel(&dispatch);
+            (ticket, dispatch)
+        };
+        assert!(late.withdrawn());
+        assert_eq!(*steps.lock().expect("steps"), ["cancel", "cancel"]);
+    }
 }

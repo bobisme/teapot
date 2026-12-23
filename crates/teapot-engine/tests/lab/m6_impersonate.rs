@@ -293,7 +293,7 @@ pub(super) fn unbound(clock: teapot_engine::clock::SharedClock) -> Arc<Gate> {
     ))
 }
 
-fn exact_scope() -> Scope {
+pub(super) fn exact_scope() -> Scope {
     let mut scope = Scope::default();
     assert_eq!(
         scope.add(ScopeEntry::parse(HOST).expect("scope host")),
@@ -405,7 +405,10 @@ pub(super) fn tcp_replay_client_with_time(
 ) -> ReplayClient<ScriptedResolver, TcpDialer> {
     gate.scope().replace(exact_scope());
     let resolver = Arc::new(ScriptedResolver::new().script(HOST, [Step::answer([address.ip()])]));
-    let settings = ConnSettings::new(Duration::from_secs(2), Duration::from_secs(2));
+    let settings = ConnSettings::new(
+        Duration::from_secs(2).max(request_time.connect),
+        Duration::from_secs(2).max(request_time.connect),
+    );
     let mut parts = RelayParts::new(Arc::clone(gate), Vec::new());
     parts.backends = backends;
     parts.impersonate = Some(backend);
