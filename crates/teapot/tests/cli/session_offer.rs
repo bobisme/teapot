@@ -893,7 +893,11 @@ fn assert_refused(world: &World, case: &str, needles: &[&str]) -> String {
     );
     outputs.push(all);
     outputs.push(config);
+    // The random name of the test's own directory can hold a short needle
+    // (`.tmpMZqxgL` and `Zqx`).
+    let project = world.project().display().to_string();
     for (i, out) in outputs.iter().enumerate() {
+        let out = out.replace(&project, "<project>");
         for needle in needles {
             assert!(
                 !out.contains(needle),
