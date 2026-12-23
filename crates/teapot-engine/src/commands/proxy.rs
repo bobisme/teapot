@@ -51,7 +51,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 use std::time::{Duration, Instant};
-use teapot_api::registry::{ArgClass, CommandLine};
+use teapot_api::registry::{ArgClass, CommandLine, clipped_for_record};
 
 use asupersync::Cx;
 use asupersync::signal::ShutdownReceiver;
@@ -1957,6 +1957,7 @@ impl Reaper {
 
 /// The reaper for a TUI-owned background engine.
 pub struct DetachedEngine {
+    pid: u32,
     exited: Reaper,
     stderr: File,
     log_path: Option<String>,
@@ -1969,14 +1970,33 @@ impl DetachedEngine {
         self.log_path.as_deref()
     }
 
+    /// The launcher process, on this host. It is the engine itself, or passes
+    /// SIGTERM on to it through playpen, where the engine's own PID may mean
+    /// nothing here.
+    #[must_use]
+    pub const fn pid(&self) -> u32 {
+        self.pid
+    }
+
     /// Wait for the launcher process to exit after the engine stops.
     ///
     /// # Errors
     /// The launcher exited unsuccessfully or was not reaped by the deadline.
     pub fn wait(&self, deadline: Instant) -> Result<(), CommandError> {
-        match self.exited.wait(deadline) {
-            Some(Ok(status)) if status.success() => Ok(()),
-            Some(Ok(status)) => {
+        self.ended(deadline).unwrap_or_else(|| {
+            Err(CommandError::system(
+                "engine-reap-failed",
+                "the background engine launcher did not finish before the stop deadline",
+            ))
+        })
+    }
+
+    /// How the launcher process ended; `None` when it has not by `deadline`.
+    #[must_use]
+    pub fn ended(&self, deadline: Instant) -> Option<Result<(), CommandError>> {
+        Some(match self.exited.wait(deadline)? {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) => {
                 let tail = startup_tail(&self.stderr);
                 // The detail is the child's own refusal, never a line of what
                 // it said before: a refusal past the bound is named as
@@ -1999,15 +2019,11 @@ impl DetachedEngine {
                     Err(error.with_advice(Advice::new(AdviceLevel::Info, "launcher-stderr", tail)))
                 }
             }
-            Some(Err(error)) => Err(CommandError::system(
+            Err(error) => Err(CommandError::system(
                 "engine-reap-failed",
                 error.to_string(),
             )),
-            None => Err(CommandError::system(
-                "engine-reap-failed",
-                "the background engine launcher did not finish before the stop deadline",
-            )),
-        }
+        })
     }
 }
 
@@ -2093,6 +2109,7 @@ fn detach(
     {
         // The TUI can stay open after an external stop. Reap its child while
         // it is alive; process exit naturally reparents the engine on detach.
+        let pid = child.id();
         let child = std::sync::Arc::new(Mutex::new(child));
         let reaper = std::sync::Arc::clone(&child);
         let (done, exited) = mpsc::channel();
@@ -2113,6 +2130,7 @@ fn detach(
             (
                 ready.reply,
                 Some(DetachedEngine {
+                    pid,
                     exited,
                     stderr: diagnostics,
                     log_path: ready.log_path,
@@ -2210,6 +2228,23 @@ struct Ready {
     log_path: Option<String>,
 }
 
+/// The start's deadline passed. bn-20lyp: `failed` is why the last lookup of
+/// the engine failed, if it did: escaped as [`startup_tail`] is, and bounded.
+fn start_timeout(log_path: &Path, failed: Option<&CommandError>) -> CommandError {
+    let error = CommandError::system(
+        "engine-start-timeout",
+        format!(
+            "the background engine did not answer before its startup deadline{}",
+            log_hint(log_path)
+        ),
+    )
+    .with_fix("teapot proxy start (in the foreground, to see why)");
+    let Some(failed) = failed else { return error };
+    let why = crate::obs::mask::sanitize_line(failed.message().as_bytes());
+    let why = clipped_for_record(&String::from_utf8_lossy(&why), 1024);
+    error.with_note(&format!("the last lookup failed: {why}"))
+}
+
 fn wait_up(child: &mut Child, watch: LaunchWatch<'_>) -> Result<Ready, CommandError> {
     let LaunchWatch {
         dir,
@@ -2225,6 +2260,8 @@ fn wait_up(child: &mut Child, watch: LaunchWatch<'_>) -> Result<Ready, CommandEr
         start_grace: Duration::from_millis(500),
         ..DiscoveryConfig::default()
     };
+    // bn-20lyp: why the last lookup failed, for a start that times out.
+    let mut failed: Option<CommandError> = None;
     loop {
         if cancelled() {
             return Err(CommandError::system(
@@ -2233,21 +2270,22 @@ fn wait_up(child: &mut Child, watch: LaunchWatch<'_>) -> Result<Ready, CommandEr
             ));
         }
         if remaining_until(deadline).is_zero() {
-            return Err(CommandError::system(
-                "engine-start-timeout",
-                format!(
-                    "the background engine did not answer before its startup deadline{}",
-                    log_hint(log_path)
-                ),
-            )
-            .with_fix("teapot proxy start (in the foreground, to see why)"));
+            return Err(start_timeout(log_path, failed.as_ref()));
         }
         let exited = exit_status(child)?;
         // Short attempts also let a terminating TUI cancel an unresponsive launch.
         let attempt = deadline.min(deadline_after(Duration::from_secs(1)));
         // An answer counts even if the process just exited: a racing start
         // may have found another engine.
-        if let Ok(Some(mut found)) = find_engine_until(dir, env, &config, attempt) {
+        let looked = find_engine_until(dir, env, &config, attempt);
+        // Unreachable or busy is an engine that is not up yet.
+        failed = looked.as_ref().err().cloned().filter(|error| {
+            !matches!(
+                error.reason(),
+                reason::ENGINE_UNREACHABLE | reason::ENGINE_BUSY
+            )
+        });
+        if let Ok(Some(mut found)) = looked {
             // Only the engine this start launched is reported as running, and
             // it is known by the instance ID it was given. Any other is
             // another start's: while the child runs, look again.
@@ -2728,6 +2766,62 @@ mod tests {
         assert!(refused, "the limit did not hold");
         let state = ready.map(|ready| ready.reply.value.state);
         assert_eq!(state, Ok(StartState::Running));
+    }
+
+    /// bn-20lyp: a start whose every lookup failed says why; the reason and
+    /// the class stay.
+    #[test]
+    fn a_start_that_times_out_names_the_last_lookup_error() {
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+        let mut engine = Slow::own(Status::After(Duration::ZERO));
+        let limit = getrlimit(Resource::Nofile);
+        let none = Rlimit {
+            current: Some(0),
+            maximum: limit.maximum,
+        };
+        setrlimit(Resource::Nofile, none).expect("no descriptors left");
+        let result = engine.wait(Duration::from_millis(300));
+        setrlimit(Resource::Nofile, limit).expect("the limit is back");
+        let error = result.map(|_| ()).expect_err("no lookup worked");
+        assert_eq!(error.reason(), "engine-start-timeout", "{error}");
+        assert_eq!(error.class(), ErrorClass::System);
+        assert!(error.message().contains("Too many open files"), "{error}");
+    }
+
+    /// bn-20lyp: a lookup error can hold a path or an engine's own words.
+    #[test]
+    fn a_lookup_error_in_the_timeout_is_escaped_and_bounded() {
+        let failed = CommandError::system("x", format!("\u{1b}[2J{}", "long ".repeat(2000)));
+        let error = start_timeout(Path::new("no.log"), Some(&failed));
+        assert!(
+            error.message().contains("lookup failed: \\u001b[2Jlong"),
+            "{error}"
+        );
+        assert!(error.message().len() < 1300, "{}", error.message().len());
+    }
+
+    /// bn-20lyp: an engine that is not up yet is no failed lookup: nobody
+    /// holds the lock, or its holder has no socket yet.
+    #[test]
+    fn an_engine_that_is_not_up_yet_is_no_lookup_error() {
+        for held in [false, true] {
+            let mut engine = Slow::own(Status::Never);
+            let empty = ProjectDir::new(engine.tmp.path().join("empty"));
+            if held {
+                let key = project_key(&engine.dir, true).expect("project key");
+                let runtime = dirs::runtime_dir(&engine.env).expect("runtime dir");
+                let paths = SocketPaths::new(&runtime, &key).expect("paths");
+                std::fs::remove_file(paths.socket()).expect("the socket");
+            } else {
+                engine.dir = empty;
+            }
+            let error = engine
+                .wait(Duration::from_millis(800))
+                .map(|_| ())
+                .expect_err("no engine");
+            assert_eq!(error.reason(), "engine-start-timeout", "{error}");
+            assert!(!error.message().contains("lookup"), "{held}: {error}");
+        }
     }
 
     /// bn-2dth0: the TUI's start waits for a slow answer too, not only for

@@ -1,9 +1,9 @@
 use std::ffi::OsString;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use teapot_api::commands::proxy::ProxyStarted;
-use teapot_api::registry::{CommandError, Confirmation, NoItems};
+use teapot_api::registry::{ArgClass, CommandError, CommandLine, Confirmation, NoItems};
 use teapot_api::socket::client::deadline_after;
 use teapot_api::socket::discovery::DiscoveryConfig;
 use teapot_core::dirs::Env;
@@ -48,23 +48,36 @@ impl Reached {
     /// that is gone adds what its launcher said.
     pub fn attach_failed(&mut self, error: CommandError) -> CommandError {
         self.cleanup = false;
-        if !self.owned {
+        let Some(launcher) = self.reaper.as_ref().filter(|_| self.owned) else {
             return error;
-        }
-        let left = match EngineLock::holder(&self.dir.lock_path()) {
-            Ok(Some(holder)) if holder.instance == self.endpoint.instance => "was left running",
-            Ok(_) => {
-                let timeout = teapot_api::commands::proxy::DEFAULT_STOP_TIMEOUT_SECS;
-                return match self.wait_for_launcher(proxy::stop_deadline(timeout)) {
-                    Ok(()) => error,
-                    Err(gone) => error.with_note(&gone.to_string()),
-                };
-            }
-            Err(_) => "may still run",
         };
-        error.with_note(&format!(
-            "the engine this TUI started {left}: attach to it with teapot, or stop it with teapot proxy stop"
-        ))
+        if let Ok(Some(holder)) = EngineLock::holder(&self.dir.lock_path())
+            && holder.instance == self.endpoint.instance
+        {
+            return error.with_note(
+                "the engine this TUI started was left running: attach to it with teapot, or stop it with teapot proxy stop",
+            );
+        }
+        // The lock file may be gone or replaced while the engine runs on
+        // (th-120416): only the end of its process shows that it is gone. An
+        // engine that is stopping frees its lock just before that.
+        match launcher.ended(deadline_after(Duration::from_secs(1))) {
+            Some(Ok(())) => error,
+            Some(Err(gone)) => error.with_note(&gone.to_string()),
+            None => {
+                // The fix only looks (th-1gsftv): run late, a printed kill
+                // could hit another process that got this PID.
+                let pid = launcher.pid();
+                error
+                    .with_note(&format!(
+                        "the engine this TUI started may still run, and teapot proxy stop may not find it: its launcher is process {pid}; before you stop that process, check by its start time and command that it is still this teapot"
+                    ))
+                    .with_fix(CommandLine::with_classed(
+                        "ps -o pid,lstart,args -p {}",
+                        &[(ArgClass::Filter, &pid)],
+                    ))
+            }
+        }
     }
 
     pub fn stop(&mut self, policy: StopPolicy) -> Result<(), CommandError> {
@@ -305,9 +318,58 @@ mod tests {
             assert!(error.message().contains(part), "{part}: {error}");
         }
         assert!(!reached.cleanup, "the drop would stop it");
-        reached.stop(StopPolicy::AbortPaused).expect("stopped");
+        let stop = teapot_api::commands::proxy::STOP;
+        let args = serde_json::json!({});
+        reached
+            .endpoint
+            .call(stop, &args, Confirmation::None, &mut NoItems)
+            .expect("stopped");
+        proxy::wait_gone(
+            &reached.dir,
+            &reached.endpoint.instance,
+            proxy::DETACH_TIMEOUT,
+        )
+        .expect("gone");
         let error = reached.attach_failed(refused());
         assert_eq!(error.message(), "no client ID");
+    }
+
+    /// bn-1t75w (th-120416): without its lock file the engine looks gone, and
+    /// `teapot proxy stop` does not find it. It is said to be gone only when
+    /// its process has ended; until then the error names its launcher, and its fix
+    /// only looks at that process (th-1gsftv).
+    #[test]
+    fn a_failed_attach_names_the_process_when_the_lock_file_is_gone() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut reached = start_own(tmp.path()).expect("the engine is up");
+        std::fs::remove_file(reached.dir.lock_path()).expect("the lock file");
+        let refused = || CommandError::system("attach-failed", "no client ID");
+        let error = reached.attach_failed(refused());
+        assert!(runs(&reached), "stopped: {error}");
+        assert!(error.message().contains("may still run"), "{error}");
+        let pid = reached.reaper.as_ref().expect("owned").pid();
+        let named = format!("its launcher is process {pid};");
+        assert!(error.message().contains(&named), "{error}");
+        let fix = error.fix().expect("a fix").to_string();
+        assert_eq!(fix, format!("ps -o pid,lstart,args -p {pid}"));
+        let ran = std::process::Command::new("sh")
+            .args(["-c", &fix])
+            .output()
+            .expect("sh");
+        assert!(ran.status.success(), "{fix}: {ran:?}");
+        assert!(runs(&reached), "the fix stopped it");
+        reached
+            .endpoint
+            .call(
+                teapot_api::commands::proxy::STOP,
+                &serde_json::json!({}),
+                Confirmation::None,
+                &mut NoItems,
+            )
+            .expect("stopped");
+        let launcher = reached.reaper.as_ref().expect("owned");
+        let ended = launcher.ended(deadline_after(proxy::DETACH_TIMEOUT));
+        assert_eq!(ended, Some(Ok(())));
     }
 
     #[test]
