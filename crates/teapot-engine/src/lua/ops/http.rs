@@ -424,7 +424,7 @@ async fn send_all_with<R: Resolve + 'static, D: Dial>(
     };
     // bn-20hlw: a batch that is cancelled or dropped ends its sends one after
     // the other; none that still waits is sent by that.
-    let together = CutGroup::default();
+    let together = CutGroup::nested();
     let sends = fiber::scope(|scope| async move {
         let handles: Vec<_> = (0..workers)
             .map(|_| {

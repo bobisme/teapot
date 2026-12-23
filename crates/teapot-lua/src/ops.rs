@@ -427,4 +427,10 @@ pub trait OpRunner: Send + Sync {
     /// The host also calls it once when a job ends any other way, so the
     /// runner can release the job's region (bn-1qnr).
     fn cancel(&self, job: JobId);
+
+    /// Every job there is ends now; a [`Self::cancel`] for each follows
+    /// (bn-1n7ys). From here on no operation sends a request it has not
+    /// started, so that the end of one job does not start a request of the
+    /// next. Operations started after this call are not affected.
+    fn all_ending(&self) {}
 }

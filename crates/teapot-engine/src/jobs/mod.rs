@@ -1415,6 +1415,14 @@ impl Jobs {
     /// `engine-stopping`), its requests are cut and its row written; then
     /// waits at most [`FLUSH_AT_STOP`] for the rows. Returns how many jobs
     /// it ended.
+    ///
+    /// bn-1n7ys: this is the first step of the teardown that cuts anything,
+    /// so it also decides, before it wakes anything, that no other request
+    /// that has not started is sent any more, whatever carries it: a client's
+    /// connection, a script, a command. Whatever asks after it is refused
+    /// (`engine-stopping`). What is in flight outside the jobs is not touched
+    /// here. Call it after the bounded drain
+    /// (`engine::answer_paused`), in which admitted exchanges still finish.
     pub fn shutdown(&self, message: &str) -> usize {
         let running: Vec<Arc<Shared>> = locked(&self.inner.active).values().cloned().collect();
         // bn-20hlw: one stop for all of them, before any row is written.
@@ -1422,7 +1430,7 @@ impl Jobs {
         self.inner
             .parts
             .stop
-            .stop_running_jobs(&ids, StopReason::EngineStopping, message);
+            .stop_for_shutdown(&ids, StopReason::EngineStopping, message);
         for shared in &running {
             self.end_job(shared, json!({}));
         }

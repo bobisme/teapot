@@ -12,6 +12,10 @@
 //!   every job that ends) cancels the region and closes it, so its sockets
 //!   close; a completion that still arrives is dropped by the check thread
 //!   by its op id;
+//! - when every job ends (the check state stops or is given up, or
+//!   [`Runner::shutdown`]), none of their requests that has not started is
+//!   sent any more, decided before the first job is cancelled
+//!   (`OpRunner::all_ending`, bn-1n7ys);
 //! - [`Runner::shutdown`] ends the task, cancelling every region left.
 //!
 //! The runner is made at engine start-up, before the [`EngineCtx`] exists,
@@ -52,6 +56,7 @@ use teapot_lua::ops::{
 
 use crate::engine::EngineCtx;
 use crate::stop::{Interruption, StopController, StopReason, StopRefused, Ticket, Work, WorkKind};
+use crate::upstream::cut_group::{CutGroup, GroupEnd};
 
 /// How long a cancelled job's region may take to close before it is left
 /// to the runtime's drain.
@@ -63,6 +68,7 @@ enum Command {
         op: OpId,
         request: OpRequest,
         done: CompletionFn,
+        together: CutGroup,
     },
     Cancel(JobId),
     Shutdown,
@@ -73,6 +79,9 @@ pub struct Runner {
     tx: UnboundedSender<Command>,
     task: Mutex<Option<RunnerTask>>,
     engine: OnceLock<Weak<EngineCtx>>,
+    /// The requests of every operation started since the last
+    /// `OpRunner::all_ending`.
+    together: Mutex<CutGroup>,
 }
 
 impl std::fmt::Debug for Runner {
@@ -104,6 +113,7 @@ impl Runner {
             tx,
             task: Mutex::new(Some(RunnerTask { rx })),
             engine: OnceLock::new(),
+            together: Mutex::default(),
         })
     }
 
@@ -139,17 +149,24 @@ impl Runner {
 
     /// Ends [`RunnerTask::serve`]: every region left is cancelled.
     pub fn shutdown(&self) {
+        self.all_ending();
         let _ = self.tx.send(Command::Shutdown);
     }
 }
 
 impl OpRunner for Runner {
     fn start(&self, job: JobId, op: OpId, request: OpRequest, done: CompletionFn) {
+        let together = self
+            .together
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let sent = self.tx.send(Command::Start {
             job,
             op,
             request,
             done,
+            together,
         });
         if let Err(
             SendError::Disconnected(Command::Start { done, .. })
@@ -164,6 +181,12 @@ impl OpRunner for Runner {
 
     fn cancel(&self, job: JobId) {
         let _ = self.tx.send(Command::Cancel(job));
+    }
+
+    fn all_ending(&self) {
+        let ending =
+            std::mem::take(&mut *self.together.lock().unwrap_or_else(PoisonError::into_inner));
+        ending.end(GroupEnd::TaskOver);
     }
 }
 
@@ -199,6 +222,7 @@ impl RunnerTask {
                     op,
                     request,
                     done,
+                    together,
                 } => {
                     let slot: Slot = Arc::new(Mutex::new(Some(done)));
                     let region = match regions.entry(job) {
@@ -219,7 +243,8 @@ impl RunnerTask {
                     let spawned = region.cx().spawn(move |ocx| async move {
                         let engine = engine.as_ref().and_then(Weak::upgrade);
                         tracing::trace!(%job, %op, "operation started");
-                        let result = super::ops::run(&ocx, engine.as_deref(), job, request).await;
+                        let ran = super::ops::run(&ocx, engine.as_deref(), job, request);
+                        let result = together.within(Box::pin(ran)).await;
                         answer(&task_slot, result);
                     });
                     if let Err(e) = spawned {

@@ -67,6 +67,9 @@ pub enum RefusalCode {
     /// names a host or path outside the scope (bn-1xl, `super::scope`). Its
     /// fix is the exact `teapot scope add <host>`, set per refusal.
     OutOfScope,
+    /// The engine is shutting down and starts no request any more
+    /// (bn-1n7ys, `StopController::shutdown_refusal`).
+    EngineStopping,
 }
 
 impl RefusalCode {
@@ -84,6 +87,7 @@ impl RefusalCode {
             Self::PassInvalid => "pass-invalid",
             Self::PassReplaced => "pass-replaced",
             Self::OutOfScope => teapot_core::scope::OutOfScope::CODE,
+            Self::EngineStopping => "engine-stopping",
         }
     }
 }
@@ -308,6 +312,9 @@ const fn teapot_fix(code: RefusalCode) -> Option<&'static str> {
         ),
         // The fix names the refused host; `super::scope` sets it.
         RefusalCode::OutOfScope => None,
+        RefusalCode::EngineStopping => {
+            Some("start the engine again (`teapot proxy start`), then send it again")
+        }
     }
 }
 
@@ -388,6 +395,7 @@ mod tests {
             (RefusalCode::PassInvalid, "pass-invalid"),
             (RefusalCode::PassReplaced, "pass-replaced"),
             (RefusalCode::OutOfScope, "out-of-scope"),
+            (RefusalCode::EngineStopping, "engine-stopping"),
         ] {
             assert_eq!(Refusal::new(code, "x").code(), spelling);
         }

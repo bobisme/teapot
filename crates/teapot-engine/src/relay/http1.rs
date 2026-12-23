@@ -1521,6 +1521,19 @@ where
         committed: &AtomicBool,
     ) -> Got {
         let ctx = self.ctx;
+        // bn-1n7ys: a relayed request holds no ticket, so the shutdown's
+        // cutoff is asked about here, for every connection of an exchange.
+        if let Some(refused) = ctx
+            .stop
+            .as_ref()
+            .and_then(crate::stop::StopController::shutdown_refusal)
+        {
+            fl.cause = Cause::Refused;
+            let message = format!("{refused}; fix: {}", refused.fix_text());
+            return Got::Input(Input::ConnectFailed(ConnectFailure::Refused(
+                PipelineRefusal::new(refused.reason.as_str(), message),
+            )));
+        }
         // bn-inr9: the plan is consumed by the first dial. A request that
         // carries a clearance earned with `h2` needs it on every dial (a
         // fresh retry included), so it is built again from the clearance:

@@ -65,6 +65,10 @@ mod m7_impersonate_concurrency;
 #[cfg(feature = "impersonate")]
 #[path = "lab/m7_impersonate_cut_together.rs"]
 mod m7_impersonate_cut_together;
+// bn-1n7ys: the same for the engine's shutdown and the Lua check state.
+#[cfg(feature = "impersonate")]
+#[path = "lab/m7_impersonate_shutdown.rs"]
+mod m7_impersonate_shutdown;
 // bn-10k0i: the impersonate backend streams response bodies under the
 // native idle timeout and body limits, with no whole-exchange cap.
 #[path = "lab/m7_impersonate_streaming.rs"]

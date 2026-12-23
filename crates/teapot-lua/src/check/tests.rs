@@ -24,6 +24,8 @@ struct Fake {
     cancelled: Mutex<Vec<JobId>>,
     changed: Condvar,
     cancel_changed: Condvar,
+    /// How many jobs were cancelled at each `all_ending`.
+    all_ending: Mutex<Vec<usize>>,
 }
 
 impl Fake {
@@ -81,6 +83,41 @@ impl OpRunner for Fake {
     fn cancel(&self, job: JobId) {
         self.cancelled.lock().expect("lock").push(job);
         self.cancel_changed.notify_all();
+    }
+
+    fn all_ending(&self) {
+        let cancelled = self.cancelled.lock().expect("lock").len();
+        self.all_ending.lock().expect("lock").push(cancelled);
+    }
+}
+
+/// bn-1n7ys: the runner decides for every job before the first is cancelled,
+/// and only when every job ends.
+#[test]
+fn the_runner_hears_that_every_job_ends_before_the_first_cancel() {
+    for abandoned in [false, true] {
+        let fake = Arc::new(Fake::default());
+        let host = host(&fake);
+        let (tx, rx) = mpsc::channel();
+        for id in 1..=3 {
+            host.submit(eval(id, "return sleep(5)", &tx))
+                .expect("queued");
+        }
+        fake.wait_started(3);
+        host.cancel(JobId(1));
+        let _ = rx.recv_timeout(HANG).expect("job 1 ended");
+        fake.wait_cancelled(JobId(1));
+        assert!(fake.all_ending.lock().expect("lock").is_empty());
+        if abandoned {
+            host.abandon(|_| JobError::Cancelled);
+        } else {
+            assert_eq!(host.stop(), Stopped::Joined);
+        }
+        for _ in 0..2 {
+            let _ = rx.recv_timeout(HANG).expect("every job ended");
+        }
+        let heard = fake.all_ending.lock().expect("lock").first().copied();
+        assert_eq!(heard, Some(1), "abandoned: {abandoned}");
     }
 }
 

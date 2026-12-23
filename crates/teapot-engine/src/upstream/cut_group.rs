@@ -14,6 +14,12 @@
 //!
 //! The requests of a job are not in one task; its end has the same step on
 //! their stop tickets (`StopController::withdraw_job`).
+//!
+//! Many tasks can end together too (bn-1n7ys): the client connections when
+//! the engine shuts down, the operations of the Lua check state when it
+//! stops. Each such task runs [`CutGroup::within`] one group, which whoever
+//! ends them ends first. A task's own group is inside that one
+//! ([`CutGroup::nested`]), and a request belongs to both.
 
 use std::cell::RefCell;
 use std::future::{Future, poll_fn};
@@ -46,11 +52,42 @@ struct State {
     /// The first end stays.
     ended: Option<GroupEnd>,
     members: Vec<Weak<dyn DispatchCancel>>,
+    /// The list's length at which [`State::join`] next drops the entries of
+    /// finished requests.
+    #[cfg(any(test, feature = "impersonate"))]
+    prune_at: usize,
+}
+
+/// Lists shorter than this are not worth pruning.
+#[cfg(any(test, feature = "impersonate"))]
+const PRUNE_FROM: usize = 16;
+
+#[cfg(any(test, feature = "impersonate"))]
+impl State {
+    /// Adds a member. The engine's group has every live relayed request, so
+    /// the list is not scanned per request: finished ones go when it has
+    /// doubled since the last scan. That is a constant cost per request, and
+    /// the list stays within twice the live members (or [`PRUNE_FROM`]).
+    fn join(&mut self, member: &Arc<dyn DispatchCancel>) {
+        if self.members.len() >= self.prune_at.max(PRUNE_FROM) {
+            self.members.retain(|member| member.strong_count() > 0);
+            self.prune_at = 2 * self.members.len();
+        }
+        self.members.push(Arc::downgrade(member));
+    }
 }
 
 /// The group (module docs). Clones are the same group.
 #[derive(Clone, Default)]
-pub struct CutGroup(Arc<Mutex<State>>);
+pub struct CutGroup(Arc<Inner>);
+
+#[derive(Default)]
+struct Inner {
+    state: Mutex<State>,
+    /// The group this one is inside, if any. Its end ends the requests of
+    /// this one too.
+    outer: Option<CutGroup>,
+}
 
 /// Ends the group when dropped: declared after the task's future, so that it
 /// drops before the requests in that future.
@@ -72,8 +109,22 @@ impl Drop for Restore {
 }
 
 impl CutGroup {
+    /// A new group inside the group of the task this thread is polling, if
+    /// it has one.
+    pub fn nested() -> Self {
+        Self(Arc::new(Inner {
+            state: Mutex::default(),
+            outer: CURRENT.with_borrow(Clone::clone),
+        }))
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// This group and those it is inside, the innermost first.
+    fn chain(&self) -> impl Iterator<Item = &Self> {
+        std::iter::successors(Some(self), |group| group.0.outer.as_ref())
     }
 
     /// From now on no member starts, nor does one that joins later. Call it
@@ -92,12 +143,22 @@ impl CutGroup {
     /// cancelled (before `fut` can see that), and when `fut` is done or
     /// dropped.
     pub async fn run<Caps, F: Future>(&self, cx: &Cx<Caps>, fut: F) -> F::Output {
-        let mut fut = pin!(fut);
+        let mut fut = pin!(self.within(fut));
         let _end = EndOnDrop(self);
         poll_fn(|task| {
             if cx.is_cancel_requested() {
                 self.end(GroupEnd::TaskOver);
             }
+            fut.as_mut().poll(task)
+        })
+        .await
+    }
+
+    /// Runs `fut` with this as its group, which other tasks may share: the
+    /// end of `fut` does not end it.
+    pub async fn within<F: Future>(&self, fut: F) -> F::Output {
+        let mut fut = pin!(fut);
+        poll_fn(|task| {
             let _restore = Restore(CURRENT.replace(Some(self.clone())));
             fut.as_mut().poll(task)
         })
@@ -105,27 +166,32 @@ impl CutGroup {
     }
 
     /// Adds `member` to the group of the task this thread is polling, if it
-    /// has one. In a group that has ended it is cancelled at once.
+    /// has one, and to those that one is inside. If one of them has ended it
+    /// is cancelled at once.
     #[cfg(any(test, feature = "impersonate"))]
     pub fn join_current(member: &Arc<dyn DispatchCancel>) {
         let Some(group) = CURRENT.with_borrow(Clone::clone) else {
             return;
         };
-        let mut state = group.lock();
-        if state.ended.is_some() {
-            let _ = member.cancel_dispatch();
-        } else {
-            // A long HTTP/2 connection keeps no entry per finished request.
-            state.members.retain(|member| member.strong_count() > 0);
-            state.members.push(Arc::downgrade(member));
+        for group in group.chain() {
+            let mut state = group.lock();
+            if state.ended.is_some() {
+                let _ = member.cancel_dispatch();
+            } else {
+                state.join(member);
+            }
         }
     }
 
-    /// How the group of the task this thread is polling ended, if it has:
-    /// a request that failed unsent in it was cut by that end. Said as the
-    /// client's own end would be, the gate's refusal noted with it.
+    /// How the group of the task this thread is polling, or one it is
+    /// inside, ended, if one has: a request that failed unsent in it was cut
+    /// by that end. Said as the client's own end would be, the gate's refusal
+    /// noted with it.
     pub fn current_cut() -> Option<ClientGone> {
-        let ended = CURRENT.with_borrow(|group| group.as_ref()?.lock().ended)?;
+        let ended = CURRENT.with_borrow(|group| {
+            let mut chain = group.as_ref()?.chain();
+            chain.find_map(|group| group.lock().ended)
+        })?;
         Some(match ended {
             GroupEnd::ClientGone => ClientGone::Failed,
             GroupEnd::GateCut => {
@@ -247,16 +313,75 @@ mod tests {
     }
 
     #[test]
-    fn a_finished_request_leaves_no_entry_behind() {
+    fn a_shared_group_ends_the_requests_of_every_task_in_it() {
+        let (steps, cx) = (Steps::default(), Cx::detached_cancel_context());
+        let shared = CutGroup::default();
+        let mut context = Context::from_waker(Waker::noop());
+        // One task with a group of its own, one without, and one that is
+        // done, which ends nothing.
+        let mut own = Box::pin(shared.within(async {
+            let group = CutGroup::nested();
+            group.run(&cx, two_members(Arc::clone(&steps))).await;
+        }));
+        let mut plain = Box::pin(shared.within(async {
+            let _member = Member::new(2, &steps);
+            std::future::pending::<()>().await;
+        }));
+        let mut done = Box::pin(shared.within(async {}));
+        assert_eq!(own.as_mut().poll(&mut context), Poll::Pending);
+        assert_eq!(plain.as_mut().poll(&mut context), Poll::Pending);
+        assert!(done.as_mut().poll(&mut context).is_ready());
+        assert!(steps.lock().expect("steps").is_empty());
+
+        shared.end(GroupEnd::TaskOver);
+        let all = [("cancel", 0), ("cancel", 1), ("cancel", 2)];
+        assert_eq!(*steps.lock().expect("steps"), all, "none is cut yet");
+        let mut late = Box::pin(shared.within(async {
+            let group = CutGroup::nested();
+            let late = group.run(&cx, async {
+                let _late = Member::new(3, &steps);
+                CutGroup::current_cut()
+            });
+            late.await
+        }));
+        assert_eq!(
+            late.as_mut().poll(&mut context),
+            Poll::Ready(Some(ClientGone::Cancelled))
+        );
+        assert_eq!(steps.lock().expect("steps")[3], ("cancel", 3));
+    }
+
+    #[test]
+    fn the_list_is_bounded_by_the_live_requests_not_by_those_so_far() {
+        const LIVE: usize = 40;
         let (steps, cx) = (Steps::default(), Cx::detached_cancel_context());
         let group = CutGroup::default();
         let mut task = Box::pin(group.run(&cx, async {
-            for name in 0..100 {
+            // Seen from inside: the group's end empties the list.
+            let listed = || group.lock().members.len();
+            for name in 0..1_000 {
                 let member = Member::new(name, &steps);
                 assert_eq!(Arc::strong_count(&member.handle), 1);
-                // Seen from inside: the group's end empties the list.
-                assert_eq!(group.lock().members.len(), 1, "after {name} requests");
+                assert!(listed() <= PRUNE_FROM, "{} after {name}", listed());
             }
+            let live: Vec<_> = (0..LIVE).map(|name| Member::new(name, &steps)).collect();
+            for name in 0..1_000 {
+                let _member = Member::new(name, &steps);
+                assert!(listed() <= 2 * (LIVE + 1), "{} after {name}", listed());
+            }
+            let kept = group
+                .lock()
+                .members
+                .iter()
+                .filter_map(Weak::upgrade)
+                .count();
+            assert_eq!(kept, LIVE, "no live request is dropped from it");
+            drop(live);
+            // The bound comes down again with the live requests.
+            for name in 0..1_000 {
+                let _member = Member::new(name, &steps);
+            }
+            assert!(listed() <= PRUNE_FROM, "{} at the end", listed());
         }));
         let mut context = Context::from_waker(Waker::noop());
         assert!(task.as_mut().poll(&mut context).is_ready());

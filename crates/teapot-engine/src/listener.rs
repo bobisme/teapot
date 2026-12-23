@@ -593,7 +593,7 @@ where
         let spawned = match config.regions {
             RegionMode::Shared => conns.cx().spawn(move |ccx| async move {
                 let _slot = slot;
-                let ended = handle_gated(&*handler, &ccx, conn, &ctx, ticket).await;
+                let ended = handle_together(&*handler, &ccx, conn, &ctx, ticket).await;
                 task_stats.record(id, &ended);
             }),
             RegionMode::PerConnection => {
@@ -612,7 +612,8 @@ where
                             return;
                         }
                     };
-                    let ended = handle_gated(&*handler, region.cx(), conn, &ctx, ticket).await;
+                    let ended =
+                        handle_together(&*handler, region.cx(), conn, &ctx, ticket).await;
                     task_stats.record(id, &ended);
                     // Dropping the region closes it: any task the connection
                     // started in it is cancelled with it.
@@ -648,6 +649,29 @@ where
         quiescent,
         stragglers,
     })
+}
+
+/// [`handle_gated`], with the connection among those the engine's shutdown
+/// ends together (bn-1n7ys, `StopController::stop_for_shutdown`).
+async fn handle_together<H, S, R, D>(
+    handler: &H,
+    cx: &Cx,
+    conn: Connection<S>,
+    ctx: &ConnContext<R, D>,
+    ticket: Option<Ticket>,
+) -> Ended
+where
+    H: Handler,
+    S: ConnStream,
+    R: Resolve + 'static,
+    D: Dial,
+{
+    // Boxed: the wrapper would hold the connection's large future twice.
+    let served = Box::pin(handle_gated(handler, cx, conn, ctx, ticket));
+    match &ctx.stop {
+        Some(stop) => stop.relayed().within(served).await,
+        None => served.await,
+    }
 }
 
 /// Runs `handler` on `conn`; with a sandbox-gate `ticket`, only while it is

@@ -58,7 +58,7 @@ pub(super) struct Counts {
     /// A held request waited past [`HANG_GUARD`] for the lab to open.
     stuck: bool,
     /// Connections accepted.
-    connections: usize,
+    pub(super) connections: usize,
 }
 
 pub(super) type Shared = Arc<(Mutex<Counts>, Condvar)>;

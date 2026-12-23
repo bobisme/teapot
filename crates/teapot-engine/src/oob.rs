@@ -616,6 +616,10 @@ impl<'a> Api<'a> {
     /// the live state: a window that ended or a stop latched since an
     /// earlier call refuses this one (exit 4), and nothing is sent.
     async fn dial(&self, cx: &Cx) -> Result<(<TcpDialer as Dial>::Stream, SocketAddr), Failure> {
+        // bn-1n7ys: these calls hold no ticket.
+        if let Some(refused) = self.ctx.stop.shutdown_refusal() {
+            return Err(Failure::new("policy", refused.into()));
+        }
         let mut last = None;
         let mut refused = None;
         for &addr in &self.resolved.addrs {

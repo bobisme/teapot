@@ -2323,6 +2323,26 @@ where
         let _ = poll_fn(|task| std::pin::Pin::new(&mut client).poll_shutdown(task)).await;
         return outcome(Route::Refused(CAPTURE_TUNNEL_REFUSED), Ended::Clean);
     }
+    // bn-1n7ys: a tunnel holds no ticket either.
+    if let Some(refused) = ctx
+        .stop
+        .as_ref()
+        .and_then(crate::stop::StopController::shutdown_refusal)
+    {
+        let reason = refused.reason;
+        let ending = Ending {
+            destination: Some(target.destination(Scheme::Https)),
+            tag: Some(reason.tag()),
+            notice: None,
+            state: FlowState::Error,
+            error: format!("refused ({reason}); {refused}"),
+        };
+        if record_once(cx, &ctx.clock, env.capture, req, ending).await {
+            return cut_outcome();
+        }
+        let _ = poll_fn(|task| std::pin::Pin::new(&mut client).poll_shutdown(task)).await;
+        return outcome(Route::Refused(reason.as_str()), Ended::Clean);
+    }
     let mut flow = ConnectFlow::start(
         cx,
         env.capture.flow_sink(),

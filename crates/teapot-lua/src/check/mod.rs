@@ -591,6 +591,7 @@ impl CheckHost {
             .drain()
             .collect();
         let n = ended.len();
+        self.runner.all_ending();
         for (job, done) in ended {
             self.runner.cancel(job);
             let why = self.halts.take(job).unwrap_or_else(|| error(job));
@@ -1155,6 +1156,7 @@ impl Scheduler {
     }
 
     fn stop_all(&mut self, rx: &Receiver<Msg>) {
+        self.runner.all_ending();
         let ids: Vec<JobId> = self.jobs.keys().copied().collect();
         for id in ids {
             if let Some(mut running) = self.end(id) {

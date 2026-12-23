@@ -996,7 +996,7 @@ where
         previous: 0,
     };
     // bn-20hlw: the connection's streams end together.
-    let together = CutGroup::default();
+    let together = CutGroup::nested();
     let outcome = together
         .run(cx, serve_streams(&mut relay, &mut driver, &together))
         .await;

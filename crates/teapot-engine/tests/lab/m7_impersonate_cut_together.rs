@@ -61,7 +61,7 @@ use super::m7_impersonate_concurrency::{
 
 /// A backend with one turn per host, and the seam at the cut of a request
 /// that has not started.
-fn one_turn() -> (Arc<ImpersonateBackend>, DispatchPause) {
+pub fn one_turn() -> (Arc<ImpersonateBackend>, DispatchPause) {
     let unsent_cut = DispatchPause::default();
     let backend = ImpersonateBackend::spawn_with_limits(
         "chrome-149",
@@ -84,7 +84,7 @@ fn one_turn() -> (Arc<ImpersonateBackend>, DispatchPause) {
 
 /// More than one worker: the seam holds the one that cuts the second
 /// request, while the first is cut on another.
-fn on_workers<T>(scenario: impl AsyncFnOnce(Cx) -> T) -> T {
+pub fn on_workers<T>(scenario: impl AsyncFnOnce(Cx) -> T) -> T {
     let runtime = RuntimeBuilder::new()
         .worker_threads(4)
         .build()
@@ -95,7 +95,7 @@ fn on_workers<T>(scenario: impl AsyncFnOnce(Cx) -> T) -> T {
 /// The event has come: waits until the transport has acted on the turn the
 /// first request freed, the second still held at its own cut, and says how
 /// many requests the host saw. Then the second's cut goes on.
-async fn seen_once_the_turn_is_free(
+pub async fn seen_once_the_turn_is_free(
     cx: &Cx,
     backend: &ImpersonateBackend,
     lab: &Shared,
@@ -124,7 +124,7 @@ async fn seen_once_the_turn_is_free(
     seen
 }
 
-async fn wait_blocking(cx: &Cx, mut ready: impl FnMut() -> bool) {
+pub async fn wait_blocking(cx: &Cx, mut ready: impl FnMut() -> bool) {
     let deadline = Instant::now() + HANG_GUARD;
     while !ready() {
         assert!(Instant::now() < deadline, "the lab never got there");
@@ -132,7 +132,7 @@ async fn wait_blocking(cx: &Cx, mut ready: impl FnMut() -> bool) {
     }
 }
 
-fn relay_context(
+pub fn relay_context(
     clock: &SharedClock,
     gate: &Arc<Gate>,
     net: &Arc<VirtualNet>,
@@ -165,7 +165,7 @@ fn relay_context(
     ctx
 }
 
-fn conn_info(role: ListenerRole) -> ConnInfo {
+pub fn conn_info(role: ListenerRole) -> ConnInfo {
     ConnInfo {
         facts: ConnectionFacts::default(),
         role,
@@ -175,7 +175,7 @@ fn conn_info(role: ListenerRole) -> ConnInfo {
 }
 
 /// Every flow transition published since the last call.
-fn transitions(events: &ThreadSubscription) -> Vec<FlowTransition> {
+pub fn transitions(events: &ThreadSubscription) -> Vec<FlowTransition> {
     let mut published = Vec::new();
     events.drain_into(&mut published, usize::MAX);
     published
@@ -191,7 +191,7 @@ fn transitions(events: &ThreadSubscription) -> Vec<FlowTransition> {
 }
 
 /// The final states of the flows that ended, in order.
-fn final_states(events: &ThreadSubscription) -> Vec<FlowState> {
+pub fn final_states(events: &ThreadSubscription) -> Vec<FlowState> {
     transitions(events)
         .into_iter()
         .filter_map(|transition| match transition {
@@ -599,7 +599,7 @@ const HOUR: Duration = Duration::from_secs(3600);
 /// Job rows that hold one job's end row, and with it whoever ends the job:
 /// its end is set, and what follows the row has not run.
 #[derive(Debug)]
-struct HeldEnd {
+pub struct HeldEnd {
     rows: Arc<MemoryRecords>,
     /// The job, whether its end row came, and whether it may go on.
     state: Mutex<(Option<u64>, bool, bool)>,
@@ -607,7 +607,7 @@ struct HeldEnd {
 }
 
 impl HeldEnd {
-    fn new() -> Arc<Self> {
+    pub fn new() -> Arc<Self> {
         Arc::new(Self {
             rows: MemoryRecords::new(),
             state: Mutex::default(),
@@ -619,15 +619,15 @@ impl HeldEnd {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn hold(&self, job: u64) {
+    pub fn hold(&self, job: u64) {
         self.state().0 = Some(job);
     }
 
-    fn has_arrived(&self) -> bool {
+    pub fn has_arrived(&self) -> bool {
         self.state().1
     }
 
-    fn release(&self) {
+    pub fn release(&self) {
         self.state().2 = true;
         self.changed.notify_all();
     }
