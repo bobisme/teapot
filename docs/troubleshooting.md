@@ -51,13 +51,16 @@ it stops, though, a command that changes the configuration changes the
 `config.toml` that is there then, and `teapot proxy capture resume` goes on
 in the store that is there then.
 
-Two limits remain. While `.teapot` cannot be read, for example after a
+Three limits remain. While `.teapot` cannot be read, for example after a
 `chmod`, the engine cannot tell whether its store is still there: it logs
 that once and goes on, within its pass and the pass's window, until the
 directory is readable again or you end the process. In an enforced run,
 Playpen writes its own report by path, so a copy of the project put at the
 old path during the run, with that run's `playpen-*` directory in its
-`.teapot`, can get that report.
+`.teapot`, can get that report. And at its end the engine looks at its store
+once more before it writes its last note or an enforced run's report. If
+`project.db` alone is replaced in the short time between that look and the
+write, the note or report can end up beside the new `project.db`.
 
 ## The engine log
 
