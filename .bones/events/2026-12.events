@@ -3273,3 +3273,4 @@
 1798036210786880	teapot-lead	itc:AQ		item.create	bn-1vyyk	{"description":"Docs-only follow-up of bn-168tn: replace the paragraph that says they are not covered yet; the same for the mention in plan 9.4.","kind":"task","labels":["risk:low"],"size":"xs","title":"docs/scope.md: injected WebSocket messages follow the scope-change rule"}	blake3:86yTfxMd6waW-Nz3sSzZ4Bc2DIhVZC6K6QaYbXbXwj0
 1798036210841626	teapot-lead	itc:AQ		item.move	bn-1vyyk	{"state":"doing"}	blake3:ntxG5dItIRrILFzV0Khe-b_ZRPB9MSerRmvK3XdsXGk
 1798036210855169	teapot-lead	itc:AQ		item.assign	bn-1vyyk	{"action":"assign","agent":"teapot-lead"}	blake3:LnsOcxFZRmkynoDVirlNpdpLVLQ8Uwqr21JfoZBm0QM
+1798036225366926	teapot-lead	itc:AQ		item.move	bn-1vyyk	{"reason":"docs/scope.md updated; plan 9.4's line goes with bn-26unk","state":"done"}	blake3:5OsDsmE3yVr0pCg0W8xuTb0IaOg9PF8N_PBqNzVz690
