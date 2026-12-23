@@ -1966,13 +1966,59 @@ impl From<&RequestScope> for TransportIdentity {
 #[derive(Default)]
 struct ClientCache {
     next_id: u64,
+    /// Counts the uses, for [`CachedClient::used`].
+    uses: u64,
     clients: HashMap<TransportIdentity, CachedClient>,
+}
+
+impl ClientCache {
+    /// The client of `identity`, now the most recently used.
+    fn get(&mut self, identity: &TransportIdentity) -> Option<&CachedClient> {
+        let cached = self.clients.get_mut(identity)?;
+        self.uses += 1;
+        cached.used = self.uses;
+        Some(cached)
+    }
+
+    /// Keeps a new client and returns its id. Past [`MAX_CACHED_CLIENTS`]
+    /// the least recently used one goes (bn-16w2u); a request on it keeps
+    /// its own handle.
+    fn insert(
+        &mut self,
+        identity: TransportIdentity,
+        client: wreq::Client,
+        resolver_calls: Arc<AtomicUsize>,
+    ) -> u64 {
+        if self.clients.len() >= MAX_CACHED_CLIENTS
+            && let Some(oldest) = self
+                .clients
+                .iter()
+                .min_by_key(|(_, cached)| cached.used)
+                .map(|(identity, _)| identity.clone())
+        {
+            self.clients.remove(&oldest);
+        }
+        self.next_id += 1;
+        self.uses += 1;
+        self.clients.insert(
+            identity,
+            CachedClient {
+                id: self.next_id,
+                used: self.uses,
+                client,
+                resolver_calls,
+            },
+        );
+        self.next_id
+    }
 }
 
 struct CachedClient {
     /// Which client this is, so that a request forgets only the client it
     /// used, never a newer one built for the same identity.
     id: u64,
+    /// [`ClientCache::uses`] at its last use.
+    used: u64,
     client: wreq::Client,
     /// Every checked-resolver call of this client, all requests together.
     resolver_calls: Arc<AtomicUsize>,
@@ -2461,7 +2507,7 @@ impl Worker {
             ..TransportIdentity::from(scope)
         };
         let mut cache = self.clients.borrow_mut();
-        if let Some(cached) = cache.clients.get(&identity) {
+        if let Some(cached) = cache.get(&identity) {
             return Ok((
                 cached.client.clone(),
                 Arc::clone(&cached.resolver_calls),
@@ -2502,20 +2548,10 @@ impl Worker {
             .connector_layer(WatchConnect)
             .build()
             .map_err(|error| format!("build wreq client: {}", wreq_error_kind(&error)))?;
-        if cache.clients.len() >= MAX_CACHED_CLIENTS
-            && let Some(evicted) = cache.clients.keys().next().cloned()
-        {
-            cache.clients.remove(&evicted);
-        }
-        cache.next_id += 1;
-        let id = cache.next_id;
-        cache.clients.insert(
+        let id = cache.insert(
             identity.clone(),
-            CachedClient {
-                id,
-                client: client.clone(),
-                resolver_calls: Arc::clone(&resolver_calls),
-            },
+            client.clone(),
+            Arc::clone(&resolver_calls),
         );
         Ok((client, resolver_calls, identity, id))
     }
@@ -3001,6 +3037,34 @@ pub fn available_profiles() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    /// bn-16w2u: the cache drops the client used longest ago, not any one.
+    #[test]
+    fn a_full_client_cache_drops_the_least_recently_used() {
+        let identity = |n: usize| TransportIdentity {
+            profile: BrowserProfile::Chrome(149),
+            scheme: "https".to_owned(),
+            tls_server_name: format!("h{n}.example.test"),
+            checked_addr: SocketAddr::from(([127, 0, 0, 1], 443)),
+            host_header: format!("h{n}.example.test"),
+            accept_invalid_certificate: false,
+            http2: true,
+        };
+        let client = wreq::Client::builder().build().expect("client");
+        let mut cache = ClientCache::default();
+        for n in 0..MAX_CACHED_CLIENTS {
+            cache.insert(identity(n), client.clone(), Arc::default());
+        }
+        for n in (0..MAX_CACHED_CLIENTS).filter(|n| *n != 40) {
+            assert!(cache.get(&identity(n)).is_some());
+        }
+        for (new, dropped) in [(100, 40), (101, 0), (102, 1)] {
+            cache.insert(identity(new), client.clone(), Arc::default());
+            assert_eq!(cache.clients.len(), MAX_CACHED_CLIENTS);
+            assert!(!cache.clients.contains_key(&identity(dropped)), "{dropped}");
+            assert!(cache.clients.contains_key(&identity(new)), "{new}");
+        }
+    }
+
     use std::{
         io::{Read, Write},
         net::{TcpListener, TcpStream},

@@ -421,6 +421,22 @@ pub fn dial_refusal_reply(code: &str) -> LocalReply {
     )
 }
 
+/// bn-16w2u: the `403` of a request the upstream backend refused, on a
+/// job's listener.
+///
+/// It says why. `reason` is
+/// [`BackendRefusal::client`](crate::replay::outcome::BackendRefusal): what
+/// a page may read, never the operator's message.
+#[must_use]
+pub fn backend_refusal_reply(code: &str, reason: &'static str) -> LocalReply {
+    fixed_refusal(
+        code,
+        &format!(
+            "the upstream backend refused the request: {reason}; nothing was sent; it is listed in the job's result"
+        ),
+    )
+}
+
 fn fixed_refusal(code: &str, words: &str) -> LocalReply {
     let mut reply = local_reply::reply(
         403,
@@ -580,6 +596,30 @@ impl JobSend {
     pub fn refused(self, code: &str) {
         drop(self.units);
         self.admission.refused(code, &self.what);
+    }
+
+    /// bn-16w2u: keeps the request in the job's list of backend refusals,
+    /// as `SessionSend` does. The refusal is still settled
+    /// ([`JobSend::refused`]).
+    pub(crate) fn record_backend_refusal(
+        &self,
+        method: &[u8],
+        refusal: &crate::replay::outcome::BackendRefusal,
+    ) {
+        use super::backend_refusals::{BACKEND_REFUSAL_URL_MAX, RefusedExample};
+        self.job.record_backend_refusal(
+            &self.host,
+            refusal.code,
+            RefusedExample {
+                method: String::from_utf8_lossy(method).into_owned(),
+                url: teapot_core::redact::RecordedText::record_cut(
+                    &self.what,
+                    BACKEND_REFUSAL_URL_MAX,
+                ),
+            },
+            &refusal.message,
+            refusal.fix.as_ref(),
+        );
     }
 
     /// bn-3rvui: a dial for the request failed (refused, unreachable,

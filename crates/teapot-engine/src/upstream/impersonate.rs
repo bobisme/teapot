@@ -32,6 +32,7 @@ use teapot_store::config::proxy::ProxySettings;
 
 use super::backend::{Backend, BackendOpen};
 use super::connector::CheckedRequest;
+use super::connector::RefusalReason;
 use crate::browser::gate::CloseStep;
 use crate::clock::SharedClock;
 use crate::pipeline::headers_phase::DEFAULT_BUFFER_LIMIT;
@@ -378,9 +379,12 @@ impl<S> Backend<S> for ImpersonateBackend {
             {
                 return Err(checked.refused(
                     cx,
-                    format!(
-                        "the request body ({length} bytes) is larger than the impersonate backend's request-body limit ({} bytes, `buffer-limit-bytes`)",
-                        self.body_limit
+                    RefusalReason::new(
+                        BODY_OVER_LIMIT,
+                        format!(
+                            "the request body ({length} bytes) is larger than the impersonate backend's request-body limit ({} bytes, `buffer-limit-bytes`)",
+                            self.body_limit
+                        ),
                     ),
                 ));
             }
@@ -392,9 +396,13 @@ impl<S> Backend<S> for ImpersonateBackend {
                 // host, a header the backend cannot rebuild), so a refusal
                 // says what it is about.
                 Err(why) => {
-                    return Err(
-                        checked.refused(cx, format!("the checked request scope is invalid: {why}"))
-                    );
+                    return Err(checked.refused(
+                        cx,
+                        RefusalReason::new(
+                            "the request has a host, header or target this backend cannot send unchanged",
+                            format!("the checked request scope is invalid: {why}"),
+                        ),
+                    ));
                 }
             };
             // bn-2xtfq: the profile's ALPN (h2 first) where the Host field
@@ -418,7 +426,15 @@ impl<S> Backend<S> for ImpersonateBackend {
             // spend and before any byte is sent.
             let permit = match self.client.reserve_owned(&request.scope) {
                 Ok(permit) => permit,
-                Err(why) => return Err(checked.refused(cx, why)),
+                Err(why) => {
+                    return Err(checked.refused(
+                        cx,
+                        RefusalReason::new(
+                            "the backend's queue is full; retry when a request ends",
+                            why,
+                        ),
+                    ));
+                }
             };
             let mut stream = ImpersonateStream::new(
                 permit,
@@ -631,6 +647,8 @@ pub struct ImpersonateStream {
     dispatch_cancel: crate::stop::DispatchCancelHandle,
     dispatch: Option<Arc<SharedDispatch>>,
     dispatched: bool,
+    /// bn-16w2u: why the body was refused as it was written.
+    body_refusal: Option<RefusalReason>,
     dispatch_error: Option<String>,
     /// bn-20hlw: joined the group of requests that end with its task.
     group_bound: bool,
@@ -752,6 +770,7 @@ impl ImpersonateStream {
             dispatch_cancel,
             dispatch: None,
             dispatched: false,
+            body_refusal: None,
             dispatch_error: None,
             group_bound: false,
             ticket_bound: false,
@@ -950,6 +969,11 @@ impl ImpersonateStream {
         Some((phase, text))
     }
 
+    /// bn-16w2u: why the request's body was refused as it was written.
+    pub(crate) fn body_refusal(&self) -> Option<RefusalReason> {
+        self.body_refusal.clone()
+    }
+
     /// bn-1wv04: why a scope change withdrew the request, if one did.
     pub(super) fn scope_refusal(&self) -> Option<crate::gate::Refusal> {
         self.scope.as_ref()?.refusal()
@@ -1032,6 +1056,10 @@ enum Intake {
     Done,
 }
 
+/// What a job's client is told of a body past the limit.
+const BODY_OVER_LIMIT: &str =
+    "the request body is larger than the impersonate backend's request-body limit";
+
 /// The longest chunk-size line taken: 16 hex digits and its CRLF.
 const MAX_SIZE_LINE: usize = 18;
 
@@ -1061,14 +1089,14 @@ impl BodyIntake {
         std::mem::take(&mut self.bytes)
     }
 
-    fn write(&mut self, mut buf: &[u8]) -> Result<(), &'static str> {
+    fn write(&mut self, mut buf: &[u8]) -> Result<(), RefusalReason> {
         while let Some((&byte, rest)) = buf.split_first() {
             match &mut self.state {
                 Intake::None => {
-                    return Err("the HTTP adapter wrote bytes outside the authorized head");
+                    return Err("the HTTP adapter wrote bytes outside the authorized head".into());
                 }
                 Intake::Length(0) | Intake::Done => {
-                    return Err("the HTTP adapter wrote bytes after the request body");
+                    return Err("the HTTP adapter wrote bytes after the request body".into());
                 }
                 Intake::Length(left) => {
                     let n = buf.len().min(usize::try_from(*left).unwrap_or(usize::MAX));
@@ -1093,7 +1121,7 @@ impl BodyIntake {
                         .filter(|digits| !digits.is_empty())
                         .ok_or("the chunked request body is malformed")?;
                     if digits.contains(&b';') {
-                        return Err("chunk extensions cannot be sent without changing them");
+                        return Err("chunk extensions cannot be sent without changing them".into());
                     }
                     let size = std::str::from_utf8(digits)
                         .ok()
@@ -1102,9 +1130,10 @@ impl BodyIntake {
                         .ok_or("the chunked request body is malformed")?;
                     let total = (self.bytes.len() as u64).saturating_add(size);
                     if total > self.limit {
-                        return Err(
+                        return Err(RefusalReason::new(
+                            BODY_OVER_LIMIT,
                             "the chunked request body is larger than the impersonate backend's request-body limit (`buffer-limit-bytes`)",
-                        );
+                        ));
                     }
                     self.state = if size == 0 {
                         Intake::End(0)
@@ -1114,11 +1143,11 @@ impl BodyIntake {
                 }
                 Intake::Size(line) => {
                     if line.len() >= MAX_SIZE_LINE {
-                        return Err(if line.contains(&b';') {
+                        return Err(RefusalReason::from(if line.contains(&b';') {
                             "chunk extensions cannot be sent without changing them"
                         } else {
                             "the chunked request body is malformed"
-                        });
+                        }));
                     }
                     line.push(byte);
                 }
@@ -1126,11 +1155,11 @@ impl BodyIntake {
                     let at = *seen;
                     let end = matches!(self.state, Intake::End(_));
                     if byte != b"\r\n"[at] {
-                        return Err(if end && at == 0 {
+                        return Err(RefusalReason::from(if end && at == 0 {
                             "request trailers cannot be sent without changing them"
                         } else {
                             "the chunked request body is malformed"
-                        });
+                        }));
                     }
                     self.state = match (end, at) {
                         (true, 0) => Intake::End(1),
@@ -1196,12 +1225,17 @@ impl AsyncWrite for ImpersonateStream {
         self.written = end;
         if !body.is_empty() {
             let taken = if self.dispatch.is_some() {
-                Err("the HTTP adapter wrote bytes after the request was dispatched")
+                Err("the HTTP adapter wrote bytes after the request was dispatched".into())
             } else {
-                self.body.write(body)
+                let taken = self.body.write(body);
+                self.body_refusal = taken.as_ref().err().cloned();
+                taken
             };
             if let Err(why) = taken {
-                return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, why)));
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    why.to_string(),
+                )));
             }
         }
         Poll::Ready(Ok(buf.len()))
@@ -1533,7 +1567,7 @@ mod tests {
         let one = whole.write(wire);
         let each = wire.iter().try_for_each(|byte| bytewise.write(&[*byte]));
         assert_eq!(one, each, "{:?}", String::from_utf8_lossy(wire));
-        one?;
+        one.map_err(|why| why.client())?;
         assert_eq!(whole.is_complete(), bytewise.is_complete());
         if !whole.is_complete() {
             return Err("incomplete");
@@ -1678,9 +1712,7 @@ mod tests {
             ),
             Err("request trailers cannot be sent without changing them")
         );
-        let limit = Err(
-            "the chunked request body is larger than the impersonate backend's request-body limit (`buffer-limit-bytes`)",
-        );
+        let limit = Err(super::BODY_OVER_LIMIT);
         assert_eq!(intake(BodyFraming::Chunked, 8, b"9\r\n"), limit);
         assert_eq!(
             intake(BodyFraming::Chunked, 8, b"5\r\nhello\r\n4\r\n"),

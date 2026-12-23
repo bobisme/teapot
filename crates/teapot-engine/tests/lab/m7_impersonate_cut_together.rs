@@ -43,7 +43,9 @@ use teapot_engine::stop::{StopController, StopReason};
 use teapot_engine::tls::client_config::{TrustSettings, UpstreamTls};
 use teapot_engine::tls::intercept::{HTTP_2, Interception};
 use teapot_engine::tls::verify::InsecurePolicy;
+use teapot_engine::upstream::backend::BackendChoice;
 use teapot_engine::upstream::impersonate::{DispatchPause, ImpersonateBackend, StreamPauses};
+use teapot_engine::upstream::proxy::UpstreamProxy;
 use teapot_impersonate::Concurrency;
 use teapot_lab::clock::LabClock;
 use teapot_lab::pki::LabPki;
@@ -145,13 +147,36 @@ pub fn relay_context(
     address: SocketAddr,
     backend: &Arc<ImpersonateBackend>,
 ) -> ConnContext<ScriptedResolver, VirtualNet> {
+    relay_context_through(
+        clock,
+        gate,
+        net,
+        listener,
+        address,
+        backend,
+        (backend_choice(), None),
+    )
+}
+
+/// [`relay_context`] with these backend choices, and teapot sending through
+/// the proxy when there is one.
+pub fn relay_context_through(
+    clock: &SharedClock,
+    gate: &Arc<Gate>,
+    net: &Arc<VirtualNet>,
+    listener: SocketAddr,
+    address: SocketAddr,
+    backend: &Arc<ImpersonateBackend>,
+    (backends, upstream): (Arc<BackendChoice>, Option<UpstreamProxy>),
+) -> ConnContext<ScriptedResolver, VirtualNet> {
     gate.scope().replace(exact_scope());
     let resolver = ScriptedResolver::new().script(
         HOST,
         [Step::answer([address.ip()]), Step::answer([address.ip()])],
     );
     let mut relay = RelayParts::new(Arc::clone(gate), vec![listener]);
-    relay.backends = backend_choice();
+    relay.backends = backends;
+    relay.upstream = upstream;
     relay.impersonate = Some(Arc::clone(backend));
     relay.tls = Some(
         UpstreamTls::new(clock.clone(), &TrustSettings::system()).expect("system trust roots"),

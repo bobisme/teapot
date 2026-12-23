@@ -138,6 +138,7 @@ use crate::pipeline::driver::{
 };
 use crate::pipeline::gate::{GateQuery, Refusal as PipelineRefusal, RequestGate};
 use crate::pipeline::provenance::{FlowProvenance, ListenerRole};
+use crate::replay::outcome::BackendRefusal;
 use crate::setup_page;
 use crate::stream::{
     ClientGone, ConnStream, Position, ReadVerdict, classify_read_error, is_cancelled, read_some,
@@ -145,7 +146,8 @@ use crate::stream::{
 };
 use crate::tls::client_config::UpstreamTls;
 use crate::tls::verify::InsecurePolicy;
-use crate::upstream::backend::{BackendChoice, Purpose};
+use crate::upstream::backend::{BackendChoice, Purpose, Route};
+use crate::upstream::connector::RefusalReason;
 use crate::upstream::connector::{
     ConnectError, ConnectErrorKind, Connected, Connector, ConnectorParts, ConnectorSettings,
     RequestHead, Target, TlsRecord,
@@ -649,6 +651,14 @@ struct Flight<St> {
     /// bn-1wv04: a request on its HTTP/1 connection with no byte out yet
     /// ([`Http1::send`]).
     unstarted: Option<Unstarted>,
+    /// bn-16w2u: why the backend refused the request, for a job's client.
+    backend_refusal: Option<&'static str>,
+    /// bn-16w2u: why the backend refused the body as it was written; the
+    /// job lists it when the exchange ends.
+    body_refusal: Option<RefusalReason>,
+    /// bn-16w2u: the route the request was opened for: an override may
+    /// change before its body is refused.
+    route: Option<Route>,
     dial: Option<DialRequest>,
     clearance: Option<crate::clearance::EmissionAuthorization>,
     clearance_lease: Option<crate::clearance::EmissionLease>,
@@ -826,6 +836,9 @@ where
             h2_plan: None,
             unit: None,
             unstarted: None,
+            backend_refusal: None,
+            body_refusal: None,
+            route: None,
             dial: None,
             clearance: None,
             clearance_lease: None,
@@ -953,7 +966,23 @@ where
         // bn-241n: the job's request was sent once it started.
         if let Some(send) = fl.job.take() {
             let sent = had_upstream && fl.unstarted.as_ref().is_none_or(|u| u.start.counted());
-            send.settle(sent, matches!(fl.cause, Cause::Upstream(_)));
+            // bn-16w2u: refused once its body was read: the job's refusal,
+            // as one at the dial is.
+            let refusal = fl
+                .body_refusal
+                .take()
+                .or_else(|| fl.ex.backend_refusal().map(RefusalReason::from))
+                .zip(fl.route.take())
+                .and_then(|(reason, route)| {
+                    BackendRefusal::of(&ConnectErrorKind::BackendRefused { reason, route })
+                });
+            if let Some(refusal) = &refusal {
+                send.record_backend_refusal(&fl.method, refusal);
+            }
+            match refusal {
+                Some(refusal) if !sent => send.refused(refusal.code),
+                _ => send.settle(sent, matches!(fl.cause, Cause::Upstream(_))),
+            }
         }
         tracing::debug!(
             connection = ?self.facts.id,
@@ -1453,13 +1482,18 @@ where
         {
             send.refused(&refusal.code);
             // The listener's own fixed `403`, as for every refusal it makes
-            // (the code in `X-Teapot-Refused`, no request text).
+            // (the code in `X-Teapot-Refused`, no request text). A backend
+            // refusal says why (bn-16w2u).
+            let reply = fl.backend_refusal.take().map_or_else(
+                || crate::jobs::listener::dial_refusal_reply(&refusal.code),
+                |reason| crate::jobs::listener::backend_refusal_reply(&refusal.code, reason),
+            );
             fl.cause = Cause::Refused;
             fl.target = Some(target);
             fl.permit = Some(permit);
             return Got::Input(Input::Abort {
                 reason: refusal.to_string(),
-                reply: Some(crate::jobs::listener::dial_refusal_reply(&refusal.code)),
+                reply: Some(reply),
             });
         }
         fl.target = Some(target);
@@ -1666,6 +1700,7 @@ where
                 let lease = ctx
                     .gate
                     .lease(conn.addr(), Some(permit), host_name(&target.host));
+                fl.route = conn.route().cloned();
                 fl.ex.set_upstream_backend(conn.backend());
                 fl.ex.set_upstream_impersonation(
                     conn.record.impersonate_profile.clone(),
@@ -1692,6 +1727,17 @@ where
                 fl.resp_since = self.cx.now();
                 Got::Input(Input::Connected(upstream))
             }
+            // bn-16w2u: a job lists what the backend refused.
+            Watched::Done(Err(e)) if let Some(refusal) = BackendRefusal::of(&e.kind) => {
+                fl.cause = Cause::Refused;
+                if let Some(send) = &fl.job {
+                    send.record_backend_refusal(&fl.method, &refusal);
+                }
+                fl.backend_refusal = Some(refusal.client);
+                Got::Input(Input::ConnectFailed(ConnectFailure::Refused(
+                    PipelineRefusal::new(refusal.code, e.to_string()),
+                )))
+            }
             Watched::Done(Err(e)) => match e.kind {
                 ConnectErrorKind::Cancelled => Got::Cancelled,
                 // bn-24i0: a refused upstream proxy address is a refusal too.
@@ -1703,15 +1749,6 @@ where
                 }
                 // bn-1wv04: as the pipeline's gate refuses it.
                 ConnectErrorKind::OutOfScope(refusal) => Got::Input(Self::withdrawn(fl, &refusal)),
-                ConnectErrorKind::BackendRefused { .. } => {
-                    fl.cause = Cause::Refused;
-                    Got::Input(Input::ConnectFailed(ConnectFailure::Refused(
-                        PipelineRefusal::new(
-                            crate::replay::outcome::BACKEND_REFUSED,
-                            e.to_string(),
-                        ),
-                    )))
-                }
                 ConnectErrorKind::TimedOut { .. } => {
                     ctx.counters.dial_started();
                     ctx.counters.dial_failed();
@@ -3063,6 +3100,15 @@ where
         }
         fl.sent.wrote(progress.written, progress.flushed);
         #[cfg(feature = "impersonate")]
+        if let Some(reason) = leg.conn.stream.body_refusal() {
+            leg.eof = true;
+            leg.broken = true;
+            fl.cause = Cause::Refused;
+            let input = body_refused(&reason, fl.job.is_some());
+            fl.body_refusal = Some(reason);
+            return Ok(Some(input));
+        }
+        #[cfg(feature = "impersonate")]
         if let Some((_, why)) = timed_out {
             leg.eof = true;
             leg.broken = true;
@@ -3893,6 +3939,22 @@ fn gate_reply(refusal: &crate::gate::Refusal, job: bool) -> crate::pipeline::sta
         crate::jobs::listener::dial_refusal_reply(refusal.code())
     } else {
         local_reply::refusal(refusal)
+    }
+}
+
+/// bn-16w2u: the backend refused the request's body as it was written.
+#[cfg(feature = "impersonate")]
+fn body_refused(reason: &RefusalReason, job: bool) -> Input {
+    use crate::replay::outcome::BACKEND_REFUSED;
+    let text = format!("the impersonate backend refused the request: {reason}; nothing was sent");
+    let reply = if job {
+        crate::jobs::listener::backend_refusal_reply(BACKEND_REFUSED, reason.client())
+    } else {
+        local_reply::refused(BACKEND_REFUSED, &text)
+    };
+    Input::Abort {
+        reason: text,
+        reply: Some(reply),
     }
 }
 

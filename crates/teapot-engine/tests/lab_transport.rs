@@ -65,6 +65,10 @@ mod m7_impersonate_concurrency;
 #[cfg(feature = "impersonate")]
 #[path = "lab/m7_impersonate_cut_together.rs"]
 mod m7_impersonate_cut_together;
+// bn-16w2u: a backend refusal on a job's listener says why.
+#[cfg(feature = "impersonate")]
+#[path = "lab/m7_impersonate_job_refusals.rs"]
+mod m7_impersonate_job_refusals;
 // bn-1wv04: a request that waits for its turn is not sent out of scope.
 #[cfg(feature = "impersonate")]
 #[path = "lab/m7_impersonate_scope_change.rs"]

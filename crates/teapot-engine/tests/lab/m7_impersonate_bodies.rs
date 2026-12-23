@@ -346,7 +346,9 @@ fn a_chunked_body_past_the_limit_is_refused_before_the_peer_sees_a_byte() {
         chunked_post(address.port(), &[b"0123456789", b"abcdefghij"]),
     );
     let text = String::from_utf8_lossy(&response);
-    assert!(!text.starts_with("HTTP/1.1 200"), "{text}");
+    assert!(text.starts_with("HTTP/1.1 403"), "{text}");
+    assert!(text.contains("code: backend-refused"), "{text}");
+    assert!(text.contains("request-body limit"), "{text}");
     listener.set_nonblocking(true).expect("nonblocking peer");
     thread::sleep(Duration::from_millis(25));
     assert_eq!(

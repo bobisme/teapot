@@ -354,6 +354,52 @@ impl ConnectRecord {
     }
 }
 
+/// bn-16w2u: why a backend refused a request, in two texts.
+///
+/// A job's client is told `client`, and it may be a hostile page. The text
+/// is fixed, so no setting, address, command or request data can enter it;
+/// write none of them there. Whatever varies or helps only the operator goes
+/// in `operator`, which the error's message (`Display`) has instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusalReason {
+    client: &'static str,
+    operator: Option<Cow<'static, str>>,
+}
+
+impl RefusalReason {
+    /// `client` for a page to read, `operator` for the operator's messages.
+    #[must_use]
+    pub fn new(client: &'static str, operator: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            client,
+            operator: Some(operator.into()),
+        }
+    }
+
+    /// What a job's client may read.
+    #[must_use]
+    pub const fn client(&self) -> &'static str {
+        self.client
+    }
+}
+
+/// One text for both: only a fixed one.
+impl From<&'static str> for RefusalReason {
+    fn from(client: &'static str) -> Self {
+        Self {
+            client,
+            operator: None,
+        }
+    }
+}
+
+/// The operator's text.
+impl std::fmt::Display for RefusalReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.operator.as_deref().unwrap_or(self.client))
+    }
+}
+
 /// Why a connect failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectErrorKind {
@@ -424,7 +470,7 @@ pub enum ConnectErrorKind {
     BackendRefused {
         /// Why the backend cannot carry the request (bn-zpj2: the refusal's
         /// own words, never a generic one).
-        reason: std::borrow::Cow<'static, str>,
+        reason: RefusalReason,
         /// The host and why it selects this backend.
         route: Route,
     },
@@ -653,6 +699,16 @@ impl<S> UpstreamStream<S> {
         }
     }
 
+    /// bn-16w2u: why the impersonate backend refused the request's body as
+    /// it was written; nothing was sent.
+    #[cfg(feature = "impersonate")]
+    pub(crate) fn body_refusal(&self) -> Option<RefusalReason> {
+        match self {
+            Self::Impersonate(stream) => stream.body_refusal(),
+            _ => None,
+        }
+    }
+
     /// bn-1wv04: the refusal of an impersonated request that a scope change
     /// withdrew before it started.
     #[cfg(feature = "impersonate")]
@@ -793,9 +849,17 @@ pub struct Connected<S> {
     pub record: ConnectRecord,
     key: PoolKey,
     backend: UpstreamBackend,
+    /// bn-16w2u: why the host selected the backend when this was opened, for
+    /// a refusal after that; `None` on a native connection.
+    route: Option<Route>,
 }
 
 impl<S> Connected<S> {
+    /// The route an alternate backend's connection was opened for.
+    pub(crate) const fn route(&self) -> Option<&Route> {
+        self.route.as_ref()
+    }
+
     /// The backend that opened this stream.
     #[must_use]
     pub const fn backend(&self) -> UpstreamBackend {
@@ -951,6 +1015,7 @@ impl<'a> CheckedRequest<'a> {
             stream,
             record: self.record,
             backend: self.backend,
+            route: Some(self.route),
             key: PoolKey {
                 scheme: self.target.scheme,
                 host: self.target.host.clone(),
@@ -1005,11 +1070,7 @@ impl<'a> CheckedRequest<'a> {
     /// Turns a pre-dial backend refusal into a connect error with this
     /// checked request's audit record.
     #[must_use]
-    pub fn refused(
-        self,
-        cx: &Cx,
-        reason: impl Into<std::borrow::Cow<'static, str>>,
-    ) -> ConnectError {
+    pub fn refused(self, cx: &Cx, reason: impl Into<RefusalReason>) -> ConnectError {
         let elapsed = since(self.start, cx.now());
         fail(
             ConnectErrorKind::BackendRefused {
@@ -1875,10 +1936,13 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
             // the proxy and the command back to native.
             _ if let Some(proxy) = &self.native.proxy => {
                 let kind = ConnectErrorKind::BackendRefused {
-                    reason: Cow::Owned(format!(
-                        "teapot sends through the upstream proxy {}, and this backend cannot send through a proxy",
-                        proxy.shown()
-                    )),
+                    reason: RefusalReason::new(
+                        "requests go through an upstream proxy, and this backend cannot send through a proxy",
+                        format!(
+                            "teapot sends through the upstream proxy {}, and this backend cannot send through a proxy",
+                            proxy.shown()
+                        ),
+                    ),
                     route,
                 };
                 return Err(fail(kind, record, elapsed()));
@@ -2145,6 +2209,7 @@ impl<D: Dial> NativeBackend<D> {
                         }
                         record.elapsed = elapsed();
                         return Ok(Negotiated::Http1(Connected {
+                            route: None,
                             stream: idle.stream,
                             record,
                             backend: UpstreamBackend::Native,
@@ -2360,6 +2425,7 @@ impl<D: Dial> NativeBackend<D> {
         };
         record.elapsed = elapsed();
         Ok(Negotiated::Http1(Connected {
+            route: None,
             stream,
             record,
             key,

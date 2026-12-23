@@ -356,6 +356,47 @@ pub enum SendError {
     Connect(String),
 }
 
+/// bn-16w2u: a backend refusal as the relay tells it: to the job's record,
+/// in the words of [`SendError::BackendRefused`], and to the client.
+#[derive(Debug)]
+pub(crate) struct BackendRefusal {
+    /// `backend-refused` or `native-required`.
+    pub code: &'static str,
+    /// The operator's: the backend, the host, why, and the way to native.
+    pub message: String,
+    /// The command back to native.
+    pub fix: Option<CommandLine>,
+    /// The client's: only why, in fixed words.
+    pub client: &'static str,
+}
+
+impl BackendRefusal {
+    /// `kind` when the backend refused the request; `None` for any other
+    /// failed connect.
+    ///
+    /// A job's client may be a hostile page, so its text is
+    /// [`RefusalReason::client`](crate::upstream::connector::RefusalReason).
+    pub(crate) fn of(kind: &ConnectErrorKind) -> Option<Self> {
+        let (code, route, client) = match kind {
+            ConnectErrorKind::BackendRefused { reason, route } => {
+                (BACKEND_REFUSED, route, reason.client())
+            }
+            ConnectErrorKind::NativeRequired { route, .. } => (
+                "native-required",
+                route,
+                "this kind of request requires the native upstream backend",
+            ),
+            _ => return None,
+        };
+        Some(Self {
+            code,
+            message: crate::text::display_safe(&kind.to_string()).into_owned(),
+            fix: route.recovery_line(),
+            client,
+        })
+    }
+}
+
 impl SendError {
     pub(super) fn gate(refusal: Refusal) -> Self {
         Self::Gate(Box::new(refusal))

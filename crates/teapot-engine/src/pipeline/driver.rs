@@ -457,6 +457,8 @@ pub struct Exchange {
     /// rebuilt unchanged by a backend that re-encodes it (chunk extensions,
     /// trailers); set when the body ends.
     body_not_rebuildable: Option<&'static str>,
+    /// bn-16w2u: why the request was refused for it.
+    backend_refusal: Option<&'static str>,
     sent_request: Option<Request>,
     client_asked_close: bool,
     // Response.
@@ -528,6 +530,7 @@ impl Exchange {
             request_stream: Streamed::EMPTY,
             request_done: false,
             body_not_rebuildable: None,
+            backend_refusal: None,
             sent_request: None,
             client_asked_close: false,
             received_response: None,
@@ -699,6 +702,12 @@ impl Exchange {
     #[must_use]
     pub fn tags(&self) -> &[String] {
         &self.tags
+    }
+
+    /// bn-16w2u: why the request's body was refused after the backend took
+    /// its head; the proxy loop lists it in the job.
+    pub(crate) const fn backend_refusal(&self) -> Option<&'static str> {
+        self.backend_refusal
     }
 
     /// The classify stage's verdict on the response, once its headers
@@ -1897,7 +1906,17 @@ impl Exchange {
         };
         let text =
             format!("the impersonate backend refused the request: {reason}; nothing was sent");
-        self.refuse_request(403, "Forbidden", FlowState::Error, &text);
+        self.backend_refusal = Some(reason);
+        // bn-16w2u: a job's listener answers with its own reply.
+        let reply = if self.parts.provenance.entered() == teapot_core::flow::Provenance::Relayed {
+            local_reply::refused(crate::replay::outcome::BACKEND_REFUSED, &text)
+        } else {
+            crate::jobs::listener::backend_refusal_reply(
+                crate::replay::outcome::BACKEND_REFUSED,
+                reason,
+            )
+        };
+        self.reply_and_finish(&reply, FlowState::Error, Some(text));
         true
     }
 

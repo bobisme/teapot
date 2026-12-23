@@ -45,8 +45,6 @@ The impersonate backend is a reachability aid with narrow limits:
   HTTP/1.1.
 - Header order follows the browser profile. A repeated header name (`Cookie`)
   keeps every value in order.
-- On a job's listener, a refusal because the queue is full shows only
-  `backend-refused`, not the reason (`bn-16w2u`).
 
 `[challenge] auto-impersonate` is off by default, so a challenge does not switch
 a host. The first challenge prints the command that does. Bodies, HTTP/2,
