@@ -3,10 +3,20 @@
 //! A server-bound message is originated traffic. Admission checks the
 //! upgrade request against the current scope and pass, re-checks the exact
 //! address held by the connection's gate lease, admits the engine/job stop
-//! ticket, and spends exactly [`SERVER_REQUEST_UNITS`] before the message is
-//! made visible to the relay. Client-bound messages do none of those things
-//! and spend no unit. Operator edits are not injection and continue to spend
-//! no unit in [`super::intercept`].
+//! ticket, and reserves exactly [`SERVER_REQUEST_UNITS`] before the message
+//! is made visible to the relay. Client-bound messages do none of those
+//! things and spend no unit. Operator edits are not injection and continue to
+//! spend no unit in [`super::intercept`].
+//!
+//! A queued message can wait: for a message still open on its direction, for
+//! injections before it, for a peer that takes no byte. Until the connection
+//! has taken a byte of it, every write attempt judges the scope and the pass
+//! again, under their locks ([`Queued::poll_first_write`], bn-168tn). One
+//! that is refused then is answered with the refusal, sends nothing, counts as
+//! a refusal of its job and gives its unit back; the connection goes on. One
+//! that has started finishes. A referenced job's unit is a durable debit of
+//! its own, made before the message is queued: that is never given back
+//! (`crate::allocator`, bn-6e58).
 //!
 //! Reservations are ordered but are not relay-visible. This lets concurrent
 //! callers wait on the allocator without reordering their messages, while a
@@ -29,7 +39,8 @@ use teapot_core::flow::{
     ConnectionFacts, Destination, FlowId, Origin, Request, WsDirection, WsOpcode,
 };
 
-use crate::allocator::{AllocError, Allocator, Draw};
+use crate::allocator::{AllocError, Allocator, Draw, Units};
+use crate::gate::lease::LeaseCheckError;
 use crate::gate::{Gate, Permit, Refusal};
 use crate::jobs::{Admission, AdmitError, JobRef, RequestTarget};
 use crate::pipeline::gate::GateQuery;
@@ -216,6 +227,7 @@ impl Registry {
         };
         let flow = spec.flow;
         let queue = Arc::new(Queue::new(self.inner.limits));
+        let spec = Arc::new(spec);
         let connection = Arc::new(Connection { spec, queue });
         locked(&self.inner.live).insert(flow, (token, Arc::downgrade(&connection)));
         Registered {
@@ -284,7 +296,9 @@ impl Registry {
             .get(&flow)
             .and_then(|(_, connection)| connection.upgrade())
             .ok_or(InjectError::NotLive(flow))?;
-        connection.preflight(direction, opcode, &payload)?;
+        connection
+            .preflight(direction, opcode, &payload)
+            .inspect_err(|error| connection.refused_unadmitted(error))?;
         let capture = connection
             .spec
             .capture
@@ -479,7 +493,7 @@ impl std::fmt::Debug for ConnectionSpec {
 }
 
 struct Connection {
-    spec: ConnectionSpec,
+    spec: Arc<ConnectionSpec>,
     queue: Arc<Queue>,
 }
 
@@ -540,30 +554,36 @@ impl Connection {
 
         let mut ticket = None;
         let mut admission = None;
-        let mut units = None;
-        if direction == WsDirection::ClientToServer {
-            let _ = self.check_gate()?;
+        let start = if direction == WsDirection::ClientToServer {
+            let permit = self
+                .check_gate()
+                .inspect_err(|error| self.refused_unadmitted(error))?;
             let label = format!("WebSocket injection on flow {}", self.spec.flow.0);
-            if let Some(job) = &self.spec.job {
+            let units = if let Some(job) = &self.spec.job {
                 let target = RequestTarget::new(
                     self.spec.destination.scheme.as_str(),
                     self.spec.destination.host.clone(),
                     self.spec.destination.port,
                 );
                 admission = Some(job.admit(cx, label, &target).await?);
-                units = Some(job_injection_unit(cx, job, &self.spec.destination).await?);
+                job_injection_unit(cx, job, &self.spec.destination).await?
             } else {
                 if let Some(stop) = &self.spec.stop {
                     ticket = Some(stop.admit(Work::new(WorkKind::WebSocketInject, label))?);
                 }
-                units = Some(
-                    self.spec
-                        .allocator
-                        .reserve(cx, Draw::units(SERVER_REQUEST_UNITS))
-                        .await?,
-                );
-            }
-        }
+                self.spec
+                    .allocator
+                    .reserve(cx, Draw::units(SERVER_REQUEST_UNITS))
+                    .await?
+            };
+            Some(ServerStart {
+                connection: Arc::clone(&self.spec),
+                permit,
+                units,
+            })
+        } else {
+            None
+        };
 
         let item = Queued {
             flow: self.spec.flow,
@@ -573,6 +593,7 @@ impl Connection {
             wire,
             ticket,
             admission,
+            start,
             reply: Some(reply),
             charge: None,
             intent,
@@ -589,9 +610,12 @@ impl Connection {
                 let _ = self.check_gate()?;
                 item.check()
                     .map_err(|e| InjectError::Interrupted(Box::new(e)))?;
-                let units = units.as_mut().ok_or(AllocError::Exhausted)?;
-                for _ in 0..SERVER_REQUEST_UNITS {
-                    units.use_one()?;
+                if item
+                    .start
+                    .as_ref()
+                    .is_none_or(|start| start.units.left() < SERVER_REQUEST_UNITS)
+                {
+                    return Err(AllocError::Exhausted.into());
                 }
             }
             Ok(())
@@ -600,6 +624,17 @@ impl Connection {
         rx.recv(cx)
             .await
             .unwrap_or(Err(InjectError::AcknowledgementEnded))
+    }
+
+    /// Counts a refusal by scope, pass or address in the job, before the job
+    /// admitted the injection ([`Queued::refused`] counts one after). A dry
+    /// run counts nothing.
+    fn refused_unadmitted(&self, error: &InjectError) {
+        if let (InjectError::Refused(refusal), Some(job)) = (error, &self.spec.job) {
+            let what = crate::jobs::listener::listed(&self.spec.request, &self.spec.destination);
+            // An ended job counts nothing more.
+            let _ = job.refuse(refusal.code(), &what);
+        }
     }
 
     fn check_gate(&self) -> Result<Permit, InjectError> {
@@ -620,14 +655,29 @@ impl Connection {
     }
 
     fn check_address(&self, permit: &Permit) -> Result<(), InjectError> {
-        self.spec.lease.check(permit).map_err(|error| match error {
-            crate::gate::lease::LeaseCheckError::Closed => InjectError::NotLive(self.spec.flow),
-            crate::gate::lease::LeaseCheckError::Refused(refusal) => {
-                let refusal = self.spec.gate.count_refusal(refusal);
-                InjectError::Refused(Box::new(refusal))
-            }
-        })
+        self.spec
+            .lease
+            .check(permit)
+            .map_err(|error| self.spec.refused(error))
     }
+}
+
+impl ConnectionSpec {
+    fn refused(&self, error: LeaseCheckError) -> InjectError {
+        match error {
+            LeaseCheckError::Closed => InjectError::NotLive(self.flow),
+            LeaseCheckError::Refused(refusal) => {
+                InjectError::Refused(Box::new(self.gate.count_refusal(refusal)))
+            }
+        }
+    }
+}
+
+/// What a server-bound injection still needs at its first write.
+struct ServerStart {
+    connection: Arc<ConnectionSpec>,
+    permit: Permit,
+    units: Units,
 }
 
 pub(crate) async fn job_injection_unit(
@@ -717,6 +767,8 @@ pub(crate) struct Queued {
     pub(crate) wire: Vec<u8>,
     pub(crate) ticket: Option<Ticket>,
     pub(crate) admission: Option<Admission>,
+    /// `None` toward the client.
+    start: Option<ServerStart>,
     pub(crate) reply: Option<oneshot::Sender<Result<Receipt, InjectError>>>,
     charge: Option<Charge>,
     pub(crate) intent: Intent,
@@ -765,18 +817,77 @@ impl Queued {
         None
     }
 
+    /// One attempt to write the frame's first byte (module docs): `write`
+    /// runs only if the scope and the pass still allow the message, under
+    /// their locks. Only if the connection took bytes, its unit is used and
+    /// it counts as sent in its job, under the same locks; otherwise the next
+    /// attempt judges again.
+    ///
+    /// HTTP counts just before it hands the bytes over (bn-1u4m). Counting
+    /// just after is safe here: the unit was reserved before the message was
+    /// queued, so the pass's meter and the job's budget hold it already and
+    /// nobody else can spend it, whatever a peer does with the bytes.
+    ///
+    /// # Errors
+    ///
+    /// The refusal, counted in the job ([`Self::refused`]): nothing was sent.
+    pub(crate) fn poll_first_write(
+        &mut self,
+        write: impl FnOnce(&[u8]) -> Poll<std::io::Result<usize>>,
+    ) -> Result<Poll<std::io::Result<usize>>, InjectError> {
+        let Some(start) = &mut self.start else {
+            return Ok(write(&self.wire));
+        };
+        let (connection, permit, units) = (&start.connection, &start.permit, &mut start.units);
+        let (wire, admission) = (&self.wire, &mut self.admission);
+        let attempt = || {
+            let polled = write(wire);
+            if matches!(polled, Poll::Ready(Ok(1..))) {
+                for _ in 0..SERVER_REQUEST_UNITS {
+                    // `commit` refuses a reservation with too few left.
+                    let _ = units.use_one();
+                }
+                if let Some(admission) = admission {
+                    admission.connected();
+                }
+            }
+            polled
+        };
+        let polled = permit
+            .poll_start(|| connection.lease.check_then(permit, attempt))
+            .map_err(|refusal| InjectError::Refused(Box::new(refusal)))
+            .and_then(|checked| checked.map_err(|error| connection.refused(error)));
+        polled.inspect_err(|error| self.refused(error))
+    }
+
+    /// The one place an admitted injection that ends with `error`, not
+    /// started, settles in its job. A refusal by scope, pass or address
+    /// counts toward `[jobs] max-refused` and is listed, as a refused HTTP
+    /// request of the job is (`JobSend::refused`). Any other end only frees
+    /// its slot, when the admission drops. Never call it under a lock: the
+    /// refusal at the cap ends the job.
+    fn refused(&mut self, error: &InjectError) {
+        if !matches!(
+            error,
+            InjectError::Refused(_) | InjectError::IntentPassChanged
+        ) {
+            return;
+        }
+        let (Some(start), Some(admission)) = (self.start.take(), self.admission.take()) else {
+            return;
+        };
+        let what =
+            crate::jobs::listener::listed(&start.connection.request, &start.connection.destination);
+        drop(start);
+        admission.refused(error.reason(), &what);
+    }
+
     pub(crate) fn sent(&self, bytes: u64) {
         if let Some(admission) = &self.admission {
             admission.ticket().sent(bytes);
         }
         if let Some(ticket) = &self.ticket {
             ticket.sent(bytes);
-        }
-    }
-
-    pub(crate) fn began(&mut self) {
-        if let Some(admission) = &mut self.admission {
-            admission.connected();
         }
     }
 
@@ -977,7 +1088,7 @@ struct Reservation {
 impl Reservation {
     fn commit(
         mut self,
-        item: Queued,
+        mut item: Queued,
         finalize: impl FnOnce(&Queued) -> Result<(), InjectError>,
     ) -> Result<(), InjectError> {
         let waker = {
@@ -990,7 +1101,11 @@ impl Reservation {
             }
             // The queue lock is the lifecycle boundary: close cannot race
             // the last checks, spend, and visibility to the relay.
-            finalize(&item)?;
+            if let Err(error) = finalize(&item) {
+                drop(state);
+                item.refused(&error);
+                return Err(error);
+            }
             let entry = state.entries.get_mut(&self.id).expect("reserved entry");
             debug_assert_eq!(entry.payload_bytes, item.payload.len());
             entry.ready = Some(item);
@@ -1046,26 +1161,16 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn intent_event() -> teapot_store::audit::Event {
-        teapot_store::audit::Event {
-            at_ns: 1,
-            command: "flows.ws.send.intent".to_owned(),
-            client: "cli".to_owned(),
-            client_id: Some("test".to_owned()),
-            args: "{\"flow\":1,\"payload_sha256\":\"test\"}".to_owned(),
-            destructive: 2,
-            confirmation: "yes".to_owned(),
-            pass: None,
-            exit_code: 0,
-            reason: Some("pending".to_owned()),
-        }
-    }
-
-    #[test]
-    fn failed_writer_leaves_a_committed_pending_intent_and_refuses_new_intents() {
+    /// A project with its capture writer running.
+    pub fn capture() -> (
+        tempfile::TempDir,
+        teapot_store::project::ProjectDir,
+        teapot_store::project::Acquired,
+        teapot_store::budget::CaptureSupervisor,
+    ) {
         use std::time::Duration;
         use teapot_store::backup::GcGate;
         use teapot_store::blob::BlobConfig;
@@ -1094,6 +1199,27 @@ mod tests {
             &acquired.lock,
         )
         .expect("capture");
+        (tmp, dir, acquired, supervisor)
+    }
+
+    pub fn intent_event() -> teapot_store::audit::Event {
+        teapot_store::audit::Event {
+            at_ns: 1,
+            command: "flows.ws.send.intent".to_owned(),
+            client: "cli".to_owned(),
+            client_id: Some("test".to_owned()),
+            args: "{\"flow\":1,\"payload_sha256\":\"test\"}".to_owned(),
+            destructive: 2,
+            confirmation: "yes".to_owned(),
+            pass: None,
+            exit_code: 0,
+            reason: Some("pending".to_owned()),
+        }
+    }
+
+    #[test]
+    fn failed_writer_leaves_a_committed_pending_intent_and_refuses_new_intents() {
+        let (_tmp, dir, _acquired, supervisor) = capture();
         let capture = supervisor.handle();
         let runtime =
             crate::runtime::build(crate::runtime::RuntimeSettings::new(2)).expect("runtime");

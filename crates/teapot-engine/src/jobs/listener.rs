@@ -1359,9 +1359,12 @@ fn request_target(destination: &Destination) -> RequestTarget {
 /// What a refused request is listed as: `scheme://host:port` and the path
 /// of the request target (cut by the job's account).
 fn what_of(query: &GateQuery<'_>) -> String {
-    let d = query.destination;
-    let path = query
-        .request
+    listed(query.request, query.destination)
+}
+
+/// [`what_of`], for an injection into the WebSocket `request` opened.
+pub(crate) fn listed(request: &teapot_core::flow::Request, d: &Destination) -> String {
+    let path = request
         .line
         .as_ref()
         .map(|line| String::from_utf8_lossy(line.target.as_bytes()).into_owned())

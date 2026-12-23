@@ -61,6 +61,10 @@ impl Clock for FixedClock {
 }
 
 fn jobs() -> (Jobs, Arc<MemoryRecords>) {
+    jobs_with(JobLimits::default())
+}
+
+fn jobs_with(limits: JobLimits) -> (Jobs, Arc<MemoryRecords>) {
     let clock: SharedClock = Arc::new(FixedClock);
     let gate = load::open(
         None,
@@ -86,7 +90,7 @@ fn jobs() -> (Jobs, Arc<MemoryRecords>) {
         scope: gate.scope().clone(),
         gate,
         instance: "wait-test".to_owned(),
-        limits: JobLimits::default(),
+        limits,
         records: Arc::clone(&records) as Arc<dyn JobRecords>,
         challenge_host_limit: 3,
         challenge_solve: true,
@@ -162,6 +166,103 @@ fn websocket_job_unit_draws_one_shared_unit() {
         );
         let _ = job.finish(json!({}));
     });
+}
+
+/// bn-168tn: scope refuses an injection before the job admits it. Each counts
+/// once toward `[jobs] max-refused`, by both ways in; a dry run and an
+/// injection the gate never judged count nothing.
+#[test]
+fn a_websocket_injection_refused_before_its_admission_counts_once() {
+    use crate::websocket::inject::{ConnectionSpec, InjectError, Intent, Registry, tests};
+    use teapot_core::flow::{
+        ConnectionFacts, Destination, FlowId, Headers, HttpVersion, Request, RequestLine, Scheme,
+        Timing, WireBytes, WsDirection, WsOpcode,
+    };
+    let (_tmp, _dir, _acquired, supervisor) = tests::capture();
+    let capture = supervisor.handle();
+    Lab::new("websocket refusal accounting").run(0, move |cx| async move {
+        let (jobs, _) = jobs_with(JobLimits {
+            max_refused: 3,
+            ..JobLimits::default()
+        });
+        let job = jobs
+            .start(&cx, JobSpec::new("crawl", json!({})))
+            .await
+            .expect("job");
+        let job_ref = job.job_ref();
+        let clock: SharedClock = Arc::new(FixedClock);
+        let mut headers = Headers::new();
+        headers.push(b"host".to_vec(), b"example.test".to_vec());
+        let registry = Registry::default();
+        let flow = FlowId(7);
+        let _live = registry.register(ConnectionSpec {
+            flow,
+            request: Request {
+                line: Some(RequestLine {
+                    method: WireBytes::from(b"GET".as_slice()),
+                    target: WireBytes::from(b"/ws".as_slice()),
+                    version: HttpVersion::Http11,
+                }),
+                headers,
+                body: None,
+                trailers: None,
+                raw_head: WireBytes(Vec::new()),
+                anomalies: Vec::new(),
+                timing: Timing::starting(clock.now_utc()),
+            },
+            destination: Destination {
+                scheme: Scheme::Http,
+                host: "example.test".to_owned(),
+                port: 80,
+            },
+            facts: ConnectionFacts::default(),
+            gate: Arc::new(jobs.inner.parts.gate.clone()),
+            lease: crate::gate::Lease::never().guard(),
+            allocator: Allocator::off(),
+            capture: Some(capture.clone()),
+            clock,
+            simulated_evidence_scheduler: true,
+            stop: None,
+            job: Some(job_ref.clone()),
+        });
+        let (to, text) = (WsDirection::ClientToServer, WsOpcode::Text);
+        assert!(matches!(
+            registry.preflight(flow, to, text, b"dry run"),
+            Err(InjectError::Refused(_))
+        ));
+        assert!(matches!(
+            registry.inject(&cx, flow, to, text, vec![0xff]).await,
+            Err(InjectError::InvalidUtf8)
+        ));
+        assert_eq!(job_ref.counters().refused, 0, "nothing refused by the gate");
+        for n in 1..=3 {
+            assert_eq!(job_ref.ending(), None, "before refusal {n}");
+            let words = b"words".to_vec();
+            let refused = if n == 1 {
+                registry.inject(&cx, flow, to, text, words).await
+            } else {
+                // As `flows ws send` does it.
+                let event = tests::intent_event();
+                let intent = Intent::begin(&cx, capture.clone(), event, true)
+                    .await
+                    .expect("intent");
+                registry
+                    .inject_for_intent(&cx, flow, to, text, words, None, intent)
+                    .await
+            };
+            assert_eq!(refused.expect_err("refused").reason(), "out-of-scope");
+            assert_eq!(job_ref.counters().refused, n);
+        }
+        assert_eq!(job_ref.ending(), Some(JobState::RefusedLimit));
+        assert_eq!(job_ref.admissions(), (0, 0));
+        let (_, listed) = job_ref.refusals();
+        for one in json!(listed).as_array().expect("listed") {
+            assert_eq!(one["reason"], "out-of-scope");
+            assert_eq!(one["what"], "http://example.test:80/ws");
+        }
+        let _ = job.finish(json!({}));
+    });
+    supervisor.shutdown().expect("writer shutdown");
 }
 
 #[test]

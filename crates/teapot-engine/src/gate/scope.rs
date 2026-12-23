@@ -104,6 +104,9 @@
 //! new scope. It decides all of them before it wakes any
 //! (`crate::stop::DispatchCancel`).
 //!
+//! A WebSocket message teapot injects toward the server starts the same way,
+//! at its frame's first write (`crate::websocket::inject`, bn-168tn).
+//!
 //! What has started finishes. Relayed traffic is not scope-bound and keeps
 //! nothing.
 //!

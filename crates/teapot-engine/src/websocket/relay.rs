@@ -219,7 +219,8 @@ struct ActiveInjection {
 struct FailedInjection {
     queued: super::inject::Queued,
     written: usize,
-    /// Why it stopped: a stop's interruption, or (bn-23vf) the relay's end.
+    /// Why it stopped: a stop's interruption, (bn-23vf) the relay's end, or
+    /// (bn-168tn) a refusal at its first write.
     error: super::inject::InjectError,
 }
 
@@ -571,8 +572,9 @@ impl Pump {
         self.confirm_out();
     }
 
-    /// bn-23vf: the relay ended. An injection still being written stops
-    /// with `error`, settled with the prefix it wrote.
+    /// The injection being written, if any, stops with `error`, settled with
+    /// the prefix it wrote: the relay ended (bn-23vf), or it was refused at
+    /// its first write (bn-168tn).
     fn end_injection(&mut self, error: impl FnOnce() -> super::inject::InjectError) {
         if let Some(active) = self.injection.take() {
             self.failed_injections.push(FailedInjection {
@@ -771,14 +773,24 @@ impl Pump {
                         Poll::Pending => return Poll::Pending,
                     }
                 }
-                match Pin::new(&mut *to).poll_write(task, &active.queued.wire[active.written..]) {
+                let polled = if active.written == 0 {
+                    // bn-168tn: its start, judged with the write.
+                    let write = |wire: &[u8]| Pin::new(&mut *to).poll_write(task, wire);
+                    match active.queued.poll_first_write(write) {
+                        Ok(polled) => polled,
+                        Err(error) => {
+                            self.end_injection(|| error);
+                            return Poll::Pending;
+                        }
+                    }
+                } else {
+                    Pin::new(&mut *to).poll_write(task, &active.queued.wire[active.written..])
+                };
+                match polled {
                     Poll::Ready(Ok(0)) => {
                         return Poll::Ready(Err((Side::To, io::ErrorKind::WriteZero.into())));
                     }
                     Poll::Ready(Ok(n)) => {
-                        if active.written == 0 {
-                            active.queued.began();
-                        }
                         active.written += n;
                         active.queued.sent(n as u64);
                         self.moved += n as u64;

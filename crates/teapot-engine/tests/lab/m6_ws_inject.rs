@@ -347,6 +347,8 @@ struct Opts {
     )>,
     /// bn-23vf: the browser sandbox gate the listener holds.
     sandbox: Option<SandboxGate>,
+    /// bn-168tn: the pass's request units; `None` meters nothing.
+    allocator: Option<teapot_engine::allocator::Allocator>,
 }
 
 fn run_lab<T, F, Fut>(seed: u64, net: &VirtualNet, opts: Opts, client: F) -> LabRun<T>
@@ -369,7 +371,17 @@ where
             } else {
                 None
             };
+            let defaults = ConnContext::new(
+                clock,
+                Arc::new(NoResolver),
+                Arc::new(net.clone()),
+                ConnSettings {
+                    upstream_timeout: TIMEOUT,
+                    ..ConnSettings::new(TIMEOUT, TIMEOUT)
+                },
+            );
             let ctx = ConnContext {
+                allocator: opts.allocator.unwrap_or_else(|| defaults.allocator.clone()),
                 capture: Some(opts.capture),
                 sandbox_gate: opts.sandbox,
                 simulated_evidence_scheduler: true,
@@ -390,15 +402,7 @@ where
                     message_cap: 1024 * 1024,
                     idle: TIMEOUT,
                 },
-                ..ConnContext::new(
-                    clock,
-                    Arc::new(NoResolver),
-                    Arc::new(net.clone()),
-                    ConnSettings {
-                        upstream_timeout: TIMEOUT,
-                        ..ConnSettings::new(TIMEOUT, TIMEOUT)
-                    },
-                )
+                ..defaults
             }
             .with_relay(RelayParts::new(opts.gate, vec![addr(PROXY)]));
             let shutdown = Arc::new(ShutdownController::new());
@@ -470,6 +474,7 @@ fn setup(store: &Store, in_scope: bool) -> (Opts, Registry, StopController) {
             stop: stop.clone(),
             job: None,
             sandbox: None,
+            allocator: None,
         },
         registry,
         stop,
@@ -1289,4 +1294,534 @@ fn a_close_with_an_injection_queued_behind_an_open_message_settles_it_as_the_gat
         "{rows:#?}"
     );
     assert_eq!(store.intents(), ["interrupted:browser-sandbox-unverified"]);
+}
+
+// ---- bn-168tn: an injection that waits while its host is withdrawn ---------------
+
+/// What happens while the injection waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Nothing,
+    /// The host leaves the scope.
+    Scope,
+    /// The host leaves the pass. The browser's own messages may still go
+    /// (off-pass), so the connection stays.
+    PassNarrowed,
+    PassRevoked,
+    PassExpired,
+    Stop,
+}
+
+/// What the injection waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    /// The origin's side of the wire takes nothing.
+    Wire,
+    /// The browser has sent part of a fragmented message.
+    OpenMessage,
+    /// Another injection, of which the wire took 8 bytes.
+    Injection,
+}
+
+const ORIGIN_GRANT: &str = r#"
+[[destination]]
+label = "origin"
+address = "192.0.2.10"
+protocol = "tcp"
+ports = [80]
+"#;
+
+fn waiting_pass(change: Change) -> String {
+    let until = if change == Change::PassExpired {
+        "2030-01-01T00:00:04Z"
+    } else {
+        "2030-01-02T00:00:00Z"
+    };
+    format!(
+        r#"format = 1
+id = "ws-wait"
+name = "ws wait"
+
+[approval]
+owner = "Owner"
+reference = "lab"
+operator = "tester"
+valid_from = "2029-12-31T00:00:00Z"
+valid_until = "{until}"
+revoked = false
+
+[ceilings]
+requests = 20
+
+[[destination]]
+label = "other"
+address = "192.0.2.20"
+protocol = "tcp"
+ports = [80]
+{ORIGIN_GRANT}"#
+    )
+}
+
+/// How [`change_while_waiting`] ended.
+#[derive(Debug, PartialEq, Eq)]
+struct Waited {
+    /// The waiting injection's answer.
+    answer: Result<(), String>,
+    /// The browser's next message went to the origin and came back.
+    goes_on: bool,
+    /// The data payloads the origin got.
+    origin: Vec<String>,
+    /// The stored injected payloads.
+    injected: Vec<String>,
+    /// What the injections' intents were settled with.
+    intents: Vec<String>,
+    /// The request units used.
+    units: u64,
+}
+
+/// Reads until `end` has come; false when the stream ends or 10 s (longer
+/// than the wire stalls) pass.
+async fn echoed(cx: &Cx, stream: &mut NetStream, end: &[u8]) -> bool {
+    let read = async {
+        let mut got = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !got.ends_with(end) {
+            match stream.read(&mut byte).await {
+                Ok(1) => got.push(byte[0]),
+                _ => return false,
+            }
+        }
+        true
+    };
+    asupersync::time::timeout(cx.now(), Duration::from_secs(10), std::pin::pin!(read))
+        .await
+        .unwrap_or(false)
+}
+
+/// The injection "waiting" waits for `wait` when `change` comes; then the
+/// wait ends and the browser sends one more message.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one ordered scenario: the wait, the change, what went out"
+)]
+fn change_while_waiting(seed: u64, wait: Wait, change: Change) -> Waited {
+    use teapot_engine::allocator::{Allocator, SpendOn, StateDirSpender};
+    use teapot_engine::gate::watch::Recheck;
+    let head = upgrade_request_len(seed);
+    let net = VirtualNet::new();
+    echo_origin(&net);
+    let taken = match wait {
+        Wait::Wire => Some(0),
+        Wait::OpenMessage => None,
+        Wait::Injection => Some(8),
+    };
+    if let Some(taken) = taken {
+        net.fault_dialer(
+            addr(ORIGIN),
+            FaultPlan::new().write(DirPlan::new().stall_at(head + taken, Duration::from_secs(6))),
+        );
+    }
+    let dir = tempfile::tempdir().expect("pass dir");
+    let path = dir.path().join("engagement.pass.toml");
+    let pass = waiting_pass(change);
+    std::fs::write(&path, &pass).expect("pass");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    let clock = LabClock::default().shared();
+    let gate = Arc::new(Gate::bound(
+        hallpass::load(&path).expect("load pass"),
+        GateSettings {
+            relay: teapot_engine::gate::RelayPolicy::Allow,
+            ..GateSettings::default()
+        },
+        clock.clone(),
+    ));
+    let mut scope = Scope::default();
+    assert_eq!(
+        scope.add(ScopeEntry::parse("192.0.2.10").expect("scope entry")),
+        Ok(true)
+    );
+    gate.scope().replace(scope);
+    let stop = StopController::new((*gate).clone(), clock.clone());
+    let allocator = Allocator::with(
+        &gate,
+        &stop,
+        &clock,
+        Arc::new(StateDirSpender(hallpass::StateDir::new(
+            dir.path().join("state").join("hallpass"),
+        ))),
+        SpendOn::Caller,
+    );
+    let mut store = Store::start();
+    let (mut opts, registry, _) = setup(&store, true);
+    opts.gate = Arc::clone(&gate);
+    opts.stop = stop.clone();
+    opts.allocator = Some(allocator.clone());
+    let (answer, goes_on) = run(seed, &net, opts, move |cx, net| async move {
+        let mut stream = client(&net);
+        handshake(&mut stream).await;
+        let flow = wait_flow(&cx, &registry).await;
+        if wait == Wait::OpenMessage {
+            stream
+                .write_all(&masked(false, 1, b"open"))
+                .await
+                .expect("first fragment");
+        }
+        let inject = |payload: &'static [u8]| {
+            let registry = registry.clone();
+            cx.spawn(move |icx| async move {
+                registry
+                    .inject(
+                        &icx,
+                        flow,
+                        WsDirection::ClientToServer,
+                        WsOpcode::Text,
+                        payload.to_vec(),
+                    )
+                    .await
+            })
+            .expect("spawn injection")
+        };
+        let mut started = (wait == Wait::Injection).then(|| inject(b"started"));
+        sleep(cx.now(), Duration::from_millis(100)).await;
+        let mut pending = inject(b"waiting");
+        sleep(cx.now(), Duration::from_millis(100)).await;
+        match change {
+            Change::Nothing => {}
+            Change::Scope => {
+                gate.scope().replace(Scope::default());
+            }
+            Change::PassNarrowed => {
+                std::fs::write(&path, pass.replace(ORIGIN_GRANT, "")).expect("narrow");
+                assert!(matches!(gate.recheck(), Recheck::Applied { .. }));
+            }
+            Change::PassRevoked => {
+                std::fs::write(&path, pass.replace("revoked = false", "revoked = true"))
+                    .expect("revoke");
+                assert!(matches!(gate.recheck(), Recheck::Stopped(_)));
+            }
+            Change::PassExpired => sleep(cx.now(), Duration::from_secs(4)).await,
+            Change::Stop => {
+                stop.stop(StopReason::Operator, "test stop");
+            }
+        }
+        if wait == Wait::OpenMessage {
+            let _ = stream.write_all(&masked(true, 0, b" closed")).await;
+        }
+        let answer = pending.join(&cx).await.expect("injection task");
+        if let Some(started) = &mut started {
+            let _ = started.join(&cx).await.expect("started injection task");
+        }
+        let _ = stream.write_all(&masked(true, 1, b"browser")).await;
+        let goes_on = echoed(&cx, &mut stream, &encode_frame(true, 1, b"browser")).await;
+        let _ = stream.shutdown().await;
+        (
+            answer.map(|_| ()).map_err(|e| e.reason().to_owned()),
+            goes_on,
+        )
+    });
+    let text = |payload: Vec<u8>| String::from_utf8(payload).expect("text");
+    let rows = store.rows();
+    let received = &net.handle(addr(ORIGIN)).connections()[0].far.received;
+    Waited {
+        answer,
+        goes_on,
+        origin: received_frames(received)
+            .into_iter()
+            .filter(|(_, _, opcode, _)| *opcode < 8)
+            .map(|(_, _, _, payload)| text(payload))
+            .collect(),
+        injected: rows
+            .into_iter()
+            .filter(|row| row.provenance == "injected")
+            .map(|row| text(row.payload))
+            .collect(),
+        intents: store.intents(),
+        units: allocator.status().expect("metered").handed,
+    }
+}
+
+/// bn-168tn: the host leaves the scope while an injection waits. It is
+/// refused with nothing sent or recorded as sent and its unit given back;
+/// what has started finishes, and the browser's own messages go on.
+#[test]
+fn an_injection_that_waits_is_withdrawn_when_its_host_leaves_the_scope() {
+    for (seed, wait, before) in [
+        (330, Wait::Wire, &[][..]),
+        (331, Wait::OpenMessage, &["open", " closed"][..]),
+        (332, Wait::Injection, &["started"][..]),
+    ] {
+        let started = usize::from(wait == Wait::Injection);
+        let texts = |parts: &[&str]| parts.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let unchanged = change_while_waiting(seed, wait, Change::Nothing);
+        assert_eq!(unchanged.answer, Ok(()), "{wait:?}: {unchanged:?}");
+        assert_eq!(
+            unchanged.origin,
+            texts(&[before, &["waiting", "browser"]].concat()),
+            "{wait:?}"
+        );
+        assert_eq!(unchanged.units, started as u64 + 1, "{wait:?}");
+        assert_eq!(
+            change_while_waiting(seed, wait, Change::Scope),
+            Waited {
+                answer: Err("out-of-scope".to_owned()),
+                goes_on: true,
+                origin: texts(&[before, &["browser"]].concat()),
+                injected: texts(&["started"][..started]),
+                intents: texts(&["sent:0", "interrupted:out-of-scope"][1 - started..]),
+                units: started as u64,
+            },
+            "{wait:?}"
+        );
+    }
+}
+
+/// bn-168tn: the same for a stop and for a pass that is narrowed, revoked or
+/// ends. The browser's messages go on after a stop; the pass's end is the
+/// connection's too.
+#[test]
+fn an_injection_that_waits_is_not_sent_after_a_stop_or_the_pass_s_end() {
+    for (seed, change, answer) in [
+        (340, Change::Stop, "operator"),
+        (341, Change::PassNarrowed, "not-live"),
+        (342, Change::PassRevoked, "not-live"),
+        (343, Change::PassExpired, "not-live"),
+    ] {
+        for wait in [Wait::Wire, Wait::OpenMessage] {
+            let waited = change_while_waiting(seed, wait, change);
+            let case = format!("{change:?} {wait:?}: {waited:?}");
+            assert_eq!(waited.answer, Err(answer.to_owned()), "{case}");
+            assert_eq!(waited.goes_on, change == Change::Stop, "{case}");
+            assert!(!waited.origin.iter().any(|p| p == "waiting"), "{case}");
+            assert!(waited.injected.is_empty(), "{case}");
+            assert_eq!(waited.intents, [format!("interrupted:{answer}")], "{case}");
+            assert_eq!(waited.units, 0, "{case}");
+        }
+    }
+}
+
+// ---- bn-168tn (review cr-1qov29): how an unsent injection settles in its job -----
+
+/// What ends a job's injection before a byte of it is out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JobEnd {
+    /// The host leaves the scope while two wait behind an open message.
+    ScopeAtWrite,
+    /// The host leaves the scope while one waits for its turn on the host.
+    ScopeAtCommit,
+    /// The pass is edited during that wait.
+    PassAtCommit,
+    /// The pass drops the host: the connection ends.
+    PassAtWrite,
+    Stop,
+    /// The browser goes away.
+    Closed,
+    /// The first write fails.
+    WriteFails,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct JobSettled {
+    answers: Vec<String>,
+    /// `reason what` of each refusal the job's result lists.
+    refused: Vec<String>,
+    counted: u64,
+    ended: Option<String>,
+    /// Sent in the job's count, and the pass's units used: the upgrade is 1.
+    sent: u64,
+    units: u64,
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one ordered scenario: the job, the wait, its end, what was counted"
+)]
+fn job_injection_ends(seed: u64, end: JobEnd) -> JobSettled {
+    use teapot_engine::gate::window::{RequestTime, Window};
+    use teapot_engine::jobs::record::WriterRecords;
+    use teapot_engine::jobs::{JobRecords, JobSpec, Jobs, JobsParts};
+    let head = upgrade_request_len(seed);
+    let net = VirtualNet::new();
+    echo_origin(&net);
+    if end == JobEnd::WriteFails {
+        net.fault_dialer(
+            addr(ORIGIN),
+            FaultPlan::new().write(DirPlan::new().close_after(head)),
+        );
+    }
+    let mut store = Store::start();
+    let pass_dir = tempfile::tempdir().expect("pass dir");
+    let world = job_world(pass_dir.path());
+    let path = pass_dir.path().join("engagement.pass.toml");
+    let (mut opts, registry, _) = setup(&store, true);
+    let in_scope = opts.gate.scope().current();
+    world.gate.scope().replace((*in_scope).clone());
+    let clock = LabClock::default().shared();
+    let at_commit = matches!(end, JobEnd::ScopeAtCommit | JobEnd::PassAtCommit);
+    let jobs = Jobs::new(JobsParts {
+        stop: world.stop.clone(),
+        window: Window::new(
+            world.gate.clone(),
+            world.stop.clone(),
+            clock.clone(),
+            RequestTime::default(),
+        ),
+        allocator: world.allocator.clone(),
+        clock,
+        gate: world.gate.clone(),
+        scope: world.gate.scope().clone(),
+        instance: "ws-job-end".to_owned(),
+        limits: teapot_store::config::jobs::JobLimits {
+            max_refused: 1,
+            // The upgrade has the first turn; the next comes a second later.
+            rate: if at_commit { 1 } else { 10 },
+            ..Default::default()
+        },
+        records: Arc::new(FrozenRecords(
+            WriterRecords::start(store.handle()).expect("writer records"),
+        )) as Arc<dyn JobRecords>,
+        challenge_host_limit: 3,
+        challenge_solve: false,
+    });
+    let job_id = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    opts.gate = Arc::new(world.gate.clone());
+    opts.stop = world.stop.clone();
+    opts.allocator = Some(world.allocator.clone());
+    opts.job = Some((
+        jobs,
+        JobSpec::new("crawl", serde_json::json!({})),
+        Arc::clone(&job_id),
+    ));
+    let (gate, stop) = (world.gate.clone(), world.stop.clone());
+    let answers = run(seed, &net, opts, move |cx, net| async move {
+        let mut stream = client(&net);
+        handshake(&mut stream).await;
+        let flow = wait_flow(&cx, &registry).await;
+        let behind = !at_commit && end != JobEnd::WriteFails;
+        if behind {
+            stream
+                .write_all(&masked(false, 1, b"open"))
+                .await
+                .expect("first fragment");
+            sleep(cx.now(), Duration::from_millis(10)).await;
+        }
+        let count = if end == JobEnd::ScopeAtWrite { 2 } else { 1 };
+        let mut pending: Vec<_> = (0..count)
+            .map(|_| {
+                let registry = registry.clone();
+                cx.spawn(move |icx| async move {
+                    registry
+                        .inject(
+                            &icx,
+                            flow,
+                            WsDirection::ClientToServer,
+                            WsOpcode::Text,
+                            b"job words".to_vec(),
+                        )
+                        .await
+                })
+                .expect("spawn injection")
+            })
+            .collect();
+        sleep(cx.now(), Duration::from_millis(500)).await;
+        let edit = |from: &str, to: &str| {
+            let pass = std::fs::read_to_string(&path).expect("pass");
+            std::fs::write(&path, pass.replace(from, to)).expect("edit the pass");
+            let _ = gate.recheck();
+        };
+        match end {
+            JobEnd::ScopeAtWrite | JobEnd::ScopeAtCommit => {
+                gate.scope().replace(Scope::default());
+            }
+            JobEnd::PassAtCommit => edit("requests = 20", "requests = 19"),
+            JobEnd::PassAtWrite => edit("192.0.2.10", "192.0.2.20"),
+            JobEnd::Stop => {
+                stop.stop(StopReason::Operator, "test stop");
+            }
+            JobEnd::Closed => {
+                let _ = stream.shutdown().await;
+            }
+            JobEnd::WriteFails => {}
+        }
+        if behind && end != JobEnd::Closed {
+            let _ = stream.write_all(&masked(true, 0, b" closed")).await;
+        }
+        let mut answers = Vec::new();
+        for task in &mut pending {
+            let answer = task.join(&cx).await.expect("injection task");
+            answers.push(answer.expect_err("not sent").reason().to_owned());
+        }
+        let _ = stream.shutdown().await;
+        answers
+    });
+    let received = &net.handle(addr(ORIGIN)).connections()[0].far.received;
+    assert!(
+        received_frames(received)
+            .iter()
+            .all(|(_, _, _, payload)| payload != b"job words"),
+        "{end:?}: the origin got it"
+    );
+    let _ = store.rows();
+    let conn = open_read(&store.dir).expect("reader");
+    let row = teapot_store::jobs::get(&conn, job_id.load(Ordering::Acquire))
+        .expect("job query")
+        .expect("job row");
+    let listed = row.result.as_ref().and_then(|r| r["refused"].as_array());
+    JobSettled {
+        answers,
+        refused: listed.map_or_else(Vec::new, |all| {
+            all.iter()
+                .map(|one| {
+                    let text = |key: &str| one[key].as_str().unwrap_or_default().to_owned();
+                    format!("{} {}", text("reason"), text("what"))
+                })
+                .collect()
+        }),
+        counted: row.counters.refused,
+        ended: row.end_reason,
+        sent: row.counters.sent,
+        units: world.allocator.status().expect("metered").handed,
+    }
+}
+
+/// A refusal by scope or pass after the job admitted the injection counts
+/// once toward `[jobs] max-refused`, listed with its code, at the first
+/// write and when it would be queued. At the cap the others are answered.
+#[test]
+fn a_job_s_injection_refused_after_its_admission_counts_as_a_refusal() {
+    for (seed, end, code, count) in [
+        (350, JobEnd::ScopeAtWrite, "out-of-scope", 2),
+        (351, JobEnd::ScopeAtCommit, "out-of-scope", 1),
+        (352, JobEnd::PassAtCommit, "intent-pass-changed", 1),
+    ] {
+        let settled = job_injection_ends(seed, end);
+        assert_eq!(settled.answers, vec![code; count], "{end:?}: {settled:?}");
+        assert_eq!(settled.counted, count as u64, "{end:?}: {settled:?}");
+        assert_eq!(settled.refused.len(), count, "{end:?}: {settled:?}");
+        for line in &settled.refused {
+            assert!(
+                line.starts_with(&format!("{code} http://192.0.2.10:80/")),
+                "{end:?}: {settled:?}"
+            );
+        }
+        assert_eq!(settled.ended.as_deref(), Some("refused-limit"), "{end:?}");
+        assert_eq!((settled.sent, settled.units), (1, 1), "{end:?}");
+    }
+}
+
+/// No other end of an unsent injection is a refusal of its job, and none
+/// uses a unit: also a first write that fails.
+#[test]
+fn a_job_s_injection_that_ends_unsent_for_another_reason_is_no_refusal() {
+    for (seed, end, answer) in [
+        (360, JobEnd::PassAtWrite, "not-live"),
+        (361, JobEnd::Stop, "operator"),
+        (362, JobEnd::Closed, "not-live"),
+        (363, JobEnd::WriteFails, "not-live"),
+    ] {
+        let settled = job_injection_ends(seed, end);
+        assert_eq!(settled.answers, [answer], "{end:?}: {settled:?}");
+        assert_eq!(settled.counted, 0, "{end:?}: {settled:?}");
+        assert!(settled.refused.is_empty(), "{end:?}: {settled:?}");
+        assert_eq!((settled.sent, settled.units), (1, 1), "{end:?}");
+    }
 }
