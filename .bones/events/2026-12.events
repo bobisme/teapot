@@ -3285,3 +3285,6 @@
 1798039658875815	teapot-lead	itc:AQ		item.create	bn-3irzg	{"description":"session_offer::a_short_cookie_value_in_what_the_macro_sends_refuses_the_capture failed once (2026-12-23, bn-26unk merge check): the needle Zqx was in the --project path of the fix line, target/tmp/.tmpMZqxgL/p. Not a leak. assert_refused takes the project path of the test out of an output before it looks for the needles.","kind":"bug","labels":["risk:low"],"size":"xs","title":"Test flake: a short cookie needle can occur in the random temp directory name"}	blake3:L92E6FwvgKizVMu9fL2aq5alPUrd2pWy5AMpaCOxEGs
 1798039661588599	teapot-lead	itc:AQ		item.move	bn-3irzg	{"state":"doing"}	blake3:nMpxlhXrb52wZAk-pYd9D-rYx_ZD3yleac0vIVdgjgQ
 1798039661599698	teapot-lead	itc:AQ		item.assign	bn-3irzg	{"action":"assign","agent":"teapot-lead"}	blake3:lzr8Av-9pUNMToMz7jYkDeoAbb9MhdjXWhRF5SYIEXQ
+1798040218036133	teapot-lead	itc:AQ		item.move	bn-3irzg	{"reason":"test: a short needle is not looked for in the test's own directory name (bn-3irzg)","state":"done"}	blake3:36MT8lOxIEI5qrYiF735T3JSscQ3BVpEtNpO8Y92yvY
+1798040514383648	teapot-lead	itc:AQ		item.move	bn-f05w8	{"state":"doing"}	blake3:DaCZW6a5izjXmSa7C48VTxdhGRR4zA5lTzsP4p-RK_c
+1798040514397808	teapot-lead	itc:AQ		item.assign	bn-f05w8	{"action":"assign","agent":"teapot-lead"}	blake3:XCdlRiuI6caw_jM1kvzDKbDGKMlcTrkAfAHvNWb8iTg
