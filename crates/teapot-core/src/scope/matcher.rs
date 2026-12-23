@@ -34,8 +34,12 @@
 //!
 //! # Paths
 //!
-//! The path is the request target up to `?` or `#` (origin or absolute form;
-//! an empty absolute-form path is `/`). It is read two ways: as written, and
+//! The path is the request target up to `?` or `#`, of the target the origin
+//! is sent: an absolute form is first turned into it, by the function the
+//! serializer uses ([`TargetForm::for_origin`]). So an empty absolute-form
+//! path is `/`, except that `OPTIONS https://host` is sent as `OPTIONS *` and
+//! judged as that, also when an upstream proxy gets the absolute form (it
+//! means the same). The path is read two ways: as written, and
 //! percent-decoded; each with dot segments removed (RFC 3986 5.2.4). An
 //! entry's glob must match both readings, so neither `/api/../admin` nor
 //! `/api%2f..%2fadmin` is under `/api/*`. A request with no path (`CONNECT`,
@@ -49,10 +53,13 @@
 //!
 //! Property tests live here.
 
+use std::borrow::Cow;
+
 use serde::Serialize;
 
 use super::Scope;
 use super::entry::{ScopeEntry, explicit_port, host_text};
+use crate::codec::head::TargetForm;
 use crate::flow::{ConnectionFacts, Destination, Flow, Request, Scheme};
 use crate::names::canonical::{NameError, WireHost, canonicalize_server_name};
 use crate::names::extract::{Extraction, NameSource, extract_names};
@@ -363,26 +370,29 @@ fn absolute_authority(target: &[u8]) -> Option<&[u8]> {
     Some(&rest[..end])
 }
 
-/// The request's path, as written and percent-decoded, each with dot
-/// segments removed; `None` when it has none (see the module docs).
+/// The path the origin is sent, as written and percent-decoded, each with
+/// dot segments removed; `None` when it has none (see the module docs).
 fn path_readings(request: &Request) -> Option<[String; 2]> {
     let line = request.line.as_ref()?;
     if line.method.as_bytes().eq_ignore_ascii_case(b"CONNECT") {
         return None;
     }
-    let target = std::str::from_utf8(line.target.as_bytes()).ok()?;
+    let target = line.target.as_bytes();
     if target.len() > MAX_PATH_BYTES {
         return None;
     }
-    let path = if target.starts_with('/') {
-        target
+    let sent = if target.starts_with(b"/") {
+        Cow::Borrowed(target)
     } else {
-        let authority = absolute_authority(target.as_bytes())?;
-        let start = target.find("://")? + 3 + authority.len();
-        &target[start..]
+        let authority = absolute_authority(target)?;
+        let start = target.windows(3).position(|w| w == b"://")? + 3 + authority.len();
+        TargetForm::for_origin(line.method.as_bytes(), &target[start..])
     };
+    // The whole target as received: an authority that is not UTF-8 is no
+    // path either.
+    std::str::from_utf8(target).ok()?;
+    let path = std::str::from_utf8(&sent).ok()?;
     let path = path.split(['?', '#']).next().unwrap_or("");
-    let path = if path.is_empty() { "/" } else { path };
     if !path.starts_with('/') {
         return None;
     }

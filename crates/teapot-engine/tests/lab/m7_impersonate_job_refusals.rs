@@ -243,10 +243,10 @@ fn a_full_queue_is_said_to_the_jobs_client_and_listed() {
 fn a_request_the_backend_cannot_carry_is_said_and_listed() {
     let backend = backend_with(1024 * 1024, Concurrency::default());
     let wire = format!(
-        "OPTIONS /cors HTTP/1.1\r\nHost: {HOST}:PORT\r\nCookie: {COOKIE}\r\nConnection: close\r\n\r\n"
+        "TRACE /cors HTTP/1.1\r\nHost: {HOST}:PORT\r\nCookie: {COOKIE}\r\nConnection: close\r\n\r\n"
     );
     let refused = refused(&backend, false, &wire);
-    assert_told_and_listed(&refused, "OPTIONS", "/cors", "only GET, HEAD, POST");
+    assert_told_and_listed(&refused, "TRACE", "/cors", "only GET, HEAD, POST");
     assert_eq!((refused.counters.sent, refused.counters.refused), (0, 1));
 }
 

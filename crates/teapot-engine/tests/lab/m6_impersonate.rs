@@ -906,7 +906,7 @@ fn default_config_challenge_keeps_the_host_native_and_advises_the_switch_command
     assert_eq!(advice.command.as_deref(), Some(command.as_str()));
     assert!(advice.message.contains(&command), "{}", advice.message);
     for limit in [
-        "GET, HEAD, POST, PUT, PATCH and DELETE",
+        "GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS",
         "request bodies up to the proxy buffer limit",
         "up to `[jobs] concurrency` requests at once to one host",
     ] {

@@ -2,6 +2,9 @@ use proptest::prelude::*;
 use time::OffsetDateTime;
 
 use super::*;
+use crate::codec::serialize::{
+    Forwarding, Message, NextHop, OutFraming, Persistence, Start, write_head,
+};
 use crate::filter::eval::{DefaultContext, Matcher, ScopedContext};
 use crate::flow::{
     Annotations, FlowId, FlowState, Headers, HttpVersion, Origin, Provenance, RequestLine, Timing,
@@ -428,6 +431,31 @@ fn paths_are_matched_decoded_and_normalised() {
     assert!(s.check(&r, &facts, Some(&d)).is_err());
     let root = scope_with_path("example.com", "/");
     assert!(root.check(&r, &facts, Some(&d)).is_ok());
+    // th-27kz8k: an OPTIONS with nothing after the authority is sent as
+    // `OPTIONS *`, so it has no path either; any other one keeps its path.
+    let every = scope(&["example.com"]);
+    for (method, target, path) in [
+        ("OPTIONS", "https://example.com", false),
+        ("OPTIONS", "*", false),
+        ("OPTIONS", "https://example.com/", true),
+        ("OPTIONS", "https://example.com?x", true),
+        ("OPTIONS", "/", true),
+        ("GET", "https://example.com", true),
+        ("GET", "https://example.com?x", true),
+        // Methods are case-sensitive: this one is sent with `/`.
+        ("options", "https://example.com", true),
+    ] {
+        let r = request(method, target, &["example.com"]);
+        assert_eq!(
+            root.check(&r, &facts, Some(&d)).is_ok(),
+            path,
+            "{method} {target}"
+        );
+        assert!(
+            every.check(&r, &facts, Some(&d)).is_ok(),
+            "{method} {target}"
+        );
+    }
     // CONNECT has no path: only an every-path entry covers it.
     let c = request("CONNECT", "example.com:443", &["example.com:443"]);
     assert!(s.check(&c, &facts, Some(&d)).is_err());
@@ -923,6 +951,42 @@ proptest! {
             &scope.check_extracted(&r, &facts, d, &extract_names(&r, &facts)),
             &old
         );
+    }
+}
+
+proptest! {
+    /// th-27kz8k: the path the scope judges is the path of the target the
+    /// serializer writes for an origin, for every request it writes.
+    #[test]
+    fn the_scope_judges_the_path_that_is_sent(
+        method in prop_oneof![
+            proptest::sample::select(vec!["GET", "OPTIONS", "options", "CONNECT", "connect"])
+                .prop_map(str::to_owned),
+            "[A-Za-z]{1,8}",
+        ],
+        target in prop_oneof![
+            nasty_target(),
+            "(https?://[a-z@:0-9]{0,6})?[/?#a.%2e*:]{0,12}",
+        ],
+    ) {
+        let r = request(&method, &target, &["app.test"]);
+        let line = r.line.as_ref().expect("a request line");
+        let message = Message {
+            start: Start::Request(line),
+            headers: &r.headers,
+            anomalies: &r.anomalies,
+        };
+        let forwarding = Forwarding {
+            next_hop: NextHop::Origin,
+            persistence: Persistence::KeepAlive,
+            framing: OutFraming::NoBody { advertised_length: None },
+        };
+        if let Ok(written) = write_head(&message, &forwarding, &mut Vec::new()) {
+            let mut sent = r.clone();
+            sent.line.as_mut().expect("a request line").target =
+                WireBytes(written.target.expect("a request target"));
+            prop_assert_eq!(path_readings(&r), path_readings(&sent), "{:?}", sent.line);
+        }
     }
 }
 

@@ -127,10 +127,10 @@ authorized test source.
 
 The impersonate backend is a reachability aid. It rebuilds each request with a
 browser's TLS and HTTP/2 fingerprint, and refuses, before anything is sent, a
-request it cannot send unchanged. It sends GET, HEAD, POST, PUT, PATCH and
-DELETE. It refuses:
+request it cannot send unchanged. It sends GET, HEAD, POST, PUT, PATCH, DELETE
+and OPTIONS, so a browser's CORS preflight works. It refuses:
 
-- every other method, `OPTIONS` (a browser's CORS preflight) included
+- every other method
 - upgrades, so WebSockets too
 - raw sends, races and malformed requests, which need the native backend
 - request trailers, chunk extensions, and a repeated `Content-Length` or

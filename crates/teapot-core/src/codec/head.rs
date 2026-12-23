@@ -34,6 +34,8 @@
 //!
 //! Owner: bn-136. Test corpus of well-formed and odd heads: `crates/teapot-core/tests/corpus/`.
 
+use std::borrow::Cow;
+
 use memchr::memchr;
 
 use super::event::Event;
@@ -121,6 +123,23 @@ impl TargetForm {
             .position(|b| matches!(b, b'/' | b'?' | b'#'))
             .unwrap_or(rest.len());
         Some((&target[..scheme], &rest[..end]))
+    }
+
+    /// The target an origin is sent for an absolute-form target, given what
+    /// follows its authority: `*` for an OPTIONS with nothing there (RFC
+    /// 9112 3.2.4, a server-wide request), else the origin form, with the
+    /// leading `/` added when it is missing.
+    ///
+    /// The one definition of that rule. The serializer writes this target
+    /// and the scope judges its path, so a request cannot be judged by one
+    /// path and sent with another.
+    #[must_use]
+    pub fn for_origin<'a>(method: &[u8], after_authority: &'a [u8]) -> Cow<'a, [u8]> {
+        match after_authority.first() {
+            None if method == b"OPTIONS" => Cow::Borrowed(b"*"),
+            Some(b'/') => Cow::Borrowed(after_authority),
+            _ => Cow::Owned([b"/", after_authority].concat()),
+        }
     }
 
     /// True when this form is the expected one for `method` (exact case):

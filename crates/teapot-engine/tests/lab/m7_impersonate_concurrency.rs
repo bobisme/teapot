@@ -175,7 +175,7 @@ fn answered(shared: &Shared, written: bool) {
     shared.1.notify_all();
 }
 
-fn h2_frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+pub(super) fn h2_frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
     let len = u32::try_from(payload.len()).expect("frame length");
     let mut frame = len.to_be_bytes()[1..].to_vec();
     frame.extend_from_slice(&[kind, flags]);
@@ -184,12 +184,24 @@ fn h2_frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
     frame
 }
 
-/// The `:path` of a request HEADERS frame (one frame carries the block).
+/// The `:path` of a request HEADERS frame.
 fn request_path(
     decoder: &mut asupersync::http::h2::HpackDecoder,
     flags: u8,
     payload: &[u8],
 ) -> String {
+    request_headers(decoder, flags, payload)
+        .into_iter()
+        .find(|(name, _)| name == ":path")
+        .map_or_else(String::new, |(_, value)| value)
+}
+
+/// The fields of a request HEADERS frame (one frame carries the block).
+pub(super) fn request_headers(
+    decoder: &mut asupersync::http::h2::HpackDecoder,
+    flags: u8,
+    payload: &[u8],
+) -> Vec<(String, String)> {
     assert_ne!(flags & 0x4, 0, "one HEADERS frame carries the block");
     let mut block = payload;
     let pad = if flags & 0x8 == 0 {
@@ -207,8 +219,8 @@ fn request_path(
         .decode(&mut bytes)
         .expect("HPACK header block")
         .into_iter()
-        .find(|h| h.name == ":path")
-        .map_or_else(String::new, |h| h.value)
+        .map(|h| (h.name, h.value))
+        .collect()
 }
 
 /// An HTTP/2-only TLS lab host for [`HOST`], one connection at a time on
@@ -216,6 +228,24 @@ fn request_path(
 /// stream is held until `gate` are open at once, then answered, as is
 /// every later one.
 pub(super) fn h2_lab(gate: usize) -> (SocketAddr, Shared) {
+    let server = tls_for_host(b"h2");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind h2 lab");
+    let address = listener.local_addr().expect("h2 lab address");
+    let shared: Shared = Arc::default();
+    let state = Arc::clone(&shared);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            lock(&state).connections += 1;
+            let (server, state) = (Arc::clone(&server), Arc::clone(&state));
+            thread::spawn(move || serve_h2(stream, server, gate, &state));
+        }
+    });
+    (address, shared)
+}
+
+/// A TLS server for [`HOST`] that selects `alpn`.
+pub(super) fn tls_for_host(alpn: &[u8]) -> Arc<ServerConfig> {
     let key = KeyPair::generate().expect("origin key");
     let certificate = CertificateParams::new(vec![HOST.to_owned()])
         .expect("certificate parameters")
@@ -231,21 +261,8 @@ pub(super) fn h2_lab(gate: usize) -> (SocketAddr, Shared) {
                 PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
             )
             .expect("origin TLS config");
-    server.alpn_protocols = vec![b"h2".to_vec()];
-    let server = Arc::new(server);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind h2 lab");
-    let address = listener.local_addr().expect("h2 lab address");
-    let shared: Shared = Arc::default();
-    let state = Arc::clone(&shared);
-    thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { return };
-            lock(&state).connections += 1;
-            let (server, state) = (Arc::clone(&server), Arc::clone(&state));
-            thread::spawn(move || serve_h2(stream, server, gate, &state));
-        }
-    });
-    (address, shared)
+    server.alpn_protocols = vec![alpn.to_vec()];
+    Arc::new(server)
 }
 
 /// [`h2_lab`] for one stream at a time, held until the test calls [`open`].

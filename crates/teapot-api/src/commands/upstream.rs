@@ -100,8 +100,8 @@ impl Command for UpstreamBackendSet {
          internationalized labels as `xn--`); a `*.example.com` pattern is allowed, a \
          scheme, port or path is not. Edits config.toml atomically and keeps your \
          comments. A running engine reads the map at start, so restart it to apply. The \
-         impersonate backend sends GET, HEAD, POST, PUT, PATCH and DELETE, request bodies \
-         up to the proxy buffer limit, up to `[jobs] concurrency` requests at once to one \
+         impersonate backend sends GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS, request \
+         bodies up to the proxy buffer limit, up to `[jobs] concurrency` requests at once to one \
          host with the rest queued. It cannot send through an upstream proxy, so setting \
          it is refused while the engine or `proxy.mode` uses one.",
     )

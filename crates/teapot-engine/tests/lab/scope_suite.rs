@@ -1310,6 +1310,75 @@ fn a_raw_send_in_scope_is_written_exactly_and_stored_as_originated() {
     }
 }
 
+// ---- the path of an OPTIONS (th-27kz8k) -----------------------------------------------------------------
+
+/// `OPTIONS http://host` goes out as the server-wide `OPTIONS *`, so an entry
+/// for one path does not admit it, edited by a rule or sent raw; every other
+/// target keeps its path.
+#[test]
+fn an_options_without_a_path_is_judged_as_the_server_wide_request_it_becomes() {
+    const RULE: &str = r#"
+[[rules]]
+name = "every"
+kind = "set-header"
+filter = "host:app.example.test"
+header = "X-Debug"
+value = "1"
+"#;
+    // The request line of a proxy's client, and what the server gets.
+    const CASES: [(&str, &str); 6] = [
+        ("OPTIONS http://app.example.test", "OPTIONS * "),
+        ("OPTIONS http://app.example.test/", "OPTIONS / "),
+        ("OPTIONS http://app.example.test?x", "OPTIONS /?x "),
+        ("GET http://app.example.test", "GET / "),
+        ("GET http://app.example.test/", "GET / "),
+        ("GET http://app.example.test?x", "GET /?x "),
+    ];
+    const RAW: &str = "OPTIONS http://app.example.test HTTP/1.1\r\nHost: app.example.test\r\n\r\n";
+    let mut root = Scope::default();
+    let entry = ScopeEntry::parse(APP).and_then(|entry| entry.with_path("/"));
+    assert_eq!(root.add(entry.expect("entry")), Ok(true));
+    for (scope, server_wide) in [(root, false), (scope(&[APP]), true)] {
+        let runs = run(&Setup::new(scope, RULE), |cx, ctl| async move {
+            let mut out = Vec::new();
+            for (line, _) in CASES {
+                let wire = format!("{line} HTTP/1.1\r\nHost: {APP}\r\n\r\n");
+                out.push(through_proxy(&ctl, wire.as_bytes()).await);
+            }
+            out.push(Got::of(
+                ctl.client.send(&cx, &replay_raw(RAW.as_bytes(), APP)).await,
+            ));
+            out
+        });
+        let ran = &runs[0];
+        let seen: Vec<String> = ran
+            .net
+            .handle(sock(APP_IP, 80))
+            .requests()
+            .iter()
+            .map(|seen| {
+                let head = String::from_utf8_lossy(&seen.head);
+                head.split("HTTP/1.1").next().unwrap_or_default().to_owned()
+            })
+            .collect();
+        let mut want: Vec<&str> = CASES.iter().map(|(_, sent)| *sent).collect();
+        if server_wide {
+            want.push("OPTIONS http://app.example.test ");
+        } else {
+            want.remove(0);
+        }
+        assert_eq!(seen, want, "server-wide allowed: {server_wide}");
+        for (got, (line, _)) in ran.out.iter().zip(CASES) {
+            let refused = !server_wide && line == CASES[0].0;
+            let status = if refused { 403 } else { 200 };
+            assert!(
+                matches!(got, Got::Reply { status: s, .. } if *s == status),
+                "{line}: {got:?}"
+            );
+        }
+    }
+}
+
 // ---- requests send -----------------------------------------------------------------------------------
 
 #[test]

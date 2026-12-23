@@ -678,16 +678,7 @@ fn next_hop_target(line: &RequestLine, hop: NextHop) -> Result<Target<'_>, Forwa
             }
             let written = match hop {
                 NextHop::Proxy => Cow::Borrowed(target),
-                NextHop::Origin if split.rest.is_empty() && method == b"OPTIONS" => {
-                    Cow::Borrowed(&b"*"[..])
-                }
-                NextHop::Origin if split.rest.first() == Some(&b'/') => Cow::Borrowed(split.rest),
-                NextHop::Origin => {
-                    let mut origin = Vec::with_capacity(split.rest.len() + 1);
-                    origin.push(b'/');
-                    origin.extend_from_slice(split.rest);
-                    Cow::Owned(origin)
-                }
+                NextHop::Origin => TargetForm::for_origin(method, split.rest),
             };
             Ok((written, Some(split.host)))
         }

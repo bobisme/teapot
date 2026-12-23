@@ -581,7 +581,7 @@ fn checked_scope(
         .as_ref()
         .ok_or("the request line is malformed")?;
     let method = Method::parse(line.method.as_bytes())
-        .ok_or("only GET, HEAD, POST, PUT, PATCH and DELETE requests are supported")?;
+        .ok_or("only GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS requests are supported")?;
     let framing = body_framing(request)?;
     if request.headers.count(b"upgrade") > 0
         || header_has_token(request, b"connection", b"upgrade")
@@ -597,7 +597,8 @@ fn checked_scope(
     }
     let path_and_query = std::str::from_utf8(line.target.as_bytes())
         .map_err(|_| "the request target is not UTF-8")?;
-    if !path_and_query.starts_with('/') {
+    let server_wide = method == Method::Options && path_and_query == "*";
+    if !server_wide && !path_and_query.starts_with('/') {
         return Err("the request target is not origin form");
     }
     let host = one_text_header(request, b"host", "Host is missing or ambiguous")?;

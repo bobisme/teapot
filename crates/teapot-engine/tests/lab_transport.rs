@@ -97,6 +97,10 @@ mod m7_impersonate_phases;
 // holds, as on native.
 #[path = "lab/m7_impersonate_slow_upload.rs"]
 mod m7_impersonate_slow_upload;
+// bn-11lrl: a CORS preflight and the request after it reach the server as
+// the client sent them.
+#[path = "lab/m7_impersonate_preflight.rs"]
+mod m7_impersonate_preflight;
 #[path = "lab/macros_run.rs"]
 mod macros_run;
 #[path = "lab/minimise.rs"]

@@ -864,6 +864,7 @@ pub enum Method {
     Put,
     Patch,
     Delete,
+    Options,
 }
 
 impl Method {
@@ -878,6 +879,7 @@ impl Method {
             b"PUT" => Self::Put,
             b"PATCH" => Self::Patch,
             b"DELETE" => Self::Delete,
+            b"OPTIONS" => Self::Options,
             _ => return None,
         })
     }
@@ -892,6 +894,7 @@ impl Method {
             Self::Put => "PUT",
             Self::Patch => "PATCH",
             Self::Delete => "DELETE",
+            Self::Options => "OPTIONS",
         }
     }
 }
@@ -2842,7 +2845,9 @@ fn validate_client_hints(
 /// name, and the port unless it is 443), the `:authority` HTTP/2 sends; else
 /// the TLS name and the explicit checked port.
 fn checked_wire_uri(request: &RequestScope, http2: bool) -> Result<wreq::Uri, String> {
-    if !request.path_and_query.starts_with('/') {
+    // bn-11lrl: `OPTIONS *` asks about the server, not about a path.
+    let server_wide = request.method == Method::Options && request.path_and_query == "*";
+    if !server_wide && !request.path_and_query.starts_with('/') {
         return Err("path and query must start with '/'".to_owned());
     }
     if request.path_and_query.contains('#') {
@@ -2865,8 +2870,22 @@ fn checked_wire_uri(request: &RequestScope, http2: bool) -> Result<wreq::Uri, St
             request.path_and_query
         )
     };
-    let uri = wreq::Uri::try_from(exact.as_str())
-        .map_err(|error| format!("path and query is not an exact HTTP wire target: {error}"))?;
+    let uri = if server_wide {
+        // No URL says this target, so the URI is put together from its parts.
+        let authority = exact
+            .strip_prefix(&format!("{}://", request.scheme))
+            .and_then(|rest| rest.strip_suffix('*'))
+            .unwrap_or_default();
+        wreq::Uri::builder()
+            .scheme(request.scheme.as_str())
+            .authority(authority)
+            .path_and_query("*")
+            .build()
+            .map_err(|error| error.to_string())
+    } else {
+        wreq::Uri::try_from(exact.as_str()).map_err(|error| error.to_string())
+    }
+    .map_err(|error| format!("path and query is not an exact HTTP wire target: {error}"))?;
     if uri.to_string() != exact {
         return Err("path and query is not already in its exact HTTP wire form".to_owned());
     }
@@ -3953,6 +3972,8 @@ mod tests {
             "/allowed\\../admin",
             "",
             "?query-only",
+            // Only OPTIONS may ask for the whole server.
+            "*",
         ] {
             let mut scope = ordinary_scope(address);
             scope.path_and_query = path_and_query.to_owned();
@@ -5705,6 +5726,18 @@ mod tests {
                 (BodyFraming::Chunked, "Transfer-Encoding", "chunked"),
                 b"".as_slice(),
                 b"0\r\n\r\n".to_vec(),
+            ),
+            (
+                Method::Options,
+                (BodyFraming::Length(5), "Content-Length", "5"),
+                b"steep".as_slice(),
+                b"steep".to_vec(),
+            ),
+            (
+                Method::Options,
+                (BodyFraming::Chunked, "Transfer-Encoding", "chunked"),
+                b"steep".as_slice(),
+                b"5\r\nsteep\r\n0\r\n\r\n".to_vec(),
             ),
         ] {
             let (address, server) = serve_one_body_request();

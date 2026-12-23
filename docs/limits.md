@@ -24,10 +24,10 @@ upstream-proxy mode. See
 
 The impersonate backend is a reachability aid with narrow limits:
 
-- It sends GET, HEAD, POST, PUT, PATCH and DELETE only, with request bodies up
-  to the proxy buffer limit (`buffer-limit-bytes`). It refuses other methods
-  (`OPTIONS` included), upgrades and WebSockets, raw sends, races, malformed
-  requests, request trailers, chunk extensions and a repeated framing header.
+- It sends GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS only, with request
+  bodies up to the proxy buffer limit (`buffer-limit-bytes`). It refuses other
+  methods, upgrades and WebSockets, raw sends, races, malformed requests,
+  request trailers, chunk extensions and a repeated framing header.
 - It needs a DNS name, and does not work while teapot uses an upstream proxy:
   no host is switched to it then, by a challenge or by hand.
 - It runs up to `[jobs] concurrency` requests at once to one host. The rest
