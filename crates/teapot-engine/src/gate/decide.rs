@@ -418,6 +418,9 @@ fn decide_both(
 pub(super) struct Inner {
     pub(super) clock: SharedClock,
     pub(super) broker: Option<crate::enforce::broker::Broker>,
+    /// A pass inside the project, by the directory the engine holds
+    /// ([`Gate::read_through`], bn-1922t).
+    pub(super) held: OnceLock<super::load::HeldPass>,
     pub(super) settings: GateSettings,
     pub(super) state: Mutex<State>,
     pub(super) refusals: Mutex<BTreeMap<&'static str, u64>>,
@@ -456,6 +459,7 @@ impl Gate {
             inner: Arc::new(Inner {
                 clock,
                 broker,
+                held: OnceLock::new(),
                 settings,
                 state: Mutex::new(state),
                 refusals: Mutex::new(BTreeMap::new()),

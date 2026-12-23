@@ -69,10 +69,14 @@ impl World {
     }
 
     fn command(&self, args: &[&str]) -> Command {
+        self.command_at(&self.project(), args)
+    }
+
+    fn command_at(&self, project: &Path, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_teapot"));
         cmd.args(args)
             .arg("--project")
-            .arg(self.project())
+            .arg(project)
             .env("HOME", self.root())
             .env("PATH", self.root().join("bin"))
             .env("XDG_RUNTIME_DIR", self.root().join("run"))
@@ -1522,4 +1526,47 @@ fn proxy_stop_forwards_a_paused_response_unchanged() {
 #[test]
 fn sigterm_forwards_a_paused_response_unchanged() {
     a_paused_response_is_forwarded_when_the_engine_stops(Stop::Sigterm);
+}
+
+/// bn-1922t (review cr-39h0j6): in a moved project `queue resume` is refused,
+/// so no file of a copy at the old path is sent; the flow stays paused and
+/// can be dropped.
+#[test]
+fn a_paused_flow_of_a_moved_project_takes_no_bytes_from_a_copy() {
+    let w = World::new();
+    let (origin, seen) = origin();
+    w.json(&["intercept", "rules", "add", "method:POST"], 0);
+    w.json(&["scope", "add", "127.0.0.1"], 0);
+    let proxy = w.start();
+    let reply = send_via(&proxy, post(origin, "/pay", "", "{\"qty\":1}"));
+    let id = wait_paused(&w)["id"].as_u64().expect("id");
+    let shown = id.to_string();
+
+    let (old, moved) = (w.project(), w.root().join("moved"));
+    fs::rename(&old, &moved).expect("move the project");
+    fs::create_dir(&old).expect("another there");
+    let payload = old.join("payload.txt");
+    fs::write(&payload, "{\"qty\":666}").expect("payload");
+    let at = |args: &[&str], want: i32| {
+        let mut all = args.to_vec();
+        all.push("--json");
+        let out = w.command_at(&moved, &all).output().expect("teapot runs");
+        envelope(args, &out, want)
+    };
+    let body = format!("@{}", payload.display());
+    let set = format!("json:qty=@{}", payload.display());
+    for extra in [&["--body", &body][..], &["--set", &set], &[]] {
+        let mut args = vec!["intercept", "queue", "resume", &shown];
+        args.extend(extra);
+        let refused = at(&args, 2);
+        assert_eq!(refused["error"]["reason"], "project-moved", "{refused:#}");
+    }
+    let listed = at(&["intercept", "queue", "list"], 0);
+    assert_eq!(listed["queue"][0]["id"], id, "{listed:#}");
+    at(&["intercept", "queue", "show", &shown], 0);
+    at(&["intercept", "queue", "drop", &shown], 0);
+    reply.recv_timeout(GUARD).expect("the client is answered");
+    at(&["proxy", "stop"], 0);
+    w.assert_no_leftovers();
+    assert!(seen.try_recv().is_err(), "the origin got the request");
 }

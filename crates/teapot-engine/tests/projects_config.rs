@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use teapot_api::registry::{
-    Client, ClientKind, CollectItems, CommandError, Envelope, Exit, Registry, Request,
+    Client, ClientKind, CollectItems, CommandError, Envelope, Exit, Handler as _, Registry, Request,
 };
 use teapot_core::dirs::Env;
 use teapot_engine::commands::engine_registry;
@@ -179,4 +179,34 @@ fn the_engine_serves_projects_and_config_and_audits_through_the_writer() {
             ("config.set", 1, "socket"),
         ]
     );
+}
+
+/// bn-1922t: an engine never removes a project, not even when its path names
+/// a copy that nobody holds and the check before every command was passed (as
+/// when the path cannot be examined, or the project moves just after it).
+#[test]
+fn an_engine_never_removes_a_project() {
+    use teapot_api::commands::projects::{ProjectsRemove, ProjectsRemoveArgs};
+    let (tmp, root) = project();
+    let engine = Running::start(&root);
+    let moved = tmp.path().join("moved");
+    std::fs::rename(&root, &moved).expect("move the project");
+    ProjectDir::new(&root).acquire("copy").expect("another one");
+
+    let args: ProjectsRemoveArgs = serde_json::from_value(json!({})).expect("args");
+    let err = block_on(ProjectsRemove::run(&*engine.started.engine, args)).expect_err("refused");
+    assert_eq!((err.exit(), err.reason()), (Exit::System, "engine-running"));
+    assert!(ProjectDir::new(&root).exists(), "the other was removed");
+    engine.stop();
+}
+
+/// bn-1922t: the commands let through for a moved project are real ones.
+#[test]
+fn the_commands_for_the_engine_alone_exist() {
+    let (_tmp, root) = project();
+    let engine = Running::start(&root);
+    for name in teapot_engine::commands::moved::ENGINE_ONLY {
+        assert!(engine.registry.get(name).is_some(), "{name}");
+    }
+    engine.stop();
 }

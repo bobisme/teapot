@@ -610,6 +610,47 @@ impl StoreWatch {
         }
     }
 
+    /// Whether `path` names the project directory this holds. It blocks as
+    /// long as the file system does.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be told, as when nothing is there.
+    pub fn is_at(&self, path: &Path) -> io::Result<bool> {
+        use std::os::unix::fs::MetadataExt as _;
+        let (named, held) = (std::fs::metadata(path)?, self.root.metadata()?);
+        Ok((named.dev(), named.ino()) == (held.dev(), held.ino()))
+    }
+
+    /// Where the project directory is now, when `path` does not name it any
+    /// more: something else is there, or nothing (bn-1922t). `None` while it
+    /// does, and when nothing is there because the store is lost, which
+    /// [`Self::look`] tells. The answer is the kernel's text and may name
+    /// nothing (a deleted directory): [`Self::is_at`] tells. It blocks as
+    /// long as the file system does.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be told; that is not a move.
+    pub fn moved_from(&self, path: &Path) -> io::Result<Option<PathBuf>> {
+        match self.is_at(path) {
+            Ok(true) => return Ok(None),
+            Ok(false) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                if self.look()?.is_some() {
+                    return Ok(None);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        std::fs::read_link(fd_path(&self.root)).map(Some)
+    }
+
     /// Whether the store is lost. It blocks as long as the file system does.
     ///
     /// # Errors
@@ -1097,6 +1138,41 @@ mod tests {
             .permissions()
             .mode()
             & 0o7777
+    }
+
+    /// bn-1922t: a path that names the held directory, through a link too, is
+    /// no move; nor is one that cannot be examined, or a deleted project.
+    #[test]
+    fn a_moved_project_is_told_from_one_that_cannot_be_examined() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path().canonicalize().expect("path");
+        let parent = base.join("parent");
+        let (root, link, moved) = (parent.join("p"), base.join("link"), base.join("moved"));
+        fs::create_dir_all(&root).expect("dir");
+        std::os::unix::fs::symlink(&root, &link).expect("link");
+        let held = ProjectDir::new(&root).acquire("engine").expect("acquire");
+        let watch = held.store_watch().expect("watch");
+        let from = |path: &Path| watch.moved_from(path);
+        assert_eq!(from(&root).expect("in place"), None);
+        assert_eq!(from(&link).expect("by a link"), None);
+
+        let mode = |mode| fs::set_permissions(&parent, fs::Permissions::from_mode(mode));
+        mode(0o000).expect("chmod");
+        let hidden = from(&root);
+        mode(0o700).expect("chmod");
+        hidden.expect_err("it cannot be told");
+
+        fs::rename(&root, &moved).expect("move");
+        assert_eq!(from(&root).expect("nothing there"), Some(moved.clone()));
+        fs::create_dir(&root).expect("another");
+        assert_eq!(from(&root).expect("another there"), Some(moved.clone()));
+        fs::remove_dir(&root).expect("remove");
+        fs::remove_dir_all(&moved).expect("remove");
+        assert_eq!(from(&root).expect("deleted"), None);
+        // With another at the old path the kernel's text names nothing.
+        fs::create_dir(&root).expect("another");
+        let gone = from(&root).expect("another there").expect("a text");
+        watch.is_at(&gone).expect_err("it is deleted");
     }
 
     #[test]

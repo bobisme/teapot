@@ -40,6 +40,7 @@
 //! Owner: bn-3e1.
 
 use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -47,10 +48,11 @@ use crate::text::stamp;
 use asupersync::Cx;
 use asupersync::time::sleep;
 use hallpass::time::{Duration as PassDuration, OffsetDateTime};
+use teapot_store::project::StoreWatch;
 
 use super::decide::{Bound, Gate, State, Waiting, window_stop};
 use super::diff::{PassDiff, compare};
-use super::load::{PassSnapshot, load_refusal};
+use super::load::{HeldPass, PassSnapshot, load_refusal};
 use super::refusal::{Refusal, RefusalCode};
 use crate::upstream::pool::Pool;
 
@@ -141,10 +143,9 @@ impl Gate {
     /// wait on the file system.
     #[must_use]
     pub fn recheck(&self) -> Recheck {
-        let Some(path) = self.pass_path() else {
+        let Some(loaded) = self.read_pass() else {
             return Recheck::Unchanged;
         };
-        let loaded = super::load::read(&path, self.inner.broker.as_ref());
         let now = self.now();
         let recheck = match &mut *self.lock() {
             State::Bound(bound) => bound.judge(loaded, now),
@@ -167,9 +168,7 @@ impl Gate {
     /// The refusal that still holds: the stop itself when it cannot be
     /// resumed (the window ended), or what is wrong with the pass now.
     pub fn resume(&self) -> Result<(), Refusal> {
-        let loaded = self
-            .pass_path()
-            .map(|path| super::load::read(&path, self.inner.broker.as_ref()));
+        let loaded = self.read_pass();
         let now = self.now();
         match (&mut *self.lock(), loaded) {
             (State::Unbound, _) | (State::Bound(_), None) => Ok(()),
@@ -184,7 +183,28 @@ impl Gate {
         pool.flush_where(|key| !self.pool_key_allowed(key))
     }
 
-    fn pass_path(&self) -> Option<std::path::PathBuf> {
+    /// From now on, reads a pass inside `project` through the directory
+    /// `store` holds, so a move of the project does not change which file is
+    /// read (bn-1922t). A pass outside it, or a broker's, stays as it is.
+    pub(crate) fn read_through(&self, project: &Path, store: &StoreWatch) {
+        if self.inner.broker.is_none()
+            && let Some(path) = self.pass_path()
+            && let Some(held) = HeldPass::of(&path, project, store)
+        {
+            let _ = self.inner.held.set(held);
+        }
+    }
+
+    /// Reads the pass again; `None` when the gate is bound to none.
+    fn read_pass(&self) -> Option<Result<PassSnapshot, Refusal>> {
+        let path = self.pass_path()?;
+        Some(self.inner.held.get().map_or_else(
+            || super::load::read(&path, self.inner.broker.as_ref()).map_err(|e| load_refusal(&e)),
+            |held| held.read(&path),
+        ))
+    }
+
+    fn pass_path(&self) -> Option<PathBuf> {
         match &*self.lock() {
             State::Bound(bound) => Some(bound.start.path.clone()),
             _ => None,
@@ -193,17 +213,13 @@ impl Gate {
 }
 
 impl Bound {
-    fn judge(
-        &mut self,
-        loaded: Result<PassSnapshot, hallpass::Error>,
-        now: OffsetDateTime,
-    ) -> Recheck {
+    fn judge(&mut self, loaded: Result<PassSnapshot, Refusal>, now: OffsetDateTime) -> Recheck {
         let mut outcome = Recheck::Unchanged;
         self.watch.checks += 1;
         self.watch.last_check_at = Some(stamp(now));
         match loaded {
-            Err(error) => {
-                if let Some(stop) = self.latch(load_refusal(&error), true, now) {
+            Err(refusal) => {
+                if let Some(stop) = self.latch(refusal, true, now) {
                     self.report_stop(now, None, &stop);
                     return Recheck::Stopped(stop);
                 }
@@ -287,7 +303,7 @@ impl Bound {
 
     fn resume(
         &mut self,
-        loaded: Result<PassSnapshot, hallpass::Error>,
+        loaded: Result<PassSnapshot, Refusal>,
         now: OffsetDateTime,
     ) -> Result<(), Refusal> {
         let Some(stop) = &self.stop else {
@@ -296,7 +312,7 @@ impl Bound {
         if !stop.resumable {
             return Err(stop.refusal.clone());
         }
-        let newer = loaded.map_err(|e| load_refusal(&e))?;
+        let newer = loaded?;
         let start = &self.start.pass;
         if newer.pass.id != start.id || newer.pass.approval.owner != start.approval.owner {
             return Err(replaced(start, &newer.pass));

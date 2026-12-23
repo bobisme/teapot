@@ -579,10 +579,18 @@ fn remove(
     if args.dry_run {
         return Ok(Reply::new(result).next("teapot projects remove --yes"));
     }
+    // bn-1922t: an engine runs in the project it is asked to remove, so it
+    // never removes one, whatever its path names by now.
+    if ctx.engine_running() {
+        return Err(lock_error(&LockError::Held {
+            holder: EngineLock::holder(&dir.lock_path()).ok().flatten(),
+            path: dir.lock_path(),
+        }));
+    }
     // Held while the directory goes, so no engine can start in it meanwhile.
     let _lock = EngineLock::acquire(&dir.lock_path(), &format!("remove-{}", std::process::id()))
         .map_err(|e| lock_error(&e))?;
-    // bn-3n727: this runs in the engine too, and its lock file may be gone.
+    // bn-3n727: an engine may run though its lock file is gone.
     if dir.root_held().map_err(|e| lock_error(&e))? {
         return Err(lock_error(&LockError::Held {
             path: dir.lock_path(),

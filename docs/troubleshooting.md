@@ -41,7 +41,8 @@ sending and ends with exit 2 and the reason `store-gone`. The message says
 which of the two was removed or replaced; it is on standard error, in the
 engine log and on the screen of an attached TUI. What the engine captured
 after that moment is not kept. Moving the whole project directory does not
-stop it, and neither does a missing `.teapot/lock` alone.
+stop it (see the next section), and neither does a missing `.teapot/lock`
+alone.
 
 To go on, put the store back or accept the new one, then run `teapot proxy
 start`. Stop the engine (`teapot proxy stop`) before you replace a store,
@@ -61,6 +62,37 @@ old path during the run, with that run's `playpen-*` directory in its
 once more before it writes its last note or an enforced run's report. If
 `project.db` alone is replaced in the short time between that look and the
 write, the note or report can end up beside the new `project.db`.
+
+## The project was moved while its engine runs
+
+The engine goes on with the directory it holds and captures into it. But most
+commands work by path, and the path the engine started with now names nothing,
+or a copy. So the engine refuses them, queries too, with exit 2 and the reason
+`project-moved`. The message names both places, and the fix is the command
+that stops the engine: `teapot proxy stop --project <where-it-is-now>`. Then
+start it there with `teapot proxy start --project <where-it-is-now>`.
+
+These still work: `proxy status`, `proxy stop`, `stop`, `version`, `clients
+list`, and `intercept queue list`, `show` and `drop`. `resume` and `intercept
+queue resume` are refused, since they can read files by path: a stop of the
+pass stays in force, and a paused flow stays paused until you drop it or stop
+the engine. Commands given the old path do not reach this engine: they work on
+what is at that path. Moving the project back also ends the refusals.
+
+A pass inside the project moves with it: the engine goes on checking the file
+in the directory it holds, so revoke or edit that one. A copy of it at the old
+path changes nothing in that check. Links inside the project are followed at
+each check. An absolute link to the project's old path would lead to the copy,
+so such a pass counts as unreadable once the project moved, and originated
+traffic stops. A pass outside the project, or one given with a `..` after the
+project directory, is read by its path, and an enforced engine gets its pass
+from its launcher, as before.
+
+The check is made when a command starts. A command, job or script that was
+already running when the project moved goes on, and can still read or change
+what is at the old path; so can one that starts at the very moment of the
+move. If the old path cannot be examined, the engine does not take the project
+for moved. An engine never removes a project directory, in any of these cases.
 
 ## The engine log
 

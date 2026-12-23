@@ -490,6 +490,9 @@ pub struct EngineCtx {
     pub ca_subject: CaSubject,
     /// The project this engine runs (bn-lxs: `projects` and `config`).
     pub project: ProjectDir,
+    /// The directory it holds, which `project` may not name any more
+    /// (bn-1922t).
+    pub store: teapot_store::project::StoreWatch,
     /// Keeps blob collection and `projects backup` apart (bn-287).
     pub gc_gate: GcGate,
     /// Logging, when the engine logs.
@@ -1136,6 +1139,7 @@ pub fn run(
     // keeps the handles open and so is dropped after all that uses them.
     let store = acquired.store_watch()?;
     let own = store.held();
+    gate.read_through(project.root(), &store);
     // bn-6vy: the lock, and later the supervisor and indexer, live here so
     // `proxy capture resume` can reach them; dropped last.
     let control = Arc::new(crate::commands::proxy::EngineControl::new(
@@ -1615,6 +1619,7 @@ pub fn run(
         ca_store: ca_store.clone(),
         ca_subject,
         project: project.clone(),
+        store: store.clone(),
         gc_gate,
         log,
         tasks: TaskSource(rt.runtime.handle()),

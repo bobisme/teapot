@@ -57,6 +57,7 @@ pub mod macros_check;
 pub mod macros_record;
 pub mod macros_run;
 pub mod macros_verify;
+pub mod moved;
 pub mod params;
 pub mod pass;
 pub mod projects;
@@ -703,6 +704,11 @@ pub fn engine_registry(engine: &EngineCtx) -> Result<Registry<EngineCtx>, Regist
     for register in ENGINE {
         register(&mut registry)?;
     }
+    // bn-1922t: first, since what follows may read the project by its path.
+    registry.add_middleware(moved::MovedProject {
+        project: engine.project.clone(),
+        store: engine.store.clone(),
+    });
     // bn-3p1: while the policy is locked, policy changes are refused (plan 13).
     registry.add_middleware(engine.policy.middleware(engine.project.clone()));
     // Every state-changing command is recorded in the `events` table, through

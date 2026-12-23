@@ -10,7 +10,7 @@
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, Output, Stdio};
 use std::sync::Arc;
@@ -1748,8 +1748,8 @@ fn a_held_project_that_cannot_be_reached_fails_loudly() {
 
 /// `world.json` for the project at `project`.
 fn json_at(world: &World, project: &Path, args: &[&str]) -> (i32, Value) {
-    let mut all = args.to_vec();
-    all.extend(["--json", "--project", project.to_str().expect("UTF-8")]);
+    let mut all: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsStr::new).collect();
+    all.extend(["--json".as_ref(), "--project".as_ref(), project.as_os_str()]);
     let out = world.bare_command(&all).output().expect("teapot runs");
     let text = if code(&out) == 0 {
         stdout(&out)
@@ -2161,4 +2161,338 @@ fn a_flow_stream_begun_without_a_store_says_that_it_is_gone() {
         .expect_err("the engine ends");
     assert_eq!(error.reason(), "store-gone", "{error}");
     world.assert_no_leftovers();
+}
+
+/// bn-1922t: the project moved while its engine runs, with a copy at its old
+/// path or nothing. Commands that work by path are refused, whatever they
+/// would do, and change neither directory; those that act on the engine alone
+/// go on, and it can be stopped.
+#[test]
+fn an_engine_of_a_moved_project_refuses_what_works_by_path() {
+    for with_copy in [true, false] {
+        let world = World::new();
+        let engine = world.start_detached(&[]);
+        let (copy, moved) = (world.root().join("copy"), world.root().join("moved"));
+        copy_project(&world.project(), &copy);
+        fs::rename(world.project(), &moved).expect("move the project");
+        if with_copy {
+            fs::rename(&copy, world.project()).expect("put the copy there");
+        }
+        let copied = || with_copy.then(|| contents(world.dir().store()));
+        let config = || fs::read(moved.join(".teapot/config.toml")).ok();
+        let before = (copied(), config());
+        let refused: [&[&str]; 12] = [
+            &["resume"],
+            &["intercept", "queue", "resume", "1"],
+            &["projects", "remove", "--yes"],
+            &["projects", "remove", "--dry-run"],
+            &["scope", "add", "192.0.2.20"],
+            &["config", "set", "log.level", "debug"],
+            &["pass", "detach"],
+            &["scripts", "new", "mine"],
+            &["proxy", "capture", "resume"],
+            &["projects", "show"],
+            &["flows", "list"],
+            &["scope", "list"],
+        ];
+        for args in refused {
+            let (exit, error) = json_at(&world, &moved, args);
+            let error = &error["error"];
+            assert_eq!(
+                (exit, error["reason"].as_str()),
+                (2, Some("project-moved")),
+                "{args:?}: {error:#}"
+            );
+            let message = error["message"].as_str().expect("message");
+            for path in [&moved, &world.project()] {
+                let path = path.canonicalize().unwrap_or_else(|_| path.clone());
+                let name = path.file_name().expect("name").to_str().expect("UTF-8");
+                assert!(message.contains(&format!("/{name}")), "{message}");
+            }
+            assert!(
+                error["fix"].to_string().contains("teapot proxy stop"),
+                "{error:#}"
+            );
+        }
+        assert!((copied(), config()) == before, "a file changed");
+
+        let works: [&[&str]; 6] = [
+            &["proxy", "status"],
+            &["version"],
+            &["clients", "list"],
+            &["intercept", "queue", "list"],
+            &["stop"],
+            &["proxy", "stop"],
+        ];
+        for args in works {
+            let (exit, answer) = json_at(&world, &moved, args);
+            assert_eq!(exit, 0, "{args:?}: {answer:#}");
+            if args == ["proxy", "stop"] {
+                assert_eq!(answer["proxy"]["instance"], engine["instance"]);
+            }
+        }
+        world.assert_no_leftovers();
+        // With no engine the moved project is one like any other.
+        let (exit, removed) = json_at(&world, &moved, &["projects", "remove", "--yes"]);
+        assert_eq!(exit, 0, "{removed:#}");
+        assert_eq!(world.dir().exists(), with_copy, "the copy was removed");
+    }
+}
+
+/// Writes a pass at `to` that is valid for an hour, or revoked.
+fn write_pass(to: &Path, revoked: bool) {
+    let stamp = |hours: i64| {
+        let at = OffsetDateTime::now_utc() + time::Duration::hours(hours);
+        at.format(&Rfc3339).expect("format")
+    };
+    let text = format!(
+        "format = 1\nid = \"own\"\nname = \"own\"\n\n[approval]\nowner = \"o\"\n\
+         reference = \"r\"\noperator = \"o\"\nvalid_from = {}\nvalid_until = {}\n\
+         revoked = {revoked}\n\n[[destination]]\nlabel = \"doc\"\n\
+         address = \"192.0.2.20\"\nprotocol = \"tcp\"\nports = 80\n",
+        stamp(-1),
+        stamp(1)
+    );
+    fs::write(to, text).expect("pass");
+    fs::set_permissions(to, fs::Permissions::from_mode(0o600)).expect("chmod");
+}
+
+/// A project with a valid pass inside it, `own.pass.toml`, attached.
+fn world_with_own_pass() -> (World, PathBuf) {
+    let world = World::new();
+    assert_eq!(world.json(&["projects", "init"]).0, 0);
+    let pass = world.project().join("own.pass.toml");
+    write_pass(&pass, false);
+    let (exit, attached) = world.json(&["pass", "attach", pass.to_str().expect("UTF-8")]);
+    assert_eq!(exit, 0, "{attached:#}");
+    assert!(
+        fs::read_to_string(world.dir().config_path())
+            .expect("config")
+            .contains("\"own.pass.toml\""),
+        "the pass is not kept relative to the project"
+    );
+    (world, pass)
+}
+
+/// bn-1922t (review cr-39h0j6): the engine checks a pass inside the project in
+/// the directory it holds: a revocation there stops it though a copy at the
+/// old path has a valid pass.
+#[test]
+fn a_pass_revoked_in_a_moved_project_stops_the_engine() {
+    let (world, _) = world_with_own_pass();
+    world.start_detached(&["--no-enforce"]);
+    let (copy, moved) = (world.root().join("copy"), world.root().join("moved"));
+    copy_project(&world.project(), &copy);
+    write_pass(&copy.join("own.pass.toml"), false);
+    fs::rename(world.project(), &moved).expect("move the project");
+    fs::rename(&copy, world.project()).expect("put the copy there");
+    let gate = || {
+        let (_, status) = json_at(&world, &moved, &["proxy", "status"]);
+        status["proxy"]["health"]["stop"]["latched"].clone()
+    };
+    assert_eq!(gate(), Value::Null);
+    write_pass(&moved.join("own.pass.toml"), true);
+    wait_for("the pass stop", || gate().is_object());
+    assert_eq!(gate()["reason"], "pass-revoked");
+    assert_eq!(json_at(&world, &moved, &["proxy", "stop"]).0, 0);
+    world.assert_no_leftovers();
+}
+
+/// bn-1922t: a pass inside the project that is gone stops the engine as
+/// before, and the message has the path the operator knows.
+#[test]
+fn a_pass_inside_the_project_that_is_gone_stops_the_engine() {
+    let (world, pass) = world_with_own_pass();
+    world.start_detached(&["--no-enforce"]);
+    fs::remove_file(&pass).expect("remove the pass");
+    let latched = || world.health()["stop"]["latched"].clone();
+    wait_for("the pass stop", || latched().is_object());
+    let latched = latched();
+    assert_eq!(latched["reason"], "pass-unreadable", "{latched:#}");
+    let text = latched.to_string();
+    assert!(text.contains(pass.to_str().expect("UTF-8")), "{text}");
+    // skip-guard: text looked for in a message, not a probe of the host
+    assert!(!text.contains("/proc/"), "{text}");
+    assert_eq!(world.json(&["proxy", "stop"]).0, 0);
+    world.assert_no_leftovers();
+}
+
+/// bn-1922t (review cr-39h0j6): a pass stop is not lifted by the pass of a
+/// copy at the old path: `resume` is refused and the stop stays.
+#[test]
+fn a_moved_project_is_not_resumed_under_the_pass_of_a_copy() {
+    let (world, pass) = world_with_own_pass();
+    world.start_detached(&["--no-enforce"]);
+    write_pass(&pass, true);
+    wait_for("the pass stop", || {
+        world.health()["stop"]["latched"].is_object()
+    });
+
+    let (copy, moved) = (world.root().join("copy"), world.root().join("moved"));
+    copy_project(&world.project(), &copy);
+    write_pass(&copy.join("own.pass.toml"), false);
+    fs::rename(world.project(), &moved).expect("move the project");
+    fs::rename(&copy, world.project()).expect("put the copy there");
+    let (exit, error) = json_at(&world, &moved, &["resume"]);
+    let reason = error["error"]["reason"].as_str();
+    assert_eq!((exit, reason), (2, Some("project-moved")), "{error:#}");
+    let (_, status) = json_at(&world, &moved, &["proxy", "status"]);
+    let latched = &status["proxy"]["health"]["stop"]["latched"];
+    assert_eq!(latched["reason"], "pass-revoked", "{latched:#}");
+    assert_eq!(json_at(&world, &moved, &["proxy", "stop"]).0, 0);
+    world.assert_no_leftovers();
+}
+
+/// bn-1922t (review cr-39h0j6): the fix names the directory the engine holds,
+/// or there is none: a name that ends as the kernel marks a deleted directory
+/// is one like any other, and one that is not UTF-8 cannot be printed.
+#[test]
+fn the_fix_for_a_moved_project_names_that_directory_or_nothing() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let names: [&[u8]; 2] = [b"q (deleted)", b"q\xff"];
+    for name in names {
+        let world = World::new();
+        world.start_detached(&[]);
+        let moved = world.root().join(std::ffi::OsStr::from_bytes(name));
+        fs::rename(world.project(), &moved).expect("move the project");
+        let (exit, error) = json_at(&world, &moved, &["flows", "list"]);
+        let error = &error["error"];
+        assert_eq!(
+            (exit, error["reason"].as_str()),
+            (2, Some("project-moved")),
+            "{error:#}"
+        );
+        if name.is_ascii() {
+            assert!(
+                error["fix"].to_string().contains("q (deleted)"),
+                "{error:#}"
+            );
+        } else {
+            assert_eq!(error["fix"], Value::Null, "{error:#}");
+            assert!(error.to_string().contains("not UTF-8"), "{error:#}");
+        }
+        assert_eq!(json_at(&world, &moved, &["proxy", "stop"]).0, 0);
+        world.assert_no_leftovers();
+    }
+}
+
+/// Starts an engine under the pass `current/own.pass.toml`, where `current` is
+/// a link to `a` in the project. `b` has the same pass, revoked.
+fn world_with_a_linked_pass(target: impl FnOnce(&Path) -> PathBuf) -> World {
+    let world = World::new();
+    assert_eq!(world.json(&["projects", "init"]).0, 0);
+    let project = world.project();
+    for (dir, revoked) in [("a", false), ("b", true)] {
+        fs::create_dir(project.join(dir)).expect("pass directory");
+        write_pass(&project.join(dir).join("own.pass.toml"), revoked);
+    }
+    symlink(target(&project), project.join("current")).expect("link");
+    let pass = project.join("current/own.pass.toml");
+    let (exit, attached) = world.json(&["pass", "attach", pass.to_str().expect("UTF-8")]);
+    assert_eq!(exit, 0, "{attached:#}");
+    world.start_detached(&["--no-enforce"]);
+    assert_eq!(latched_at(&world, &project), Value::Null);
+    world
+}
+
+/// The latched stop of the engine of `project`.
+fn latched_at(world: &World, project: &Path) -> Value {
+    let (_, status) = json_at(world, project, &["proxy", "status"]);
+    status["proxy"]["health"]["stop"]["latched"].clone()
+}
+
+/// Puts a link to `target` in the place of `link`, in one step.
+fn relink(target: &Path, link: &Path) {
+    let new = link.with_extension("new");
+    symlink(target, &new).expect("new link");
+    fs::rename(&new, link).expect("replace the link");
+}
+
+fn stops_with(world: &World, project: &Path, reason: &str) {
+    wait_for("the pass stop", || latched_at(world, project).is_object());
+    let latched = latched_at(world, project);
+    assert_eq!(latched["reason"], reason, "{latched:#}");
+    assert_eq!(json_at(world, project, &["proxy", "stop"]).0, 0);
+    world.assert_no_leftovers();
+}
+
+/// bn-1922t (review cr-39h0j6, th-2p5zft): links on the way to the pass are
+/// followed anew at every check.
+#[test]
+fn a_link_to_the_pass_directory_turned_to_a_revoked_pass_stops_the_engine() {
+    let world = world_with_a_linked_pass(|_| "a".into());
+    let project = world.project();
+    relink(Path::new("b"), &project.join("current"));
+    stops_with(&world, &project, "pass-revoked");
+}
+
+/// The same once the project moved, with an unchanged copy at the old path.
+#[test]
+fn a_link_to_the_pass_directory_is_followed_in_a_moved_project() {
+    let world = world_with_a_linked_pass(|_| "a".into());
+    let moved = move_and_copy(&world);
+    relink(Path::new("b"), &moved.join("current"));
+    stops_with(&world, &moved, "pass-revoked");
+}
+
+/// bn-1922t: after a move an absolute link leads to the copy, whose pass has
+/// no say: the check cannot read the project's own, so the pass ends.
+#[test]
+fn an_absolute_link_to_the_old_path_of_a_moved_project_stops_the_engine() {
+    let world = world_with_a_linked_pass(|project| project.join("a"));
+    let moved = move_and_copy(&world);
+    stops_with(&world, &moved, "pass-unreadable");
+}
+
+/// bn-1922t: a pass file that is a link is refused, as at the start, also when
+/// one takes the file's place in one step and leads to a valid pass.
+#[test]
+fn a_link_put_in_the_place_of_the_pass_file_stops_the_engine() {
+    let world = world_with_a_linked_pass(|_| "a".into());
+    let project = world.project();
+    fs::copy(
+        project.join("a/own.pass.toml"),
+        project.join("a/other.pass.toml"),
+    )
+    .expect("another valid pass");
+    relink(
+        Path::new("other.pass.toml"),
+        &project.join("a/own.pass.toml"),
+    );
+    stops_with(&world, &project, "pass-unreadable");
+}
+
+/// Moves the project and leaves a copy, with its links and valid passes, at the
+/// old path; returns where the project is.
+fn move_and_copy(world: &World) -> PathBuf {
+    let (old, moved) = (world.project(), world.root().join("moved"));
+    let copy = world.root().join("copy");
+    copy_project(&old, &copy);
+    for dir in ["a", "b"] {
+        fs::create_dir_all(copy.join(dir)).expect("pass directory");
+        write_pass(&copy.join(dir).join("own.pass.toml"), false);
+    }
+    symlink("a", copy.join("current")).expect("link");
+    fs::rename(&old, &moved).expect("move the project");
+    fs::rename(&copy, &old).expect("put the copy there");
+    moved
+}
+
+/// bn-1922t: the same for an engine started by a link to the project: what the
+/// link leads to now is a copy.
+#[test]
+fn a_moved_project_reached_through_a_link_is_checked_where_it_is() {
+    let (world, _) = world_with_own_pass();
+    let (via, moved) = (world.root().join("via"), world.root().join("moved"));
+    symlink(world.project(), &via).expect("link");
+    let start = ["proxy", "start", "--detach", "--no-enforce", "--listen"];
+    let (exit, started) = json_at(&world, &via, &[&start[..], &["127.0.0.1:0"]].concat());
+    assert_eq!(exit, 0, "{started:#}");
+    let copy = world.root().join("copy");
+    copy_project(&world.project(), &copy);
+    write_pass(&copy.join("own.pass.toml"), false);
+    fs::rename(world.project(), &moved).expect("move the project");
+    fs::rename(&copy, world.project()).expect("put the copy there");
+    write_pass(&moved.join("own.pass.toml"), true);
+    stops_with(&world, &moved, "pass-revoked");
 }
