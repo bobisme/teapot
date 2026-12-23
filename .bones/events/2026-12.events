@@ -3360,3 +3360,6 @@
 1798061061731727	teapot-lead	itc:AQ		item.update	bn-axbt6	{"field":"parent","value":"bn-1ya1y"}	blake3:kwxwA3GYVsnWCUB_3TwROx3Wl68H4k_-iOtiKkGPKuw
 1798062220387841	teapot-lead	itc:AQ		item.move	bn-2nl0c	{"state":"doing"}	blake3:rxSunNOsN9nrwUWA9dpaYXZGNdnJQ9PXqdf0ZuxW-GE
 1798062220411240	teapot-lead	itc:AQ		item.assign	bn-2nl0c	{"action":"assign","agent":"teapot-lead"}	blake3:d9kk5ijvMrKyVMkh_DGnNU5Yq0l-IJoPKmIqdeSuPWQ
+1798064210932295	teapot-jend	itc:AQ		item.comment	bn-2nl0c	{"body":"Cause: our code, not wreq: the engine takes User-Agent out of the header list and the backend appends it last. It also sends an empty User-Agent line when the client has none. Fix: User-Agent and Connection: keep-alive stay in the client's list. The rewritten whole-list tests fail on main."}	blake3:B1-8txSVxyBwejAsk3MY9y4x6shSyoANDr6YJ3evl2Q
+1798064230190249	teapot-lead	itc:AQ		item.move	bn-sqkk7	{"state":"doing"}	blake3:SRnb27UQKSPs5Lv80CGkjjzv4na3I7yjrqYvogdE4qg
+1798064230237127	teapot-lead	itc:AQ		item.assign	bn-sqkk7	{"action":"assign","agent":"teapot-lead"}	blake3:e7yWukf3lIWSveoQWrvfrCix3hT1YZV24KSTLqANiwg
