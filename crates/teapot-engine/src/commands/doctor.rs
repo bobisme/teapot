@@ -52,7 +52,7 @@ use teapot_api::commands::doctor::{CheckStatus, Doctor, DoctorArgs, DoctorCheck}
 use teapot_api::registry::ClientKind;
 use teapot_api::registry::{CommandError, Handler, Reply, reason};
 use teapot_api::socket::dir::{ProjectKey, SocketDirError, SocketPaths};
-use teapot_api::socket::discovery::{Discovered, DiscoveryConfig, LockHolder, discover};
+use teapot_api::socket::discovery::{Discovered, DiscoveryConfig, discover};
 use teapot_core::dirs::{self, Env};
 use teapot_store::config::Config;
 use teapot_store::config::budget::{Budget, BudgetConfig};
@@ -1159,21 +1159,28 @@ impl Check for EngineState {
                 ),
             };
         }
-        let Some(dir) = cx.existing_project() else {
+        // bn-3n727: an engine may run on without its `.teapot/`.
+        let dir = cx.located().ok().map(|located| located.dir);
+        let Some(dir) = dir.filter(|dir| dir.exists() || dir.root_held().unwrap_or(true)) else {
             return Outcome::ok("no project here yet, so no engine");
         };
         let lock_path = dir.lock_path();
-        let holder = match EngineLock::holder(&lock_path) {
+        if let Err(e) = EngineLock::holder(&lock_path) {
+            return Outcome::fail(
+                format!("cannot tell whether an engine runs: {e}"),
+                CommandLine::with_classed(
+                    "check the permissions of {}",
+                    &[(ArgClass::Filter, &shown(&lock_path))],
+                ),
+            );
+        }
+        let config = DiscoveryConfig {
+            start_grace: ENGINE_GRACE,
+            ..DiscoveryConfig::default()
+        };
+        let holder = match super::proxy::project_holder(&dir, &cx.env, &config, None) {
             Ok(holder) => holder,
-            Err(e) => {
-                return Outcome::fail(
-                    format!("cannot tell whether an engine runs: {e}"),
-                    CommandLine::with_classed(
-                        "check the permissions of {}",
-                        &[(ArgClass::Filter, &shown(&lock_path))],
-                    ),
-                );
-            }
+            Err(e) => return Outcome::fail(e.message(), "teapot proxy status"),
         };
         let Some(holder) = holder else {
             // Nobody holds the lock: nothing to ask. (A socket a dead engine
@@ -1202,18 +1209,7 @@ impl Check for EngineState {
                 "teapot proxy status",
             );
         };
-        let probe = || {
-            EngineLock::holder(&lock_path).map(|h| {
-                h.map(|h| LockHolder {
-                    pid: h.pid,
-                    instance: h.instance,
-                })
-            })
-        };
-        let config = DiscoveryConfig {
-            start_grace: ENGINE_GRACE,
-            ..DiscoveryConfig::default()
-        };
+        let probe = || super::proxy::holder_now(&dir, Some(&holder));
         match discover(&paths, &key, ClientKind::Cli, probe, &config) {
             Ok(Discovered::Running(_)) => Outcome::ok(format!(
                 "engine pid {} holds the project and answers on {}",

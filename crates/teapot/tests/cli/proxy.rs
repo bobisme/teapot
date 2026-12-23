@@ -1595,3 +1595,283 @@ fn pass_show_finds_playpen_through_teapot_playpen() {
     assert_eq!(code, "playpen-unavailable", "{why}");
     assert!(why.contains("nft is not installed"), "{why}");
 }
+
+/// bn-3n727: takes the engine's lock file away: deleted, or replaced by a
+/// new empty one. The engine still holds the lock on the project directory.
+fn take_lock_file(world: &World, emptied: bool) {
+    let lock = world.dir().lock_path();
+    fs::remove_file(&lock).expect("the lock file");
+    if emptied {
+        fs::write(&lock, "").expect("an empty lock file");
+    }
+}
+
+/// bn-3n727: `teapot stop` reaches an engine whose lock file is gone, and
+/// cuts the request in flight.
+#[test]
+fn teapot_stop_cuts_a_request_in_flight_without_the_lock_file() {
+    for emptied in [false, true] {
+        let world = World::new();
+        assert_eq!(world.json(&["projects", "init"]).0, 0);
+        assert_eq!(world.json(&["scope", "add", "127.0.0.1"]).0, 0);
+        world.start_detached(&[]);
+        let origin = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/slow", origin.local_addr().expect("address"));
+        let (arrived, request) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (stream, _) = origin.accept().expect("accept");
+            let mut stream = bounded_within(stream, GUARD);
+            let mut head = [0; 16];
+            stream.read_exact(&mut head).expect("the request");
+            // Never answered; open until the test ends.
+            let _ = arrived.send(stream);
+        });
+        let send = world
+            .command(&["requests", "send", "GET", &url, "--json"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the send");
+        let _held = request.recv_timeout(GUARD).expect("it is in flight");
+        take_lock_file(&world, emptied);
+
+        let (exit, stopped) = world.json(&["stop"]);
+        assert_eq!(exit, 0, "{stopped:#}");
+        assert_eq!(stopped["stop"]["running"], true, "{emptied}: {stopped:#}");
+        assert_eq!(
+            stopped["stop"]["cancelled"][0]["kind"], "send",
+            "{emptied}: {stopped:#}"
+        );
+        let send = send.wait_with_output().expect("the send ends");
+        assert_eq!(code(&send), 4, "{}", stderr(&send));
+        assert!(stderr(&send).contains("operator"), "{}", stderr(&send));
+        world.stop();
+        world.assert_no_leftovers();
+    }
+}
+
+/// bn-3n727: without the lock file the engine is still found: status, doctor
+/// and `engine pipe` see it, a second start returns it, and a stop ends it
+/// before it says so.
+#[test]
+fn an_engine_without_its_lock_file_is_found_and_stopped() {
+    for emptied in [false, true] {
+        let world = World::new();
+        let engine = world.start_detached(&[]);
+        take_lock_file(&world, emptied);
+
+        let status = world.status();
+        assert_eq!(status["running"], true, "{emptied}: {status:#}");
+        assert_eq!(status["engine"]["instance"], engine["instance"]);
+        let (exit, again) = world.json(&["proxy", "start", "--detach"]);
+        assert_eq!(exit, 0, "{again:#}");
+        assert_eq!(again["proxy"]["engine"]["instance"], engine["instance"]);
+        let doctor = stdout(&world.run(&["doctor"]));
+        let pid = engine["pid"].as_u64().expect("pid");
+        assert!(doctor.contains(&format!("pid {pid}")), "{doctor}");
+        let (exit, shown) = world.json(&["projects", "show"]);
+        assert_eq!(exit, 0, "{shown:#}");
+        assert_eq!(shown["project"]["engine_pid"], engine["pid"], "{shown:#}");
+        // No client on standard input: a pipe that found its engine ends.
+        let pipe = world.run(&["engine", "pipe"]);
+        assert_eq!(code(&pipe), 0, "{}", stderr(&pipe));
+
+        let stopped = world.stop();
+        assert_eq!(stopped["was_running"], true, "{emptied}: {stopped:#}");
+        assert_eq!(stopped["instance"], engine["instance"]);
+        assert!(!world.dir().root_held().expect("root lock"), "still held");
+        assert_eq!(world.status()["running"], false);
+        let (exit, none) = world.json(&["stop"]);
+        assert_eq!((exit, &none["stop"]["running"]), (0, &Value::Bool(false)));
+        world.assert_no_leftovers();
+    }
+}
+
+/// bn-3n727: with the lock file gone, commands that change the project still
+/// go to the engine that runs, and its store is not removed.
+#[test]
+fn changes_reach_an_engine_without_its_lock_file() {
+    let world = World::new();
+    assert_eq!(world.json(&["projects", "init"]).0, 0);
+    assert_eq!(world.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let engine = world.start_detached(&["--lock-policy"]);
+    take_lock_file(&world, false);
+
+    let (exit, refused) = world.json(&["config", "set", "proxy.mode", "socks5"]);
+    assert_eq!(exit, 4, "{refused:#}");
+    assert_eq!(refused["error"]["reason"], "policy-locked");
+    let (exit, removed) = world.json(&["scope", "remove", "127.0.0.1"]);
+    assert_eq!(exit, 0, "{removed:#}");
+    let (exit, send) = world.json(&["requests", "send", "GET", "http://127.0.0.1:9/"]);
+    assert_eq!(exit, 4, "{send:#}");
+    assert_eq!(send["error"]["reason"], "out-of-scope", "{send:#}");
+    let (exit, kept) = world.json(&["projects", "remove", "--yes"]);
+    assert_eq!(exit, 2, "{kept:#}");
+    assert_eq!(kept["error"]["reason"], "engine-running", "{kept:#}");
+    assert!(world.dir().exists(), "the live store was removed");
+    assert_eq!(world.stop()["instance"], engine["instance"]);
+    world.assert_no_leftovers();
+}
+
+/// bn-3n727: a project that something holds and nothing answers for is never
+/// "not running": every command fails, `teapot stop` first of all.
+#[test]
+fn a_held_project_that_cannot_be_reached_fails_loudly() {
+    let world = World::new();
+    let engine = world.start_detached(&[]);
+    take_lock_file(&world, false);
+    fs::remove_file(engine["control_socket"].as_str().expect("socket")).expect("the socket");
+    let held = |args: &[&str]| {
+        let (exit, error) = world.json(args);
+        assert_eq!(exit, 2, "{args:?}: {error:#}");
+        assert_eq!(
+            error["error"]["reason"], "project-held",
+            "{args:?}: {error:#}"
+        );
+    };
+    held(&["stop"]);
+    held(&["proxy", "status"]);
+    held(&["proxy", "stop"]);
+    held(&["projects", "remove", "--yes"]);
+    held(&["doctor"]);
+    // The project ID is gone too.
+    fs::rename(world.dir().store(), world.root().join("moved")).expect("rename");
+    held(&["stop"]);
+    held(&["doctor"]);
+    teapot_test_support::procs::kill_mentioning(world.root());
+    world.assert_no_leftovers();
+}
+
+/// `world.json` for the project at `project`.
+fn json_at(world: &World, project: &Path, args: &[&str]) -> (i32, Value) {
+    let mut all = args.to_vec();
+    all.extend(["--json", "--project", project.to_str().expect("UTF-8")]);
+    let out = world.bare_command(&all).output().expect("teapot runs");
+    let text = if code(&out) == 0 {
+        stdout(&out)
+    } else {
+        stderr(&out)
+    };
+    let last = text.lines().rev().find(|l| l.starts_with('{'));
+    let value = serde_json::from_str(last.unwrap_or("null")).expect("JSON");
+    (code(&out), value)
+}
+
+/// Copies the project at `from`, its ID too, to a new directory `to`.
+fn copy_project(from: &Path, to: &Path) {
+    let (from, to) = (from.join(".teapot"), to.join(".teapot"));
+    fs::create_dir_all(&to).expect("the copy");
+    fs::set_permissions(&to, fs::Permissions::from_mode(0o700)).expect("chmod");
+    for entry in fs::read_dir(&from).expect("store") {
+        let entry = entry.expect("entry");
+        if entry.file_type().expect("type").is_file() {
+            fs::copy(entry.path(), to.join(entry.file_name())).expect("copy");
+        }
+    }
+}
+
+/// bn-3n727 (review cr-12iult): a copy of a project has its ID, and so its
+/// control socket. With the project held by something else, a command for it
+/// never reaches the engine that runs for the copy.
+#[test]
+fn a_held_project_is_not_mistaken_for_its_running_copy() {
+    let world = World::new();
+    assert_eq!(world.json(&["projects", "init"]).0, 0);
+    let copy = world.root().join("copy");
+    copy_project(&world.project(), &copy);
+    let start = ["proxy", "start", "--detach", "--listen", "127.0.0.1:0"];
+    let (exit, started) = json_at(&world, &copy, &start);
+    assert_eq!(exit, 0, "{started:#}");
+    let root = fs::File::open(world.project()).expect("root");
+    root.lock().expect("held by something else");
+
+    let commands: [&[&str]; 6] = [
+        &["scope", "add", "127.0.0.1"],
+        &["projects", "show"],
+        &["doctor"],
+        &["proxy", "status"],
+        &["proxy", "stop"],
+        &["stop"],
+    ];
+    for args in commands {
+        let (exit, error) = world.json(args);
+        assert_eq!(exit, 2, "{args:?}: {error:#}");
+        assert_eq!(
+            error["error"]["reason"], "project-held",
+            "{args:?}: {error:#}"
+        );
+    }
+    let (_, status) = json_at(&world, &copy, &["proxy", "status"]);
+    assert_eq!(
+        status["proxy"]["engine"]["instance"], started["proxy"]["engine"]["instance"],
+        "the copy's engine runs on: {status:#}"
+    );
+    let (_, scope) = json_at(&world, &copy, &["scope", "list"]);
+    assert!(!scope.to_string().contains("127.0.0.1"), "{scope:#}");
+    let (exit, stopped) = json_at(&world, &copy, &["proxy", "stop"]);
+    assert_eq!(exit, 0, "{stopped:#}");
+    drop(root);
+    world.assert_no_leftovers();
+}
+
+/// bn-3n727 (review cr-12iult): the directory is told by what it is, not by
+/// its path: an engine whose project was moved is found where the project is
+/// now, and not for a copy at the path it started with.
+#[test]
+fn an_engine_is_known_by_its_directory_not_by_its_path() {
+    let world = World::new();
+    assert_eq!(world.json(&["projects", "init"]).0, 0);
+    let copy = world.root().join("copy");
+    copy_project(&world.project(), &copy);
+    let engine = world.start_detached(&[]);
+    let moved = world.root().join("moved");
+    fs::rename(world.project(), &moved).expect("move the project");
+    fs::rename(&copy, world.project()).expect("the copy in its place");
+    fs::remove_file(moved.join(".teapot/lock")).expect("the lock file");
+    let root = fs::File::open(world.project()).expect("root");
+    root.lock().expect("held by something else");
+
+    let (exit, error) = world.json(&["proxy", "status"]);
+    assert_eq!(exit, 2, "{error:#}");
+    assert_eq!(error["error"]["reason"], "project-held", "{error:#}");
+    let (exit, status) = json_at(&world, &moved, &["proxy", "status"]);
+    assert_eq!(exit, 0, "{status:#}");
+    assert_eq!(
+        status["proxy"]["engine"]["instance"], engine["instance"],
+        "{status:#}"
+    );
+    teapot_test_support::procs::kill_mentioning(world.root());
+    world.assert_no_leftovers();
+}
+
+/// bn-3n727 (review cr-12iult): a project directory that cannot be read
+/// cannot be tested for its lock. That is not "no engine".
+#[test]
+fn an_unreadable_project_directory_is_not_a_free_one() {
+    let world = World::new();
+    let engine = world.start_detached(&["--lock-policy"]);
+    take_lock_file(&world, false);
+    let mode = |mode| {
+        fs::set_permissions(world.project(), fs::Permissions::from_mode(mode)).expect("chmod");
+    };
+    mode(0o300);
+    let commands: [&[&str]; 5] = [
+        &["config", "set", "proxy.mode", "socks5"],
+        &["proxy", "status"],
+        &["proxy", "stop"],
+        &["stop"],
+        &["projects", "remove", "--yes"],
+    ];
+    let answers = commands.map(|args| (args, world.json(args)));
+    mode(0o700);
+    for (args, (exit, error)) in answers {
+        assert_eq!(exit, 2, "{args:?}: {error:#}");
+        assert_eq!(
+            error["error"]["reason"], "lock-unreadable",
+            "{args:?}: {error:#}"
+        );
+    }
+    assert!(world.dir().exists(), "the live store was removed");
+    assert_eq!(world.stop()["instance"], engine["instance"]);
+    world.assert_no_leftovers();
+}

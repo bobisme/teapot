@@ -13,7 +13,7 @@
 use thiserror::Error;
 
 use super::dir::ProjectKey;
-use super::protocol::{BUILD_VERSION, Hello, PROTOCOL_VERSION, Welcome, reason};
+use super::protocol::{BUILD_VERSION, DirectoryId, Hello, PROTOCOL_VERSION, Welcome, reason};
 use crate::registry::{ClientKind, CommandLine, ErrorClass, Failure};
 
 /// Who the engine is, as it tells clients.
@@ -25,6 +25,8 @@ pub struct EngineIdentity {
     pub instance: String,
     /// Its process ID.
     pub pid: u32,
+    /// The project directory it holds locked, when known.
+    pub directory: Option<DirectoryId>,
 }
 
 impl EngineIdentity {
@@ -35,7 +37,15 @@ impl EngineIdentity {
             project,
             instance: instance.into(),
             pid: std::process::id(),
+            directory: None,
         }
+    }
+
+    /// Says which directory the engine holds locked.
+    #[must_use]
+    pub const fn holding(mut self, directory: Option<DirectoryId>) -> Self {
+        self.directory = directory;
+        self
     }
 
     /// The welcome frame.
@@ -47,6 +57,7 @@ impl EngineIdentity {
             project: self.project.to_string(),
             instance: self.instance.clone(),
             pid: self.pid,
+            directory: self.directory,
         }
     }
 }
@@ -211,6 +222,7 @@ mod tests {
             project: ProjectKey::parse("0123456789abcdef0123456789abcdef").expect("id"),
             instance: "inst-a".into(),
             pid: 42,
+            directory: None,
         }
     }
 
@@ -284,6 +296,7 @@ mod tests {
             project: e.project.to_string(),
             instance: e.instance.clone(),
             pid: e.pid,
+            directory: None,
         };
         let client_error =
             check_welcome(&stale_welcome, &e.project, Some(&e.instance)).expect_err("stale engine");

@@ -2124,6 +2124,7 @@ mod tests {
             project: TEST_PROJECT.into(),
             instance: "test".into(),
             pid: 1,
+            directory: None,
         });
         stream
             .write_all(&encode(&welcome, MAX_SERVER_FRAME).expect("welcome"))

@@ -1156,6 +1156,7 @@ fn fake_engine(mut stream: UnixStream, release: &mpsc::Receiver<()>) {
         project: "p".into(),
         instance: "i".into(),
         pid: 1,
+        directory: None,
     });
     let send = |stream: &mut UnixStream, frame: &ServerFrame| {
         stream

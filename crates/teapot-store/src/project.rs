@@ -49,7 +49,7 @@ use crate::blob::{BlobConfig, BlobStore};
 use crate::budget::{Probes as _, SystemProbes};
 use crate::config::Config;
 use crate::config::budget::Budget;
-use crate::lock::{EngineLock, LockError};
+use crate::lock::{EngineLock, HELD_RETRIES, HELD_RETRY_DELAY, LockError};
 use crate::open::{self, OpenError};
 use crate::schema::{self, Migrated, SchemaError, Space};
 
@@ -143,6 +143,53 @@ impl ProjectDir {
     #[must_use]
     pub fn exists(&self) -> bool {
         self.db_path().symlink_metadata().is_ok()
+    }
+
+    /// bn-3n727: whether something holds the lock on the project directory
+    /// itself. [`ProjectDir::acquire`] takes it with the engine lock, and it
+    /// outlives the loss of the lock file or of all of `.teapot/`.
+    ///
+    /// It never waits. It tests by taking a shared lock for an instant, which
+    /// `acquire` looks past (as for [`EngineLock::holder`]).
+    ///
+    /// A missing directory is not held. Nor is one on a file system without
+    /// `flock`: an engine must take this very lock to run, so none can run
+    /// there.
+    ///
+    /// # Errors
+    ///
+    /// [`LockError::Io`] when it cannot be told, as for a directory this user
+    /// cannot read: an engine may have opened it before its mode changed.
+    pub fn root_held(&self) -> Result<bool, LockError> {
+        let probe = || {
+            // `O_DIRECTORY`: a FIFO here must not make this wait.
+            let flags = (rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC)
+                .bits()
+                .cast_signed();
+            let root = OpenOptions::new()
+                .read(true)
+                .custom_flags(flags)
+                .open(&self.root)?;
+            match root.try_lock_shared() {
+                Ok(()) => root.unlock().map(|()| false),
+                Err(TryLockError::WouldBlock) => Ok(true),
+                Err(TryLockError::Error(e)) => Err(e),
+            }
+        };
+        match probe() {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::Unsupported
+                ) =>
+            {
+                Ok(false)
+            }
+            held => held.map_err(|source| LockError::Io {
+                path: self.root.clone(),
+                source,
+            }),
+        }
     }
 
     /// Starts the engine's hold on the project: takes the engine lock
@@ -505,6 +552,18 @@ pub struct Acquired {
     store_dir: File,
 }
 
+impl Acquired {
+    /// The metadata of the project directory this holds locked, whatever its
+    /// path names by now.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be read.
+    pub fn root_metadata(&self) -> io::Result<std::fs::Metadata> {
+        self.root_dir.metadata()
+    }
+}
+
 /// A non-mutating inspection of one exact existing project namespace.
 #[derive(Debug)]
 pub struct InspectedProject {
@@ -753,7 +812,7 @@ fn lock_namespace(
     root: File,
     path: &Path,
 ) -> Result<(EngineLock, Arc<File>), ProjectError> {
-    match root.try_lock() {
+    match lock_root(&root, || std::thread::sleep(HELD_RETRY_DELAY)) {
         Ok(()) => {
             let root = Arc::new(root);
             Ok((lock.with_locked_root(Arc::clone(&root)), root))
@@ -763,6 +822,19 @@ fn lock_namespace(
         }),
         Err(TryLockError::Error(error)) => Err(io_error(path, error)),
     }
+}
+
+/// Takes the lock on the project directory. bn-3n727: a held one is looked
+/// at again, as [`EngineLock::acquire`] does, with `pause` between looks: a
+/// probe ([`ProjectDir::root_held`]) holds it for an instant.
+fn lock_root(root: &File, mut pause: impl FnMut()) -> Result<(), TryLockError> {
+    for _ in 0..HELD_RETRIES {
+        match root.try_lock() {
+            Err(TryLockError::WouldBlock) => pause(),
+            done => return done,
+        }
+    }
+    root.try_lock()
 }
 
 fn open_directory(path: &Path) -> Result<File, ProjectError> {
@@ -1055,6 +1127,74 @@ mod tests {
                 to: schema::LATEST
             }
         );
+    }
+
+    /// bn-3n727: a probe that holds the directory lock as an engine starts
+    /// does not fail the start; a lock that stays is reported.
+    #[test]
+    fn a_probe_of_the_root_lock_does_not_fail_a_start() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = File::open(tmp.path()).expect("root");
+        let probe = File::open(tmp.path()).expect("probe");
+        probe.lock_shared().expect("the probe's lock");
+        let mut looks = 0;
+        lock_root(&root, || {
+            looks += 1;
+            if looks == 3 {
+                probe.unlock().expect("the probe ends");
+            }
+        })
+        .expect("the start takes the lock");
+        assert_eq!(looks, 3);
+
+        let other = File::open(tmp.path()).expect("other");
+        let mut looks = 0;
+        let held = lock_root(&other, || looks += 1);
+        assert!(matches!(held, Err(TryLockError::WouldBlock)), "{held:?}");
+        assert_eq!(looks, HELD_RETRIES);
+    }
+
+    /// bn-3n727: the lock on the directory says that a project is held, with
+    /// and without its lock file.
+    #[test]
+    fn the_root_lock_outlives_the_lock_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ProjectDir::new(tmp.path());
+        assert!(!dir.root_held().expect("free"));
+        let held = dir.acquire("one").expect("acquire");
+        assert!(dir.root_held().expect("held"));
+        fs::remove_dir_all(dir.store()).expect("remove .teapot");
+        assert!(dir.root_held().expect("still held"));
+        drop(held);
+        assert!(!dir.root_held().expect("free again"));
+        assert!(
+            !ProjectDir::new(tmp.path().join("no"))
+                .root_held()
+                .expect("missing")
+        );
+    }
+
+    /// bn-3n727 (review cr-12iult): a directory that cannot be looked at is
+    /// not reported as free, and one that is no directory is not waited on.
+    #[test]
+    fn a_root_that_cannot_be_probed_is_an_error() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("p");
+        fs::create_dir(&root).expect("root");
+        let dir = ProjectDir::new(&root);
+        let mode = |mode| fs::set_permissions(&root, fs::Permissions::from_mode(mode));
+        mode(0o300).expect("chmod");
+        let unreadable = dir.root_held();
+        mode(0o700).expect("chmod");
+        assert!(
+            matches!(&unreadable, Err(LockError::Io { source, .. })
+                if source.kind() == io::ErrorKind::PermissionDenied),
+            "{unreadable:?}"
+        );
+        assert!(!dir.root_held().expect("free"));
+        let file = tmp.path().join("file");
+        fs::write(&file, "").expect("file");
+        assert!(ProjectDir::new(file).root_held().is_err());
     }
 
     #[test]

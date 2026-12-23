@@ -79,6 +79,7 @@ impl LockedWrongEngine {
             project: key.as_str().to_owned(),
             instance: ANSWERER.into(),
             pid: std::process::id(),
+            directory: None,
         };
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {

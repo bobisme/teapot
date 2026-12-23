@@ -1213,6 +1213,10 @@ fn cleanup(project: &ProjectDir, paths: &SocketPaths) -> Option<String> {
         Err(LockError::Held { .. }) => return None,
         Err(e) => return Some(format!("could not check for a stale control socket: {e}")),
     };
+    // bn-3n727: one may run without its lock file.
+    if project.root_held().unwrap_or(true) {
+        return None;
+    }
     let socket = paths.socket();
     let line = (std::fs::symlink_metadata(socket).is_ok() && std::fs::remove_file(socket).is_ok())
         .then(|| {

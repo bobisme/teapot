@@ -297,6 +297,7 @@ fn fake_engine(mut stream: UnixStream, count: u64, rate: u64, stop: &AtomicBool)
         project: "p".into(),
         instance: "i".into(),
         pid: 1,
+        directory: None,
     });
     stream
         .write_all(&encode(&welcome, MAX_SERVER_FRAME).expect("encode"))

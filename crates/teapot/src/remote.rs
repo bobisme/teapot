@@ -3147,6 +3147,7 @@ mod tests {
             project: "p".to_owned(),
             instance: "i".to_owned(),
             pid: 1,
+            directory: None,
         };
         let error = r.check_protocol(&welcome).expect_err("mismatch");
         assert_eq!(error.reason(), wire::PROTOCOL_MISMATCH);
@@ -3487,6 +3488,7 @@ mod tests {
                     project: "p".to_owned(),
                     instance: "i".to_owned(),
                     pid: 1,
+                    directory: None,
                 }),
                 MAX_SERVER_FRAME,
             )

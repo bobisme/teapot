@@ -492,10 +492,16 @@ fn show(ctx: &impl ProjectCtx) -> Result<Reply<ProjectInfo>, CommandError> {
         schema_version: None,
         latest_schema: schema::LATEST,
         config: text(&dir.config_path()),
-        engine_pid: EngineLock::holder(&dir.lock_path())
-            .ok()
-            .flatten()
-            .map(|h| h.pid),
+        // bn-3n727: the engine that answers is the one that runs, though its
+        // lock file may be gone.
+        engine_pid: if ctx.engine_running() {
+            Some(std::process::id())
+        } else {
+            EngineLock::holder(&dir.lock_path())
+                .ok()
+                .flatten()
+                .map(|h| h.pid)
+        },
         flows: 0,
         db_bytes: 0,
         wal_bytes: 0,
@@ -566,6 +572,13 @@ fn remove(
     // Held while the directory goes, so no engine can start in it meanwhile.
     let _lock = EngineLock::acquire(&dir.lock_path(), &format!("remove-{}", std::process::id()))
         .map_err(|e| lock_error(&e))?;
+    // bn-3n727: this runs in the engine too, and its lock file may be gone.
+    if dir.root_held().map_err(|e| lock_error(&e))? {
+        return Err(lock_error(&LockError::Held {
+            path: dir.lock_path(),
+            holder: None,
+        }));
+    }
     fs::remove_dir_all(store)
         .map_err(|e| CommandError::system("remove-failed", format!("{}: {e}", store.display())))?;
     Ok(Reply::new(result).next("teapot projects init"))

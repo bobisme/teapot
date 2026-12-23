@@ -80,7 +80,6 @@ use teapot_api::socket::protocol::{
     pass_welcome_on, reason,
 };
 use teapot_engine::commands::proxy;
-use teapot_store::lock::EngineLock;
 use teapot_store::project::ProjectDir;
 
 use crate::errors;
@@ -303,8 +302,7 @@ impl Target {
         let dir = teapot_store::project::locate(self.project.as_deref(), &self.start, &self.vars)
             .map_err(crate::route::locate_error)?
             .dir;
-        EngineLock::holder(&dir.lock_path())
-            .map_err(|e| proxy::lock_unreadable(&e))?
+        proxy::project_holder(&dir, &self.vars, &DiscoveryConfig::default(), None)?
             .ok_or_else(not_running)?;
         Ok(dir)
     }

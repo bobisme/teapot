@@ -1046,6 +1046,7 @@ impl Connection {
                 project: String::new(),
                 instance: String::new(),
                 pid: 0,
+                directory: None,
             },
             welcome_frame: Vec::new(),
             next_id: 1,
@@ -1608,6 +1609,7 @@ mod deadline_tests {
                 project: "test".to_owned(),
                 instance: "fixture".to_owned(),
                 pid: std::process::id(),
+                directory: None,
             });
             let frame = encode(&welcome, MAX_SERVER_FRAME).expect("welcome");
             peer.write_all(&frame).expect("send welcome");
@@ -1642,6 +1644,7 @@ mod deadline_tests {
             project: "test".to_owned(),
             instance: "fixture".to_owned(),
             pid: std::process::id(),
+            directory: None,
         });
         peer.write_all(&encode(&welcome, MAX_SERVER_FRAME).expect("welcome"))
             .expect("send welcome");
@@ -1774,6 +1777,7 @@ mod relay_tests {
                 project: "p".to_owned(),
                 instance: "i".to_owned(),
                 pid: 7,
+                directory: None,
             }),
             MAX_SERVER_FRAME,
         )

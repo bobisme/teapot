@@ -40,7 +40,7 @@ use super::client::{
 };
 use super::dir::{ProjectKey, SocketDirError, SocketFile, SocketPaths, socket_file};
 use super::handshake::check_welcome;
-use super::protocol::{Hello, reason};
+use super::protocol::{DirectoryId, Hello, reason};
 use crate::registry::{ClientKind, CommandError};
 
 /// Who holds the engine lock, as written in the lock file
@@ -214,6 +214,58 @@ where
         config,
         Some(deadline),
     )
+}
+
+/// bn-3n727: the engine that answers on `project`'s control socket.
+///
+/// For a caller that knows the project is held though its lock file names
+/// nobody. The checks are [`discover`]'s: the directories and the socket are
+/// this user's alone, and the engine serves `project`. A copy of a project has
+/// the same ID and so the same socket, and no lock record names an instance to
+/// tell the two engines apart: the engine must say that it holds `directory`.
+/// One that does not say is not taken for it.
+///
+/// # Errors
+/// Why no such engine answered before `deadline`.
+pub fn answering(
+    paths: &SocketPaths,
+    project: &ProjectKey,
+    directory: DirectoryId,
+    config: &ClientConfig,
+    deadline: Instant,
+) -> Result<LockHolder, CommandError> {
+    paths.check()?;
+    if !matches!(socket_file(paths.socket())?, SocketFile::Socket { .. }) {
+        return Err(CommandError::system(
+            reason::ENGINE_UNREACHABLE,
+            format!(
+                "its control socket {} does not exist",
+                paths.socket().display()
+            ),
+        ));
+    }
+    let hello = Hello::new(ClientKind::Cli, Some(project.to_string()));
+    let conn = Connection::connect_until(paths.socket(), &hello, config, deadline)?;
+    let welcome = conn.welcome();
+    check_welcome(welcome, project, None).map_err(ClientError::from)?;
+    if welcome.directory != Some(directory) {
+        let which = if welcome.directory.is_some() {
+            "is for another directory with the same project ID"
+        } else {
+            "does not say which directory it is for"
+        };
+        return Err(CommandError::system(
+            reason::WRONG_ENGINE,
+            format!(
+                "the engine that answers on {} {which}",
+                paths.socket().display()
+            ),
+        ));
+    }
+    Ok(LockHolder {
+        pid: welcome.pid,
+        instance: welcome.instance.clone(),
+    })
 }
 
 /// The hello discovery sends.

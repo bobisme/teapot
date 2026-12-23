@@ -856,3 +856,59 @@ fn real_playpen_a_crashed_engine_leaves_no_socket_and_no_lock() {
     assert_eq!(result["signal"], 6, "{result}");
     assert!(lines(&result).contains("killed by signal 6"), "{result}");
 }
+
+/// bn-3n727: with the lock file gone, the `teapot` command outside still finds
+/// and stops the engine inside. Only the directory identity in the engine's
+/// welcome ties it to the project then, so the device and inode it sees
+/// through playpen's mounts must be those seen from outside.
+#[test]
+#[ignore = "needs a real playpen and user namespaces; run by just enforce-tests"]
+fn real_playpen_an_engine_without_its_lock_file_is_found_from_outside() {
+    require_lab();
+    let mut lab = Lab::start("nolock", "wait", hour());
+    lab.wait_for("engine.ready");
+    let project = lab.project();
+    let holder = EngineLock::holder(&project.lock_path())
+        .expect("lock")
+        .unwrap_or_else(|| lab.fail("no engine holds the lock"));
+    std::fs::remove_file(project.lock_path()).expect("the lock file");
+
+    let dir = lab.dir.clone();
+    let mut teapot = |args: &[&str]| -> Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_teapot"))
+            .args(args)
+            .args(["--json", "--project"])
+            .arg(project.root())
+            .current_dir(&dir)
+            .env("HOME", &dir)
+            .env("XDG_RUNTIME_DIR", dir.join("run"))
+            .env("XDG_DATA_HOME", dir.join("data"))
+            .env("XDG_STATE_HOME", dir.join("state"))
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .env_remove(ENFORCED_ENV)
+            .stdin(Stdio::null())
+            .output()
+            .expect("teapot runs");
+        let (text, error) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        eprintln!("teapot {args:?}: {}\n{text}{error}", out.status);
+        if !out.status.success() {
+            lab.fail(&format!("teapot {args:?}: {error}"));
+        }
+        serde_json::from_str(&text).expect("JSON")
+    };
+    let status = teapot(&["proxy", "status"]);
+    let engine = &status["proxy"]["engine"];
+    assert_eq!(engine["instance"], holder.instance, "{status:#}");
+    assert_eq!(engine["enforced"], true, "{status:#}");
+    assert_eq!(teapot(&["stop"])["stop"]["running"], true);
+    let stopped = teapot(&["proxy", "stop"]);
+    assert_eq!(stopped["proxy"]["was_running"], true, "{stopped:#}");
+    assert_eq!(stopped["proxy"]["instance"], holder.instance, "{stopped:#}");
+    assert!(!project.root_held().expect("root lock"), "still held");
+
+    let result = lab.finish();
+    assert_eq!(result["exit_code"], 0, "{result}");
+}

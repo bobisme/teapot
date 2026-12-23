@@ -40,8 +40,8 @@ const MAX_HOLDER_LEN: u64 = 1024;
 /// (100 ms in all). A real engine holds the lock for its whole life, so the
 /// wait costs nothing but 100 ms on a start that fails anyway; it lets the
 /// brief holds that are not an engine (see `acquire`) go away.
-const HELD_RETRIES: u32 = 20;
-const HELD_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(5);
+pub(crate) const HELD_RETRIES: u32 = 20;
+pub(crate) const HELD_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// Who holds (or last held) the engine lock, as written in the lock file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

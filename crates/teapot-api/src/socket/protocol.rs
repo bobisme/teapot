@@ -188,6 +188,30 @@ pub struct Welcome {
     pub instance: String,
     /// The engine's process ID (in its own PID namespace).
     pub pid: u32,
+    /// The project directory the engine holds locked (bn-3n727). An older
+    /// engine does not send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<DirectoryId>,
+}
+
+/// Which directory it is, by device and inode: a copy differs, and another
+/// path to the same directory (a move, a link, a bind mount) does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryId {
+    /// Its device.
+    pub dev: u64,
+    /// Its inode.
+    pub ino: u64,
+}
+
+impl From<&std::fs::Metadata> for DirectoryId {
+    fn from(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
 }
 
 impl ServerFrame {
@@ -765,15 +789,17 @@ mod tests {
                 ".{0,12}",
                 "[0-9a-f]{32}",
                 ".{0,12}",
-                any::<u32>()
+                any::<u32>(),
+                proptest::option::of(any::<(u64, u64)>())
             )
-                .prop_map(|(protocol, build, project, instance, pid)| {
+                .prop_map(|(protocol, build, project, instance, pid, directory)| {
                     ServerFrame::Welcome(Welcome {
                         protocol,
                         build,
                         project,
                         instance,
                         pid,
+                        directory: directory.map(|(dev, ino)| DirectoryId { dev, ino }),
                     })
                 }),
             (any::<u64>(), arb_json()).prop_map(|(id, item)| ServerFrame::Item { id, item }),
@@ -889,6 +915,7 @@ mod tests {
             project: "p".to_owned(),
             instance: "i".to_owned(),
             pid: 7,
+            directory: None,
         };
         let frame =
             encode(&ServerFrame::Welcome(welcome.clone()), MAX_SERVER_FRAME).expect("encoded");

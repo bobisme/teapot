@@ -581,6 +581,24 @@ fn an_engine_that_holds_the_lock_without_a_socket_fails() {
     assert_status(&run(&EngineState, &cx), CheckStatus::Ok);
 }
 
+/// bn-3n727: with the lock file gone, or all of `.teapot/`, the lock on the
+/// project directory still says that the project is held.
+#[test]
+fn a_held_project_without_its_lock_file_fails() {
+    let world = World::new();
+    let (mut cx, dir) = world.project();
+    cx.env = cx.env.with("XDG_RUNTIME_DIR", world.root().join("run"));
+    let held = dir.acquire("instance-1").expect("project");
+    fs::remove_file(dir.lock_path()).expect("the lock file");
+    let outcome = run(&EngineState, &cx);
+    assert_status(&outcome, CheckStatus::Fail);
+    assert!(outcome.detail.contains("holds this project"), "{outcome:?}");
+    fs::rename(dir.store(), world.root().join("moved")).expect("rename");
+    assert_status(&run(&EngineState, &cx), CheckStatus::Fail);
+    drop(held);
+    assert_status(&run(&EngineState, &cx), CheckStatus::Ok);
+}
+
 // ---- pass ------------------------------------------------------------------
 
 fn write_pass(path: &Path, text: &str, file_mode: u32) {

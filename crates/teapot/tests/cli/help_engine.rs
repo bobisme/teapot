@@ -88,6 +88,7 @@ impl World {
             project: key.as_str().to_owned(),
             instance: acquired.lock.holder_info().instance.clone(),
             pid: acquired.lock.holder_info().pid,
+            directory: None,
         };
         let thread = if fake == Fake::Stale {
             drop(listener);

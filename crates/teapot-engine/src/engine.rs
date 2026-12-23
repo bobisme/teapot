@@ -71,6 +71,7 @@ use serde::Serialize;
 use teapot_api::registry::{CommandError, RegistryError};
 use teapot_api::socket::dir::{BadProjectKey, ProjectKey, SocketDirError, SocketPaths};
 use teapot_api::socket::handshake::EngineIdentity;
+use teapot_api::socket::protocol::DirectoryId;
 use teapot_api::socket::server::{ControlServer, ServerConfig, ServerError, UtcNow};
 use teapot_core::dirs::{self, DirsError, Env};
 use teapot_store::backup::GcGate;
@@ -1104,6 +1105,9 @@ pub fn run(
         );
     })?;
     let project_id = acquired.id;
+    // bn-3n727: clients tell this project from a copy of it by this. Not
+    // known is not proven, so a client then trusts only the lock file.
+    let directory = acquired.root_metadata().ok().map(|m| DirectoryId::from(&m));
     // bn-6vy: the lock, and later the supervisor and indexer, live here so
     // `proxy capture resume` can reach them; dropped last.
     let control = Arc::new(crate::commands::proxy::EngineControl::new(
@@ -1201,7 +1205,10 @@ pub fn run(
     // Declared before the server, so it drops after the socket file is gone,
     // on a clean stop and on a failed start alike.
     let _runtime_dir = RuntimeDirGuard(paths.clone());
-    let server = ControlServer::bind(&paths, EngineIdentity::this_process(key, &instance))?;
+    let server = ControlServer::bind(
+        &paths,
+        EngineIdentity::this_process(key, &instance).holding(directory),
+    )?;
 
     // 9. The proxy listener.
     let bound = listener::bind(ListenSpec {

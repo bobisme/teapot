@@ -29,11 +29,13 @@ use time::OffsetDateTime;
 
 use super::client::{ClientConfig, ClientError, Connection};
 use super::dir::{ProjectKey, SocketPaths};
-use super::discovery::{Discovered, DiscoveryConfig, DiscoveryError, LockHolder, discover};
+use super::discovery::{
+    Discovered, DiscoveryConfig, DiscoveryError, LockHolder, answering, discover,
+};
 use super::handshake::{EngineIdentity, HandshakeError};
 use super::protocol::{
-    ClientFrame, Hello, MAX_CLIENT_FRAME, MAX_SERVER_FRAME, PROTOCOL_VERSION, RequestFrame,
-    ServerFrame, decode, encode, reason,
+    ClientFrame, DirectoryId, Hello, MAX_CLIENT_FRAME, MAX_SERVER_FRAME, PROTOCOL_VERSION,
+    RequestFrame, ServerFrame, decode, encode, reason,
 };
 use super::server::{ControlServer, ServeReport, ServerConfig, ServerError};
 use crate::registry::{
@@ -1435,4 +1437,42 @@ fn an_unresponsive_client_does_not_hold_the_stop_past_the_drain_deadline() {
     assert_eq!(report.expect("stop").cut_off, 1);
     assert!(!f.paths.socket().exists(), "the socket is removed");
     drop(raw);
+}
+
+/// bn-3n727 (review cr-12iult): with no lock record to name the instance,
+/// only an engine that says it holds this very directory is accepted.
+#[test]
+fn an_engine_must_say_which_directory_it_holds() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let ours = DirectoryId::from(&tmp.path().metadata().expect("metadata"));
+    let other = DirectoryId {
+        ino: ours.ino ^ 1,
+        ..ours
+    };
+    for (says, why) in [
+        (Some(ours), None),
+        (Some(other), Some("another directory")),
+        (None, Some("does not say")),
+    ] {
+        let f = fixture(PROJECT);
+        let identity = EngineIdentity::this_process(key(PROJECT), "one").holding(says);
+        let server = ControlServer::bind(&f.paths, identity).expect("bind");
+        let engine = Engine::serve(server, "one", ServerConfig::default());
+        let answer = answering(
+            &f.paths,
+            &key(PROJECT),
+            ours,
+            &ClientConfig::default(),
+            Instant::now() + Duration::from_secs(10),
+        );
+        match (answer, why) {
+            (Ok(holder), None) => assert_eq!(holder.instance, "one"),
+            (Err(e), Some(why)) => {
+                assert_eq!(e.reason(), "wrong-engine", "{e}");
+                assert!(e.message().contains(why), "{e}");
+            }
+            (answer, _) => panic!("{says:?}: {answer:?}"),
+        }
+        drop(engine);
+    }
 }

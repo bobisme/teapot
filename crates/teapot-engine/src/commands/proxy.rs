@@ -71,9 +71,9 @@ use teapot_api::registry::{
 use teapot_api::socket::client::{Connection, RelayedHello, deadline_after, remaining_until};
 use teapot_api::socket::dir::{ProjectKey, SocketPaths};
 use teapot_api::socket::discovery::{
-    Discovered, DiscoveryConfig, LockHolder, discover, discover_relayed, discover_until,
+    Discovered, DiscoveryConfig, LockHolder, answering, discover, discover_relayed, discover_until,
 };
-use teapot_api::socket::protocol::{BUILD_VERSION, reason};
+use teapot_api::socket::protocol::{BUILD_VERSION, DirectoryId, reason};
 use teapot_core::dirs::{self, Env};
 use teapot_core::mode::Mode;
 use teapot_store::budget::{CaptureState, CaptureSupervisor, ResumeError, ResumeReport};
@@ -734,6 +734,129 @@ fn project_key(dir: &ProjectDir, bounded: bool) -> Option<ProjectKey> {
     ProjectKey::parse(&id.to_string()).ok()
 }
 
+/// Who holds the project `dir`; `None` when nobody does.
+///
+/// The one place that decides that no engine runs (bn-3n727). The lock file
+/// can be deleted or replaced while its engine runs, so when it names nobody
+/// the lock on the project directory is asked too. When that is held, the
+/// engine that answers on the project's control socket and holds this very
+/// directory (not a copy with the same ID) is the holder. A
+/// project held only for a moment, or by an engine that is still starting,
+/// gets `config.start_grace`.
+///
+/// # Errors
+///
+/// `lock-unreadable`; `project-held` when something holds the project and no
+/// engine of it answers. That is never "not running".
+pub fn project_holder(
+    dir: &ProjectDir,
+    env: &Env,
+    config: &DiscoveryConfig,
+    deadline: Option<Instant>,
+) -> Result<Option<LockHolder>, CommandError> {
+    let retry_until = deadline_after(config.start_grace);
+    let retry_until = deadline.map_or(retry_until, |bound| bound.min(retry_until));
+    loop {
+        if let Some(holder) = holder_now(dir, None).map_err(|e| lock_unreadable(&e))? {
+            return Ok(Some(holder));
+        }
+        if !dir.root_held().map_err(|e| lock_unreadable(&e))? {
+            return Ok(None);
+        }
+        let until = deadline.unwrap_or_else(|| deadline_after(config.client.handshake_timeout));
+        let why = match answering_engine(dir, env, config, until) {
+            Ok(holder) => return Ok(Some(holder)),
+            Err(why) => why,
+        };
+        let remaining = remaining_until(retry_until);
+        if remaining.is_zero() {
+            return Err(project_held(dir, &why));
+        }
+        std::thread::sleep(config.retry.min(remaining));
+    }
+}
+
+/// Who holds `dir` now. `seen` is who [`project_holder`] found: it still
+/// does while the project directory is locked and the lock file names nobody.
+///
+/// # Errors
+///
+/// A lock cannot be read.
+pub fn holder_now(
+    dir: &ProjectDir,
+    seen: Option<&LockHolder>,
+) -> Result<Option<LockHolder>, LockError> {
+    if let Some(holder) = EngineLock::holder(&dir.lock_path())? {
+        return Ok(Some(LockHolder {
+            pid: holder.pid,
+            instance: holder.instance,
+        }));
+    }
+    match seen {
+        Some(seen) if dir.root_held()? => Ok(Some(seen.clone())),
+        _ => Ok(None),
+    }
+}
+
+fn answering_engine(
+    dir: &ProjectDir,
+    env: &Env,
+    config: &DiscoveryConfig,
+    deadline: Instant,
+) -> Result<LockHolder, CommandError> {
+    let key = project_key(dir, true).ok_or_else(|| {
+        CommandError::system(
+            reason::ENGINE_UNREACHABLE,
+            format!(
+                "its project ID cannot be read from {}",
+                dir.db_path().display()
+            ),
+        )
+    })?;
+    let root = std::fs::metadata(dir.root()).map_err(|e| {
+        CommandError::system(
+            reason::ENGINE_UNREACHABLE,
+            format!("the directory cannot be read: {e}"),
+        )
+    })?;
+    answering(
+        &socket_paths(env, &key)?,
+        &key,
+        DirectoryId::from(&root),
+        &config.client,
+        deadline,
+    )
+}
+
+fn socket_paths(env: &Env, key: &ProjectKey) -> Result<SocketPaths, CommandError> {
+    let runtime = dirs::runtime_dir(env).map_err(|e| {
+        CommandError::system("runtime-dir-unknown", e.to_string())
+            .with_fix("set XDG_RUNTIME_DIR to your runtime directory")
+    })?;
+    Ok(SocketPaths::new(&runtime, key)?)
+}
+
+/// Something holds `dir`, and `why` no engine could be reached. The holder
+/// need not be an engine: any program can lock a directory.
+fn project_held(dir: &ProjectDir, why: &CommandError) -> CommandError {
+    CommandError::system(
+        "project-held",
+        format!(
+            "something holds this project and cannot be reached, so nothing was stopped or changed: the directory {} is locked, as a running engine locks it, but its lock file {} names no engine, and {}",
+            dir.root().display(),
+            dir.lock_path().display(),
+            why.message(),
+        ),
+    )
+    .with_note(
+        "find the process that has the directory open, check what it is, and stop it if it is a teapot engine",
+    )
+    .with_fix(CommandLine::with_classed(
+        "lsof {}",
+        &[(ArgClass::Filter, &dir.root().display())],
+    ))
+}
+
 /// Finds and connects to the engine running for `dir`; `None` when none
 /// runs.
 ///
@@ -806,11 +929,14 @@ fn find_engine_inner(
         Reach::Until(until) => Some(until),
         Reach::Unbounded | Reach::Relayed(_) => None,
     };
-    let lock_path = dir.lock_path();
+    let Some(seen) = project_holder(dir, env, config, deadline)? else {
+        return Ok(None);
+    };
+    let probe = || holder_now(dir, Some(&seen));
     let retry_until = deadline_after(config.start_grace);
     let retry_until = deadline.map_or(retry_until, |bound| bound.min(retry_until));
     let key = loop {
-        let Some(holder) = EngineLock::holder(&lock_path).map_err(|e| lock_unreadable(&e))? else {
+        let Some(holder) = probe().map_err(|e| lock_unreadable(&e))? else {
             return Ok(None);
         };
         if let Some(key) = project_key(dir, deadline.is_some()) {
@@ -829,19 +955,7 @@ fn find_engine_inner(
         }
         std::thread::sleep(config.retry.min(remaining));
     };
-    let runtime = dirs::runtime_dir(env).map_err(|e| {
-        CommandError::system("runtime-dir-unknown", e.to_string())
-            .with_fix("set XDG_RUNTIME_DIR to your runtime directory")
-    })?;
-    let paths = SocketPaths::new(&runtime, &key)?;
-    let probe = || {
-        EngineLock::holder(&lock_path).map(|h| {
-            h.map(|h| LockHolder {
-                pid: h.pid,
-                instance: h.instance,
-            })
-        })
-    };
+    let paths = socket_paths(env, &key)?;
     let discovered = match reach {
         Reach::Unbounded => discover(&paths, &key, ClientKind::Cli, probe, config),
         Reach::Until(until) => discover_until(&paths, &key, ClientKind::Cli, probe, config, until),
@@ -868,6 +982,9 @@ fn find_engine_inner(
 /// the engine lock, which its graceful shutdown releases last (after its
 /// socket is removed).
 ///
+/// Its lock file may be gone while it runs (bn-3n727), so the lock on the
+/// project directory must be free too.
+///
 /// Only a probe that says the lock is free (`Ok(None)`), or held by another
 /// instance, means gone. Any probe error (a record that cannot be read, an
 /// I/O error) is "not known to be free": it keeps waiting (bn-3t691).
@@ -877,13 +994,16 @@ fn find_engine_inner(
 /// `Err` when the engine was still there after `timeout`: the last probe
 /// error as text, or an empty text when the lock was held by the engine.
 pub fn wait_gone(dir: &ProjectDir, instance: &str, timeout: Duration) -> Result<(), String> {
-    let path = dir.lock_path();
-    wait_gone_by(|| EngineLock::holder(&path), instance, timeout)
+    let seen = LockHolder {
+        pid: 0,
+        instance: instance.to_owned(),
+    };
+    wait_gone_by(|| holder_now(dir, Some(&seen)), instance, timeout)
 }
 
 /// [`wait_gone`] over `probe` (a test gives it errors).
 fn wait_gone_by(
-    mut probe: impl FnMut() -> Result<Option<teapot_store::lock::Holder>, LockError>,
+    mut probe: impl FnMut() -> Result<Option<LockHolder>, LockError>,
     instance: &str,
     timeout: Duration,
 ) -> Result<(), String> {
@@ -2450,6 +2570,36 @@ mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
 
+    /// bn-3n727: a project directory that is locked for a moment (or by a
+    /// start that has no lock record yet) is waited for, not reported; one
+    /// that stays locked is.
+    #[test]
+    fn a_project_held_for_a_moment_is_no_error() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ProjectDir::new(tmp.path());
+        let env = Env::new().with("XDG_RUNTIME_DIR", tmp.path());
+        let root = File::open(tmp.path()).expect("root");
+        root.lock().expect("held");
+        let config = DiscoveryConfig {
+            start_grace: Duration::from_millis(100),
+            ..DiscoveryConfig::default()
+        };
+        let error = project_holder(&dir, &env, &config, None).expect_err("held");
+        assert_eq!(error.reason(), "project-held", "{error}");
+        assert_eq!(error.class(), ErrorClass::System);
+
+        let config = DiscoveryConfig {
+            start_grace: Duration::from_secs(30),
+            ..DiscoveryConfig::default()
+        };
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            root.unlock().expect("released");
+        });
+        assert_eq!(project_holder(&dir, &env, &config, None), Ok(None));
+        release.join().expect("released");
+    }
+
     /// bn-3t691 (review cr-kmiuv9): a probe error is not a released lock.
     #[test]
     fn a_probe_error_does_not_end_the_wait_for_a_stop() {
@@ -2475,7 +2625,7 @@ mod tests {
         assert!(unknown.is_err());
         // Free, or another instance, ends it.
         assert_eq!(wait_gone_by(|| Ok(None), "a", Duration::ZERO), Ok(()));
-        let other = teapot_store::lock::Holder {
+        let other = LockHolder {
             pid: 1,
             instance: "b".to_owned(),
         };
@@ -2553,6 +2703,7 @@ mod tests {
                 project: key.to_string(),
                 instance: "slow".to_owned(),
                 pid: std::process::id(),
+                directory: None,
             });
             let welcome = encode(&welcome, MAX_SERVER_FRAME).expect("welcome");
             let reply = ServerFrame::done(
