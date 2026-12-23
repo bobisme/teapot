@@ -11,7 +11,6 @@
 #![cfg(feature = "impersonate")]
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use asupersync::io::{AsyncReadExt, AsyncWriteExt};
 use asupersync::net::tcp::TcpListenerApi;
@@ -91,8 +90,16 @@ fn refused_through(
     });
     let net = Arc::new(VirtualNet::new());
     let inbound = net.listen("127.0.0.1:18097".parse().expect("virtual listener"));
-    let mut ctx =
-        relay_context_through(&clock, &gate, &net, inbound.addr(), address, backend, route);
+    let mut ctx = relay_context_through(
+        &clock,
+        &gate,
+        &net,
+        inbound.addr(),
+        address,
+        backend,
+        route,
+        HANG_GUARD,
+    );
     ctx.stop = Some(stop);
     let wire = wire.replace("PORT", &address.port().to_string());
 
@@ -129,8 +136,8 @@ fn refused_through(
             }
         }
         if let Some((step, rest)) = then {
-            // A place on the host is reserved: the backend took the head.
-            wait_blocking(&cx, || !backend.wait_until_idle(Duration::ZERO)).await;
+            // The backend took the head and the first bytes of the body.
+            wait_blocking(&cx, || backend.held_upload_bytes() > 0).await;
             step();
             let client = clients.last_mut().expect("the client");
             client
@@ -309,12 +316,10 @@ fn a_body_refused_while_it_is_read_is_said_and_listed() {
         let refused = refused(&backend, false, &wire);
         assert_told_and_listed(&refused, "POST", "/upload", reason);
         assert_eq!(refused.seen, 0, "{reason}");
-        // The head went to the backend, which holds it until the body is
-        // whole: the job counts the request sent from there, though nothing
-        // left teapot, so it is not a refused one too.
+        // Nothing left teapot: a refusal, as one before the dial is.
         assert_eq!(
             (refused.counters.sent, refused.counters.refused),
-            (1, 0),
+            (0, 1),
             "{reason}"
         );
     }
@@ -324,14 +329,13 @@ fn a_body_refused_while_it_is_read_is_said_and_listed() {
 /// limit, the page is not, and not the limit either.
 #[test]
 fn a_body_past_the_limit_names_the_setting_to_the_operator_only() {
-    for (framing, body, counted) in [
+    for (framing, body) in [
         // Refused before the dial.
-        ("Content-Length: 17", "x".repeat(17), (0, 1)),
+        ("Content-Length: 17", "x".repeat(17)),
         // Refused as the chunk's size is read, after the head was taken.
         (
             "Transfer-Encoding: chunked",
             format!("11\r\n{}\r\n0\r\n\r\n", "x".repeat(17)),
-            (1, 0),
         ),
     ] {
         let backend = backend_with(16, Concurrency::default());
@@ -346,7 +350,7 @@ fn a_body_past_the_limit_names_the_setting_to_the_operator_only() {
         assert_eq!(refused.seen, 0, "{framing}");
         assert_eq!(
             (refused.counters.sent, refused.counters.refused),
-            counted,
+            (0, 1),
             "{framing}"
         );
     }

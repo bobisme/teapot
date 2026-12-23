@@ -93,6 +93,10 @@ mod m7_impersonate_streaming;
 // have the limit they have on native.
 #[path = "lab/m7_impersonate_phases.rs"]
 mod m7_impersonate_phases;
+// bn-ykgl9: a client may take its time over a body the impersonate backend
+// holds, as on native.
+#[path = "lab/m7_impersonate_slow_upload.rs"]
+mod m7_impersonate_slow_upload;
 #[path = "lab/macros_run.rs"]
 mod macros_run;
 #[path = "lab/minimise.rs"]

@@ -549,6 +549,8 @@ pub struct Authorization {
     decision_id: u64,
     approved: RequestScope,
     claimed: Arc<AtomicBool>,
+    /// bn-ykgl9: [`Self::body_arrived`] was called.
+    body_arrived: bool,
 }
 
 #[derive(Clone)]
@@ -574,11 +576,34 @@ impl fmt::Debug for Authorization {
             .field("decision_id", &self.decision_id)
             .field("approved", &self.approved)
             .field("claimed", &self.claimed.load(Ordering::Acquire))
+            .field("body_arrived", &self.body_arrived)
             .finish()
     }
 }
 
 impl Authorization {
+    /// bn-ykgl9: the caller has the whole request body, which its client may
+    /// have taken long to send: from now the request has `hand_over` to
+    /// reach the transport, in place of what is left of its first bound.
+    ///
+    /// Only that bound starts anew. The authorization stays the one decision
+    /// it was, for the same scope, and one the gate revoked since stays
+    /// revoked.
+    ///
+    /// # Errors
+    ///
+    /// It was called before, or the authorization was used.
+    pub fn body_arrived(&mut self, hand_over: Duration) -> Result<(), String> {
+        if self.body_arrived || self.claimed.load(Ordering::Acquire) {
+            return Err("the request authorization's hand-over has already begun".to_owned());
+        }
+        self.body_arrived = true;
+        self.valid_until = Instant::now()
+            .checked_add(hand_over)
+            .ok_or_else(|| "authorization deadline overflow".to_owned())?;
+        Ok(())
+    }
+
     /// Adds a deadline from the caller's monotonic clock that remains live
     /// through resolution, connect, TLS, request emission, and response head.
     ///
@@ -649,6 +674,7 @@ impl AuthorizationGate {
             decision_id: self.next_decision.fetch_add(1, Ordering::SeqCst),
             approved: approved.clone(),
             claimed: Arc::new(AtomicBool::new(false)),
+            body_arrived: false,
         })
     }
 
@@ -4869,6 +4895,53 @@ mod tests {
             ended.expect_err("by its own limit");
             assert!(matches!(clock.state(), ConnectState::Open(_)));
         });
+    }
+
+    /// bn-ykgl9: a body that took longer than the first bound is handed over
+    /// under one fresh bound, which undoes no revocation and comes once.
+    #[test]
+    fn a_body_that_arrived_starts_the_hand_over_bound_once_and_undoes_no_revocation() {
+        let gate = AuthorizationGate::new();
+        let scope = ordinary_scope(SocketAddr::from(([127, 0, 0, 1], 9)));
+        let expired = || {
+            let mut request = request(&gate, scope.clone());
+            request.authorization = gate
+                .authorize_for(Duration::ZERO, &scope)
+                .expect("authorization");
+            request
+        };
+        let check = |request: &Request, claim| {
+            validate_authorization(request, &gate.generation, gate.gate_id, claim)
+        };
+        let mut request = expired();
+        assert!(
+            check(&request, true)
+                .expect_err("expired")
+                .contains("expired")
+        );
+        request.authorization.body_arrived(TEST_IDLE).expect("once");
+        assert_eq!(check(&request, true), Ok(()));
+        assert!(request.authorization.body_arrived(TEST_IDLE).is_err());
+        assert!(
+            check(&request, true)
+                .expect_err("used")
+                .contains("already used")
+        );
+
+        let mut late = expired();
+        late.authorization
+            .body_arrived(Duration::ZERO)
+            .expect("once");
+        assert!(check(&late, true).expect_err("late").contains("expired"));
+
+        let mut revoked = expired();
+        gate.revoke();
+        revoked.authorization.body_arrived(TEST_IDLE).expect("once");
+        assert!(
+            check(&revoked, true)
+                .expect_err("revoked")
+                .contains("revoked")
+        );
     }
 
     #[test]

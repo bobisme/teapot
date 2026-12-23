@@ -179,6 +179,7 @@ phase and the setting:
 
 | Phase | Limit | When it runs out |
 | --- | --- | --- |
+| The request body from the client | `idle-timeout-secs`, 60 seconds by default, between two reads. The whole upload has no limit, as on native. | Nothing was sent. The client gets a 408. |
 | The wait for a turn | `upstream-response-timeout-secs`, 120 seconds by default. Native gives a request the same time to get a stream on a full HTTP/2 connection. | Nothing was sent. |
 | The connection, with its TLS handshake | `upstream-connect-timeout-secs`, 30 seconds by default, with the name look-up. A request on an open connection skips this phase. | Nothing was sent. |
 | The response head | `upstream-response-timeout-secs`, from the open connection | The request may have been sent, so its outcome is unknown. |
@@ -191,10 +192,20 @@ backend change waits for it too: at most the connect timeout, then teapot cuts
 the request and its outcome is unknown. Without such a change, the request has
 its full time.
 
-Two counts differ from native. The transport does not say when a request's last
-byte left, so the time to send the request counts towards the response head. And
-teapot must have the whole request body from the client within the connect
-timeout, because it holds the body before it sends it.
+One count differs from native. The transport does not say when a request's last
+byte left, so the time to send the request counts towards the response head.
+
+Teapot holds a request body until it is whole and only then sends the request.
+Until then the request takes no turn, no place among the 64 that wait, and does
+not hold up a clearance or backend change. When the body is whole, the request
+asks for its place, so a queue that filled during the upload refuses it. A scope
+change, a stop, a revoked or expired pass, or a clearance that changed or expired
+during the upload also ends the request with nothing sent. Teapot connects after
+the upload, to the address it looked up and checked before it. Native connects to
+that address first and sends the body as it comes.
+
+All bodies still coming in share one bound: 64 times `buffer-limit-bytes`, 512 MiB
+by default. A request that would pass it is refused.
 
 The response body then streams with no limit on the whole exchange. It has the
 same idle timeout between reads and the same size limits as on native. A body cut

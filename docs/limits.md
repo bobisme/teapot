@@ -34,12 +34,15 @@ The impersonate backend is a reachability aid with narrow limits:
   wait, at most 64 in all.
 - The wait for a turn, the connection and the response head each have the limit
   they have on native (120 s, 30 s and 120 s by default). The time to send the
-  request counts towards the response head, and the client must deliver the
-  whole request body within the connect timeout. The response body then streams
+  request counts towards the response head. The response body then streams
   under the same idle timeout and body limits as on native, with no limit on the
   whole exchange.
   With `event-stream-idle-timeout-secs = 0` an event stream through it is still
   cut after the upstream idle timeout.
+- It holds a request body until it is whole. The client may take as long as on
+  native, with at most `idle-timeout-secs` between two reads. The bodies still
+  coming in hold at most 64 times `buffer-limit-bytes` together (512 MiB by
+  default), and a request past that is refused.
 - It offers HTTP/2 with the profile's fingerprint only when the Host field is
   the TLS name (with the port unless it is 443). Any other Host field gets
   HTTP/1.1.

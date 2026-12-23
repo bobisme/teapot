@@ -1053,12 +1053,7 @@ where
                 Err(_) if self.cx.is_cancel_requested() => return Got::Cancelled,
                 Err(_) if !fl.head_seen => return Got::HeadTimeout,
                 Err(_) => {
-                    fl.cause = Cause::TimedOut(TimeoutKind::Idle);
-                    let text = format!(
-                        "the client sent no byte of the request body for {} s",
-                        secs(limit)
-                    );
-                    return Got::Input(abort(&text, 408, "Request Timeout"));
+                    return Got::Input(body_timeout(fl, limit));
                 }
                 Ok(Ok(0)) => self.client_ended = true,
                 Ok(Ok(n)) => self.pending.extend_from_slice(&chunk[..n]),
@@ -2104,7 +2099,11 @@ where
                 }
             }
             let timeouts = self.ctx.relay;
-            let limit = if fl.resp_head_seen {
+            // bn-ykgl9: the server waits for nothing while teapot holds the
+            // body back, so only the client's silence counts.
+            let limit = if leg.conn.stream.is_uploading() {
+                None
+            } else if fl.resp_head_seen {
                 streaming::response_body_wait(
                     &self.ctx.streaming,
                     timeouts.upstream_idle,
@@ -2185,12 +2184,7 @@ where
                     return Got::Input(self.upstream_timeout(fl));
                 }
                 Watched::TimedOut => {
-                    fl.cause = Cause::TimedOut(TimeoutKind::Idle);
-                    let text = format!(
-                        "the client sent no byte of the request body for {} s",
-                        secs(client_idle)
-                    );
-                    return Got::Input(abort(&text, 408, "Request Timeout"));
+                    return Got::Input(body_timeout(fl, client_idle));
                 }
             }
         }
@@ -2886,6 +2880,60 @@ where
         })
     }
 
+    /// bn-ykgl9: `bytes` of a request the client is still sending, on a
+    /// transport that sends it whole: held, with nothing sent and no unit
+    /// used. `None` hands the request over: the caller writes `bytes`, as on
+    /// any other connection.
+    #[cfg(feature = "impersonate")]
+    async fn collect(
+        &mut self,
+        fl: &mut Flight<D::Stream>,
+        bytes: &[u8],
+    ) -> Option<Result<Option<Input>, ()>> {
+        use crate::upstream::impersonate::Upload;
+        let leg = fl.leg.as_mut()?;
+        if !leg.conn.stream.is_uploading() {
+            return None;
+        }
+        leg.conn
+            .stream
+            .bind_transaction_controls(fl.ticket.as_deref(), &leg.lease);
+        let taken = leg.conn.stream.collect(bytes)?;
+        if matches!(taken, Upload::Refused(_) | Upload::Cut) {
+            leg.eof = true;
+            leg.broken = true;
+        }
+        match taken {
+            Upload::More => Some(Ok(None)),
+            Upload::Whole => None,
+            Upload::Refused(reason) => {
+                fl.cause = Cause::Refused;
+                let input = body_refused(&reason, fl.job.is_some());
+                fl.body_refusal = Some(reason);
+                Some(Ok(Some(input)))
+            }
+            Upload::Cut => {
+                let revoked = leg.lease.revocation();
+                let scope = leg.conn.stream.scope_refusal();
+                let got = if let Some(stopped) = fl.ticket.as_ref().and_then(|t| t.interruption()) {
+                    self.stopped(fl, &stopped).await
+                } else if let Some(revoked) = revoked {
+                    self.revoked(fl, &revoked).await
+                } else if let Some(refusal) = scope {
+                    Got::Input(Self::withdrawn(fl, &refusal))
+                } else {
+                    // The end of the job or of the client's connection,
+                    // which ends this task too.
+                    Got::Cancelled
+                };
+                Some(match got {
+                    Got::Input(input) => Ok(Some(input)),
+                    _ => Err(()),
+                })
+            }
+        }
+    }
+
     /// Writes `bytes` upstream, watching the client, and reading the
     /// upstream at the same time (`upload`, bn-22q): when an answer byte
     /// comes first, the write stops, the byte goes to the response reader's
@@ -2905,6 +2953,13 @@ where
     ) -> Result<Option<Input>, ()> {
         if let Some(refused) = Self::clearance_guard(fl) {
             return Ok(Some(refused));
+        }
+        #[cfg(feature = "impersonate")]
+        if let Some(done) = self.collect(fl, bytes).await {
+            // Held back, not sent: a change need not wait for this request,
+            // and the next piece checks the clearance again.
+            fl.clearance_lease = None;
+            return done;
         }
         // bn-4ouw: only a refusal of this write (or of its binding to the
         // gate, below) counts as the gate's cut.
@@ -3099,15 +3154,6 @@ where
             fl.unstarted = None;
         }
         fl.sent.wrote(progress.written, progress.flushed);
-        #[cfg(feature = "impersonate")]
-        if let Some(reason) = leg.conn.stream.body_refusal() {
-            leg.eof = true;
-            leg.broken = true;
-            fl.cause = Cause::Refused;
-            let input = body_refused(&reason, fl.job.is_some());
-            fl.body_refusal = Some(reason);
-            return Ok(Some(input));
-        }
         #[cfg(feature = "impersonate")]
         if let Some((_, why)) = timed_out {
             leg.eof = true;
@@ -3638,9 +3684,12 @@ where
                 .is_some_and(|leg| leg.conn.stream.is_impersonate());
             #[cfg(not(feature = "impersonate"))]
             let impersonate = false;
-            let sent = fl.leg.is_some() || fl.h2_leg.is_some() || fl.retried;
+            // bn-ykgl9: as in [`Self::finished`]: a connection on which
+            // nothing started (a body still coming in) sent nothing.
+            let sent = (fl.leg.is_some() || fl.h2_leg.is_some() || fl.retried)
+                && fl.unstarted.as_ref().is_none_or(|u| u.start.counted());
             let written = fl.h2_leg.is_some()
-                || (!impersonate && (fl.leg.is_some() || fl.retried))
+                || (!impersonate && (sent || fl.retried))
                 || (impersonate && fl.wire_unknown);
             let stop = fl.ticket.as_ref().and_then(|t| t.interruption());
             reason = Some(if fl.wire_unknown {
@@ -3955,6 +4004,27 @@ fn body_refused(reason: &RefusalReason, job: bool) -> Input {
     Input::Abort {
         reason: text,
         reply: Some(reply),
+    }
+}
+
+/// The client sent no byte of the request body for `limit`.
+fn body_timeout<St>(fl: &mut Flight<St>, limit: Duration) -> Input {
+    fl.cause = Cause::TimedOut(TimeoutKind::Idle);
+    let mut text = format!(
+        "the client sent no byte of the request body for {} s",
+        secs(limit)
+    );
+    // bn-ykgl9: the body was held back whole.
+    if fl
+        .leg
+        .as_ref()
+        .is_some_and(|leg| leg.conn.stream.is_uploading())
+    {
+        text.push_str("; nothing was sent");
+    }
+    Input::Abort {
+        reason: format!("{text} (`idle-timeout-secs`)"),
+        reply: Some(local_reply::body_timeout(&text, fl.job.is_some())),
     }
 }
 

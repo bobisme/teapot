@@ -90,7 +90,7 @@ fn read_request(stream: &mut impl Read) -> (String, Vec<u8>) {
 }
 
 /// Answers `count` requests, one connection each, and returns what each was.
-fn serve(listener: TcpListener, count: usize) -> thread::JoinHandle<Vec<(String, Vec<u8>)>> {
+pub fn serve(listener: TcpListener, count: usize) -> thread::JoinHandle<Vec<(String, Vec<u8>)>> {
     thread::spawn(move || {
         (0..count)
             .map(|_| {

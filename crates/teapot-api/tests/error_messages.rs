@@ -954,11 +954,7 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     // bn-1x3zm: splits what the HTTP adapter wrote at the end of the checked
     // head, and a body at its declared length or chunk size; no message
     // quotes a part.
-    (
-        "teapot-engine/src/upstream/impersonate.rs",
-        "poll_write",
-        SLICE,
-    ),
+    ("teapot-engine/src/upstream/impersonate.rs", "take", SLICE),
     ("teapot-engine/src/upstream/impersonate.rs", "write", SLICE),
     ("teapot-engine/src/obs/mask.rs", "fmt", SLICE),
     ("teapot-engine/src/obs/mask.rs", "path", SLICE),

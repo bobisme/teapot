@@ -10,6 +10,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::thread;
@@ -87,10 +88,84 @@ pub struct ImpersonateBackend {
     /// applies its own idle timeout too; this bounds the transport's body
     /// for itself.
     body_idle: Duration,
+    /// bn-ykgl9: the bodies still coming in, all requests together.
+    uploads: Arc<Uploads>,
     #[cfg(feature = "test-hooks")]
     dispatch_pause: Option<DispatchPause>,
     #[cfg(feature = "test-hooks")]
     stream_pauses: StreamPauses,
+}
+
+/// bn-ykgl9: the memory allocated for the bodies of requests whose client is
+/// still sending, counted by capacity and before it is allocated. (While a
+/// buffer moves to a larger one, its old memory may briefly exist too.)
+///
+/// Such a request holds no place in the queue, so the queue does not bound
+/// them. They get the room the queue's own bodies may take: a whole body for
+/// each request that may wait.
+struct Uploads {
+    held: AtomicU64,
+    most: u64,
+}
+
+impl Uploads {
+    fn new(concurrency: Concurrency, body_limit: u64) -> Arc<Self> {
+        Arc::new(Self {
+            held: AtomicU64::new(0),
+            most: body_limit.saturating_mul(concurrency.queue.max(1) as u64),
+        })
+    }
+}
+
+/// One request's part of [`Uploads`], given back when it drops.
+struct Held {
+    uploads: Arc<Uploads>,
+    bytes: u64,
+}
+
+impl Held {
+    /// Makes this request's part `bytes`; refused when there is no room.
+    fn grow_to(&mut self, bytes: u64) -> Result<(), RefusalReason> {
+        let more = bytes.saturating_sub(self.bytes);
+        self.uploads
+            .held
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                held.checked_add(more)
+                    .filter(|held| *held <= self.uploads.most)
+            })
+            .map_err(|_| {
+                RefusalReason::new(
+                    "teapot holds too many request bodies that are still coming in; retry when one ends",
+                    format!(
+                        "teapot already holds as much of the request bodies still coming in as it may, {} bytes in all (`buffer-limit-bytes` for each request that may wait for a turn); retry when one ends",
+                        self.uploads.most
+                    ),
+                )
+            })?;
+        self.bytes += more;
+        Ok(())
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.uploads.held.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+/// bn-ykgl9: what became of a piece of a request the client is still sending
+/// ([`ImpersonateStream::collect`]).
+pub(crate) enum Upload {
+    /// Held; more of the body is to come.
+    More,
+    /// The request is whole and has its place: write the same piece to hand
+    /// it over.
+    Whole,
+    /// Refused; nothing was sent.
+    Refused(RefusalReason),
+    /// A stop, a revocation, a scope change or the end of the task's group
+    /// cancelled it; nothing was sent.
+    Cut,
 }
 
 #[cfg(feature = "test-hooks")]
@@ -221,6 +296,7 @@ impl ImpersonateBackend {
             default_profile,
             body_limit,
             body_idle,
+            uploads: Uploads::new(concurrency, body_limit),
             #[cfg(feature = "test-hooks")]
             dispatch_pause: None,
             #[cfg(feature = "test-hooks")]
@@ -249,6 +325,7 @@ impl ImpersonateBackend {
                 default_profile,
                 body_limit: DEFAULT_BUFFER_LIMIT,
                 body_idle: default_body_idle(),
+                uploads: Uploads::new(Concurrency::default(), DEFAULT_BUFFER_LIMIT),
                 dispatch_pause: Some(pause.clone()),
                 stream_pauses: StreamPauses::default(),
             }),
@@ -273,6 +350,7 @@ impl ImpersonateBackend {
                 default_profile,
                 body_limit: DEFAULT_BUFFER_LIMIT,
                 body_idle: default_body_idle(),
+                uploads: Uploads::new(Concurrency::default(), DEFAULT_BUFFER_LIMIT),
                 dispatch_pause: None,
                 stream_pauses: StreamPauses::default(),
             }),
@@ -298,6 +376,7 @@ impl ImpersonateBackend {
                 default_profile,
                 body_limit: DEFAULT_BUFFER_LIMIT,
                 body_idle: default_body_idle(),
+                uploads: Uploads::new(Concurrency::default(), DEFAULT_BUFFER_LIMIT),
                 dispatch_pause: None,
                 stream_pauses: StreamPauses::default(),
             }),
@@ -322,6 +401,7 @@ impl ImpersonateBackend {
                 default_profile,
                 body_limit: DEFAULT_BUFFER_LIMIT,
                 body_idle: default_body_idle(),
+                uploads: Uploads::new(Concurrency::default(), DEFAULT_BUFFER_LIMIT),
                 dispatch_pause: None,
                 stream_pauses: StreamPauses::default(),
             }),
@@ -347,6 +427,13 @@ impl ImpersonateBackend {
     #[must_use]
     pub fn wait_until_idle(&self, bound: Duration) -> bool {
         self.client.wait_until_idle(bound)
+    }
+
+    /// bn-ykgl9: the memory held for bodies whose clients are still sending.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn held_upload_bytes(&self) -> u64 {
+        self.uploads.held.load(Ordering::Acquire)
     }
 
     /// bn-3a3c: the same backend, its streams paused at `pauses`.
@@ -424,25 +511,28 @@ impl<S> Backend<S> for ImpersonateBackend {
             // bn-8og9q: a place on the request's host, in flight or waiting
             // for a turn. Only a full queue refuses, here, before the final
             // spend and before any byte is sent.
+            // bn-ykgl9: a request whose client still sends its body gets the
+            // place once the body is whole, so slow clients cannot fill the
+            // queue. A queue full now refuses it here too, before the client
+            // sends a body for nothing.
             let permit = match self.client.reserve_owned(&request.scope) {
                 Ok(permit) => permit,
-                Err(why) => {
-                    return Err(checked.refused(
-                        cx,
-                        RefusalReason::new(
-                            "the backend's queue is full; retry when a request ends",
-                            why,
-                        ),
-                    ));
-                }
+                Err(why) => return Err(checked.refused(cx, queue_full(why))),
             };
-            let mut stream = ImpersonateStream::new(
-                permit,
-                request,
-                expected,
-                BodyIntake::new(framing, self.body_limit),
-                connect_limit,
-            );
+            let uploading =
+                checked.relayed() && !matches!(framing, BodyFraming::None | BodyFraming::Length(0));
+            let permit = (!uploading).then_some(permit);
+            // Any other request has its place already, so the queue bounds
+            // what it reserves here for the length it declared.
+            let body = if uploading {
+                BodyIntake::uploading(framing, self.body_limit, &self.uploads)
+            } else {
+                BodyIntake::new(framing, self.body_limit)
+            };
+            let mut stream = ImpersonateStream::new(permit, request, expected, body, connect_limit);
+            stream.upload = uploading.then(|| Uploading {
+                client: Arc::clone(&self.client),
+            });
             #[cfg(feature = "test-hooks")]
             {
                 stream.pauses = self.stream_pauses.clone();
@@ -461,6 +551,19 @@ impl<S> Backend<S> for ImpersonateBackend {
             Ok(checked.connected_impersonate(cx, stream, profile))
         })
     }
+}
+
+fn queue_full(why: String) -> RefusalReason {
+    RefusalReason::new(
+        "the backend's queue is full; retry when a request ends",
+        why,
+    )
+}
+
+/// bn-ykgl9: what a stream holds while the client sends the body.
+struct Uploading {
+    /// Gives the request its place once the body is whole.
+    client: Arc<ImpersonateClient>,
 }
 
 fn checked_scope(
@@ -647,8 +750,11 @@ pub struct ImpersonateStream {
     dispatch_cancel: crate::stop::DispatchCancelHandle,
     dispatch: Option<Arc<SharedDispatch>>,
     dispatched: bool,
-    /// bn-16w2u: why the body was refused as it was written.
-    body_refusal: Option<RefusalReason>,
+    /// bn-ykgl9: the client is still sending the body ([`Self::collect`]).
+    upload: Option<Uploading>,
+    /// Bytes that [`Self::collect`] took and that are written once more, to
+    /// hand the request over.
+    collected: usize,
     dispatch_error: Option<String>,
     /// bn-20hlw: joined the group of requests that end with its task.
     group_bound: bool,
@@ -740,7 +846,7 @@ impl std::fmt::Debug for ImpersonateStream {
 
 impl ImpersonateStream {
     fn new(
-        permit: SendPermit<'static>,
+        permit: Option<SendPermit<'static>>,
         request: teapot_impersonate::Request,
         expected: Vec<u8>,
         body: BodyIntake,
@@ -763,14 +869,15 @@ impl ImpersonateStream {
             expected,
             written: 0,
             body,
-            permit: Some(permit),
+            permit,
             offer: alpn_offer(&request),
             request: Some(request),
             cancellation,
             dispatch_cancel,
             dispatch: None,
             dispatched: false,
-            body_refusal: None,
+            upload: None,
+            collected: 0,
             dispatch_error: None,
             group_bound: false,
             ticket_bound: false,
@@ -969,9 +1076,67 @@ impl ImpersonateStream {
         Some((phase, text))
     }
 
-    /// bn-16w2u: why the request's body was refused as it was written.
-    pub(crate) fn body_refusal(&self) -> Option<RefusalReason> {
-        self.body_refusal.clone()
+    /// bn-ykgl9: whether the client is still sending the request. Until it
+    /// is whole, nothing is handed to the transport, and the request holds
+    /// no place on its host.
+    pub(crate) const fn is_uploading(&self) -> bool {
+        self.upload.is_some()
+    }
+
+    /// bn-ykgl9: takes the next bytes of a request the client is still
+    /// sending. The last ones give the request its place on the host and a
+    /// fresh bound for the hand-over.
+    ///
+    /// The gate decided before the body came. What it decided is still
+    /// watched here (each control cancels this transaction directly), and
+    /// checked again by the transport when the request is handed over and
+    /// when it starts.
+    pub(super) fn collect(&mut self, bytes: &[u8]) -> Upload {
+        if self.cancellation.is_cancelled() {
+            return Upload::Cut;
+        }
+        let Some(upload) = self.upload.take() else {
+            return Upload::Whole;
+        };
+        if let Err(reason) = self.take(bytes) {
+            return Upload::Refused(reason);
+        }
+        if self.written < self.expected.len() || !self.body.is_complete() {
+            self.upload = Some(upload);
+            return Upload::More;
+        }
+        let Some(request) = self.request.as_mut() else {
+            return Upload::Cut;
+        };
+        match upload.client.reserve_owned(&request.scope) {
+            Ok(permit) => self.permit = Some(permit),
+            Err(why) => return Upload::Refused(queue_full(why)),
+        }
+        // From here the queue bounds what the request holds.
+        self.body.held = None;
+        if let Err(why) = request.authorization.body_arrived(self.connect_limit) {
+            self.dispatch_error = Some(why);
+        }
+        self.collected = bytes.len();
+        Upload::Whole
+    }
+
+    /// Checks `bytes` against the authorized head, byte for byte, and reads
+    /// what follows it as the body, by the head's own framing (bn-1x3zm).
+    fn take(&mut self, bytes: &[u8]) -> Result<(), RefusalReason> {
+        let (head, body) = bytes.split_at(bytes.len().min(self.expected.len() - self.written));
+        let end = self.written + head.len();
+        if self.expected[self.written..end] != *head {
+            return Err("the HTTP adapter changed the authorized rebuilt head".into());
+        }
+        self.written = end;
+        if body.is_empty() {
+            return Ok(());
+        }
+        if self.dispatch.is_some() {
+            return Err("the HTTP adapter wrote bytes after the request was dispatched".into());
+        }
+        self.body.write(body)
     }
 
     /// bn-1wv04: why a scope change withdrew the request, if one did.
@@ -1037,6 +1202,9 @@ struct BodyIntake {
     limit: u64,
     bytes: Vec<u8>,
     state: Intake,
+    /// bn-ykgl9: while the client sends the body, the room `bytes` takes of
+    /// what such bodies share. After `bytes`, so it is given back last.
+    held: Option<Held>,
 }
 
 enum Intake {
@@ -1077,7 +1245,46 @@ impl BodyIntake {
             limit,
             bytes: Vec::with_capacity(capacity),
             state,
+            held: None,
         }
+    }
+
+    /// The body of a client that is still sending: it reserves nothing for
+    /// the length it declares, and takes its memory from `uploads`.
+    fn uploading(framing: BodyFraming, limit: u64, uploads: &Arc<Uploads>) -> Self {
+        let state = match framing {
+            BodyFraming::None => Intake::None,
+            BodyFraming::Length(length) => Intake::Length(length),
+            BodyFraming::Chunked => Intake::Size(Vec::new()),
+        };
+        Self {
+            limit,
+            bytes: Vec::new(),
+            state,
+            held: Some(Held {
+                uploads: Arc::clone(uploads),
+                bytes: 0,
+            }),
+        }
+    }
+
+    /// Makes room for `more` bytes, of at most `left` the body may still
+    /// bring. The buffer doubles, so a body is copied a few times only, but
+    /// never grows past what the body can need.
+    fn grow(&mut self, more: usize, left: u64) -> Result<(), RefusalReason> {
+        let len = self.bytes.len();
+        let need = len + more;
+        let capacity = self.bytes.capacity();
+        if need <= capacity {
+            return Ok(());
+        }
+        let most = usize::try_from((len as u64).saturating_add(left)).unwrap_or(usize::MAX);
+        let next = capacity.saturating_mul(2).min(most).max(need);
+        if let Some(held) = &mut self.held {
+            held.grow_to(next as u64)?;
+        }
+        self.bytes.reserve_exact(next - len);
+        Ok(())
     }
 
     const fn is_complete(&self) -> bool {
@@ -1100,18 +1307,22 @@ impl BodyIntake {
                 }
                 Intake::Length(left) => {
                     let n = buf.len().min(usize::try_from(*left).unwrap_or(usize::MAX));
-                    self.bytes.extend_from_slice(&buf[..n]);
+                    let whole = *left;
                     *left -= n as u64;
+                    self.grow(n, whole)?;
+                    self.bytes.extend_from_slice(&buf[..n]);
                     buf = &buf[n..];
                     continue;
                 }
                 Intake::Data(left) => {
                     let n = buf.len().min(usize::try_from(*left).unwrap_or(usize::MAX));
-                    self.bytes.extend_from_slice(&buf[..n]);
                     *left -= n as u64;
                     if *left == 0 {
                         self.state = Intake::DataEnd(0);
                     }
+                    // More chunks may follow, up to the limit.
+                    self.grow(n, self.limit.saturating_sub(self.bytes.len() as u64))?;
+                    self.bytes.extend_from_slice(&buf[..n]);
                     buf = &buf[n..];
                     continue;
                 }
@@ -1212,31 +1423,17 @@ impl AsyncWrite for ImpersonateStream {
         _cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        // bn-1x3zm: the authorized head first, byte for byte; what follows
-        // it is the body, read by the head's own framing.
-        let (head, body) = buf.split_at(buf.len().min(self.expected.len() - self.written));
-        let end = self.written + head.len();
-        if self.expected[self.written..end] != *head {
+        // bn-ykgl9: [`Self::collect`] has read these.
+        if self.collected > 0 {
+            let written = buf.len().min(self.collected);
+            self.collected -= written;
+            return Poll::Ready(Ok(written));
+        }
+        if let Err(why) = self.take(buf) {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "the HTTP adapter changed the authorized rebuilt head",
+                why.to_string(),
             )));
-        }
-        self.written = end;
-        if !body.is_empty() {
-            let taken = if self.dispatch.is_some() {
-                Err("the HTTP adapter wrote bytes after the request was dispatched".into())
-            } else {
-                let taken = self.body.write(body);
-                self.body_refusal = taken.as_ref().err().cloned();
-                taken
-            };
-            if let Err(why) = taken {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    why.to_string(),
-                )));
-            }
         }
         Poll::Ready(Ok(buf.len()))
     }
@@ -1667,6 +1864,97 @@ mod tests {
             intake(BodyFraming::Chunked, 64, b"0\r\n\r\nGET"),
             Err("the HTTP adapter wrote bytes after the request body")
         );
+    }
+
+    const MIB: usize = 1024 * 1024;
+
+    /// The shared room of `queue` bodies of at most `limit` bytes.
+    fn uploads(queue: usize, limit: u64) -> Arc<super::Uploads> {
+        super::Uploads::new(super::Concurrency { per_host: 4, queue }, limit)
+    }
+
+    fn held(uploads: &super::Uploads) -> u64 {
+        uploads.held.load(super::Ordering::Acquire)
+    }
+
+    /// th-2i6ot7: a declared length is a claim, not a body. 65 requests that
+    /// declare the limit are one more than the room for whole bodies.
+    #[test]
+    fn a_declared_length_takes_no_memory_until_the_body_comes() {
+        let shared = uploads(64, 4096);
+        let mut waiting: Vec<_> = (0..65)
+            .map(|_| BodyIntake::uploading(BodyFraming::Length(4096), 4096, &shared))
+            .collect();
+        let allocated: usize = waiting.iter().map(|body| body.bytes.capacity()).sum();
+        assert_eq!((allocated, held(&shared)), (0, 0));
+        for body in &mut waiting {
+            assert_eq!(body.write(b"x"), Ok(()), "none is refused");
+        }
+        drop(waiting);
+        assert_eq!(held(&shared), 0);
+    }
+
+    /// Several bodies grow in turn in small pieces: what is charged is what
+    /// is allocated, and it never passes the bound; each end gives its room
+    /// back.
+    #[test]
+    fn the_memory_of_growing_bodies_is_charged_whole_and_stays_in_the_bound() {
+        const LIMIT: u64 = 1000;
+        let shared = uploads(3, LIMIT);
+        let mut bodies: Vec<_> = (0..8)
+            .map(|n| {
+                let (framing, piece) = if n % 2 == 0 {
+                    (BodyFraming::Length(LIMIT), b"abcdefg".as_slice())
+                } else {
+                    (BodyFraming::Chunked, b"7\r\nabcdefg\r\n".as_slice())
+                };
+                (piece, BodyIntake::uploading(framing, LIMIT, &shared))
+            })
+            .collect();
+        let mut most = 0;
+        for _ in 0..140 {
+            bodies.retain_mut(|(piece, body)| body.write(piece).is_ok());
+            let allocated: usize = bodies.iter().map(|(_, body)| body.bytes.capacity()).sum();
+            assert_eq!(allocated as u64, held(&shared));
+            most = most.max(held(&shared));
+        }
+        assert!(most <= 3 * LIMIT, "{most}");
+        assert_eq!(bodies.len(), 3, "three whole bodies fit, the rest do not");
+        while bodies.pop().is_some() {
+            let allocated: usize = bodies.iter().map(|(_, body)| body.bytes.capacity()).sum();
+            assert_eq!(allocated as u64, held(&shared));
+        }
+        assert_eq!(held(&shared), 0);
+    }
+
+    /// A body that comes whole with its head takes exactly its length, and
+    /// a large one in small pieces is moved a few times only.
+    #[test]
+    fn an_upload_takes_what_it_needs_and_is_seldom_moved() {
+        let shared = uploads(1, 5);
+        let mut body = BodyIntake::uploading(BodyFraming::Length(5), 5, &shared);
+        assert_eq!(body.write(b"hello"), Ok(()));
+        assert_eq!((body.bytes.capacity(), held(&shared)), (5, 5));
+
+        let shared = uploads(1, 8 * MIB as u64);
+        for framing in [BodyFraming::Length(8 * MIB as u64), BodyFraming::Chunked] {
+            let mut body = BodyIntake::uploading(framing, 8 * MIB as u64, &shared);
+            let mut piece = vec![b'x'; 16 * 1024];
+            if framing == BodyFraming::Chunked {
+                piece = [b"4000\r\n".as_slice(), &piece, b"\r\n"].concat();
+            }
+            let (mut moves, mut capacity) = (0, 0);
+            for _ in 0..512 {
+                assert_eq!(body.write(&piece), Ok(()));
+                if body.bytes.capacity() != capacity {
+                    capacity = body.bytes.capacity();
+                    moves += 1;
+                }
+            }
+            assert_eq!((body.bytes.len(), capacity), (8 * MIB, 8 * MIB));
+            assert_eq!(held(&shared), 8 * MIB as u64);
+            assert_eq!(moves, 10);
+        }
     }
 
     #[test]

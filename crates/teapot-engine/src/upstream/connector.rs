@@ -699,12 +699,22 @@ impl<S> UpstreamStream<S> {
         }
     }
 
-    /// bn-16w2u: why the impersonate backend refused the request's body as
-    /// it was written; nothing was sent.
-    #[cfg(feature = "impersonate")]
-    pub(crate) fn body_refusal(&self) -> Option<RefusalReason> {
+    /// bn-ykgl9: [`super::impersonate::ImpersonateStream::is_uploading`];
+    /// `false` on a native stream, which sends each piece as it comes.
+    pub(crate) const fn is_uploading(&self) -> bool {
         match self {
-            Self::Impersonate(stream) => stream.body_refusal(),
+            #[cfg(feature = "impersonate")]
+            Self::Impersonate(stream) => stream.is_uploading(),
+            Self::Plain(_) | Self::Tls(_) => false,
+        }
+    }
+
+    /// bn-ykgl9: [`super::impersonate::ImpersonateStream::collect`]; `None`
+    /// when the stream holds no body back.
+    #[cfg(feature = "impersonate")]
+    pub(crate) fn collect(&mut self, bytes: &[u8]) -> Option<super::impersonate::Upload> {
+        match self {
+            Self::Impersonate(stream) if stream.is_uploading() => Some(stream.collect(bytes)),
             _ => None,
         }
     }
@@ -931,6 +941,13 @@ pub struct CheckedRequest<'a> {
     target: &'a Target,
     permit: Option<&'a Permit>,
     request: Option<&'a Request>,
+    /// bn-ykgl9: `request` is a head whose body its client may still be
+    /// sending.
+    #[cfg_attr(
+        not(feature = "impersonate"),
+        allow(dead_code, reason = "only the impersonate backend holds a body")
+    )]
+    relayed: bool,
     first: Allowed,
     remaining: Vec<Allowed>,
     proxy_hops: Vec<Option<ProxyHop>>,
@@ -983,6 +1000,13 @@ impl<'a> CheckedRequest<'a> {
     pub(super) fn failed_with(self, cx: &Cx, kind: ConnectErrorKind) -> ConnectError {
         let elapsed = since(self.start, cx.now());
         fail(kind, self.record, elapsed)
+    }
+
+    /// bn-ykgl9: whether the request's body may still be on its way from the
+    /// client.
+    #[cfg(feature = "impersonate")]
+    pub(super) const fn relayed(&self) -> bool {
+        self.relayed
     }
 
     /// The whole connect timeout, for messages.
@@ -2032,6 +2056,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
             }
         };
 
+        let relayed = matches!(request, Some(RequestHead::Relay(..)));
         let head = if selected == UpstreamBackend::Native {
             request
                 .as_ref()
@@ -2050,6 +2075,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
             target,
             permit,
             request: head.as_deref(),
+            relayed,
             first,
             remaining: allowed.collect(),
             proxy_hops: via,

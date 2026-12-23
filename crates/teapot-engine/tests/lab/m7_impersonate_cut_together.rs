@@ -155,11 +155,16 @@ pub fn relay_context(
         address,
         backend,
         (backend_choice(), None),
+        HANG_GUARD,
     )
 }
 
-/// [`relay_context`] with these backend choices, and teapot sending through
-/// the proxy when there is one.
+/// [`relay_context`] with these backend choices, teapot sending through the
+/// proxy when there is one, and this connect timeout.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each is one part of the lab, named at the call"
+)]
 pub fn relay_context_through(
     clock: &SharedClock,
     gate: &Arc<Gate>,
@@ -168,6 +173,7 @@ pub fn relay_context_through(
     address: SocketAddr,
     backend: &Arc<ImpersonateBackend>,
     (backends, upstream): (Arc<BackendChoice>, Option<UpstreamProxy>),
+    connect: Duration,
 ) -> ConnContext<ScriptedResolver, VirtualNet> {
     gate.scope().replace(exact_scope());
     let resolver = ScriptedResolver::new().script(
@@ -187,7 +193,10 @@ pub fn relay_context_through(
         clock.clone(),
         Arc::new(resolver),
         Arc::clone(net),
-        ConnSettings::new(HANG_GUARD, HANG_GUARD),
+        ConnSettings {
+            upstream_timeout: connect,
+            ..ConnSettings::new(HANG_GUARD, HANG_GUARD)
+        },
     )
     .with_relay(relay);
     ctx.bus = EventBus::new(BusConfig::default(), counters.clone());

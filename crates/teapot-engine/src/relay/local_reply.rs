@@ -80,6 +80,23 @@ pub fn for_status(status: u16, reason: &str, message: &str) -> LocalReply {
     reply(status, reason, &Problem { code, message, fix })
 }
 
+/// The `408` for a request body that stopped coming. A job's client may be a
+/// hostile page, so it is not told the setting (bn-ykgl9).
+#[must_use]
+pub fn body_timeout(message: &str, job: bool) -> LocalReply {
+    reply(
+        408,
+        "Request Timeout",
+        &Problem {
+            code: "request-timeout",
+            message,
+            fix: (!job).then_some(
+                "send the request body without a longer pause, or raise [proxy] idle-timeout-secs",
+            ),
+        },
+    )
+}
+
 /// The `403` for a refusal known only by code and text (the pipeline's
 /// `Refusal`, the connector's admission refusal).
 ///
