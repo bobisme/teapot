@@ -16,7 +16,7 @@
 //! their stop tickets (`StopController::withdraw_job`).
 //!
 //! Many tasks can end together too (bn-1n7ys): the client connections when
-//! the engine shuts down, the operations of the Lua check state when it
+//! the engine shuts down or their listener ends (bn-do73m), the operations of the Lua check state when it
 //! stops. Each such task runs [`CutGroup::within`] one group, which whoever
 //! ends them ends first. A task's own group is inside that one
 //! ([`CutGroup::nested`]), and a request belongs to both.

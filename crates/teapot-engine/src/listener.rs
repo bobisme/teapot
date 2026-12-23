@@ -58,6 +58,7 @@ use teapot_store::config::proxy::{DEFAULT_PORT, DEFAULT_PORT_TRIES, PortChoice};
 use crate::browser::gate::{GateChecked, SANDBOX_UNVERIFIED, SandboxGate, Ticket, gated};
 use crate::dispatch::{ConnContext, Connection, Ended, Failure, Handler};
 use crate::stream::{ConnStream, write_all};
+use crate::upstream::cut_group::{CutGroup, GroupEnd};
 use crate::upstream::dial::Dial;
 use crate::upstream::resolve::Resolve;
 
@@ -484,6 +485,12 @@ where
 /// Stop accepting as soon as `shutdown` completes, then run `drain` before
 /// cancelling the existing connections.
 ///
+/// bn-do73m: however the listener ends (`shutdown`, a failed socket, its
+/// task cancelled, this future dropped), no request of its connections that
+/// has not started is sent any more, decided before the first connection is
+/// cut: the host's turn that one frees goes to no other of them. Requests of
+/// other listeners are not affected.
+///
 /// # Errors
 ///
 /// Returns a listener, child-region, accept, or connection-drain failure as
@@ -498,6 +505,39 @@ pub async fn serve_with_drain<L, H, R, D, F, G>(
     stats: Arc<ListenerStats>,
     shutdown: F,
     drain: G,
+) -> Result<ServeReport, ServeError>
+where
+    L: TcpListenerApi + Sync,
+    L::Stream: ConnStream,
+    H: Handler,
+    R: Resolve + 'static,
+    D: Dial,
+    F: Future<Output = ()> + Send,
+    G: Future<Output = ()> + Send,
+{
+    // Inside the group the engine's shutdown ends, if there is one.
+    let together = match &ctx.stop {
+        Some(stop) => stop.relayed().within(async { CutGroup::nested() }).await,
+        None => CutGroup::nested(),
+    };
+    let serving = Box::pin(serve_together(
+        cx, listener, handler, ctx, config, stats, shutdown, drain, &together,
+    ));
+    together.run(cx, serving).await
+}
+
+/// [`serve_with_drain`], its connections' requests in `together`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn serve_together<L, H, R, D, F, G>(
+    cx: &Cx,
+    listener: L,
+    handler: Arc<H>,
+    ctx: Arc<ConnContext<R, D>>,
+    config: ServeConfig,
+    stats: Arc<ListenerStats>,
+    shutdown: F,
+    drain: G,
+    together: &CutGroup,
 ) -> Result<ServeReport, ServeError>
 where
     L: TcpListenerApi + Sync,
@@ -590,10 +630,12 @@ where
         let handler = Arc::clone(&handler);
         let ctx = Arc::clone(&ctx);
         let task_stats = Arc::clone(&stats);
+        let together = together.clone();
         let spawned = match config.regions {
             RegionMode::Shared => conns.cx().spawn(move |ccx| async move {
                 let _slot = slot;
-                let ended = handle_together(&*handler, &ccx, conn, &ctx, ticket).await;
+                let served = Box::pin(handle_gated(&*handler, &ccx, conn, &ctx, ticket));
+                let ended = together.within(served).await;
                 task_stats.record(id, &ended);
             }),
             RegionMode::PerConnection => {
@@ -612,8 +654,9 @@ where
                             return;
                         }
                     };
-                    let ended =
-                        handle_together(&*handler, region.cx(), conn, &ctx, ticket).await;
+                    let served =
+                        Box::pin(handle_gated(&*handler, region.cx(), conn, &ctx, ticket));
+                    let ended = together.within(served).await;
                     task_stats.record(id, &ended);
                     // Dropping the region closes it: any task the connection
                     // started in it is cancelled with it.
@@ -633,6 +676,7 @@ where
     if stopped == Stopped::Shutdown {
         drain.await;
     }
+    together.end(GroupEnd::TaskOver);
     let _ = conns.cancel(CancelReason::user("proxy listener shut down"));
     let (quiescent, stragglers) = match conns.close_within(config.shutdown_grace).await {
         Ok(report) => (
@@ -649,29 +693,6 @@ where
         quiescent,
         stragglers,
     })
-}
-
-/// [`handle_gated`], with the connection among those the engine's shutdown
-/// ends together (bn-1n7ys, `StopController::stop_for_shutdown`).
-async fn handle_together<H, S, R, D>(
-    handler: &H,
-    cx: &Cx,
-    conn: Connection<S>,
-    ctx: &ConnContext<R, D>,
-    ticket: Option<Ticket>,
-) -> Ended
-where
-    H: Handler,
-    S: ConnStream,
-    R: Resolve + 'static,
-    D: Dial,
-{
-    // Boxed: the wrapper would hold the connection's large future twice.
-    let served = Box::pin(handle_gated(handler, cx, conn, ctx, ticket));
-    match &ctx.stop {
-        Some(stop) => stop.relayed().within(served).await,
-        None => served.await,
-    }
 }
 
 /// Runs `handler` on `conn`; with a sandbox-gate `ticket`, only while it is

@@ -69,6 +69,10 @@ mod m7_impersonate_cut_together;
 #[cfg(feature = "impersonate")]
 #[path = "lab/m7_impersonate_shutdown.rs"]
 mod m7_impersonate_shutdown;
+// bn-do73m: the same for a listener that ends while the engine runs.
+#[cfg(feature = "impersonate")]
+#[path = "lab/m7_impersonate_listener_close.rs"]
+mod m7_impersonate_listener_close;
 // bn-10k0i: the impersonate backend streams response bodies under the
 // native idle timeout and body limits, with no whole-exchange cap.
 #[path = "lab/m7_impersonate_streaming.rs"]
