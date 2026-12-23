@@ -15,6 +15,7 @@ use std::time::Duration;
 use asupersync::Cx;
 use asupersync::http::h2::Header;
 use asupersync::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use asupersync::net::tcp::TcpListenerApi as _;
 use asupersync::runtime::yield_now;
 use asupersync::tls::TlsAcceptor;
 use hallpass::StateDir;
@@ -1557,4 +1558,100 @@ fn second_members_final_candidate_refusal_preserves_units_and_dials_nothing() {
         drop(job.finish(json!({})));
     });
     assert!(run.report.quiescent, "{:?}", run.report);
+}
+
+/// bn-1wv04: the network, and `scope clear` once a dial is made: after the
+/// race's last check before its dial, before its first `HEADERS`.
+struct ClearsAtDial {
+    net: VirtualNet,
+    gate: Arc<Mutex<Option<Gate>>>,
+}
+
+impl Dial for ClearsAtDial {
+    type Stream = NetStream;
+
+    async fn dial(
+        &self,
+        cx: &Cx,
+        addr: SocketAddr,
+        timeout: Duration,
+    ) -> Result<NetStream, DialError> {
+        let stream = self.net.dial(cx, addr, timeout).await?;
+        let gate = self
+            .gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let gate = gate.expect("the world's gate");
+        gate.scope().replace(Scope::default());
+        Ok(stream)
+    }
+}
+
+#[test]
+fn a_race_whose_host_leaves_the_scope_once_it_is_connected_opens_no_stream() {
+    let run = Lab::new("h2-race-scope-change").run(88, |cx: Cx| async move {
+        let dir = tempfile::tempdir().expect("fixture");
+        let clock = LabClock::default().shared();
+        let net = VirtualNet::new();
+        let listener = net.listen(PEER);
+        let pki = LabPki::new(88, clock.clone()).expect("lab PKI");
+        let mut tls = pki.server_config(HOST, Variant::Valid).expect("server TLS");
+        tls.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = TlsAcceptor::new(tls);
+        let server_clock = clock.clone();
+        let mut server = cx
+            .spawn(move |_cx: Cx| async move {
+                let (socket, _) = listener.accept().await.expect("accept");
+                let tls = acceptor.accept(socket).await.expect("TLS");
+                let mut driver =
+                    Driver::server(tls, Limits::default(), server_clock, NoopRecorder, AllowAll);
+                driver.handshake().await.expect("server handshake");
+                let mut heads = 0;
+                while let Ok(Some(event)) = driver.next_event().await {
+                    heads += usize::from(matches!(event, Event::Head { .. }));
+                }
+                heads
+            })
+            .expect("spawn server");
+        let slot = Arc::new(Mutex::new(None));
+        let filled = Arc::clone(&slot);
+        let world = world_with_dial(
+            dir.path(),
+            &clock,
+            Arc::new(ClearsAtDial {
+                net: net.clone(),
+                gate: slot,
+            }),
+            pki.root().cert_der().to_vec(),
+            2,
+            move |gate| {
+                *filled.lock().unwrap_or_else(PoisonError::into_inner) = Some(gate.clone());
+                Arc::new(gate.clone())
+            },
+        );
+        let job = world
+            .jobs
+            .start(&cx, JobSpec::new(JOB_KIND, json!({})))
+            .await
+            .expect("job");
+        let race_spec = spec(clock.now_utc(), 2);
+        let result = race(
+            &cx,
+            &world.sender,
+            &world.allocator,
+            &job.job_ref(),
+            race_spec,
+        )
+        .await
+        .expect("the race was admitted");
+        assert!(matches!(result.end, RaceEnd::Aborted { .. }), "{result:?}");
+        assert_eq!(result.released, 0);
+        assert_eq!(net.dials_to(PEER).len(), 1, "it was connected");
+        assert_eq!(world.allocator.left(), Some(2), "no unit was used");
+        drop(job.finish(json!({})));
+        drop(world);
+        assert_eq!(server.join(&cx).await.expect("server"), 0, "no HEADERS");
+    });
+    drop(run);
 }

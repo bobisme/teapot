@@ -55,6 +55,9 @@ pub(super) struct Counts {
     answered: usize,
     /// Held requests may be answered.
     open: bool,
+    /// The HTTP/2 lab reads nothing more while it holds a stream, so
+    /// [`open`] alone has it answered ([`h2_lab_in_turn`]).
+    in_turn: bool,
     /// A held request waited past [`HANG_GUARD`] for the lab to open.
     stuck: bool,
     /// Connections accepted.
@@ -245,6 +248,13 @@ pub(super) fn h2_lab(gate: usize) -> (SocketAddr, Shared) {
     (address, shared)
 }
 
+/// [`h2_lab`] for one stream at a time, held until the test calls [`open`].
+pub(super) fn h2_lab_in_turn() -> (SocketAddr, Shared) {
+    let (address, shared) = h2_lab(usize::MAX);
+    lock(&shared).in_turn = true;
+    (address, shared)
+}
+
 fn serve_h2(stream: TcpStream, server: Arc<ServerConfig>, gate: usize, shared: &Shared) {
     let stream = bounded_within(stream, HANG_GUARD);
     let connection = ServerConnection::new(server).expect("server connection");
@@ -289,6 +299,14 @@ fn serve_h2(stream: TcpStream, server: Arc<ServerConfig>, gate: usize, shared: &
                     counts.in_flight += 1;
                     counts.most = counts.most.max(counts.in_flight);
                     counts.open |= counts.in_flight >= gate;
+                    if counts.in_turn {
+                        shared.1.notify_all();
+                        counts = shared
+                            .1
+                            .wait_timeout_while(counts, HANG_GUARD, |counts| !counts.open)
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .0;
+                    }
                 }
                 let answer: Vec<u32> = if warm {
                     vec![id]

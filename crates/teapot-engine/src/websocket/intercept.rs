@@ -349,18 +349,20 @@ impl AdmittedEdit {
         &self,
         poll: impl FnOnce() -> T,
     ) -> Result<T, WebSocketEditError> {
-        let scope = self.scope.lock_current();
         let guard = &self.connection;
-        crate::gate::scope::check_originated_extracted(
-            &scope,
-            &guard.request,
-            &guard.facts,
-            &guard.destination,
-            &self.extraction,
-        )
-        .map_err(|refusal| self.refused(refusal))?;
-        let result = guard.lease.check_then(&self.permit, poll);
-        drop(scope);
+        let result = self.scope.poll_allowed(
+            |scope| {
+                crate::gate::scope::check_originated_extracted(
+                    scope,
+                    &guard.request,
+                    &guard.facts,
+                    &guard.destination,
+                    &self.extraction,
+                )
+                .map_err(|refusal| self.refused(refusal))
+            },
+            || guard.lease.check_then(&self.permit, poll),
+        )?;
         result.map_err(|error| match error {
             LeaseCheckError::Closed => WebSocketEditError::ConnectionEnded,
             LeaseCheckError::Refused(refusal) => self.refused(refusal),

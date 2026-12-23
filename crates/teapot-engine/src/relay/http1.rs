@@ -124,6 +124,7 @@ use crate::capture::flow::FlowCapture;
 use crate::clock::SharedClock;
 use crate::connect::{self, ConnectEnv, ConnectRequest, InnerConn, InnerHttp};
 use crate::dispatch::{ConnContext, ConnSettings, Ended, Failure, TimeoutKind};
+use crate::gate::start::Start;
 use crate::gate::{Gate, Lease, Permit, Revoked};
 use crate::h2::upstream as h2_wire;
 use crate::obs::counters::{FlowOutcome, OpenGuard};
@@ -627,6 +628,12 @@ impl<St> Leg<St> {
     }
 }
 
+/// [`Flight::unstarted`].
+struct Unstarted {
+    permit: Permit,
+    start: Start,
+}
+
 /// One exchange in flight.
 #[allow(
     clippy::struct_excessive_bools,
@@ -638,7 +645,10 @@ struct Flight<St> {
     leg: Option<Leg<St>>,
     h2_leg: Option<upstream_h2::Leg>,
     h2_plan: Option<upstream_h2::Plan>,
-    h2_unit: Option<crate::allocator::Units>,
+    unit: Option<crate::allocator::Units>,
+    /// bn-1wv04: a request on its HTTP/1 connection with no byte out yet
+    /// ([`Http1::send`]).
+    unstarted: Option<Unstarted>,
     dial: Option<DialRequest>,
     clearance: Option<crate::clearance::EmissionAuthorization>,
     clearance_lease: Option<crate::clearance::EmissionLease>,
@@ -814,7 +824,8 @@ where
             leg: None,
             h2_leg: None,
             h2_plan: None,
-            h2_unit: None,
+            unit: None,
+            unstarted: None,
             dial: None,
             clearance: None,
             clearance_lease: None,
@@ -939,9 +950,10 @@ where
         ) {
             let _ = send.answered(request, fl.ex.challenge());
         }
-        // bn-241n: the job's request was sent once it had a connection.
+        // bn-241n: the job's request was sent once it started.
         if let Some(send) = fl.job.take() {
-            send.settle(had_upstream, matches!(fl.cause, Cause::Upstream(_)));
+            let sent = had_upstream && fl.unstarted.as_ref().is_none_or(|u| u.start.counted());
+            send.settle(sent, matches!(fl.cause, Cause::Upstream(_)));
         }
         tracing::debug!(
             connection = ?self.facts.id,
@@ -1221,6 +1233,25 @@ where
         got
     }
 
+    /// bn-1wv04: the gate refused the request again after a wait, before
+    /// anything was sent for it. On a job's listener this is the job's
+    /// refusal, as one at the dial is ([`Self::connect_job`]).
+    /// One the job counts sent already (a retry) stays its sent one.
+    fn withdrawn(fl: &mut Flight<D::Stream>, refusal: &crate::gate::Refusal) -> Input {
+        fl.cause = Cause::Refused;
+        let reply = gate_reply(refusal, fl.job.is_some());
+        if !fl.retried
+            && fl.unstarted.as_ref().is_none_or(|u| !u.start.counted())
+            && let Some(send) = fl.job.take()
+        {
+            send.refused(refusal.code());
+        }
+        Input::Abort {
+            reason: refusal.line(),
+            reply: Some(reply),
+        }
+    }
+
     fn h2_plan(
         &self,
         fl: &Flight<D::Stream>,
@@ -1399,11 +1430,14 @@ where
         };
         fl.method.clone_from(&dial.method);
         let got = self.open(fl, &target, &permit, true, committed).await;
-        // bn-1u4m: the unit is used once there is a connection; a refusal
-        // at the dial (the connector's address check) is the job's
-        // refusal: listed, its unit given back.
+        // bn-1u4m: the unit is used once the request starts (over HTTP/2 it
+        // has; over HTTP/1 see [`Self::start`]); a refusal at the dial (the
+        // connector's address check) is the job's refusal: listed, its unit
+        // given back.
         if fl.leg.is_some() || fl.h2_leg.is_some() {
-            if let Some(send) = fl.job.as_mut() {
+            if fl.h2_leg.is_some()
+                && let Some(send) = fl.job.as_mut()
+            {
                 send.connected();
             }
             // bn-y140: an admitted request with its connection is the job's
@@ -1487,11 +1521,13 @@ where
             destination_changed: true,
         });
         let used = match ctx.allocator.reserve(cx, draw).await {
-            Ok(units) if fl.h2_plan.is_some() => {
-                fl.h2_unit = Some(units);
+            // Used when the request starts ([`Self::start`]); a refusal
+            // before that gives it back (bn-1wv04).
+            Ok(units) if units.left() > 0 => {
+                fl.unit = Some(units);
                 Ok(())
             }
-            Ok(mut units) => units.use_one(),
+            Ok(_) => Err(crate::allocator::AllocError::Exhausted),
             Err(e) => Err(e),
         };
         match used {
@@ -1620,14 +1656,10 @@ where
                 Box::pin(self.attach_h2(fl, target, permit, conn, plan)).await
             }
             Watched::Done(Ok(Negotiated::Http1(conn))) => {
-                if let Some(mut unit) = fl.h2_unit.take()
-                    && let Err(error) = unit.use_one()
-                {
-                    fl.cause = Cause::Refused;
-                    return Got::Input(Input::ConnectFailed(ConnectFailure::Refused(
-                        PipelineRefusal::new("request-ceiling", error.to_string()),
-                    )));
-                }
+                fl.unstarted = Some(Unstarted {
+                    permit: permit.clone(),
+                    start: Start::default(),
+                });
                 if !conn.record.reused {
                     ctx.counters.dial_started();
                 }
@@ -1669,6 +1701,8 @@ where
                         reported_connect_refusal(&e),
                     )))
                 }
+                // bn-1wv04: as the pipeline's gate refuses it.
+                ConnectErrorKind::OutOfScope(refusal) => Got::Input(Self::withdrawn(fl, &refusal)),
                 ConnectErrorKind::BackendRefused { .. } => {
                     fl.cause = Cause::Refused;
                     Got::Input(Input::ConnectFailed(ConnectFailure::Refused(
@@ -1741,7 +1775,7 @@ where
         let charge_required = job_owned || provenance.spends_unit();
         let units = match &mut fl.job {
             Some(job) => job.take_stream_unit(),
-            None => fl.h2_unit.take(),
+            None => fl.unit.take(),
         };
         let destination = fl
             .ex
@@ -1825,6 +1859,9 @@ where
             Err(h2_wire::Failure::ClientGone(_)) => {
                 fl.cause = Cause::ClientGone;
                 return Got::Input(Input::ClientGone);
+            }
+            Err(h2_wire::Failure::Gate(refusal)) => {
+                return Got::Input(Self::withdrawn(fl, &refusal));
             }
             Err(h2_wire::Failure::Refused { code, message }) => {
                 fl.cause = Cause::Refused;
@@ -2879,10 +2916,29 @@ where
         // bn-ude1: TLS takes plaintext before it reaches the socket.
         let buffered_step = leg.conn.stream.buffered_step();
         let cx = self.cx;
+        // bn-1wv04: until a byte is out, each write decides the scope, and
+        // the first uses the unit (`crate::gate::start`). The `impersonate`
+        // transport decides the scope itself, when its worker starts.
+        let native = leg.conn.backend() == teapot_core::flow::connection::UpstreamBackend::Native;
+        let mut begun = Start::begun();
+        let (start, permit) = match &mut fl.unstarted {
+            Some(u) => (&mut u.start, native.then_some(&u.permit)),
+            None => (&mut begun, None),
+        };
+        let (unit, job) = (&mut fl.unit, &mut fl.job);
+        let mut stream = start.on(&mut leg.conn.stream, permit, || {
+            if let Some(mut unit) = unit.take() {
+                // [`Self::originate`] refuses a reservation with none left.
+                let _ = unit.use_one();
+            }
+            if let Some(send) = job.as_mut() {
+                send.connected();
+            }
+        });
         let write = leg.lease.cut(
             cx,
             upload::write_or_read(
-                &mut leg.conn.stream,
+                &mut stream,
                 bytes,
                 &mut progress,
                 &mut chunk,
@@ -2901,6 +2957,15 @@ where
             }
         };
         let got = watched(cx, watch, Some(limit), write).await;
+        if let Some(refusal) = fl.unstarted.as_mut().and_then(|u| u.start.refused()) {
+            // Nothing was written: an untouched connection can be used again.
+            if let Some(leg) = fl.leg.take()
+                && fl.unstarted.as_ref().is_some_and(|u| !u.start.counted())
+            {
+                self.ctx.connector.release(leg.conn);
+            }
+            return Ok(Some(Self::withdrawn(fl, &refusal)));
+        }
         // bn-1ek8s: a stop or a revocation that landed during the write's
         // poll also cancels an alternate transport, whose own error then
         // came first. The cut is published before that error can be seen, so
@@ -2926,6 +2991,17 @@ where
             // The same for the job's end, which cancels this task next.
             Watched::Gone(ClientGone::Cancelled)
         } else {
+            // bn-1wv04: a scope change withdrew it before it started.
+            #[cfg(feature = "impersonate")]
+            if let Some(refusal) = leg.conn.stream.scope_refusal() {
+                leg.broken = true;
+                leg.eof = true;
+                fl.cause = Cause::Refused;
+                return Ok(Some(Input::Abort {
+                    reason: refusal.line(),
+                    reply: Some(gate_reply(&refusal, fl.job.is_some())),
+                }));
+            }
             got
         };
         #[cfg(feature = "impersonate")]
@@ -2953,6 +3029,9 @@ where
                 }
                 progress = upload::Progress::default();
             }
+        }
+        if fl.unstarted.as_ref().is_some_and(|u| u.start.started()) {
+            fl.unstarted = None;
         }
         fl.sent.wrote(progress.written, progress.flushed);
         let rest = bytes.get(progress.written..).unwrap_or_default();
@@ -3770,6 +3849,15 @@ const fn host_name(host: &WireHost) -> Option<&teapot_core::names::canonical::Ca
     match host {
         WireHost::Name(name) => Some(name),
         _ => None,
+    }
+}
+
+/// The reply to a request the gate refused: a job's listener has its own.
+fn gate_reply(refusal: &crate::gate::Refusal, job: bool) -> crate::pipeline::stage::LocalReply {
+    if job {
+        crate::jobs::listener::dial_refusal_reply(refusal.code())
+    } else {
+        local_reply::refusal(refusal)
     }
 }
 

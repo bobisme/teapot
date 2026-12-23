@@ -57,6 +57,10 @@ pub(crate) enum Failure {
     ClientGone(ClientGone),
     #[error("HTTP/2 stream admission refused ({code}); {message}")]
     Refused { code: String, message: String },
+    /// bn-1wv04: the gate's request-level check, made again when the stream
+    /// opens, refused it.
+    #[error("{}", .0.line())]
+    Gate(Box<crate::gate::Refusal>),
     #[error(transparent)]
     Budget(#[from] AllocError),
     #[error("HTTP/2 stream stopped ({0:?})")]
@@ -182,10 +186,7 @@ impl StreamAdmission {
             });
         }
         if let Some(recheck) = self.recheck.take() {
-            let permit = recheck(authority).map_err(|refusal| Failure::Refused {
-                code: refusal.code().to_owned(),
-                message: refusal.line(),
-            })?;
+            let permit = recheck(authority).map_err(|r| Failure::Gate(Box::new(r)))?;
             if !permit.covers_h2_authority(authority.as_bytes()) {
                 return Err(Failure::Refused {
                     code: "authority-not-checked".to_owned(),
@@ -297,6 +298,7 @@ impl Authorization {
             })?;
         debug_assert!(!charge_required || unit.as_ref().is_some_and(|unit| unit.left() == 1));
         Ok(PreparedAuthorization {
+            permit,
             ticket,
             unit,
             clearance,
@@ -305,17 +307,17 @@ impl Authorization {
 }
 
 struct PreparedAuthorization {
+    permit: Permit,
     ticket: Option<Arc<Ticket>>,
     unit: Option<Units>,
     clearance: Option<crate::clearance::EmissionLease>,
 }
 
 impl PreparedAuthorization {
-    fn commit(&mut self) {
-        if let Some(unit) = &mut self.unit {
-            unit.use_one()
-                .expect("race authorization validated one reserved unit");
-        }
+    fn recheck_scope(&self) -> Result<(), Failure> {
+        self.permit
+            .recheck_scope()
+            .map_err(|refusal| Failure::Gate(Box::new(refusal)))
     }
 }
 
@@ -328,7 +330,7 @@ fn check_stop(ticket: Option<&Ticket>) -> Result<(), Failure> {
     Ok(())
 }
 
-fn race_owner_terminated(reason: &str) -> DriverError {
+fn owner_terminated(reason: &str) -> DriverError {
     DriverError::Terminated {
         outcome: ConnectionEnd::Interrupted {
             reason: reason.to_owned(),
@@ -398,8 +400,14 @@ pub(crate) enum OpenEvidence {
 }
 
 #[derive(Clone, Default)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about one stream's writes, each set in one place"
+)]
 pub(crate) struct Sent {
     pub id: u32,
+    /// bn-1wv04: the connection has taken a byte of its `HEADERS`.
+    begun: bool,
     pub raw_head: Vec<u8>,
     pub wire_bytes: u64,
     pub body_bytes: usize,
@@ -466,6 +474,12 @@ impl Recorder for WireRecorder {
             _ => {}
         }
         Ok(())
+    }
+
+    fn frame_begun(&mut self, frame: &RawFrame) {
+        if let Some(sent) = self.by_id.get(&frame.stream_id()) {
+            locked(&sent.sent).begun = true;
+        }
     }
 }
 
@@ -1450,9 +1464,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
             {
                 return Ok(None);
             }
-            authorization.commit();
-            self.driver
-                .open_fields(headers.pseudo, &headers.regular, end)
+            self.open_stream(&mut authorization, &open.sent, headers, end)
                 .await
                 .map(Some)
         };
@@ -1479,7 +1491,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
         self.driver.recorder_mut().opening = None;
         let result = match result {
             Ok(Ok(None)) => return Ok(true),
-            Ok(Ok(Some(id))) => Ok(id),
+            Ok(Ok(Some(Ok(id)))) => Ok(id),
+            Ok(Ok(Some(Err(refused)))) => {
+                let ended = self.end_if_queued(&open.sent);
+                let _ = open.ready.send(cx, Err(refused));
+                return ended.map(|()| true);
+            }
             Ok(Err(error)) => Err(error),
             Err(cancelled) => {
                 let id = locked(&open.sent).uncertain_open();
@@ -1554,6 +1571,58 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
         }
     }
 
+    /// bn-1wv04: the one place a request stream opens. What is queued goes
+    /// out first; then the last scope decision, the use of its unit and the
+    /// first write of its `HEADERS` are one poll under the scope's guard
+    /// ([`Permit::poll_start`]), and so is every poll after it until the
+    /// connection has taken a byte of them. The inner `Err` is the refusal:
+    /// nothing was written; the caller asks [`Self::end_if_queued`].
+    async fn open_stream(
+        &mut self,
+        authorization: &mut PreparedAuthorization,
+        sent: &SentState,
+        headers: RequestFields,
+        end: bool,
+    ) -> Result<Result<u32, Failure>, DriverError> {
+        self.driver.handshake().await?;
+        self.driver.flush_queued().await?;
+        let PreparedAuthorization { permit, unit, .. } = authorization;
+        let mut open = pin!(
+            self.driver
+                .open_fields(headers.pseudo, &headers.regular, end)
+        );
+        poll_fn(|task| {
+            if locked(sent).begun {
+                return open.as_mut().poll(task).map_ok(Ok);
+            }
+            let polled = permit.poll_start(|| {
+                if let Some(mut unit) = unit.take() {
+                    unit.use_one()
+                        .expect("race authorization validated one reserved unit");
+                }
+                open.as_mut().poll(task)
+            });
+            match polled {
+                Ok(polled) => polled.map_ok(Ok),
+                Err(refusal) => Poll::Ready(Ok(Err(Failure::Gate(Box::new(refusal))))),
+            }
+        })
+        .await
+    }
+
+    /// bn-1wv04: a refused stream whose `HEADERS` the driver has queued, none
+    /// of them taken, ends the connection, so that they never leave; its
+    /// other streams end as with a lost connection.
+    fn end_if_queued(&self, sent: &SentState) -> Result<(), DriverError> {
+        if locked(sent).id == 0 {
+            return Ok(());
+        }
+        self.retire();
+        Err(owner_terminated(
+            "a request left the scope while its HEADERS waited to be written",
+        ))
+    }
+
     /// One exclusive race: all local validation and every stream's live
     /// authority/pass/stop authorization happen before the first `HEADERS`.
     /// The body of each request is then written without `END_STREAM`, every
@@ -1584,7 +1653,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
             Err(stop) => {
                 let release_started = settlement.cancel(cx, Failure::Stopped(Box::new(stop)));
                 if release_started {
-                    return Err(race_owner_terminated(
+                    return Err(owner_terminated(
                         "stop interrupted the HTTP/2 terminal-frame release owner",
                     ));
                 }
@@ -1599,7 +1668,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
                     ),
                 );
                 if release_started {
-                    return Err(race_owner_terminated(
+                    return Err(owner_terminated(
                         "deadline interrupted the HTTP/2 terminal-frame release owner",
                     ));
                 }
@@ -1611,7 +1680,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
                     Failure::Unknown(format!("HTTP/2 race owner failed: {error}")),
                 );
                 if release_started {
-                    Err(race_owner_terminated(
+                    Err(owner_terminated(
                         "driver failure interrupted the HTTP/2 terminal-frame release owner",
                     ))
                 } else {
@@ -1699,8 +1768,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
             };
             authorized.push((request, inbox, sent, signal, authorization));
         }
-        for (_, _, _, _, authorization) in &mut authorized {
-            authorization.commit();
+        // bn-1wv04: together first, so that a scope change since the dial
+        // refuses the race before any member's `HEADERS`.
+        for (_, _, _, _, authorization) in &authorized {
+            if let Err(refused) = authorization.recheck_scope() {
+                settlement.send(cx, Err(refused));
+                return Ok(());
+            }
         }
 
         let mut staged = Vec::with_capacity(n);
@@ -1734,12 +1808,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
             });
             let method = headers.pseudo[0].value.as_bytes().to_vec();
             let opened = self
-                .driver
-                .open_fields(headers.pseudo, &headers.regular, false)
+                .open_stream(&mut authorization, &sent, headers, false)
                 .await;
             self.driver.recorder_mut().opening = None;
             let id = match opened {
-                Ok(id) => id,
+                Ok(Ok(id)) => id,
+                Ok(Err(refused)) => {
+                    let ended = self.end_if_queued(&sent);
+                    settlement.send(cx, Err(refused));
+                    return ended;
+                }
                 Err(error @ DriverError::LocalProtocol { .. }) => {
                     settlement.send(cx, Err(invalid_output(&error)));
                     return Ok(());
@@ -2225,6 +2303,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
             .await
     }
 }
+
+#[cfg(test)]
+mod start_tests;
 
 #[cfg(test)]
 mod race_result_tests {

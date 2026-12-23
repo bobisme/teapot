@@ -371,6 +371,10 @@ pub enum ConnectErrorKind {
         /// Each refused address and the refusal code.
         refusals: Vec<(SocketAddr, String)>,
     },
+    /// bn-1wv04: the scope changed after the request's check and no longer
+    /// covers it. Nothing was sent.
+    #[error("{}", .0.line())]
+    OutOfScope(Box<crate::gate::Refusal>),
     /// Every allowed address was refused by the sandbox.
     #[error(
         "egress-blocked: the sandbox refused {} although the pass allows it; playpen was started narrower than the pass",
@@ -617,6 +621,16 @@ impl<S> UpstreamStream<S> {
         }
     }
 
+    /// bn-1wv04: the refusal of an impersonated request that a scope change
+    /// withdrew before it started.
+    #[cfg(feature = "impersonate")]
+    pub(crate) fn scope_refusal(&self) -> Option<crate::gate::Refusal> {
+        match self {
+            Self::Impersonate(stream) => stream.scope_refusal(),
+            _ => None,
+        }
+    }
+
     /// Cancels an alternate transaction before dropping its synthetic stream.
     #[cfg(feature = "impersonate")]
     pub(crate) fn cancel_transaction(&self) -> Option<teapot_impersonate::TransactionEvidence> {
@@ -819,6 +833,7 @@ type Allowed = (SocketAddr, Option<String>);
 /// The request head can contain credentials and deliberately has no `Debug`.
 pub struct CheckedRequest<'a> {
     target: &'a Target,
+    permit: Option<&'a Permit>,
     request: Option<&'a Request>,
     first: Allowed,
     remaining: Vec<Allowed>,
@@ -850,6 +865,28 @@ impl<'a> CheckedRequest<'a> {
     #[must_use]
     pub const fn request(&self) -> Option<&'a Request> {
         self.request
+    }
+
+    /// bn-1wv04: [`Permit::hold_scope`] for this request.
+    ///
+    /// # Errors
+    ///
+    /// The scope in force refuses it already.
+    #[cfg(feature = "impersonate")]
+    pub(super) fn hold_scope(
+        &self,
+        cancel: &crate::stop::DispatchCancelHandle,
+    ) -> Result<Option<crate::gate::scope::ScopeHold>, ConnectErrorKind> {
+        self.permit
+            .map_or(Ok(None), |permit| permit.hold_scope(cancel))
+            .map_err(|refusal| ConnectErrorKind::OutOfScope(Box::new(refusal)))
+    }
+
+    /// The connect's failure with `kind`, its record kept.
+    #[cfg(feature = "impersonate")]
+    pub(super) fn failed_with(self, cx: &Cx, kind: ConnectErrorKind) -> ConnectError {
+        let elapsed = since(self.start, cx.now());
+        fail(kind, self.record, elapsed)
     }
 
     /// The remaining portion of the original connect deadline.
@@ -1617,6 +1654,19 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         let overall = self.native.settings.overall_timeout;
         let mut record = ConnectRecord::new(target.clone());
         let label = target.to_string();
+        // bn-1wv04: the request may have waited since its scope check.
+        let out_of_scope = || {
+            let members = permit
+                .into_iter()
+                .chain(batch_permits.into_iter().flatten());
+            members
+                .map(Permit::recheck_scope)
+                .find_map(Result::err)
+                .map(|refusal| ConnectErrorKind::OutOfScope(Box::new(refusal)))
+        };
+        if let Some(kind) = out_of_scope() {
+            return Err(fail(kind, record, elapsed()));
+        }
 
         // 1. Candidates.
         let name = target.name();
@@ -1877,8 +1927,13 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
             };
             Some(head)
         };
+        // bn-1wv04: and again after the look-up.
+        if let Some(kind) = out_of_scope() {
+            return Err(fail(kind, record, elapsed()));
+        }
         let checked = CheckedRequest {
             target,
+            permit,
             request: head.as_deref(),
             first,
             remaining: allowed.collect(),
@@ -1936,6 +1991,7 @@ impl<D: Dial> NativeBackend<D> {
     ) -> Result<Negotiated<D::Stream>, ConnectError> {
         let CheckedRequest {
             target,
+            permit,
             first,
             remaining,
             proxy_hops: via,
@@ -1968,7 +2024,7 @@ impl<D: Dial> NativeBackend<D> {
 
         // Serialize first connection creation for the same target. This
         // guard ends before any request is submitted or frames are read.
-        let _opening = if h2_authority.is_some() && use_pool {
+        let opening = if h2_authority.is_some() && use_pool {
             let mut hash = DefaultHasher::new();
             target.hash(&mut hash);
             let slot = usize::try_from(hash.finish() % self.h2_dials.len() as u64)
@@ -1993,6 +2049,13 @@ impl<D: Dial> NativeBackend<D> {
         } else {
             None
         };
+        // bn-1wv04: that was a wait on another request's connect.
+        if opening.is_some()
+            && let Some(Err(refusal)) = permit.map(Permit::recheck_scope)
+        {
+            let kind = ConnectErrorKind::OutOfScope(Box::new(refusal));
+            return Err(fail(kind, record, elapsed()));
+        }
 
         // 3. Pool, under the keys of admitted addresses only (and, through
         // a proxy, of its admitted addresses only). `via` holds only the

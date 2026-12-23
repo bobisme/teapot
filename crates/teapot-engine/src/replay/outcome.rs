@@ -370,6 +370,7 @@ impl SendError {
     pub(super) fn connect(error: &ConnectError) -> Self {
         let message = crate::text::display_safe(&error.to_string()).into_owned();
         match &error.kind {
+            ConnectErrorKind::OutOfScope(refusal) => Self::Gate(refusal.clone()),
             // bn-24i0: a refused upstream proxy address is a refusal too.
             ConnectErrorKind::Refused { .. } | ConnectErrorKind::ProxyRefused { .. } => {
                 let code = error

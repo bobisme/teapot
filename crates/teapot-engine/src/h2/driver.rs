@@ -206,6 +206,10 @@ pub trait Recorder {
     ///
     /// The evidence could not be retained.
     fn record(&mut self, evidence: Evidence<'_>) -> Result<(), RecordError>;
+
+    /// The supplied stream took the first bytes of `frame`; the rest may
+    /// still wait.
+    fn frame_begun(&mut self, _frame: &RawFrame) {}
 }
 
 /// Recorder for callers that do not yet persist raw evidence.
@@ -942,6 +946,14 @@ where
         end_stream: bool,
     ) -> Result<u32, DriverError> {
         self.open_text_stream(headers, end_stream, None).await
+    }
+
+    /// Writes and flushes the frames that are queued now, if any.
+    pub(crate) async fn flush_queued(&mut self) -> Result<(), DriverError> {
+        if self.connection.has_pending_frames() {
+            self.flush_with(None, None).await?;
+        }
+        self.ensure_open()
     }
 
     pub(crate) async fn open_fields(
@@ -2222,6 +2234,10 @@ where
         Some(frame)
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one frame's write, its deadline and its evidence, in wire order"
+    )]
     async fn flush_with(
         &mut self,
         deadline: Option<OperationDeadline>,
@@ -2285,7 +2301,12 @@ where
                             failure_outcome.clone(),
                         );
                     }
-                    Ok(count) => written = written.saturating_add(count),
+                    Ok(count) => {
+                        if written == 0 {
+                            self.recorder.frame_begun(&raw);
+                        }
+                        written = written.saturating_add(count);
+                    }
                     Err(source) => {
                         return self.fail_frame_write(
                             &raw,

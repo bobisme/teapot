@@ -63,6 +63,7 @@ use super::{Leg, Prepared, ReplayClient, hold, prepare_request};
 use crate::allocator::{AllocError, Units};
 use crate::capture::flow::FlowCapture;
 use crate::gate::decide::Permit;
+use crate::gate::start::Start;
 use crate::gate::{Lease, Revoked};
 use crate::h2::upstream as h2;
 use crate::pipeline::capture::{BodyRecord, CaptureEvent, FlowChange, FlowFinal};
@@ -176,6 +177,8 @@ enum Read {
     /// request, and its cancellation won, so no server saw it.
     #[cfg(feature = "impersonate")]
     Unsent(String),
+    /// bn-1wv04: a scope change withdrew it before it started.
+    OutOfScope(Box<crate::gate::Refusal>),
     /// The peer guaranteed that it did not process the stream.
     Unprocessed {
         stream_id: u32,
@@ -355,6 +358,10 @@ impl Answer {
 /// larger body would make the release a long write, so there the last byte
 /// of the body is held instead.
 pub const RELEASE_TAIL_MAX: usize = 16 * 1024;
+
+fn out_of_scope(refusal: crate::gate::Refusal) -> Read {
+    Read::OutOfScope(Box::new(refusal))
+}
 
 /// Where a held request stops: everything before this offset is written
 /// while staging, everything from it on at the release.
@@ -1019,10 +1026,10 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                     }
                 }
             }
-            units
-                .as_mut()
-                .ok_or(AllocError::Exhausted)
-                .and_then(Units::use_one)?;
+            // Used with the first byte ([`Self::start`]).
+            if units.as_ref().is_none_or(|units| units.left() == 0) {
+                return Err(AllocError::Exhausted.into());
+            }
         }
 
         let now = self.clock.now_utc();
@@ -1122,6 +1129,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                     now,
                     &mut rec,
                     emission_lease,
+                    (permit, units),
                 ))
                 .await?
             }
@@ -1300,6 +1308,13 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 // Known unsent, like a connection that was never made: no
                 // hop, and the request is free to be sent again.
                 let error = SendError::Connect(reason);
+                rec.end(cx, FlowState::Error, end, Some(error.to_string()))
+                    .await;
+                return Err(error);
+            }
+            Read::OutOfScope(refusal) => {
+                // bn-1wv04: refused as if its scope check came now.
+                let error = SendError::Gate(refusal);
                 rec.end(cx, FlowState::Error, end, Some(error.to_string()))
                     .await;
                 return Err(error);
@@ -1684,6 +1699,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         now: OffsetDateTime,
         rec: &mut Rec<'_>,
         emission_lease: Option<crate::clearance::EmissionLease>,
+        (permit, units): (&Permit, &mut Option<Units>),
     ) -> Result<Exchanged, SendError> {
         let Leg { prepared, hold, .. } = *leg;
         // bn-inr9: what this connection's hello offered; every lease check
@@ -1719,7 +1735,19 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         let mut wire_unknown = false;
         #[cfg(not(feature = "impersonate"))]
         let wire_unknown = false;
-        let mut failed: Option<Read> = None;
+        let mut failed = ticket.check().err().map(Read::Stopped);
+        if failed.is_none() && units.as_ref().is_none_or(|units| units.left() == 0) {
+            failed = Some(Read::Withheld(AllocError::Exhausted.to_string()));
+        }
+        // bn-1wv04: the first write decides the scope and uses the unit
+        // (`crate::gate::start`).
+        let mut start = Start::default();
+        let mut count = || {
+            if let Some(units) = units.as_mut() {
+                let _ = units.use_one();
+            }
+        };
+        let decides = (!rebuilt).then_some(permit);
         let piece = self.settings.piece.max(1);
         // bn-ubh3: a held request keeps its last byte back ([`stage_point`]).
         let staged_to = if hold.is_some() {
@@ -1728,13 +1756,16 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             prepared.bytes.len()
         };
         for chunk in prepared.bytes[..staged_to].chunks(piece) {
+            if failed.is_some() {
+                break;
+            }
             match self
                 .write_piece(
                     cx,
                     ticket,
                     &pass_lease,
                     hold,
-                    &mut stream,
+                    &mut start.on(&mut stream, decides, &mut count),
                     chunk,
                     !impersonate_transaction,
                     !impersonate_transaction,
@@ -1747,10 +1778,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                         written = accepted;
                     }
                 }
-                Err(read) => {
-                    failed = Some(read);
-                    break;
-                }
+                Err(read) => failed = Some(start.refused().map_or(read, out_of_scope)),
             }
         }
         let mut released_at = None;
@@ -1771,6 +1799,8 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                     }
                     #[cfg(feature = "impersonate")]
                     Read::Unsent(why) => (why.clone(), Read::Withheld(why)),
+                    // Nothing of this one was written (bn-1wv04).
+                    Read::OutOfScope(refusal) => (refusal.line(), Read::OutOfScope(refusal)),
                     Read::Complete | Read::Unprocessed { .. } => (
                         "a request failed".to_owned(),
                         Read::Withheld("a request failed".to_owned()),
@@ -1800,7 +1830,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                                     ticket,
                                     &pass_lease,
                                     Some(hold),
-                                    &mut stream,
+                                    &mut start.on(&mut stream, decides, &mut count),
                                     last,
                                     !impersonate_transaction,
                                     !impersonate_transaction,
@@ -1815,7 +1845,9 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                                     released_at = Some(self.clock.monotonic());
                                     released_step = Some(hold.rendezvous().step());
                                 }
-                                Err(read) => failed = Some(read),
+                                Err(read) => {
+                                    failed = Some(start.refused().map_or(read, out_of_scope));
+                                }
                             }
                         }
                         Err(hold::Held::Stopped(interruption)) => {
@@ -1874,7 +1906,12 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                                     let (read, unknown) =
                                         impersonate_flush_read(flush, evidence, head);
                                     wire_unknown = unknown;
-                                    read
+                                    match (read, stream.scope_refusal()) {
+                                        (Read::Unsent(_), Some(refusal)) => {
+                                            Read::OutOfScope(Box::new(refusal))
+                                        }
+                                        (read, _) => read,
+                                    }
                                 }
                                 _ => flush.read(head),
                             };
@@ -2337,6 +2374,7 @@ fn h2_failure(error: h2::Failure) -> SendError {
     match error {
         h2::Failure::Budget(error) => error.into(),
         h2::Failure::Stopped(stop) => SendError::Stopped(stop),
+        h2::Failure::Gate(refusal) => SendError::Gate(refusal),
         h2::Failure::Refused { code, message } => SendError::AddressRefused {
             code: super::outcome::static_code(&code),
             message: format!("{code}: {message}"),
@@ -2943,6 +2981,7 @@ mod tests {
             Read::Revoked(_) => "revoked",
             Read::Withheld(_) => "withheld",
             Read::Unsent(_) => "unsent",
+            Read::OutOfScope(_) => "out-of-scope",
             Read::Unprocessed { .. } => "unprocessed",
         }
     }

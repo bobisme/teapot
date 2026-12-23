@@ -65,6 +65,10 @@ mod m7_impersonate_concurrency;
 #[cfg(feature = "impersonate")]
 #[path = "lab/m7_impersonate_cut_together.rs"]
 mod m7_impersonate_cut_together;
+// bn-1wv04: a request that waits for its turn is not sent out of scope.
+#[cfg(feature = "impersonate")]
+#[path = "lab/m7_impersonate_scope_change.rs"]
+mod m7_impersonate_scope_change;
 // bn-1n7ys: the same for the engine's shutdown and the Lua check state.
 #[cfg(feature = "impersonate")]
 #[path = "lab/m7_impersonate_shutdown.rs"]
@@ -115,6 +119,8 @@ mod replay;
 mod rules;
 #[path = "lab/scope_gate.rs"]
 mod scope_gate;
+#[path = "lab/scope_seam.rs"]
+mod scope_seam;
 #[path = "lab/scope_suggest.rs"]
 mod scope_suggest;
 #[path = "lab/scope_suite.rs"]

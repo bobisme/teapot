@@ -559,7 +559,7 @@ impl JobSend {
         self.units.take()
     }
 
-    /// A connection is made for the request: its unit is used and it
+    /// The request starts on its connection: its unit is used and it
     /// counts as sent in the job now (bn-2avz: a request in flight when the
     /// job ends is in its `sent` and `units`, as at the peer and in the
     /// ledger). Nothing is written upstream before this (bn-1u4m).

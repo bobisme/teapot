@@ -55,6 +55,75 @@
 //! calls [`ScopeSnapshot::replace`] on `EngineCtx::scope`, which applies from
 //! the next check on. A check already running finishes on the scope it took.
 //!
+//! # A change while a request waits (bn-1wv04)
+//!
+//! A request can wait after its check: for its host's turn, for a unit, for
+//! its connection, for capture. Once `replace` has returned, no request that
+//! has not started goes to a destination the new scope does not cover. Its
+//! [`Permit`] keeps what the check passed ([`Scoped`]), and the same check
+//! judges it again.
+//!
+//! **Started**, for a native request, is the moment of its last scope
+//! decision ([`Permit::poll_start`]). It comes after every wait that precedes
+//! the request's first byte, and the poll that writes that byte runs under
+//! the same guard on the scope: `replace` waits for that one poll, or the
+//! request is refused with nothing sent. While the connection takes no byte,
+//! the next poll decides again. A connection is not a start, dialled or
+//! pooled: one that is being made when the scope changes may finish, and the
+//! request is not sent on it. Each transport has one place that decides, uses
+//! the unit and writes:
+//!
+//! - HTTP/1, `crate::replay`: its one exchange, for every send of a command, a
+//!   session, Lua, a job or a race, `--raw` too (`super::start`);
+//! - HTTP/1, `crate::relay::http1`: its one upstream write, for a request a
+//!   rule or the intercept edited and for one on a job's listener
+//!   (`super::start`);
+//! - HTTP/2, `crate::h2::upstream`: the connection's owner, where it opens a
+//!   stream, for both of those. It flushes what is queued first, so the poll
+//!   writes `HEADERS`, and decides again at each poll until the connection has
+//!   taken a byte of them.
+//!
+//! An HTTP/2 request refused at a later poll has its `HEADERS` queued already,
+//! and the header compression has moved on, so they cannot be taken back: the
+//! owner ends the connection without writing them, and its other streams end
+//! as with a lost connection. That is acceptable only because it is so rare:
+//! every upstream HTTP/2 connection is over TLS, whose emptied buffer takes
+//! bytes also while the socket takes none.
+//!
+//! What the connection took and the socket did not is started and goes out
+//! when it can. So does an HTTP/1 race, whose members hold back only their last byte:
+//! their first bytes are out. A race refused before that is refused whole.
+//!
+//! The connector asks too, before it resolves and before it dials or takes a
+//! pooled connection, so that no look-up or dial is made for nothing.
+//!
+//! A request for the `impersonate` transport starts when its worker does. It
+//! registers its cancel handle here and is then checked
+//! ([`Permit::hold_scope`]). `replace` puts the scope in force and then judges
+//! every registered one, so whichever comes first, one of the two sees the
+//! new scope. It decides all of them before it wakes any
+//! (`crate::stop::DispatchCancel`).
+//!
+//! What has started finishes. Relayed traffic is not scope-bound and keeps
+//! nothing.
+//!
+//! # Lock order
+//!
+//! The scope slot comes first, then the browser gate's census, then the rest:
+//! the gate's own locks and permits, the pass, a job's account, the
+//! allocator's meter, a connection's records, the log. A poll under the slot's
+//! guard ([`ScopeSnapshot::poll_allowed`]) may take each of those, and a census
+//! that fails closes the gate there, with its listeners, cancellations and
+//! wakers. So **whatever holds one of them never asks for the scope**, not
+//! with `current()` either: `replace` waits for the guard, a new reader waits
+//! behind `replace`, and the guard's holder would wait for that reader. Under
+//! the guard, use the scope it holds, never `current()`: a debug build panics
+//! when the thread that holds it asks.
+//!
+//! `replace` waits at most for the polls that hold the guard when it is
+//! called: a nonblocking write each, and with a browser one census reading or
+//! the close of its gate.
+//!
 //! # Raw sends
 //!
 //! A raw send (plan 6.2) writes bytes exactly as given, always originated.
@@ -82,7 +151,10 @@
 //!
 //! Owner: bn-1xl.
 
+use std::cell::Cell;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
+#[cfg(feature = "impersonate")]
+use std::sync::{Mutex, MutexGuard, Weak};
 use teapot_api::registry::{ArgClass, CommandLine};
 
 use teapot_api::registry::{Advice, CommandError};
@@ -99,6 +171,8 @@ use super::decide::{Gate, Permit};
 use super::refusal::{Refusal, RefusalCode};
 use super::relay::Provenance;
 use crate::pipeline::gate::GateQuery;
+#[cfg(feature = "impersonate")]
+use crate::stop::DispatchCancelHandle;
 
 /// Most distinct `Host` values a raw send may carry. More is refused: each
 /// is checked against every path the bytes carry.
@@ -112,6 +186,9 @@ pub const MAX_RAW_REQUEST_LINES: usize = 64;
 #[derive(Clone, Default)]
 pub struct ScopeSnapshot {
     slot: Arc<RwLock<Arc<Scope>>>,
+    /// The requests [`Self::replace`] withdraws (module docs).
+    #[cfg(feature = "impersonate")]
+    waiting: Arc<Mutex<Vec<Weak<Waiting>>>>,
 }
 
 impl std::fmt::Debug for ScopeSnapshot {
@@ -122,32 +199,293 @@ impl std::fmt::Debug for ScopeSnapshot {
     }
 }
 
+thread_local! {
+    static POLLING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// This thread is in a [`ScopeSnapshot::poll_allowed`]: in a debug build,
+/// asking for the scope there panics (module docs, "Lock order").
+struct Polling;
+
+impl Polling {
+    fn begin() -> Self {
+        POLLING.set(true);
+        Self
+    }
+
+    fn assert_none() {
+        debug_assert!(!POLLING.get(), "the scope was asked for under its guard");
+    }
+}
+
+impl Drop for Polling {
+    fn drop(&mut self) {
+        POLLING.set(false);
+    }
+}
+
 impl ScopeSnapshot {
     /// A snapshot holding `scope`.
     #[must_use]
     pub fn new(scope: Scope) -> Self {
         Self {
             slot: Arc::new(RwLock::new(Arc::new(scope))),
+            #[cfg(feature = "impersonate")]
+            waiting: Arc::default(),
         }
     }
 
     /// The scope now. A caller keeps the `Arc` for one decision.
     #[must_use]
     pub fn current(&self) -> Arc<Scope> {
+        Polling::assert_none();
         Arc::clone(&self.slot.read().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Holds the live scope fixed while a caller makes and applies one
     /// security-sensitive decision. Scope replacement waits for this guard.
     pub(crate) fn lock_current(&self) -> RwLockReadGuard<'_, Arc<Scope>> {
+        Polling::assert_none();
         self.slot.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Judges with `allows` and, if it passes, runs `poll`, under one guard:
+    /// [`Self::replace`] comes wholly before the decision or after the poll.
+    /// `poll` is one nonblocking poll; the guard never outlives it (module
+    /// docs, "Lock order").
+    pub(crate) fn poll_allowed<T, E>(
+        &self,
+        allows: impl FnOnce(&Arc<Scope>) -> Result<(), E>,
+        poll: impl FnOnce() -> T,
+    ) -> Result<T, E> {
+        let scope = self.lock_current();
+        let _polling = Polling::begin();
+        allows(&scope)?;
+        let polled = poll();
+        drop(scope);
+        Ok(polled)
     }
 
     /// Puts `scope` in force from the next check on, and returns the scope it
     /// replaced. bn-3hf calls this after saving `config.toml`.
+    ///
+    /// bn-1wv04: once it returns, no request that has not started goes to a
+    /// destination `scope` does not cover (module docs).
     pub fn replace(&self, scope: Scope) -> Arc<Scope> {
+        Polling::assert_none();
         let mut slot = self.slot.write().unwrap_or_else(PoisonError::into_inner);
-        std::mem::replace(&mut *slot, Arc::new(scope))
+        let old = std::mem::replace(&mut *slot, Arc::new(scope));
+        // Under the slot's lock: two changes at once judge in their order.
+        #[cfg(feature = "impersonate")]
+        let withdrawn = self.withdraw(&slot);
+        drop(slot);
+        #[cfg(feature = "impersonate")]
+        for cancel in withdrawn {
+            cancel.wake_dispatch();
+        }
+        old
+    }
+
+    #[cfg(feature = "impersonate")]
+    fn waiting(&self) -> MutexGuard<'_, Vec<Weak<Waiting>>> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Decides the cancellation of every registered request that has not
+    /// started and that `scope` does not cover; returns those to wake.
+    #[cfg(feature = "impersonate")]
+    fn withdraw(&self, scope: &Scope) -> Vec<DispatchCancelHandle> {
+        let waiting: Vec<_> = self.waiting().iter().filter_map(Weak::upgrade).collect();
+        waiting.iter().filter_map(|w| w.judge(scope)).collect()
+    }
+}
+
+/// What an originated request's scope check passed, to judge it again
+/// (module docs, "A change while a request waits"). It holds the request's
+/// head, so its `Debug` shows nothing of it.
+#[derive(Clone)]
+pub(super) struct Scoped {
+    gate: Gate,
+    /// The scope that passed it: the one in force needs no second look.
+    passed: Arc<Scope>,
+    checked: Arc<Checked>,
+}
+
+struct Checked {
+    /// The request (a raw send: each its bytes read as) and its names.
+    requests: Vec<(Request, Extraction)>,
+    facts: ConnectionFacts,
+    destination: Destination,
+    /// A raw send: judged with no spelling rule.
+    raw: bool,
+}
+
+impl std::fmt::Debug for Scoped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Scoped").finish_non_exhaustive()
+    }
+}
+
+/// What a permit keeps of it: `None` for traffic that is not scope-bound.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Kept(pub(super) Option<Scoped>);
+
+/// Not part of a permit's identity, there or not: it repeats what the permit
+/// was given for.
+impl PartialEq for Kept {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Kept {}
+
+impl Scoped {
+    /// The check that passed, on `scope`. Not counted.
+    fn check(&self, scope: &Scope) -> Result<(), Refusal> {
+        let Checked {
+            requests,
+            facts,
+            destination,
+            raw,
+        } = &*self.checked;
+        requests.iter().try_for_each(|(request, names)| {
+            if *raw {
+                check_scope(scope, request, facts, destination, names)
+            } else {
+                check_originated_extracted(scope, request, facts, destination, names)
+            }
+        })
+    }
+
+    /// [`Self::check`] on `scope`, the one in force. Counted.
+    fn recheck(&self, scope: &Arc<Scope>) -> Result<(), Refusal> {
+        if Arc::ptr_eq(scope, &self.passed) {
+            return Ok(());
+        }
+        self.check(scope).map_err(|r| self.gate.refuse(r))
+    }
+}
+
+/// A request in the `impersonate` transport that a scope change can withdraw.
+#[cfg(feature = "impersonate")]
+struct Waiting {
+    scoped: Scoped,
+    cancel: Weak<dyn crate::stop::DispatchCancel>,
+    /// Why it was withdrawn. Set under this lock together with the
+    /// cancellation, so whoever sees the transport's error finds it.
+    refusal: Mutex<Option<Refusal>>,
+}
+
+#[cfg(feature = "impersonate")]
+impl Waiting {
+    fn refusal(&self) -> Option<Refusal> {
+        self.refusal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Withdraws the request if `scope` does not cover it and it has not
+    /// started. One that has started is not woken: it finishes.
+    fn judge(&self, scope: &Scope) -> Option<DispatchCancelHandle> {
+        let cancel = self.cancel.upgrade()?;
+        let refused = self.scoped.check(scope).err()?;
+        let mut refusal = self.refusal.lock().unwrap_or_else(PoisonError::into_inner);
+        if refusal.is_some() || cancel.cancel_dispatch() {
+            return None;
+        }
+        *refusal = Some(self.scoped.gate.refuse(refused));
+        drop(refusal);
+        Some(cancel)
+    }
+}
+
+/// A request's registration with the scope in force
+/// ([`Permit::hold_scope`]). Dropping it ends it.
+#[cfg(feature = "impersonate")]
+pub(crate) struct ScopeHold(Arc<Waiting>);
+
+#[cfg(feature = "impersonate")]
+impl ScopeHold {
+    /// The refusal of a request a scope change withdrew before it started.
+    pub(crate) fn refusal(&self) -> Option<Refusal> {
+        self.0.refusal()
+    }
+}
+
+#[cfg(feature = "impersonate")]
+impl Drop for ScopeHold {
+    fn drop(&mut self) {
+        let gone = Arc::as_ptr(&self.0);
+        let mut waiting = self.0.scoped.gate.scope().waiting();
+        if let Some(at) = waiting.iter().position(|w| w.as_ptr() == gone) {
+            waiting.swap_remove(at);
+        }
+    }
+}
+
+impl Permit {
+    /// Judges an originated request again if the scope has changed since its
+    /// check (module docs, "A change while a request waits"), to save work
+    /// for one that will be refused. Its start is [`Self::poll_start`].
+    ///
+    /// # Errors
+    ///
+    /// The scope refusal, counted.
+    pub(crate) fn recheck_scope(&self) -> Result<(), Refusal> {
+        self.scoped().map_or(Ok(()), |scoped| {
+            scoped.recheck(&scoped.gate.scope().current())
+        })
+    }
+
+    /// The start of a native request (module docs): the last scope decision
+    /// and `poll`, the one poll that writes its first byte, under one guard.
+    /// `poll` does not run when the scope refuses.
+    ///
+    /// # Errors
+    ///
+    /// The scope refusal, counted.
+    pub(crate) fn poll_start<T>(&self, poll: impl FnOnce() -> T) -> Result<T, Refusal> {
+        let Some(scoped) = self.scoped() else {
+            return Ok(poll());
+        };
+        // Asked before the guard is taken, so that the write asks the census
+        // again on its short path. A gate this closes refuses the write.
+        if let Some(ticket) = crate::browser::gate::current_ticket() {
+            let _ = ticket.allowed();
+        }
+        let scope = scoped.gate.scope();
+        scope.poll_allowed(|scope| scoped.recheck(scope), poll)
+    }
+
+    /// Lets a scope change withdraw this request through `cancel` until it
+    /// starts. Registered first and checked after, so no change is missed.
+    /// `None` for traffic that is not scope-bound.
+    ///
+    /// # Errors
+    ///
+    /// The scope in force refuses it already.
+    #[cfg(feature = "impersonate")]
+    pub(crate) fn hold_scope(
+        &self,
+        cancel: &DispatchCancelHandle,
+    ) -> Result<Option<ScopeHold>, Refusal> {
+        let Some(scoped) = self.scoped() else {
+            return Ok(None);
+        };
+        let hold = ScopeHold(Arc::new(Waiting {
+            scoped: scoped.clone(),
+            cancel: Arc::downgrade(cancel),
+            refusal: Mutex::default(),
+        }));
+        scoped.gate.scope().waiting().push(Arc::downgrade(&hold.0));
+        let scope = scoped.gate.scope().current();
+        if !Arc::ptr_eq(&scope, &scoped.passed) {
+            // Its task is here, so nobody waits to be woken.
+            hold.0.judge(&scope);
+        }
+        hold.refusal().map_or(Ok(Some(hold)), Err)
     }
 }
 
@@ -431,23 +769,30 @@ impl Gate {
     }
 
     /// The scope half of [`Gate::permit_for`]: nothing for relayed traffic,
-    /// [`check_originated`] on the current scope otherwise. Counted.
+    /// [`check_originated`] on the current scope otherwise, and what it
+    /// passed. Counted.
     pub(super) fn scope_check(
         &self,
         query: &GateQuery<'_>,
         extraction: &Extraction,
-    ) -> Result<(), Refusal> {
+    ) -> Result<Option<Scoped>, Refusal> {
         if query.provenance.is_relayed() {
-            return Ok(());
+            return Ok(None);
         }
-        check_originated_extracted(
-            &self.inner.scope.current(),
-            query.request,
-            query.facts,
-            query.destination,
-            extraction,
-        )
-        .map_err(|r| self.refuse(r))
+        let scoped = Scoped {
+            gate: self.clone(),
+            passed: self.inner.scope.current(),
+            checked: Arc::new(Checked {
+                requests: vec![(query.request.clone(), extraction.clone())],
+                facts: query.facts.clone(),
+                destination: query.destination.clone(),
+                raw: false,
+            }),
+        };
+        scoped
+            .check(&scoped.passed)
+            .map_err(|r| self.refuse(r))
+            .map(|()| Some(scoped))
     }
 
     /// The request-level check for a raw send (plan 6.2) of `bytes` to
@@ -478,12 +823,26 @@ impl Gate {
         let requests = raw_requests(bytes, self.now()).map_err(|r| self.refuse(r))?;
         let scope = self.inner.scope.current();
         let mut extraction = Extraction::default();
-        for request in &requests {
-            let names = extract_names(request, facts);
-            check_scope(&scope, request, facts, destination, &names).map_err(|r| self.refuse(r))?;
-            extraction.names.extend(names.names);
+        let mut checked = Vec::with_capacity(requests.len());
+        for request in requests {
+            let names = extract_names(&request, facts);
+            check_scope(&scope, &request, facts, destination, &names)
+                .map_err(|r| self.refuse(r))?;
+            extraction.names.extend(names.names.iter().cloned());
+            checked.push((request, names));
         }
-        self.check_request(&extraction, Provenance::Originated)
+        let mut permit = self.check_request(&extraction, Provenance::Originated)?;
+        permit.bind_scope(Some(Scoped {
+            gate: self.clone(),
+            passed: scope,
+            checked: Arc::new(Checked {
+                requests: checked,
+                facts: facts.clone(),
+                destination: destination.clone(),
+                raw: true,
+            }),
+        }));
+        Ok(permit)
     }
 }
 
@@ -1234,7 +1593,10 @@ mod differential {
                 provenance: &prov,
                 facts: &facts,
             };
-            prop_assert_eq!(gate.permit_for(&query), old_permit_for(gate, &query));
+            prop_assert_eq!(
+                gate.permit_for(&query),
+                old_permit_for(gate, &query)
+            );
             prop_assert_eq!(
                 gate.permit_raw(raw.as_bytes(), &d, &facts),
                 old_permit_raw(gate, raw.as_bytes(), &d, &facts)

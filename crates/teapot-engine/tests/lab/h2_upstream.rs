@@ -474,7 +474,7 @@ fn check_h2_open_cut(cut: OpenCut) {
     }
 }
 
-fn send(host: &str, index: usize, now: time::OffsetDateTime) -> Send {
+pub fn send(host: &str, index: usize, now: time::OffsetDateTime) -> Send {
     let mut headers = Headers::default();
     headers.push("Host", host);
     headers.push(b"x-opaque".as_slice(), b"\xe9".as_slice());

@@ -2915,7 +2915,7 @@ pub struct Admission {
 }
 
 impl Admission {
-    /// The request has its upstream connection (bn-2avz: the job
+    /// The request starts on its upstream connection (bn-2avz: the job
     /// listener): it counts as sent now, against the request budget and
     /// with its pass unit, so a job that ends while it is in flight (its
     /// region cancels the exchange before it settles) still has it in

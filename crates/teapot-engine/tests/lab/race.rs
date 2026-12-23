@@ -190,6 +190,8 @@ struct Wire {
     dials: Arc<AtomicUsize>,
     stall: Option<(usize, Arc<Stall>)>,
     refuse: Option<usize>,
+    /// bn-1wv04: `scope clear` once this dial is made.
+    clear: Option<(usize, Gate)>,
 }
 
 impl Wire {
@@ -261,6 +263,11 @@ impl Dial for Wire {
             return Err(DialError::Refused { addr });
         }
         let inner = Dial::dial(&self.net, cx, addr, timeout).await?;
+        if let Some((n, gate)) = &self.clear
+            && *n == conn
+        {
+            gate.scope().replace(Scope::default());
+        }
         Ok(Probe {
             inner,
             conn,
@@ -410,6 +417,8 @@ struct Opts {
     /// The Nth dial (0 based) has its writes stalled until the test opens it.
     stall_dial: Option<usize>,
     refuse_dial: Option<usize>,
+    /// The app leaves the scope once the Nth dial is made.
+    clear_dial: Option<usize>,
 }
 
 impl Opts {
@@ -420,6 +429,7 @@ impl Opts {
             origin: At::Testbed,
             stall_dial: None,
             refuse_dial: None,
+            clear_dial: None,
         }
     }
 
@@ -460,6 +470,7 @@ where
         origin,
         stall_dial,
         refuse_dial,
+        clear_dial,
     } = opts;
     let stall = Arc::new(Stall::default());
     let wire = Wire {
@@ -468,6 +479,7 @@ where
         dials: Arc::default(),
         stall: stall_dial.map(|n| (n, Arc::clone(&stall))),
         refuse: refuse_dial,
+        clear: clear_dial.map(|n| (n, gate.clone())),
     };
     let lab = Lab::new("race")
         .workers(2)
@@ -1298,6 +1310,37 @@ fn a_held_connection_that_dies_before_the_release_aborts_the_race_and_is_not_rep
     assert!(!ran.flows.is_empty());
     assert!(ran.flows.iter().all(|f| f.tagged("race-withheld")));
     assert!(ran.flows.iter().all(|f| !f.tagged("outcome-unknown")));
+}
+
+/// bn-1wv04: the last connection is made, no first byte is out: not started.
+#[test]
+fn a_race_whose_host_leaves_the_scope_once_it_is_connected_writes_nothing_and_uses_no_unit() {
+    let ran = run(
+        9,
+        Opts {
+            clear_dial: Some(9),
+            ..Opts::peer(Peer::http(HttpPeer::new().respond(OK)))
+        },
+        |cx, ctl| async move {
+            let job = ctl.job(&cx).await;
+            let jobref = job.job_ref();
+            let spec = RaceSpec::copies(&post(POST_TARGET), 10, "lab race");
+            let result = race(&cx, &ctl.sender, &ctl.allocator, &jobref, spec).await;
+            drop(job.finish(json!({})));
+            (result, ctl.net.clone(), ctl.peer.clone().expect("peer"))
+        },
+    );
+    let (result, net, peer) = ran.out;
+    let result = result.expect("the race was admitted");
+    assert!(
+        matches!(result.end, RaceEnd::Aborted { .. }),
+        "{:?}",
+        result.end
+    );
+    assert_eq!(result.released, 0);
+    assert_eq!(net.dials().len(), 10, "every connection was made");
+    assert_eq!(peer.bytes_received(), 0, "not one byte reached the peer");
+    assert_eq!(ran.left, Some(500), "no unit was used");
 }
 
 #[test]

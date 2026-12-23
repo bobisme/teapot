@@ -24,6 +24,7 @@ pub mod pipeline;
 pub mod refusal;
 pub mod relay;
 pub mod scope;
+pub(crate) mod start;
 pub mod status;
 pub mod watch;
 pub mod window;

@@ -160,9 +160,19 @@ pub struct Permit {
     /// source (module docs, "Spelling").
     noncanonical: Option<(NameSource, CanonicalName)>,
     provenance: Provenance,
+    /// bn-1wv04: what the scope check passed; `None` for relayed traffic.
+    scoped: super::scope::Kept,
 }
 
 impl Permit {
+    pub(super) fn bind_scope(&mut self, scoped: Option<super::scope::Scoped>) {
+        self.scoped = super::scope::Kept(scoped);
+    }
+
+    pub(super) const fn scoped(&self) -> Option<&super::scope::Scoped> {
+        self.scoped.0.as_ref()
+    }
+
     pub(super) fn bind_h2_authority(&mut self, authority: &[u8]) {
         self.h2_authority = Some(authority.to_vec());
     }
@@ -592,6 +602,7 @@ impl Gate {
                 .next()
                 .map(|(source, name)| (source, name.clone())),
             provenance,
+            scoped: super::scope::Kept::default(),
         };
         self.state_check(permit, provenance)
     }
@@ -999,6 +1010,7 @@ mod tests {
             has_address,
             noncanonical: None,
             provenance: Provenance::Originated,
+            scoped: crate::gate::scope::Kept::default(),
         }
     }
 

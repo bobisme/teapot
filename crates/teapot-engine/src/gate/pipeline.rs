@@ -124,7 +124,7 @@ impl Gate {
             extraction.include_h2_authority(authority);
         }
         let mut permit = self.check_request(&extraction, query.provenance.policy())?;
-        self.scope_check(&query, &extraction)?;
+        permit.bind_scope(self.scope_check(&query, &extraction)?);
         if let Some(authority) = authority {
             permit.bind_h2_authority(authority);
         }

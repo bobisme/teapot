@@ -394,7 +394,6 @@ impl<S> Backend<S> for ImpersonateBackend {
                 Ok(permit) => permit,
                 Err(why) => return Err(checked.refused(cx, why)),
             };
-            #[cfg_attr(not(feature = "test-hooks"), allow(unused_mut))]
             let mut stream = ImpersonateStream::new(
                 permit,
                 request,
@@ -404,7 +403,14 @@ impl<S> Backend<S> for ImpersonateBackend {
             #[cfg(feature = "test-hooks")]
             {
                 stream.pauses = self.stream_pauses.clone();
+                if let Some(pause) = &stream.pauses.for_stream(&stream).before_scope_hold {
+                    pause.arrive_and_wait();
+                }
             }
+            stream.scope = match checked.hold_scope(&stream.dispatch_cancel) {
+                Ok(hold) => hold,
+                Err(kind) => return Err(checked.failed_with(cx, kind)),
+            };
             #[cfg(feature = "test-hooks")]
             if let Some(pause) = &self.dispatch_pause {
                 pause.arrive_and_wait();
@@ -603,6 +609,8 @@ pub struct ImpersonateStream {
     group_bound: bool,
     ticket_bound: bool,
     lease_bound: bool,
+    /// bn-1wv04: a scope change withdraws the request until it starts.
+    scope: Option<crate::gate::scope::ScopeHold>,
     response: Arc<SharedResponse>,
     current: Option<(Vec<u8>, usize)>,
     /// bn-2xtfq: the TLS hello's ALPN offer (`Request::offers_http2`).
@@ -649,6 +657,9 @@ pub struct StreamPauses {
     /// bn-20hlw: before a request that has not started is cut by its own
     /// owner (dropped, or its wait ended), as opposed to by a control.
     pub before_unsent_cut: Option<DispatchPause>,
+    /// bn-1wv04: after the last scope check on the way here, before the
+    /// request is registered with the scope in force.
+    pub before_scope_hold: Option<DispatchPause>,
     /// bn-1ek8s: an ungated stream pauses too.
     pub ungated: bool,
 }
@@ -709,6 +720,7 @@ impl ImpersonateStream {
             group_bound: false,
             ticket_bound: false,
             lease_bound: false,
+            scope: None,
             response,
             current: None,
             gate_bound: GateBinding::Unchecked,
@@ -831,6 +843,11 @@ impl ImpersonateStream {
             pause.arrive_and_wait();
         }
         self.cancellation.cancel()
+    }
+
+    /// bn-1wv04: why a scope change withdrew the request, if one did.
+    pub(super) fn scope_refusal(&self) -> Option<crate::gate::Refusal> {
+        self.scope.as_ref()?.refusal()
     }
 
     pub(super) fn transaction_evidence(&self) -> TransactionEvidence {

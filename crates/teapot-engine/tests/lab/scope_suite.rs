@@ -30,33 +30,44 @@
 
 use std::fmt::Write as _;
 use std::future::Future;
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use asupersync::Cx;
-use asupersync::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use asupersync::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use asupersync::signal::ShutdownController;
 use asupersync::time::sleep;
-use hallpass::StateDir;
+use hallpass::{SpendOutcome, SpendRequest, StateDir};
 use teapot_api::registry::{CommandError, Exit};
 use teapot_core::flow::connection::HostEdit;
 use teapot_core::flow::{
     Body, Destination, Flow, FlowId, FlowState, Headers, HttpVersion, Origin, Provenance, Request,
-    RequestLine, Scheme, Timing, WireBytes,
+    RequestLine, Response, Scheme, Timing, WireBytes,
 };
 use teapot_core::scope::{Scope, ScopeEntry};
-use teapot_engine::allocator::{Allocator, COUNTER, SpendOn, StateDirSpender};
+use teapot_engine::allocator::{
+    Allocator, COUNTER, ChargeLog, Dedicated, DedicatedCharge, SpendOn, Spender, StateDirSpender,
+    UnitSource,
+};
 use teapot_engine::capture::bus::{BusConfig, EventBus};
+use teapot_engine::clock::SharedClock;
 use teapot_engine::dispatch::{ConnContext, ConnSettings, Dispatcher, MinterSlot};
 use teapot_engine::gate::load::{self, PassLocation, PassSource};
+use teapot_engine::gate::scope::ScopeSnapshot;
 use teapot_engine::gate::window::{RequestTime, Window};
 use teapot_engine::gate::{Gate, GateSettings, RelayPolicy};
 use teapot_engine::intercept::queue::{Decision, HeldFlow, InterceptQueue, RequestChange};
 use teapot_engine::intercept::{CheckError, EDITED_TAG, Intercept};
+use teapot_engine::jobs::listener::JobTraffic;
+use teapot_engine::jobs::{JobRecords, JobSpec, Jobs, JobsParts, MemoryRecords};
 use teapot_engine::listener::{self, ListenerStats, RegionMode, ServeConfig};
+use teapot_engine::lua::ops::http::send_all;
 use teapot_engine::obs::counters::Counters;
 use teapot_engine::pipeline::installed::{self, Installed};
 use teapot_engine::pipeline::provenance::{EDITED_CONTENT_TAG, EDITED_DESTINATION_TAG};
@@ -64,27 +75,34 @@ use teapot_engine::relay::http1::RelayParts;
 use teapot_engine::relay::loop_guard::OwnListeners;
 use teapot_engine::relay::timeouts::RelayTimeouts;
 use teapot_engine::replay::{
-    Message, ReplayClient, ReplayParts, ReplaySettings, Replayed, Send as Replay, SendError,
+    HookRefusal, HopSession, Message, ReplayClient, ReplayParts, ReplaySettings, Replayed,
+    Send as Replay, SendError, SessionHook,
 };
 use teapot_engine::rules::stage::{RULE_REFUSED_TAG, RulesStage};
 use teapot_engine::rules::{LoadContext, Rules};
 use teapot_engine::stop::{StopController, WorkKind};
+use teapot_engine::upstream::dial::{Dial, DialError};
 use teapot_lab::clock::LabClock;
 use teapot_lab::driver::{Lab, name_task};
-use teapot_lab::peer::{HttpPeer, Peer};
+use teapot_lab::peer::{HttpPeer, Peer, Step as PeerStep};
 use teapot_lab::resolver::{ScriptedResolver, Step};
 use teapot_lab::vnet::{NetStream, VirtualNet};
+use teapot_lua::ops::{HttpSend, HttpSendAll, JobId};
 use teapot_store::backup::GcGate;
 use teapot_store::blob::BlobConfig;
 use teapot_store::budget::{CaptureHandle, CaptureSupervisor, SupervisorParts, SystemProbes};
 use teapot_store::config::budget::BudgetConfig;
+use teapot_store::config::jobs::JobLimits;
 use teapot_store::config::{Config, SECTIONS};
 use teapot_store::import::har::{self, ImportLimits};
+use teapot_store::jobs::JobCounters;
 use teapot_store::open::open_read;
 use teapot_store::project::{Acquired, ProjectDir};
 use teapot_store::query::FlowReader;
 use teapot_store::writer::WriterConfig;
 use time::OffsetDateTime;
+
+use super::scope_seam::{WriteSeam, bounded_test};
 
 const PROXY: &str = "127.0.0.1:8080";
 
@@ -150,9 +168,19 @@ fn http(host: &str) -> Destination {
 /// Every peer a case could reach, so a wrong dial shows.
 const PEERS: [&str; 4] = [APP_IP, STAGING_IP, REDIR_IP, THIRD_IP];
 
-fn world() -> (VirtualNet, ScriptedResolver) {
+fn world(speaks_first: bool) -> (VirtualNet, ScriptedResolver) {
     let net = VirtualNet::new();
-    net.peer(sock(APP_IP, 80), Peer::http(HttpPeer::new().respond(OK)));
+    let app = if speaks_first {
+        let (begins, ends) = OK.split_at(9);
+        Peer::script([
+            PeerStep::write(begins),
+            PeerStep::read_until(b"\r\n\r\n"),
+            PeerStep::write(ends),
+        ])
+    } else {
+        Peer::http(HttpPeer::new().respond(OK))
+    };
+    net.peer(sock(APP_IP, 80), app);
     net.peer(
         sock(STAGING_IP, 80),
         Peer::http(HttpPeer::new().respond(STAGED)),
@@ -313,7 +341,126 @@ impl Store {
 
 // ---- the engine side -------------------------------------------------------------------
 
-type Client = ReplayClient<ScriptedResolver, VirtualNet>;
+/// bn-1wv04: the network, with a `scope clear` that comes when a request has
+/// its connection and none of its bytes is out: at the end of a dial, or at
+/// the pool's look at an idle connection. Nothing in the connector asks
+/// about the scope after either.
+#[derive(Clone)]
+struct Seam {
+    net: VirtualNet,
+    clears: ClearOnce,
+    /// The change comes once the server has said something instead.
+    speaks_first: bool,
+    in_write: Arc<WriteSeam>,
+}
+
+/// The scope to clear at the seam, once armed.
+type ClearOnce = Arc<Mutex<Option<ScopeSnapshot>>>;
+
+fn clear_now(clears: &ClearOnce) {
+    let armed = clears.lock().expect("seam").take();
+    if let Some(scope) = armed {
+        scope.replace(Scope::default());
+    }
+}
+
+impl Dial for Seam {
+    type Stream = SeamStream;
+
+    async fn dial(
+        &self,
+        cx: &Cx,
+        addr: SocketAddr,
+        timeout: Duration,
+    ) -> Result<SeamStream, DialError> {
+        let inner = self.net.dial(cx, addr, timeout).await?;
+        if self.speaks_first {
+            sleep(cx.now(), Duration::from_millis(10)).await;
+        } else {
+            clear_now(&self.clears);
+        }
+        Ok(SeamStream {
+            inner,
+            clears: Arc::clone(&self.clears),
+            speaks_first: self.speaks_first,
+            in_write: Arc::clone(&self.in_write),
+        })
+    }
+}
+
+struct SeamStream {
+    inner: NetStream,
+    clears: ClearOnce,
+    speaks_first: bool,
+    in_write: Arc<WriteSeam>,
+}
+
+impl AsyncRead for SeamStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.speaks_first {
+            clear_now(&self.clears);
+        }
+        let read = std::task::ready!(Pin::new(&mut self.inner).poll_read(cx, buf));
+        if self.speaks_first {
+            clear_now(&self.clears);
+        }
+        Poll::Ready(read)
+    }
+}
+
+impl AsyncWrite for SeamStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let in_write = Arc::clone(&self.in_write);
+        in_write.write(|| Pin::new(&mut self.inner).poll_write(cx, buf))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// The real ledger, and `scope clear` with each spend.
+#[derive(Debug)]
+struct ClearsScope {
+    ledger: StateDirSpender,
+    scope: ScopeSnapshot,
+}
+
+impl Spender for ClearsScope {
+    fn spend(
+        &self,
+        pass: &Path,
+        request: &SpendRequest,
+        now: OffsetDateTime,
+    ) -> Result<SpendOutcome, hallpass::Error> {
+        self.scope.replace(Scope::default());
+        self.ledger.spend(pass, request, now)
+    }
+
+    fn spend_charges(
+        &self,
+        pass: &Path,
+        request: &SpendRequest,
+        now: OffsetDateTime,
+    ) -> Result<SpendOutcome, hallpass::Error> {
+        self.scope.replace(Scope::default());
+        self.ledger.spend_charges(pass, request, now)
+    }
+}
+
+type Client = ReplayClient<ScriptedResolver, Seam>;
 
 #[derive(Clone)]
 struct Setup {
@@ -322,6 +469,15 @@ struct Setup {
     config: String,
     /// Imported before the engine starts (flows 1, 2, ...).
     imported: Vec<Flow>,
+    /// bn-1wv04: the scope is cleared while the first request waits for its
+    /// unit, so after its scope check.
+    cleared_at_spend: bool,
+    /// The proxy is a crawl job's listener.
+    job: bool,
+    /// The second look-up of the app takes this long.
+    slow_lookup: Option<Duration>,
+    /// The app begins its answer before it reads a request.
+    speaks_first: bool,
 }
 
 impl Setup {
@@ -330,6 +486,10 @@ impl Setup {
             scope,
             config: config.to_owned(),
             imported: Vec::new(),
+            cleared_at_spend: false,
+            job: false,
+            slow_lookup: None,
+            speaks_first: false,
         }
     }
 }
@@ -340,9 +500,24 @@ struct Ctl {
     net: VirtualNet,
     client: Client,
     intercept: Intercept,
+    clock: SharedClock,
+    scope: ScopeSnapshot,
+    allocator: Allocator,
+    clears: ClearOnce,
+    in_write: Arc<WriteSeam>,
 }
 
 impl Ctl {
+    /// The scope is cleared during the next write to a peer.
+    fn clear_in_the_write(&self) {
+        self.in_write.arm(self.scope.clone(), Scope::default());
+    }
+
+    /// The scope is cleared once the next request has its connection.
+    fn clear_once_connected(&self) {
+        *self.clears.lock().expect("seam") = Some(self.scope.clone());
+    }
+
     const fn queue(&self) -> &InterceptQueue {
         self.intercept.queue()
     }
@@ -366,6 +541,8 @@ struct Ran {
     flows: Vec<Flow>,
     net: VirtualNet,
     ledger: u64,
+    /// The job's counters, when the proxy was one's.
+    job: Option<JobCounters>,
 }
 
 #[allow(
@@ -377,7 +554,12 @@ where
     F: FnOnce(Cx, Ctl) -> Fut + std::marker::Send + 'static,
     Fut: Future<Output = Vec<Got>> + std::marker::Send + 'static,
 {
-    let (net, resolver) = world();
+    let (net, mut resolver) = world(setup.speaks_first);
+    if let Some(slow) = setup.slow_lookup {
+        let ip: IpAddr = APP_IP.parse().expect("ip");
+        resolver = ScriptedResolver::new()
+            .script(APP, [Step::answer([ip]), Step::answer([ip]).after(slow)]);
+    }
     let resolver = Arc::new(resolver);
     let store = Store::start(setup.imported.clone());
     let dir = tempfile::tempdir().expect("tempdir");
@@ -399,15 +581,31 @@ where
     // As the engine does at start (engine.rs, bn-1xl slot).
     gate.scope().replace(setup.scope.clone());
     let stop = StopController::new(gate.clone(), clock.clone());
-    let allocator = Allocator::with(
-        &gate,
-        &stop,
-        &clock,
-        Arc::new(StateDirSpender(StateDir::new(
-            dir.path().join("state").join("hallpass"),
-        ))),
-        SpendOn::Caller,
-    );
+    let ledger = StateDirSpender(StateDir::new(dir.path().join("state").join("hallpass")));
+    let spender: Arc<dyn Spender> = if setup.cleared_at_spend {
+        Arc::new(ClearsScope {
+            ledger,
+            scope: gate.scope().clone(),
+        })
+    } else {
+        Arc::new(ledger)
+    };
+    let allocator = Allocator::with(&gate, &stop, &clock, spender, SpendOn::Caller);
+    let jobs = setup.job.then(|| {
+        Jobs::new(JobsParts {
+            stop: stop.clone(),
+            window: Window::new(gate.clone(), stop.clone(), clock.clone(), TIME),
+            allocator: allocator.clone(),
+            clock: clock.clone(),
+            gate: gate.clone(),
+            scope: gate.scope().clone(),
+            instance: "scope-suite-lab".to_owned(),
+            limits: JobLimits::default(),
+            records: MemoryRecords::new() as Arc<dyn JobRecords>,
+            challenge_host_limit: 3,
+            challenge_solve: true,
+        })
+    });
     let bus = EventBus::new(BusConfig::default(), Counters::shared());
 
     // The stages, read as `config.toml` and compiled as the engine does.
@@ -436,6 +634,14 @@ where
         intercept.stage(),
     ));
 
+    let clears = ClearOnce::default();
+    let in_write = Arc::<WriteSeam>::default();
+    let dialer = Arc::new(Seam {
+        net: net.clone(),
+        clears: Arc::clone(&clears),
+        speaks_first: setup.speaks_first,
+        in_write: Arc::clone(&in_write),
+    });
     let listeners = OwnListeners::new(vec![addr(PROXY)]);
     let connector = RelayParts {
         shared: Some(listeners),
@@ -444,7 +650,7 @@ where
     .connector(
         &clock,
         &resolver,
-        &Arc::new(net.clone()),
+        &dialer,
         &ConnSettings {
             upstream_timeout: TIME.connect,
             ..ConnSettings::new(Duration::from_secs(5), Duration::from_secs(60))
@@ -464,6 +670,11 @@ where
         net: net.clone(),
         client,
         intercept,
+        clock: clock.clone(),
+        scope: gate.scope().clone(),
+        allocator: allocator.clone(),
+        clears,
+        in_write,
     };
 
     let capture = Some(store.handle());
@@ -491,7 +702,7 @@ where
                     ..ConnContext::new(
                         clock,
                         resolver,
-                        Arc::new(net.clone()),
+                        dialer,
                         ConnSettings {
                             upstream_timeout: Duration::from_secs(9),
                             ..ConnSettings::new(Duration::from_secs(5), Duration::from_secs(120))
@@ -500,6 +711,16 @@ where
                 }
                 .with_relay(RelayParts::new(Arc::clone(&gate), vec![addr(PROXY)]));
                 ctx.streaming.stages = stages;
+                let job = match &jobs {
+                    Some(jobs) => {
+                        let spec = JobSpec::new("crawl", serde_json::json!({}));
+                        let handle = jobs.start(&cx, spec).await.expect("job starts");
+                        let traffic = JobTraffic::new(handle.job_ref(), Origin::Crawl);
+                        ctx.job = Some(Arc::new(traffic));
+                        Some(handle)
+                    }
+                    None => None,
+                };
                 let ctx = Arc::new(ctx);
                 let shutdown = Arc::new(ShutdownController::new());
                 let mut rx = shutdown.subscribe();
@@ -531,11 +752,12 @@ where
                 shutdown.shutdown();
                 let report = serve.join(&cx).await.expect("serve task").expect("serve");
                 assert!(report.quiescent, "{report:?}");
+                let job = job.map(|job| job.finish(serde_json::json!({})).counters);
                 drop(ctx);
                 peers.stop(&cx).await;
-                out
+                (out, job)
             });
-    let out = lab.output;
+    let (out, job) = lab.output;
     let ledger = teapot_lab::ledger::spent(&pass, COUNTER).unwrap_or(0);
     let flows = store.flows();
     drop(dir);
@@ -544,6 +766,7 @@ where
         flows,
         net,
         ledger,
+        job,
     }
 }
 
@@ -1787,4 +2010,514 @@ fn assert_reply_sent(got: &Got) {
         panic!("not sent: {got:?}");
     };
     assert_eq!(hops.first().and_then(|h| h.0), Some(200), "{got:?}");
+}
+
+// ---- a scope change while a request waits (bn-1wv04) ------------------------------------
+
+/// A session that changes nothing.
+struct PlainSession;
+
+impl HopSession for PlainSession {
+    fn apply(&self, _: &mut Request, _: &Destination) -> Result<(), HookRefusal> {
+        Ok(())
+    }
+    fn learn(&self, _: &Request, _: &Response, _: &Destination) {}
+    fn name(&self) -> Option<&'static str> {
+        Some("plain")
+    }
+}
+
+/// The app is in scope at the check and no more once the unit is there.
+fn cleared_at_spend(config: &str) -> Setup {
+    Setup {
+        cleared_at_spend: true,
+        ..Setup::new(scope(&[APP]), config)
+    }
+}
+
+#[test]
+fn a_send_whose_host_leaves_the_scope_while_it_waits_for_its_unit_reaches_no_peer() {
+    let runs = run(&cleared_at_spend(""), |cx, ctl| async move {
+        vec![Got::of(
+            ctl.client
+                .send(&cx, &replay(request("GET", "/", APP), APP, None))
+                .await,
+        )]
+    });
+    assert_no_peer(&runs);
+    assert_command_refused(&runs[0].out[0], ADD_APP);
+}
+
+#[test]
+fn a_raw_send_whose_host_leaves_the_scope_while_it_waits_for_its_unit_reaches_no_peer() {
+    let runs = run(&cleared_at_spend(""), |cx, ctl| async move {
+        vec![Got::of(
+            ctl.client.send(&cx, &replay_raw(&get("/", APP), APP)).await,
+        )]
+    });
+    assert_no_peer(&runs);
+    assert_command_refused(&runs[0].out[0], ADD_APP);
+}
+
+#[test]
+fn a_session_send_whose_host_leaves_the_scope_while_it_waits_for_its_unit_reaches_no_peer() {
+    let runs = run(&cleared_at_spend(""), |cx, ctl| async move {
+        let mut send = replay(request("GET", "/", APP), APP, None);
+        send.session = Some(SessionHook(Arc::new(PlainSession)));
+        vec![Got::of(ctl.client.send(&cx, &send).await)]
+    });
+    assert_no_peer(&runs);
+    assert_command_refused(&runs[0].out[0], ADD_APP);
+}
+
+#[test]
+fn a_lua_send_all_whose_host_leaves_the_scope_at_its_first_unit_reaches_no_peer() {
+    let runs = run(&cleared_at_spend(""), |cx, ctl| async move {
+        let requests = ["/a", "/b", "/c"]
+            .map(|path| HttpSend {
+                method: "GET".to_owned(),
+                url: format!("http://{APP}{path}"),
+                headers: Vec::new(),
+                body: None,
+                follow: 0,
+                timeout: None,
+                script: None,
+                session: None,
+            })
+            .to_vec();
+        let batch = HttpSendAll {
+            requests,
+            concurrency: 2,
+        };
+        let sent = send_all(&cx, &ctl.client, &ctl.clock, JobId(1), batch).await;
+        let said = format!("{sent:?}");
+        assert!(said.matches("out-of-scope").count() >= 3, "{said}");
+        Vec::new()
+    });
+    assert_no_peer(&runs);
+}
+
+#[test]
+fn a_job_request_whose_host_leaves_the_scope_while_it_waits_for_its_unit_reaches_no_peer() {
+    let setup = Setup {
+        job: true,
+        ..cleared_at_spend("")
+    };
+    let runs = run(&setup, |_cx, ctl| async move {
+        vec![through_proxy(&ctl, &get("/", APP)).await]
+    });
+    assert_no_peer(&runs);
+    // The listener's own fixed 403, as for every refusal it makes.
+    assert!(
+        matches!(&runs[0].out[0], Got::Reply { status: 403, code, .. }
+            if code.as_deref() == Some("out-of-scope")),
+        "{:?}",
+        runs[0].out
+    );
+    assert_eq!(runs[0].flows[0].state, FlowState::Error);
+}
+
+#[test]
+fn a_mapped_request_whose_host_leaves_the_scope_while_it_waits_for_its_unit_reaches_no_peer() {
+    let rules = r#"
+[[rules]]
+name = "to-app"
+kind = "map-remote"
+filter = "host:third.example.net"
+to = "http://app.example.test"
+"#;
+    let runs = run(&cleared_at_spend(rules), |_cx, ctl| async move {
+        vec![through_proxy(&ctl, &get("/", THIRD)).await]
+    });
+    assert_no_peer(&runs);
+    assert_proxy_refused(&runs[0].out[0], ADD_APP);
+    assert_refused_flow(&runs[0].flows[0], Provenance::Originated, RefusedBy::Gate);
+}
+
+#[test]
+fn an_intercepted_request_resumed_after_its_host_left_the_scope_is_sent_only_unedited() {
+    let runs = run(
+        &Setup::new(scope(&[APP]), PAUSE_APP),
+        |cx, ctl| async move {
+            let mut got = Vec::new();
+            for edited in [true, false] {
+                ctl.scope.replace(scope(&[APP]));
+                let mut client = open_and_send(&ctl, &get("/", APP)).await;
+                let held = ctl.held(&cx).await;
+                ctl.scope.replace(Scope::default());
+                let decision = if edited {
+                    Decision::Request(Box::new(rebody("new")(&held)))
+                } else {
+                    Decision::Forward
+                };
+                ctl.queue().resume(held.id, decision).expect("resume");
+                got.push(read_reply(&mut client).await);
+            }
+            got
+        },
+    );
+    assert_proxy_refused(&runs[0].out[0], ADD_APP);
+    assert_reply(&runs[0].out[1], 200, "ok");
+    assert_eq!(dials(&runs[0]), [sock(APP_IP, 80)]);
+}
+
+/// The units after a request that was withdrawn at its unit, and again after
+/// one that was sent: the first gave its unit back, the second took it from
+/// the same block, and the stop notes the rest as unused.
+#[track_caller]
+fn assert_units(ctl: &Ctl, sent: u64) {
+    let units = ctl.allocator.status().expect("a request ceiling");
+    assert_eq!((units.handed, units.spent), (sent, Some(sent)), "{units:?}");
+    assert_eq!((units.blocks, units.drawn), (1, 10), "{units:?}");
+    assert_eq!(units.in_hand, 10 - sent, "{units:?}");
+    assert_eq!(units.left, Some(100 - sent), "{units:?}");
+    assert_eq!(ctl.allocator.unused_at_stop(), Some(10 - sent));
+}
+
+#[test]
+fn a_withdrawn_send_gives_its_unit_to_the_next() {
+    let runs = run(&cleared_at_spend(""), |cx, ctl| async move {
+        let send = replay(request("GET", "/", APP), APP, None);
+        let mut got = vec![Got::of(ctl.client.send(&cx, &send).await)];
+        assert_units(&ctl, 0);
+        ctl.scope.replace(scope(&[APP]));
+        got.push(Got::of(ctl.client.send(&cx, &send).await));
+        assert_units(&ctl, 1);
+        got
+    });
+    assert_command_refused(&runs[0].out[0], ADD_APP);
+    assert!(
+        matches!(runs[0].out[1], Got::Sent { .. }),
+        "{:?}",
+        runs[0].out
+    );
+    assert_eq!(runs[0].flows.len(), 1, "only what was sent is a flow");
+    assert_eq!(runs[0].ledger, 10, "one block");
+}
+
+/// One request withdrawn at its unit, one sent, both through the proxy.
+fn proxied_withdrawn_then_sent(setup: &Setup, host: &'static str) -> Vec<Ran> {
+    run(setup, move |_cx, ctl| async move {
+        let mut got = vec![through_proxy(&ctl, &get("/", host)).await];
+        assert_units(&ctl, 0);
+        ctl.scope.replace(scope(&[APP]));
+        got.push(through_proxy(&ctl, &get("/", host)).await);
+        assert_units(&ctl, 1);
+        got
+    })
+}
+
+#[test]
+fn a_withdrawn_job_request_is_a_refusal_and_gives_its_unit_to_the_next() {
+    let setup = Setup {
+        job: true,
+        ..cleared_at_spend("")
+    };
+    let runs = proxied_withdrawn_then_sent(&setup, APP);
+    let ran = &runs[0];
+    assert!(
+        matches!(&ran.out[0], Got::Reply { status: 403, code, .. }
+            if code.as_deref() == Some("out-of-scope")),
+        "{:?}",
+        ran.out
+    );
+    assert_reply(&ran.out[1], 200, "ok");
+    let job = ran.job.as_ref().expect("job");
+    assert_eq!(
+        (job.sent, job.units, job.refused, job.errors),
+        (1, 1, 1, 0),
+        "{job:?}"
+    );
+}
+
+#[test]
+fn a_withdrawn_mapped_request_gives_its_unit_to_the_next() {
+    let rules = r#"
+[[rules]]
+name = "to-app"
+kind = "map-remote"
+filter = "host:third.example.net"
+to = "http://app.example.test"
+"#;
+    let runs = proxied_withdrawn_then_sent(&cleared_at_spend(rules), THIRD);
+    assert_proxy_refused(&runs[0].out[0], ADD_APP);
+    assert_reply(&runs[0].out[1], 200, "ok");
+}
+
+/// Keeps nothing.
+struct NoLog;
+
+impl ChargeLog for NoLog {
+    fn charged<'a>(
+        &'a self,
+        _: &'a Cx,
+        _: DedicatedCharge,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + std::marker::Send + 'a>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+}
+
+/// `requests send --ref`: its debit is final (allocator docs, "dedicated").
+/// It stays the reference's and never becomes a shared unit.
+#[test]
+fn a_withdrawn_referenced_send_keeps_its_one_debit_and_takes_no_shared_unit() {
+    let runs = run(&cleared_at_spend(""), |cx, ctl| async move {
+        let mut send = replay(request("GET", "/", APP), APP, None);
+        send.units = UnitSource::Dedicated(Dedicated::new("lab", "ref", Box::new(NoLog)));
+        let got = Got::of(ctl.client.send(&cx, &send).await);
+        let units = ctl.allocator.status().expect("a request ceiling");
+        assert_eq!((units.blocks, units.in_hand), (0, 0), "{units:?}");
+        assert_eq!(units.left, Some(99), "{units:?}");
+        vec![got]
+    });
+    assert_no_peer(&runs);
+    assert_command_refused(&runs[0].out[0], ADD_APP);
+    assert_eq!(runs[0].ledger, 1);
+}
+
+/// A reused connection is looked up too: the pool is asked only for the
+/// addresses this look-up gave and the pass allows. The scope is judged
+/// again after it, right before the pool.
+#[test]
+fn a_request_for_a_pooled_connection_is_not_sent_once_its_path_leaves_the_scope() {
+    let setup = Setup {
+        job: true,
+        slow_lookup: Some(Duration::from_secs(1)),
+        ..Setup::new(scope(&[APP]), "")
+    };
+    for leaves in [true, false] {
+        let runs = run(&setup, move |cx, ctl| async move {
+            let mut c = open_and_send(&ctl, &get("/first", APP)).await;
+            let mut got = vec![read_reply(&mut c).await];
+            c.write_all(&get("/second", APP)).await.expect("write");
+            sleep(cx.now(), Duration::from_millis(100)).await;
+            if leaves {
+                ctl.scope.replace(Scope::default());
+            }
+            got.push(read_reply(&mut c).await);
+            got
+        });
+        let ran = &runs[0];
+        assert_reply(&ran.out[0], 200, "ok");
+        assert_eq!(dials(ran), [sock(APP_IP, 80)], "one connection");
+        let seen = ran.net.handle(sock(APP_IP, 80)).requests().len();
+        if leaves {
+            assert!(
+                matches!(ran.out[1], Got::Reply { status: 403, .. }),
+                "{:?}",
+                ran.out
+            );
+            assert_eq!(seen, 1);
+        } else {
+            assert_reply(&ran.out[1], 200, "ok");
+            assert_eq!(seen, 2, "the second reused it");
+        }
+    }
+}
+
+// ---- a scope change between the connection and the first byte (bn-1wv04) ---
+
+/// Sends one request whose host leaves the scope once it has its connection,
+/// then the same one back in scope: only the second reaches the peer, and
+/// only it uses a unit.
+#[track_caller]
+fn assert_withdrawn_once_connected(
+    send: impl Fn() -> Replay + Clone + std::marker::Send + 'static,
+) {
+    let runs = run(&Setup::new(scope(&[APP]), ""), move |cx, ctl| {
+        let send = send.clone();
+        async move {
+            ctl.clear_once_connected();
+            let mut got = vec![Got::of(ctl.client.send(&cx, &send()).await)];
+            assert_units(&ctl, 0);
+            ctl.scope.replace(scope(&[APP]));
+            got.push(Got::of(ctl.client.send(&cx, &send()).await));
+            assert_units(&ctl, 1);
+            got
+        }
+    });
+    let ran = &runs[0];
+    assert_command_refused(&ran.out[0], ADD_APP);
+    assert!(matches!(ran.out[1], Got::Sent { .. }), "{:?}", ran.out);
+    assert_eq!(ran.net.handle(sock(APP_IP, 80)).requests().len(), 1);
+}
+
+#[test]
+fn a_send_whose_host_leaves_the_scope_once_it_is_connected_is_not_sent() {
+    assert_withdrawn_once_connected(|| replay(request("GET", "/", APP), APP, None));
+}
+
+#[test]
+fn a_raw_send_whose_host_leaves_the_scope_once_it_is_connected_is_not_sent() {
+    assert_withdrawn_once_connected(|| replay_raw(&get("/", APP), APP));
+}
+
+#[test]
+fn a_session_send_whose_host_leaves_the_scope_once_it_is_connected_is_not_sent() {
+    assert_withdrawn_once_connected(|| {
+        let mut send = replay(request("GET", "/", APP), APP, None);
+        send.session = Some(SessionHook(Arc::new(PlainSession)));
+        send
+    });
+}
+
+/// Through the proxy: the first request is withdrawn on its fresh connection
+/// (`pooled` false) or on the connection an earlier one left in the pool; the
+/// next in scope is sent, on that same untouched connection.
+fn proxied_withdrawn_once_connected(setup: &Setup, host: &'static str, pooled: bool) -> Vec<Ran> {
+    let runs = run(setup, move |_cx, ctl| async move {
+        let sent = u64::from(pooled);
+        let mut got = Vec::new();
+        if pooled {
+            got.push(through_proxy(&ctl, &get("/", host)).await);
+        }
+        ctl.clear_once_connected();
+        got.push(through_proxy(&ctl, &get("/", host)).await);
+        assert_eq!(ctl.scope.current().entries().len(), 0, "the change came");
+        assert_units(&ctl, sent);
+        ctl.scope.replace(scope(&[APP]));
+        got.push(through_proxy(&ctl, &get("/", host)).await);
+        assert_units(&ctl, sent + 1);
+        got
+    });
+    let ran = &runs[0];
+    let sent = 1 + usize::from(pooled);
+    assert_eq!(ran.net.handle(sock(APP_IP, 80)).requests().len(), sent);
+    assert_eq!(dials(ran), [sock(APP_IP, 80)], "one connection, reused");
+    runs
+}
+
+#[test]
+fn a_job_request_whose_host_leaves_the_scope_once_it_is_connected_is_not_sent() {
+    let setup = Setup {
+        job: true,
+        ..Setup::new(scope(&[APP]), "")
+    };
+    for pooled in [false, true] {
+        let runs = proxied_withdrawn_once_connected(&setup, APP, pooled);
+        let ran = &runs[0];
+        let at = usize::from(pooled);
+        assert!(
+            matches!(&ran.out[at], Got::Reply { status: 403, code, .. }
+                if code.as_deref() == Some("out-of-scope")),
+            "{:?}",
+            ran.out
+        );
+        let sent = 1 + u64::from(pooled);
+        let job = ran.job.as_ref().expect("job");
+        assert_eq!(
+            (job.sent, job.units, job.refused, job.errors),
+            (sent, sent, 1, 0),
+            "{job:?}"
+        );
+    }
+}
+
+#[test]
+fn a_mapped_request_whose_host_leaves_the_scope_once_it_is_connected_is_not_sent() {
+    let rules = r#"
+[[rules]]
+name = "to-app"
+kind = "map-remote"
+filter = "host:third.example.net"
+to = "http://app.example.test"
+"#;
+    for pooled in [false, true] {
+        let setup = Setup::new(scope(&[APP]), rules);
+        let runs = proxied_withdrawn_once_connected(&setup, THIRD, pooled);
+        assert_proxy_refused(&runs[0].out[usize::from(pooled)], ADD_APP);
+    }
+}
+
+/// The scope is cleared while the request's first byte is being written: the
+/// change waits for that write, and the next request is refused.
+#[test]
+fn a_scope_change_waits_for_a_sends_first_write() {
+    bounded_test(scope_change_waits_for_a_sends_first_write_once);
+}
+
+fn scope_change_waits_for_a_sends_first_write_once() {
+    let runs = run(&Setup::new(scope(&[APP]), ""), |cx, ctl| async move {
+        let send = replay(request("GET", "/", APP), APP, None);
+        ctl.clear_in_the_write();
+        let mut got = vec![Got::of(ctl.client.send(&cx, &send).await)];
+        ctl.in_write.assert_waited();
+        got.push(Got::of(ctl.client.send(&cx, &send).await));
+        assert_units(&ctl, 1);
+        got
+    });
+    let ran = &runs[0];
+    assert!(matches!(ran.out[0], Got::Sent { .. }), "{:?}", ran.out);
+    assert_command_refused(&ran.out[1], ADD_APP);
+    assert_eq!(ran.net.handle(sock(APP_IP, 80)).requests().len(), 1);
+}
+
+/// The same through the proxy, on a job's listener.
+#[test]
+fn a_scope_change_waits_for_a_job_requests_first_write() {
+    bounded_test(scope_change_waits_for_a_job_requests_first_write_once);
+}
+
+fn scope_change_waits_for_a_job_requests_first_write_once() {
+    let setup = Setup {
+        job: true,
+        ..Setup::new(scope(&[APP]), "")
+    };
+    let runs = run(&setup, |_cx, ctl| async move {
+        ctl.clear_in_the_write();
+        let mut got = vec![through_proxy(&ctl, &get("/", APP)).await];
+        ctl.in_write.assert_waited();
+        got.push(through_proxy(&ctl, &get("/", APP)).await);
+        assert_units(&ctl, 1);
+        got
+    });
+    let ran = &runs[0];
+    assert_reply(&ran.out[0], 200, "ok");
+    assert!(
+        matches!(ran.out[1], Got::Reply { status: 403, .. }),
+        "{:?}",
+        ran.out
+    );
+    assert_eq!(ran.net.handle(sock(APP_IP, 80)).requests().len(), 1);
+}
+
+/// The first write stops for what the server said before any byte is out;
+/// the request goes out after that is read, so the scope is judged again. One
+/// refused then has cost no unit and is not counted sent (th-105pn3).
+#[test]
+fn a_request_whose_server_speaks_first_is_not_sent_once_its_host_leaves_the_scope() {
+    for leaves in [true, false] {
+        let setup = Setup {
+            job: true,
+            speaks_first: true,
+            ..Setup::new(scope(&[APP]), "")
+        };
+        let runs = run(&setup, move |_cx, ctl| async move {
+            if leaves {
+                ctl.clear_once_connected();
+            }
+            let got = vec![through_proxy(&ctl, &get("/", APP)).await];
+            assert_units(&ctl, u64::from(!leaves));
+            got
+        });
+        let ran = &runs[0];
+        let job = ran.job.as_ref().expect("job");
+        assert_eq!(
+            (job.sent, job.units, job.refused, job.errors),
+            if leaves { (0, 0, 1, 0) } else { (1, 1, 0, 0) },
+            "{job:?}"
+        );
+        let received = ran.net.handle(sock(APP_IP, 80)).bytes_received();
+        if leaves {
+            assert!(
+                matches!(ran.out[0], Got::Reply { status: 403, .. }),
+                "{:?}",
+                ran.out
+            );
+            assert_eq!(received, 0);
+        } else {
+            assert_reply(&ran.out[0], 200, "ok");
+            assert!(received > 0);
+        }
+    }
 }

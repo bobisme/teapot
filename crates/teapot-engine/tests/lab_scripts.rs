@@ -86,12 +86,20 @@ mod h2_race;
 mod h2_relay_open;
 #[path = "lab/h2_replay.rs"]
 mod h2_replay;
+// bn-1wv04: a request that waits on a shared connection is not sent out of scope.
+#[path = "lab/h2_scope_change.rs"]
+mod h2_scope_change;
+// bn-1wv04: scope changes against many starting requests, on real threads.
 #[path = "lab/h2_translation.rs"]
 mod h2_translation;
 #[path = "lab/h2_upstream.rs"]
 mod h2_upstream;
 #[path = "lab/reality_gaps.rs"]
 mod reality_gaps;
+#[path = "lab/scope_contention.rs"]
+mod scope_contention;
+#[path = "lab/scope_seam.rs"]
+mod scope_seam;
 // bn-rf42: a pass and ledger written under hallpass df90119 still read the same.
 #[path = "lab/hallpass_disk.rs"]
 mod hallpass_disk;
