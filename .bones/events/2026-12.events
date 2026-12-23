@@ -3385,3 +3385,6 @@
 1798067365897410	teapot-lead	itc:AQ		item.move	bn-2nl0c	{"reason":"fix: impersonated requests keep User-Agent and Connection: keep-alive where the client put them, and one without a User-Agent is sent without it (bn-2nl0c)","state":"done"}	blake3:f2uZ3ZG4YwXi6RRxKigGHGULhVyCjWdIZ3RWmElPYF0
 1798068055451148	teapot-lead	itc:AQ		item.move	bn-3ezv6	{"state":"doing"}	blake3:cNB_X6urF1YJwwp4IaUTexrSjeGX4t07ffGeRtSScdw
 1798068055467745	teapot-lead	itc:AQ		item.assign	bn-3ezv6	{"action":"assign","agent":"teapot-lead"}	blake3:fj31MIJZ7Vi157JV18oBV05kNk65381S95LWD6wFyv4
+1798068996674965	teapot-jend	itc:AQ		item.comment	bn-32x2b	{"body":"Fixed in a1d511188, with the same mistake in fuzz/content.rs and macros/verify.rs. The new tests fail on main; check-all queued."}	blake3:twn5cPMWmr0UczFSd5gQw4Sdqh8q93sAtG5QTe1feLA
+1798069571685193	teapot-lead	itc:AQ		item.move	bn-v362f	{"state":"doing"}	blake3:mNEMvjMoEHVLJ5Tv4_f9IODhwXzveE63nZIs2gJ6nEE
+1798069571846349	teapot-lead	itc:AQ		item.assign	bn-v362f	{"action":"assign","agent":"teapot-lead"}	blake3:iBSIHnDx2eBBwBnhgst1m8NalttJ_Glx2YvyfxnFJ2Q
