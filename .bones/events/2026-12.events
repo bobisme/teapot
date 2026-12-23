@@ -3212,3 +3212,9 @@
 1798012141220242	teapot-lead	itc:AQ		item.move	bn-3n727	{"reason":"fix: an engine whose lock file is deleted or replaced is still found, stopped or reported, never called not running; teapot stop reaches it, and projects remove keeps its store (bn-3n727)","state":"done"}	blake3:H7saoowaKmBfTq0vdgIuPwINeb05KXPRG2FA59kO11s
 1798012737702691	teapot-lead	itc:AQ		item.move	bn-2025i	{"state":"doing"}	blake3:X1OIasgZbhpdt4tvp4g0sXkS2ixTxDuyWglXLREU4iM
 1798012738606930	teapot-lead	itc:AQ		item.assign	bn-2025i	{"action":"assign","agent":"teapot-lead"}	blake3:LpysYz-PEbWhaVry18AOwQ49LoRNHSfWrI7T4jDu4Hc
+1798012846153497	teapot-jend	itc:AQ		item.comment	bn-do73m	{"body":"Progress: reproduced for a browser session that is closed and one whose command is dropped; fixed in listener.rs serve_with_drain (one CutGroup per listener). Full check next."}	blake3:umyGdS2FuzLM3_rkAl2OpA5QeEvKEwW5chyla8JTZQ4
+1798013364674788	teapot-lead	itc:AQ		item.comment	bn-do73m	{"body":"Review requested: cr-68c4gu, workspace: bn-do73m. Rite anchor 01MAGZ5A8KXCDTB5AW2WD9R00S."}	blake3:V8zlPCVoSmQ9c_UOt1LmcvB1dx2et3JvT34a3Di5VSk
+1798013573943702	teapot-lead	itc:AQ		item.comment	bn-do73m	{"body":"Completed by dispatched worker; reviewed by teapot-lead; security LGTM cr-68c4gu."}	blake3:_CGmR7Ho_ILMFWB-igxcWESMhqtHRgTN8LszEmbCEWg
+1798013573994589	teapot-lead	itc:AQ		item.move	bn-do73m	{"reason":"fix: a listener that ends while the engine runs, as a closed browser session's, sends none of its requests that wait for a host turn (bn-do73m)","state":"done"}	blake3:ev5Fba3c889WmCSIwsU5iOT7Ow02XB45lkI_hsca6jM
+1798014065891279	teapot-lead	itc:AQ		item.move	bn-2qgic	{"state":"doing"}	blake3:iN5VnqH-teANaAdTSG6vCimvDjuYeBjWNINi995L1o0
+1798014065905308	teapot-lead	itc:AQ		item.assign	bn-2qgic	{"action":"assign","agent":"teapot-lead"}	blake3:ulQwVUqubnSN2CjHESxJ-COx6MOnhpkmIwv2r79kQpI
