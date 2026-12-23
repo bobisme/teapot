@@ -17,7 +17,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -281,8 +281,6 @@ pub struct Setup<'a> {
     pass_ports: &'a [u16],
     /// `log.level`, when set.
     log: Option<&'a str>,
-    /// When the pass ends: a day from now when not set.
-    ends: Option<OffsetDateTime>,
 }
 
 impl<'a> Setup<'a> {
@@ -293,7 +291,6 @@ impl<'a> Setup<'a> {
             secret,
             pass_ports,
             log: None,
-            ends: None,
         }
     }
 }
@@ -335,7 +332,10 @@ impl Project {
         if let Some(level) = setup.log {
             project.ok(&["config", "set", "log.level", level]);
         }
-        project.write_pass(setup.pass_ports, setup.ends);
+        project.write_pass(
+            setup.pass_ports,
+            OffsetDateTime::now_utc() + time::Duration::days(1),
+        );
         let pass = project.pass_path().display().to_string();
         project.ok(&[
             "proxy",
@@ -361,7 +361,9 @@ impl Project {
         self.root().join("engagement.pass.toml")
     }
 
-    fn write_pass(&self, ports: &[u16], ends: Option<OffsetDateTime>) {
+    /// Writes the pass file whole (a rename), as an owner's edit: a running
+    /// engine never reads half of it.
+    fn write_pass(&self, ports: &[u16], ends: OffsetDateTime) {
         let stamp = |at: OffsetDateTime| {
             at.replace_nanosecond(0)
                 .expect("ns")
@@ -376,11 +378,39 @@ impl Project {
              operator = \"teapot tests\"\nvalid_from = {}\nvalid_until = {}\nrevoked = false\n\n\
              [[destination]]\nlabel = \"oob-server\"\naddress = \"127.0.0.1\"\nprotocol = \"tcp\"\nports = [{}]\n",
             stamp(now - time::Duration::hours(1)),
-            stamp(ends.unwrap_or(now + time::Duration::days(1))),
+            stamp(ends),
             ports.join(", "),
         );
-        fs::write(self.pass_path(), text).expect("pass");
-        fs::set_permissions(self.pass_path(), fs::Permissions::from_mode(0o600)).expect("chmod");
+        let tmp = self.pass_path().with_extension("tmp");
+        fs::write(&tmp, text).expect("pass");
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).expect("chmod");
+        fs::rename(&tmp, self.pass_path()).expect("rename");
+    }
+
+    /// The owner ends the running engine's window (an earlier
+    /// `valid_until`, which applies without a restart): returns that end
+    /// once the engine itself says the window ended. An engine that reads
+    /// the edit only after the end says the same, so no clock is raced.
+    fn end_window(&self, ports: &[u16]) -> OffsetDateTime {
+        // Whole seconds, as the pass file has them, and still to come.
+        let ends = OffsetDateTime::now_utc().replace_nanosecond(0).expect("ns")
+            + time::Duration::seconds(2);
+        self.write_pass(ports, ends);
+        let began = std::time::Instant::now();
+        loop {
+            let (exit, status, _) = self.json(&["proxy", "status"]);
+            assert_eq!(exit, 0, "{status:#}");
+            let latched = &status["health"]["stop"]["latched"];
+            if latched["reason"] == "pass-expired" {
+                return ends;
+            }
+            assert!(latched.is_null(), "another stop: {status:#}");
+            assert!(
+                began.elapsed() < GUARD,
+                "the engine never saw the window end: {status:#}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     pub fn run(&self, args: &[&str]) -> Output {
@@ -574,7 +604,6 @@ fn the_binding_mints_polls_twice_shows_and_exports_byte_exact() {
             secret: &secret,
             pass_ports: &[server.api.port()],
             log: None,
-            ends: None,
         },
     );
 
@@ -693,7 +722,6 @@ fn a_wrong_pin_refuses_every_command_that_reaches_the_server() {
             secret: &secret,
             pass_ports: &[server.api.port()],
             log: None,
-            ends: None,
         },
     );
     let (exit, status, _) = project.json(&["oob", "status"]);
@@ -737,7 +765,6 @@ fn a_removed_client_is_refused_with_the_way_back() {
             secret: &secret,
             pass_ports: &[server.api.port()],
             log: None,
-            ends: None,
         },
     );
     let (label, _) = mint(&project, "ssrf");
@@ -851,7 +878,6 @@ fn a_pass_that_does_not_list_the_server_refuses_every_reaching_command() {
             secret: &secret,
             pass_ports: &[other.local_addr().expect("addr").port()],
             log: None,
-            ends: None,
         },
     );
     for args in [
@@ -880,7 +906,6 @@ fn the_client_secret_appears_in_no_output_audit_or_log() {
             secret: &secret,
             pass_ports: &[server.api.port()],
             log: Some("trace"),
-            ends: None,
         },
     );
     let mut outputs = Vec::new();
@@ -961,8 +986,6 @@ struct Canned {
     status: u16,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
-    /// The answer is sent no sooner than this.
-    not_before: Option<OffsetDateTime>,
 }
 
 impl Canned {
@@ -971,7 +994,6 @@ impl Canned {
             status,
             headers: vec![("Content-Type".into(), "application/json".into())],
             body: serde_json::to_vec(value).expect("json"),
-            not_before: None,
         }
     }
 
@@ -984,7 +1006,6 @@ impl Canned {
                 teapot_oob::hex(&Sha256::digest(raw)),
             )],
             body: raw.to_vec(),
-            not_before: None,
         }
     }
 }
@@ -1067,12 +1088,6 @@ impl FakeApi {
             let handler = Arc::clone(&handler.lock().expect("handler"));
             handler(&request)
         };
-        if let Some(at) = answer.not_before {
-            let wait = at - OffsetDateTime::now_utc();
-            if wait.is_positive() {
-                std::thread::sleep(wait.unsigned_abs());
-            }
-        }
         let mut out = format!("HTTP/1.1 {} X\r\n", answer.status).into_bytes();
         for (name, value) in &answer.headers {
             out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
@@ -1113,9 +1128,8 @@ impl FakeApi {
             .count()
     }
 
-    /// A project bound to this API, its pass ending at `ends` (a day from
-    /// now when `None`).
-    fn project(&self, ends: Option<OffsetDateTime>) -> Project {
+    /// A project bound to this API.
+    fn project(&self) -> Project {
         Project::start_at(
             &self.origin(),
             &Setup {
@@ -1123,7 +1137,6 @@ impl FakeApi {
                 secret: FAKE_SECRET,
                 pass_ports: &[self.addr.port()],
                 log: None,
-                ends,
             },
         )
     }
@@ -1258,31 +1271,37 @@ fn stored_digests(project: &Project) -> Vec<(String, String, String)> {
         .collect()
 }
 
+/// bn-341az: the order comes from events, never from how long the setup
+/// takes: the API has read the list request, then the window ends and the
+/// engine says so, then the list is answered.
 #[test]
 fn a_window_that_ends_between_the_list_and_the_raw_fetch_refuses_the_fetch() {
     let api = FakeApi::start(mint_only());
-    // The pass ends on a whole second a few seconds from now.
-    let ends = (OffsetDateTime::now_utc() + time::Duration::seconds(7))
-        .replace_nanosecond(0)
-        .expect("ns");
-    let project = api.project(Some(ends));
+    let project = api.project();
     let (label, _) = mint(&project, "ssrf");
-    assert!(
-        OffsetDateTime::now_utc() < ends,
-        "the project took the whole window to start"
-    );
-    // The list is answered only after the window ended.
     let id = fresh_id();
     let raw = raw_request(&label, 10);
-    let inner = handler(vec![listed(&id, &label, &raw)], vec![(id.clone(), raw)]);
+    let inner = handler(vec![listed(&id, &label, &raw)], vec![(id, raw)]);
+    let (list_read, at_the_list) = mpsc::channel();
+    let (answer_it, may_answer) = mpsc::channel::<()>();
+    let may_answer = Mutex::new(may_answer);
     api.set(Arc::new(move |seen: &Seen| {
-        let mut answer = inner(seen);
         if !seen.target.ends_with("/raw") {
-            answer.not_before = Some(ends + time::Duration::seconds(1));
+            let _ = list_read.send(());
+            // An error is a test that failed already: answer, so it ends.
+            let _ = may_answer.lock().expect("may answer").recv_timeout(GUARD);
         }
-        answer
+        inner(seen)
     }));
-    let (exit, value, _) = project.json(&["oob", "poll"]);
+    let (ends, (exit, value, _)) = std::thread::scope(|scope| {
+        // Owned here: a failure below drops it and frees the API's answer.
+        let answer_it = answer_it;
+        let poll = scope.spawn(|| project.json(&["oob", "poll"]));
+        at_the_list.recv_timeout(GUARD).expect("the list request");
+        let ends = project.end_window(&[api.addr.port()]);
+        answer_it.send(()).expect("the API waits to answer");
+        (ends, poll.join().expect("the poll"))
+    });
     assert_eq!(exit, 4, "{value:#}");
     assert_eq!(reason(&value), "expired", "{value:#}");
     let seen = api.seen();
@@ -1290,6 +1309,8 @@ fn a_window_that_ends_between_the_list_and_the_raw_fetch_refuses_the_fetch() {
         seen.iter().all(|s| s.at < ends),
         "a request reached the API after the window ended: {seen:#?}"
     );
+    // The mint and the one list; no raw fetch.
+    assert_eq!(seen.len(), 2, "{seen:#?}");
     assert_eq!(api.raw_fetches(), 0, "{seen:#?}");
     assert_eq!(project.stored(), Vec::<(String, String)>::new());
 }
@@ -1297,7 +1318,7 @@ fn a_window_that_ends_between_the_list_and_the_raw_fetch_refuses_the_fetch() {
 /// A project that minted two labels on the fake API and copied one
 /// interaction under the first: (project, labels, id, raw bytes).
 fn holding_one(api: &FakeApi) -> (Project, [String; 2], String, Vec<u8>) {
-    let project = api.project(None);
+    let project = api.project();
     let first = mint(&project, "ssrf").0;
     let second = mint(&project, "ssrf").0;
     let id = fresh_id();
@@ -1351,7 +1372,7 @@ fn polls_changed(
 #[test]
 fn a_listing_without_source_verified_reads_as_unknown() {
     let api = FakeApi::start(mint_only());
-    let project = api.project(None);
+    let project = api.project();
     let (label, _) = mint(&project, "ssrf");
     let id = fresh_id();
     let raw = raw_request(&label, 4);
@@ -1437,7 +1458,7 @@ fn a_held_id_listed_under_another_owned_label_is_changed_evidence() {
 #[test]
 fn a_page_longer_than_asked_is_refused_before_any_fetch() {
     let api = FakeApi::start(mint_only());
-    let project = api.project(None);
+    let project = api.project();
     let (label, _) = mint(&project, "ssrf");
     let raw = raw_request(&label, 4);
     let page: Vec<_> = (0..=100)
@@ -1455,7 +1476,7 @@ fn a_page_longer_than_asked_is_refused_before_any_fetch() {
 #[test]
 fn an_advertised_raw_length_past_the_wire_limit_is_refused_before_the_fetch() {
     let api = FakeApi::start(mint_only());
-    let project = api.project(None);
+    let project = api.project();
     let (label, _) = mint(&project, "ssrf");
     let id = fresh_id();
     let raw = raw_request(&label, 4);
@@ -1472,7 +1493,7 @@ fn an_advertised_raw_length_past_the_wire_limit_is_refused_before_the_fetch() {
 #[test]
 fn a_raw_answer_longer_than_advertised_is_refused_unread() {
     let api = FakeApi::start(mint_only());
-    let project = api.project(None);
+    let project = api.project();
     let (label, _) = mint(&project, "ssrf");
     let id = fresh_id();
     let raw = raw_request(&label, 4);
@@ -1511,7 +1532,7 @@ fn error_answer(status: u16, code: &str, message: &str) -> Canned {
 #[test]
 fn an_error_answer_to_a_raw_fetch_is_mapped_whatever_the_listed_length() {
     let api = FakeApi::start(mint_only());
-    let project = api.project(None);
+    let project = api.project();
     let (label, _) = mint(&project, "ssrf");
     // Listed with one raw byte: every error body below is longer.
     let id = fresh_id();
@@ -1570,7 +1591,7 @@ fn an_error_answer_to_a_raw_fetch_is_mapped_whatever_the_listed_length() {
 fn a_page_past_the_byte_budget_is_written_as_it_is_fetched() {
     use teapot_engine::commands::oob::POLL_BATCH_BYTES;
     let api = FakeApi::start(mint_only());
-    let project = api.project(None);
+    let project = api.project();
     let (label, _) = mint(&project, "ssrf");
     // A full page whose raw bytes sum past the budget.
     let raw = raw_request(&label, 60 * 1024);
