@@ -1,6 +1,6 @@
 //! bn-11lrl: a browser's CORS preflight on a host sent with the impersonate
 //! backend. The server must see the client's own requests: nothing the
-//! browser profile adds, and nothing of the client's lost or changed.
+//! browser profile adds, and nothing of the client's lost, moved or changed.
 
 #![cfg(feature = "impersonate")]
 
@@ -195,6 +195,7 @@ fn fields(list: &[(&str, &str)]) -> Fields {
 /// What Chrome sends before a cross-origin POST of JSON, without Host.
 fn preflight() -> Fields {
     fields(&[
+        ("Connection", "keep-alive"),
         ("Accept", "*/*"),
         ("Access-Control-Request-Method", "POST"),
         ("Access-Control-Request-Headers", "content-type,x-csrf"),
@@ -212,6 +213,7 @@ fn preflight() -> Fields {
 /// The POST that follows it, as `fetch()` sends it.
 fn fetch(method: &str) -> Fields {
     let mut list = fields(&[
+        ("Connection", "keep-alive"),
         ("sec-ch-ua-platform", "\"Linux\""),
         ("User-Agent", UA),
         (
@@ -229,7 +231,7 @@ fn fetch(method: &str) -> Fields {
         ("Accept-Language", "en-GB,en;q=0.9"),
     ]);
     if method == "POST" {
-        list.insert(0, ("Content-Length".into(), "9".into()));
+        list.insert(1, ("Content-Length".into(), "9".into()));
         list.push(("X-Csrf".into(), "t1".into()));
         list.push(("Content-Type".into(), "application/json".into()));
     }
@@ -408,17 +410,11 @@ fn relayed(address: SocketAddr, requests: &[String], before: Before) -> Relayed 
     }
 }
 
-/// What the server must have read: the client's fields, whole. The backend
-/// writes Host first and User-Agent last, whatever place the client gave it
-/// (bn-2nl0c is to keep the client's place).
+/// What the server must have read: the client's fields, whole and in the
+/// client's order (bn-2nl0c). HTTP/2 has no Connection.
 fn expected(alpn: &[u8], address: SocketAddr, line: (&str, &str), list: &Fields) -> Fields {
     let (method, path) = line;
     let authority = format!("{HOST}:{}", address.port());
-    let (agent, rest): (Fields, Fields) = list
-        .iter()
-        .cloned()
-        .partition(|(name, _)| name == "User-Agent");
-    let sent = rest.into_iter().chain(agent);
     if alpn == b"h2" {
         let mut out = fields(&[
             (":method", method),
@@ -426,13 +422,75 @@ fn expected(alpn: &[u8], address: SocketAddr, line: (&str, &str), list: &Fields)
             (":scheme", "https"),
             (":path", path),
         ]);
-        out.extend(sent.map(|(name, value)| (name.to_ascii_lowercase(), value)));
+        let sent = list.iter().filter(|(name, _)| name != "Connection");
+        out.extend(sent.map(|(name, value)| (name.to_ascii_lowercase(), value.clone())));
         return out;
     }
     let line = format!("{method} {path} HTTP/1.1");
     let mut out = fields(&[("", &line), ("Host", &authority)]);
-    out.extend(sent);
+    out.extend(list.iter().cloned());
     out
+}
+
+/// bn-2nl0c: a client that is no browser. Its fields go out as it wrote
+/// them, none is added, and what its Connection says ends here: `close`
+/// becomes keep-alive, as on native, and a field it names is not sent.
+#[test]
+fn a_plain_clients_fields_keep_their_order_and_connection_ends_at_the_proxy() {
+    let cases = [
+        // No User-Agent, no Connection.
+        (
+            fields(&[("X-b", "1"), ("accept", "*/*"), ("X-A", "2")]),
+            fields(&[("X-b", "1"), ("accept", "*/*"), ("X-A", "2")]),
+        ),
+        // curl: its User-Agent names no browser.
+        (
+            fields(&[("User-Agent", "curl/8.17.0"), ("Accept", "*/*")]),
+            fields(&[("User-Agent", "curl/8.17.0"), ("Accept", "*/*")]),
+        ),
+        (
+            fields(&[
+                ("X-Hop", "secret"),
+                ("Accept", "*/*"),
+                ("Connection", "keep-alive, X-Hop"),
+                ("Keep-Alive", "timeout=5"),
+                // th-xl1jzq: a proxy's fields end here, named or not.
+                ("Proxy-Authorization", "Basic c2VjcmV0"),
+                ("proxy-authentication-info", "nextnonce=secret"),
+                ("User-Agent", UA),
+                ("X-Last", "1"),
+            ]),
+            fields(&[
+                ("Accept", "*/*"),
+                ("Connection", "keep-alive"),
+                ("User-Agent", UA),
+                ("X-Last", "1"),
+            ]),
+        ),
+        (
+            fields(&[("Accept", "*/*"), ("Connection", "close"), ("X-Last", "1")]),
+            fields(&[
+                ("Accept", "*/*"),
+                ("Connection", "keep-alive"),
+                ("X-Last", "1"),
+            ]),
+        ),
+    ];
+    for alpn in [&b"http/1.1"[..], b"h2"] {
+        for (sent, want) in &cases {
+            let (address, log) = server(alpn);
+            let request = wire(address, "GET", &url(address, "/"), sent, "");
+            let out = relayed(address, &[request], Before::Nothing);
+            assert!(
+                out.replies[0].starts_with("HTTP/1.1 200"),
+                "{:?}",
+                out.replies
+            );
+            let seen = log.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            let seen: Vec<Fields> = seen.into_iter().map(|seen| seen.fields).collect();
+            assert_eq!(seen, [expected(alpn, address, ("GET", "/"), want)]);
+        }
+    }
 }
 
 /// The preflight, the POST it asks for, a GET, an OPTIONS with a body, and

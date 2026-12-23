@@ -270,8 +270,7 @@ fn request(gate: &AuthorizationGate, address: SocketAddr, insecure: bool) -> Req
         checked_addr: address,
         host_header: "parity.test".to_owned(),
         path_and_query: "/".to_owned(),
-        user_agent: CHROME_UA.to_owned(),
-        headers: Vec::new(),
+        headers: vec![("User-Agent".to_owned(), CHROME_UA.to_owned())],
         accept_invalid_certificate: insecure,
     };
     Request {
@@ -443,8 +442,10 @@ fn checked_address_and_profile_control_the_client_hello() {
             checked_addr,
             host_header: "host-is-separate.example:8443".to_owned(),
             path_and_query: format!("/{PATH_MARKER}?token={QUERY_MARKER}"),
-            user_agent: FIREFOX_UA.to_owned(),
-            headers: vec![("Cookie".to_owned(), format!("session={HEADER_MARKER}"))],
+            headers: vec![
+                ("User-Agent".to_owned(), FIREFOX_UA.to_owned()),
+                ("Cookie".to_owned(), format!("session={HEADER_MARKER}")),
+            ],
             accept_invalid_certificate: true,
         };
         let request = Request {
@@ -480,8 +481,7 @@ fn checked_address_and_profile_control_the_client_hello() {
             checked_addr,
             host_header: "host-is-separate.example:8443".to_owned(),
             path_and_query: "/".to_owned(),
-            user_agent: CHROME_UA.to_owned(),
-            headers: Vec::new(),
+            headers: vec![("User-Agent".to_owned(), CHROME_UA.to_owned())],
             accept_invalid_certificate: true,
         };
         let request = Request {
@@ -563,8 +563,7 @@ fn profile_hello(profile: BrowserProfile) -> Vec<u8> {
             checked_addr,
             host_header: format!("sni.test:{}", checked_addr.port()),
             path_and_query: "/app/challenge/fingerprint".to_owned(),
-            user_agent,
-            headers: Vec::new(),
+            headers: vec![("User-Agent".to_owned(), user_agent)],
             accept_invalid_certificate: true,
         };
         let request = Request {
@@ -700,8 +699,10 @@ fn send_recorded(
         checked_addr: address,
         host_header: host.clone(),
         path_and_query: "/h2?probe=1".to_owned(),
-        user_agent: user_agent.to_owned(),
-        headers: vec![("Accept".to_owned(), "text/html".to_owned())],
+        headers: vec![
+            ("User-Agent".to_owned(), user_agent.to_owned()),
+            ("Accept".to_owned(), "text/html".to_owned()),
+        ],
         accept_invalid_certificate: false,
     };
     let request = Request {
@@ -1009,8 +1010,7 @@ fn h2_request(gate: &AuthorizationGate, address: SocketAddr, path: &str) -> Requ
         checked_addr: address,
         host_header: format!("parity.test:{}", address.port()),
         path_and_query: path.to_owned(),
-        user_agent: CHROME_UA.to_owned(),
-        headers: Vec::new(),
+        headers: vec![("User-Agent".to_owned(), CHROME_UA.to_owned())],
         accept_invalid_certificate: false,
     };
     Request {

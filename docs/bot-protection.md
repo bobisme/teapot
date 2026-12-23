@@ -142,9 +142,17 @@ and OPTIONS, so a browser's CORS preflight works. It refuses:
 - every request while teapot itself uses an upstream proxy (see
   [Behind an upstream proxy](#behind-an-upstream-proxy))
 
-**Headers.** Header order follows the browser profile, not the request. A name
-that repeats (`Cookie`, a custom `X-A`) keeps every value in the order given,
-but the values stay together at the profile's place for that name.
+**Headers.** Headers go out in the request's own order, after `Host`, and the
+browser profile adds none. So a browser that uses teapot as its proxy keeps the
+order it is known by. A replay, a job or a client such as curl keeps its own
+order too, which no browser may use, and a request without a `User-Agent` is
+sent without one. A name that repeats (`Cookie`, a custom `X-A`) keeps every
+value in the order given, but the values stay together at the name's first
+place. Over HTTP/1.1 a request that came with a `Connection` header is sent with
+`Connection: keep-alive` in the same place, whatever the header said, as on
+native. The other fields it named are not sent, except `Host` and the body's
+`Content-Length` or `Transfer-Encoding`, which every request keeps. Over HTTP/2
+there is no `Connection`.
 
 **Bodies.** Teapot holds the whole body before it sends it. The body goes out
 under the request's own `Content-Length`, or chunked when the request is

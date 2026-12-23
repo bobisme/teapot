@@ -46,8 +46,8 @@ The impersonate backend is a reachability aid with narrow limits:
 - It offers HTTP/2 with the profile's fingerprint only when the Host field is
   the TLS name (with the port unless it is 443). Any other Host field gets
   HTTP/1.1.
-- Header order follows the browser profile. A repeated header name (`Cookie`)
-  keeps every value in order.
+- Header order is the request's own, after `Host`. A repeated header name
+  (`Cookie`) keeps every value in order.
 
 `[challenge] auto-impersonate` is off by default, so a challenge does not switch
 a host. The first challenge prints the command that does. Bodies, HTTP/2,

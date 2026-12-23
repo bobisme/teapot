@@ -617,18 +617,23 @@ fn checked_scope(
     };
     let mut headers = Vec::with_capacity(request.headers.len());
     for header in &request.headers {
-        if [
-            b"host".as_slice(),
-            b"user-agent",
-            b"connection",
-            b"proxy-connection",
-            b"keep-alive",
-            b"trailer",
-            b"upgrade",
-            b"te",
-        ]
-        .iter()
-        .any(|reserved| header.name().eq_ignore_ascii_case(reserved))
+        // bn-2nl0c: the head is already written for the next hop, so the
+        // fields the client's Connection named are gone and it says no more
+        // than keep-alive.
+        let keep_alive =
+            header.is(b"connection") && header.value().eq_ignore_ascii_case(b"keep-alive");
+        if !keep_alive
+            && [
+                b"host".as_slice(),
+                b"connection",
+                b"proxy-connection",
+                b"keep-alive",
+                b"trailer",
+                b"upgrade",
+                b"te",
+            ]
+            .iter()
+            .any(|reserved| header.name().eq_ignore_ascii_case(reserved))
         {
             continue;
         }
@@ -656,7 +661,6 @@ fn checked_scope(
         checked_addr: checked.addr(),
         host_header: host.to_owned(),
         path_and_query: path_and_query.to_owned(),
-        user_agent: user_agent.to_owned(),
         headers,
         accept_invalid_certificate: checked.accept_invalid_certificate(),
     };
@@ -1775,6 +1779,19 @@ mod tests {
         Ok(body)
     }
 
+    /// th-xl1jzq: the transport's own guard refuses every hop-by-hop field
+    /// that the serializer removes, so neither list can miss one alone.
+    #[test]
+    fn the_transport_reserves_every_hop_by_hop_field_of_the_serializer() {
+        for name in teapot_core::codec::serialize::HOP_BY_HOP {
+            let name = std::str::from_utf8(name).expect("a text name");
+            assert!(
+                teapot_impersonate::RESERVED_HEADERS.contains(&name),
+                "{name}"
+            );
+        }
+    }
+
     /// bn-1x3zm with bn-11fnb: repeated header names are sent, but a
     /// repeated framing header is still refused (exactly one, or none).
     #[test]
@@ -2077,7 +2094,6 @@ mod tests {
             checked_addr: address,
             host_header: "turns.example.test".to_owned(),
             path_and_query: "/".to_owned(),
-            user_agent: String::new(),
             headers: Vec::new(),
             accept_invalid_certificate: false,
         };

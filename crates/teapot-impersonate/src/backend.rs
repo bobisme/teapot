@@ -930,10 +930,23 @@ pub struct RequestScope {
     pub checked_addr: SocketAddr,
     pub host_header: String,
     pub path_and_query: String,
-    pub user_agent: String,
+    /// The request's fields but Host, in the order they are sent. Of the
+    /// connection's own fields only `Connection: keep-alive` may be here
+    /// (bn-2nl0c): HTTP/1.1 sends it in its place, HTTP/2 never does.
     pub headers: Vec<(String, String)>,
     /// Test support only. Production must leave certificate verification on.
     pub accept_invalid_certificate: bool,
+}
+
+impl RequestScope {
+    /// The value of the request's `User-Agent`; empty without one.
+    #[must_use]
+    pub fn user_agent(&self) -> &str {
+        self.headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+            .map_or("", |(_, value)| value)
+    }
 }
 
 impl fmt::Debug for RequestScope {
@@ -947,7 +960,6 @@ impl fmt::Debug for RequestScope {
             .field("checked_addr", &self.checked_addr)
             .field("host_header", &"<redacted>")
             .field("path_and_query", &"<redacted>")
-            .field("user_agent", &"<redacted>")
             .field("headers", &RedactedHeaders(self.headers.len()))
             .field(
                 "accept_invalid_certificate",
@@ -2414,7 +2426,6 @@ fn wreq_request(
     if !http2 {
         builder = builder.header("Host", request.scope.host_header.as_str());
     }
-    builder = builder.header("User-Agent", request.scope.user_agent.as_str());
     order.insert("Host");
     for (name, value) in &request.scope.headers {
         let parsed_name = wreq::header::HeaderName::from_bytes(name.as_bytes())
@@ -2424,7 +2435,6 @@ fn wreq_request(
         order.insert(name.clone());
         builder = builder.header(parsed_name, parsed_value);
     }
-    order.insert("User-Agent");
     Ok((builder, order))
 }
 
@@ -2723,6 +2733,24 @@ fn validate_authorization(
     Ok(())
 }
 
+/// The fields [`RequestScope::headers`] may not hold, in lower case.
+///
+/// Host has its own field; the others belong to one connection or a proxy.
+/// `Connection` alone has an exception, `keep-alive`. The engine tests that
+/// every hop-by-hop field its own serializer removes is here (th-xl1jzq).
+pub const RESERVED_HEADERS: &[&str] = &[
+    "host",
+    "connection",
+    "proxy-connection",
+    "keep-alive",
+    "trailer",
+    "upgrade",
+    "te",
+    "proxy-authorization",
+    "proxy-authenticate",
+    "proxy-authentication-info",
+];
+
 fn validate_request_scope(request: &RequestScope) -> Result<(), String> {
     if !matches!(request.scheme.as_str(), "http" | "https") {
         return Err("scheme must be http or https".to_owned());
@@ -2735,7 +2763,7 @@ fn validate_request_scope(request: &RequestScope) -> Result<(), String> {
     if http2_authority(request).is_some() {
         checked_wire_uri(request, true)?;
     }
-    let selected = profile_for_request(&request.user_agent, &request.headers, request.profile)?;
+    let selected = profile_for_request(request.user_agent(), &request.headers, request.profile)?;
     if selected != request.profile {
         return Err("browser profile does not match the User-Agent family and major".to_owned());
     }
@@ -2743,25 +2771,20 @@ fn validate_request_scope(request: &RequestScope) -> Result<(), String> {
         return Err("invalid certificates may be accepted only for loopback tests".to_owned());
     }
     validate_host_header(&request.host_header)?;
-    wreq::header::HeaderValue::from_str(&request.user_agent)
-        .map_err(|error| format!("invalid User-Agent header: {error}"))?;
+    let (mut agents, mut connections) = (0, 0);
     for (name, value) in &request.headers {
         wreq::header::HeaderName::from_bytes(name.as_bytes())
             .map_err(|error| format!("header name {name:?} is not valid ({error})"))?;
-        if [
-            "host",
-            "user-agent",
-            "connection",
-            "proxy-connection",
-            "keep-alive",
-            "trailer",
-            "upgrade",
-            "te",
-            "proxy-authorization",
-            "proxy-authenticate",
-        ]
-        .iter()
-        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+        agents += usize::from(name.eq_ignore_ascii_case("user-agent"));
+        let connection = name.eq_ignore_ascii_case("connection");
+        connections += usize::from(connection);
+        // Any other Connection value would change how the transport uses the
+        // connection, or name fields that end here.
+        let keep_alive = connection && value.eq_ignore_ascii_case("keep-alive");
+        if !keep_alive
+            && RESERVED_HEADERS
+                .iter()
+                .any(|reserved| name.eq_ignore_ascii_case(reserved))
         {
             return Err(format!(
                 "header {name:?} is reserved by the checked impersonate boundary"
@@ -2769,6 +2792,9 @@ fn validate_request_scope(request: &RequestScope) -> Result<(), String> {
         }
         wreq::header::HeaderValue::from_bytes(value.as_bytes())
             .map_err(|error| format!("the value of header {name:?} is not valid ({error})"))?;
+    }
+    if agents > 1 || connections > 1 {
+        return Err("a repeated User-Agent or Connection header is ambiguous".to_owned());
     }
     validate_framing(request)
 }
@@ -3183,8 +3209,7 @@ mod tests {
             checked_addr: address,
             host_header: "host-is-separate.example".to_owned(),
             path_and_query: "/".to_owned(),
-            user_agent: FIREFOX_UA.to_owned(),
-            headers: Vec::new(),
+            headers: vec![("User-Agent".to_owned(), FIREFOX_UA.to_owned())],
             accept_invalid_certificate: false,
         }
     }
@@ -3419,8 +3444,10 @@ mod tests {
             method: Method::Head,
             framing: BodyFraming::None,
             path_and_query: "/different?query=yes".to_owned(),
-            user_agent: "different user agent".to_owned(),
-            headers: vec![("X-Request-Only".to_owned(), "yes".to_owned())],
+            headers: vec![
+                ("User-Agent".to_owned(), "different user agent".to_owned()),
+                ("X-Request-Only".to_owned(), "yes".to_owned()),
+            ],
             ..base
         };
         assert_eq!(identity, TransportIdentity::from(&request_only_changes));
@@ -3729,12 +3756,16 @@ mod tests {
         let address = "127.0.0.1:80".parse().expect("address");
         let mut scope = ordinary_scope(address);
         scope.profile = BrowserProfile::Chrome(149);
-        scope.user_agent =
-            "Mozilla/5.0 AppleWebKit/537.36 Chrome/149.0.0.0 Safari/537.36".to_owned();
-        scope.headers = vec![(
-            "Sec-CH-UA".to_owned(),
-            r#""Chromium";v="149", "Google Chrome";v="149""#.to_owned(),
-        )];
+        scope.headers = vec![
+            (
+                "Sec-CH-UA".to_owned(),
+                r#""Chromium";v="149", "Google Chrome";v="149""#.to_owned(),
+            ),
+            (
+                "User-Agent".to_owned(),
+                "Mozilla/5.0 AppleWebKit/537.36 Chrome/149.0.0.0 Safari/537.36".to_owned(),
+            ),
+        ];
         assert_eq!(validate_request_scope(&scope), Ok(()));
         scope.headers[0].1 = r#""Chromium";v="148""#.to_owned();
         assert_eq!(
@@ -3767,8 +3798,11 @@ mod tests {
         let gate = AuthorizationGate::new();
         let mut scope = ordinary_scope("127.0.0.1:443".parse().expect("test address"));
         scope.path_and_query = format!("/?token={QUERY}");
-        scope.user_agent = format!("{FIREFOX_UA} {USER_AGENT}");
         scope.headers = vec![
+            (
+                "User-Agent".to_owned(),
+                format!("{FIREFOX_UA} {USER_AGENT}"),
+            ),
             ("Cookie".to_owned(), format!("session={COOKIE}")),
             (
                 "Authorization".to_owned(),
@@ -3793,7 +3827,7 @@ mod tests {
         assert!(request_debug.contains("Authorization"), "{request_debug}");
         assert!(request_debug.contains("Request"), "{request_debug}");
         assert!(
-            request_debug.contains("<4 redacted header values>"),
+            request_debug.contains("<5 redacted header values>"),
             "{request_debug}"
         );
 
@@ -3879,9 +3913,10 @@ mod tests {
                     checked_addr: address,
                     host_header: "host-is-separate.example:8443".to_owned(),
                     path_and_query: "/order".to_owned(),
-                    user_agent: FIREFOX_UA.to_owned(),
                     headers: vec![
                         ("X-Zed".to_owned(), "one".to_owned()),
+                        ("user-AGENT".to_owned(), FIREFOX_UA.to_owned()),
+                        ("CONNECTION".to_owned(), "keep-alive".to_owned()),
                         ("x-Second".to_owned(), "two".to_owned()),
                     ],
                     accept_invalid_certificate: false,
@@ -3899,14 +3934,14 @@ mod tests {
 
         let capture = String::from_utf8(capture_rx.recv().expect("captured request"))
             .expect("HTTP request is ASCII");
-        let host = capture
-            .find("Host: host-is-separate.example:8443")
-            .expect("Host case");
-        let first = capture.find("X-Zed: one").expect("first header case");
-        let second = capture.find("x-Second: two").expect("second header case");
-        let ua = capture.find("User-Agent:").expect("User-Agent case");
-        assert!(host < first && first < second && second < ua, "{capture}");
-        assert_eq!(capture.matches("\r\nHost: ").count(), 1, "{capture}");
+        assert_eq!(
+            capture,
+            format!(
+                "GET /order HTTP/1.1\r\nHost: host-is-separate.example:8443\r\n\
+                 X-Zed: one\r\nuser-AGENT: {FIREFOX_UA}\r\n\
+                 CONNECTION: keep-alive\r\nx-Second: two\r\n\r\n"
+            )
+        );
         server.join().expect("server thread");
     }
 
@@ -4011,8 +4046,10 @@ mod tests {
             checked_addr: address,
             host_header: "example.test".to_owned(),
             path_and_query: "/".to_owned(),
-            user_agent: FIREFOX_UA.to_owned(),
-            headers: vec![("X-Bad".to_owned(), "one\r\ntwo".to_owned())],
+            headers: vec![
+                ("User-Agent".to_owned(), FIREFOX_UA.to_owned()),
+                ("X-Bad".to_owned(), "one\r\ntwo".to_owned()),
+            ],
             accept_invalid_certificate: false,
         };
         let error = gate
@@ -4229,8 +4266,10 @@ mod tests {
                 checked_addr: address,
                 host_header: "approved.example".to_owned(),
                 path_and_query: "/".to_owned(),
-                user_agent: FIREFOX_UA.to_owned(),
-                headers: vec![(name.to_owned(), value.to_owned())],
+                headers: vec![
+                    ("User-Agent".to_owned(), FIREFOX_UA.to_owned()),
+                    (name.to_owned(), value.to_owned()),
+                ],
                 accept_invalid_certificate: false,
             };
             let error = gate
@@ -4252,7 +4291,6 @@ mod tests {
 
         for name in [
             "hOsT",
-            "USER-agent",
             "Connection",
             "Proxy-Connection",
             "Keep-Alive",
@@ -4264,6 +4302,7 @@ mod tests {
             "TE",
             "Proxy-Authorization",
             "Proxy-Authenticate",
+            "Proxy-Authentication-Info",
         ] {
             let scope = RequestScope {
                 profile: BrowserProfile::Firefox(151),
@@ -4274,8 +4313,10 @@ mod tests {
                 checked_addr: address,
                 host_header: "approved.example".to_owned(),
                 path_and_query: "/".to_owned(),
-                user_agent: FIREFOX_UA.to_owned(),
-                headers: vec![(name.to_owned(), "unchecked".to_owned())],
+                headers: vec![
+                    ("User-Agent".to_owned(), FIREFOX_UA.to_owned()),
+                    (name.to_owned(), "unchecked".to_owned()),
+                ],
                 accept_invalid_certificate: false,
             };
             let error = gate
@@ -5046,7 +5087,10 @@ mod tests {
         assert!(error.contains("scope does not match"), "{error}");
 
         let mut changed_user_agent = approved.clone();
-        changed_user_agent.scope.user_agent = "Mozilla/5.0 Chrome/149.0".to_owned();
+        changed_user_agent.scope.headers.push((
+            "User-Agent".to_owned(),
+            "Mozilla/5.0 Chrome/149.0".to_owned(),
+        ));
         let error = send(&client, changed_user_agent).expect_err("changed User-Agent must fail");
         assert!(error.contains("scope does not match"), "{error}");
 
@@ -5625,8 +5669,7 @@ mod tests {
                 checked_addr,
                 host_header: "example.test".to_owned(),
                 path_and_query: "/".to_owned(),
-                user_agent: FIREFOX_UA.to_owned(),
-                headers: Vec::new(),
+                headers: vec![("User-Agent".to_owned(), FIREFOX_UA.to_owned())],
                 accept_invalid_certificate: false,
             };
             let error = gate
