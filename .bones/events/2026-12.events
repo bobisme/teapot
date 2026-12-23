@@ -3313,3 +3313,4 @@
 1798046309581387	teapot-lead	itc:AQ		item.move	bn-jjwt9	{"reason":"Owner accepted all three on 2026-12-23 (override of cr-ehlpb5): documented limits, no code","state":"done"}	blake3:M4P-vK50l5lXmtV4qPfyhREzJH0E9mlk2mBK38EkMHI
 1798046309627341	teapot-lead	itc:AQ		item.move	bn-3q9p5	{"state":"doing"}	blake3:H0zrDQgCR88ABT--IaZ_r9Yc_a5QCgBZJADLkFEkmHY
 1798046309638973	teapot-lead	itc:AQ		item.assign	bn-3q9p5	{"action":"assign","agent":"teapot-lead"}	blake3:cuXm-3A8o4MUenxnCOUdJAuXnFmxoPj4bSV8PsiSxp8
+1798046316104172	teapot-lead	itc:AQ		item.move	bn-3q9p5	{"reason":"docs/troubleshooting.md updated","state":"done"}	blake3:WbS_jmlSqbM8cwlLJZyijrNhYVAZWQsWpNejjROKAsU
