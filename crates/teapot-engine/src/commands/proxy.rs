@@ -66,14 +66,14 @@ use teapot_api::commands::version::{AnsweredBy, BuildFeatures, Version, VersionI
 use teapot_api::registry::{
     Advice, AdviceLevel, AuditRecord, AuditSink as _, Client, ClientKind, CommandError,
     CommandInfo, Confirmation, Destructive, Envelope, ErrorClass, Exit, Handler, Items, NoArgs,
-    NoItems, Reply, StreamHandler,
+    Reply, StreamHandler,
 };
 use teapot_api::socket::client::{Connection, RelayedHello, deadline_after, remaining_until};
 use teapot_api::socket::dir::{ProjectKey, SocketPaths};
 use teapot_api::socket::discovery::{
     Discovered, DiscoveryConfig, LockHolder, discover, discover_relayed, discover_until,
 };
-use teapot_api::socket::protocol::BUILD_VERSION;
+use teapot_api::socket::protocol::{BUILD_VERSION, reason};
 use teapot_core::dirs::{self, Env};
 use teapot_core::mode::Mode;
 use teapot_store::budget::{CaptureState, CaptureSupervisor, ResumeError, ResumeReport};
@@ -111,9 +111,6 @@ use crate::policy_lock::{StartPolicy, pass_in_force};
 // child of an engine must not inherit (bn-3mc2).
 pub use teapot_core::child::DETACHED_ENV;
 pub use teapot_core::child::TUI_STARTED_ENV;
-
-/// The innermost child reports its instance through this launch's stderr.
-const TUI_START_RECEIPT: &str = "teapot: TUI engine instance ";
 
 /// How long `--detach` waits for the background engine to answer. A hang
 /// guard: start-up takes well under a second.
@@ -1327,10 +1324,6 @@ fn run_here(
                 ClientKind::Cli
             },
         );
-        if from_tui {
-            let receipt = format!("{TUI_START_RECEIPT}{}\n", started.instance);
-            let _ = std::io::stderr().write_all(receipt.as_bytes());
-        }
         emit(&shown);
         info = Some(shown);
         // Started: a detached engine's standard error was a capture of the
@@ -1930,9 +1923,41 @@ fn refusal_detail(stderr: &File) -> Option<String> {
     )
 }
 
+/// How a [`DetachedEngine`]'s exit is seen.
+enum Reaper {
+    /// A thread reaps it the moment it exits.
+    Thread(Receiver<std::io::Result<ExitStatus>>),
+    /// bn-2dth0: no thread could be made. It is reaped when it is waited
+    /// for: an engine that is up is not stopped for want of a reaper.
+    Here(std::sync::Arc<Mutex<Child>>),
+}
+
+impl Reaper {
+    /// The exit, or `None` when it has not come by `deadline`.
+    fn wait(&self, deadline: Instant) -> Option<std::io::Result<ExitStatus>> {
+        match self {
+            Self::Thread(exited) => exited.recv_timeout(remaining_until(deadline)).ok(),
+            Self::Here(child) => loop {
+                let seen = child
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .try_wait();
+                if let Some(exit) = seen.transpose() {
+                    return Some(exit);
+                }
+                let left = remaining_until(deadline);
+                if left.is_zero() {
+                    return None;
+                }
+                std::thread::sleep(POLL.min(left));
+            },
+        }
+    }
+}
+
 /// The reaper for a TUI-owned background engine.
 pub struct DetachedEngine {
-    exited: Receiver<std::io::Result<ExitStatus>>,
+    exited: Reaper,
     stderr: File,
     log_path: Option<String>,
 }
@@ -1949,10 +1974,9 @@ impl DetachedEngine {
     /// # Errors
     /// The launcher exited unsuccessfully or was not reaped by the deadline.
     pub fn wait(&self, deadline: Instant) -> Result<(), CommandError> {
-        let timeout = teapot_api::socket::client::remaining_until(deadline);
-        match self.exited.recv_timeout(timeout) {
-            Ok(Ok(status)) if status.success() => Ok(()),
-            Ok(Ok(status)) => {
+        match self.exited.wait(deadline) {
+            Some(Ok(status)) if status.success() => Ok(()),
+            Some(Ok(status)) => {
                 let tail = startup_tail(&self.stderr);
                 // The detail is the child's own refusal, never a line of what
                 // it said before: a refusal past the bound is named as
@@ -1975,11 +1999,11 @@ impl DetachedEngine {
                     Err(error.with_advice(Advice::new(AdviceLevel::Info, "launcher-stderr", tail)))
                 }
             }
-            Ok(Err(error)) => Err(CommandError::system(
+            Some(Err(error)) => Err(CommandError::system(
                 "engine-reap-failed",
                 error.to_string(),
             )),
-            Err(_) => Err(CommandError::system(
+            None => Err(CommandError::system(
                 "engine-reap-failed",
                 "the background engine launcher did not finish before the stop deadline",
             )),
@@ -1997,6 +2021,7 @@ fn detach(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(Reply<ProxyStarted>, Option<DetachedEngine>), CommandError> {
     let command = own_command(argv)?;
+    let instance = engine::instance_id().map_err(engine_error)?;
     let log = detach_log(env)?;
     let diagnostics = match log.reader() {
         Ok(reader) => reader,
@@ -2027,6 +2052,8 @@ fn detach(
     let spawned = process
         .args(&command[1..])
         .env(DETACHED_ENV, "1")
+        // bn-2dth0: the engine takes this ID, so it is known when it answers.
+        .env(teapot_core::child::INSTANCE_ENV, &instance)
         .stdout(Stdio::null())
         // Its own process group: the terminal's ^C does not reach it.
         .process_group(0)
@@ -2044,11 +2071,12 @@ fn detach(
             ));
         }
     };
-    let result = wait_up(
+    let result = wait_up_or_stop(
         &mut child,
         LaunchWatch {
             dir,
             env,
+            instance: &instance,
             log_path: &log.log_path,
             stderr: &diagnostics,
             tui,
@@ -2068,24 +2096,19 @@ fn detach(
         let child = std::sync::Arc::new(Mutex::new(child));
         let reaper = std::sync::Arc::clone(&child);
         let (done, exited) = mpsc::channel();
-        if let Err(error) = std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("teapot-engine-reaper".into())
             .spawn(move || {
                 let waited = reaper.lock().unwrap_or_else(PoisonError::into_inner).wait();
                 let _ = done.send(waited);
-            })
-        {
-            let mut child = child.lock().unwrap_or_else(PoisonError::into_inner);
-            terminate_tui_child(&mut child);
-            drop(child);
-            return Err(CommandError::system(
-                "detach-failed",
-                format!(
-                    "cannot watch the background engine: {error}{}",
-                    log.log_hint()
-                ),
-            ));
-        }
+            });
+        let exited = match thread {
+            Ok(_) => Reaper::Thread(exited),
+            Err(error) => {
+                tracing::warn!(%error, "no thread to reap the background engine");
+                Reaper::Here(child)
+            }
+        };
         return result.map(|ready| {
             (
                 ready.reply,
@@ -2097,27 +2120,46 @@ fn detach(
             )
         });
     }
-    if result.is_err() && tui {
-        // A failed handshake must not leave the child running without an owner.
-        terminate_tui_child(&mut child);
-    } else if result
-        .as_ref()
-        .is_err_and(|error| error.reason() == "engine-start-timeout")
-    {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
     // A child that is gone and never made its log leaves nothing to keep.
     log.finish(child.try_wait().ok().flatten().is_some());
     result.map(|ready| (ready.reply, None))
 }
 
+/// [`wait_up`]; when it fails, the engine it started is stopped and the
+/// error says so (bn-2dth0). A start that failed leaves no engine of its own
+/// behind, whatever the reason. An engine that still holds the project then
+/// is another start's, as a rule: it is named, not stopped.
+fn wait_up_or_stop(child: &mut Child, watch: LaunchWatch<'_>) -> Result<Ready, CommandError> {
+    wait_up(child, watch).map_err(|error| {
+        let pid = child.id();
+        if !stop_child(child) {
+            // It had exited: the error is about that.
+            return error;
+        }
+        let error = error.with_note(&format!(
+            "the background engine this command started (pid {pid}) was stopped"
+        ));
+        match EngineLock::holder(&watch.dir.lock_path()) {
+            Ok(Some(other)) => error
+                .with_note(&format!(
+                    "an engine (pid {}) still runs for this project",
+                    other.pid
+                ))
+                .with_fix("teapot proxy status"),
+            Ok(None) | Err(_) => error,
+        }
+    })
+}
+
+/// Stops and reaps the background process, and says whether it still ran.
 /// Give the wrapper time to forward SIGTERM to playpen and reap its child.
-fn terminate_tui_child(child: &mut Child) {
+fn stop_child(child: &mut Child) -> bool {
     use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 
-    if child.try_wait().ok().flatten().is_some() {
-        return;
+    // An error is `ECHILD`: it is gone and reaped, and its pid may be another
+    // process's by now.
+    if !matches!(child.try_wait(), Ok(None)) {
+        return false;
     }
     if let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
         // Signal the wrapper once. A group TERM would reach playpen again
@@ -2131,13 +2173,13 @@ fn terminate_tui_child(child: &mut Child) {
                 let options = WaitIdOptions::NOHANG | WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
                 match waitid(WaitId::Pid(pid), options) {
                     Ok(None) | Err(rustix::io::Errno::INTR) => {}
-                    Err(rustix::io::Errno::CHILD) => return,
+                    Err(rustix::io::Errno::CHILD) => return true,
                     Ok(Some(_)) | Err(_) => break,
                 }
             }
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             if child.try_wait().ok().flatten().is_some() {
-                return;
+                return true;
             }
             std::thread::sleep(POLL);
         }
@@ -2147,12 +2189,15 @@ fn terminate_tui_child(child: &mut Child) {
     }
     let _ = child.kill();
     let _ = child.wait();
+    true
 }
 
 #[derive(Clone, Copy)]
 struct LaunchWatch<'a> {
     dir: &'a ProjectDir,
     env: &'a Env,
+    /// The instance ID the launched engine was given.
+    instance: &'a str,
     log_path: &'a Path,
     stderr: &'a File,
     tui: bool,
@@ -2169,6 +2214,7 @@ fn wait_up(child: &mut Child, watch: LaunchWatch<'_>) -> Result<Ready, CommandEr
     let LaunchWatch {
         dir,
         env,
+        instance,
         log_path,
         stderr,
         tui,
@@ -2196,30 +2242,39 @@ fn wait_up(child: &mut Child, watch: LaunchWatch<'_>) -> Result<Ready, CommandEr
             )
             .with_fix("teapot proxy start (in the foreground, to see why)"));
         }
-        let exited = child
-            .try_wait()
-            .map_err(|error| CommandError::system("detach-failed", error.to_string()))?;
+        let exited = exit_status(child)?;
         // Short attempts also let a terminating TUI cancel an unresponsive launch.
         let attempt = deadline.min(deadline_after(Duration::from_secs(1)));
         // An answer counts even if the process just exited: a racing start
         // may have found another engine.
         if let Ok(Some(mut found)) = find_engine_until(dir, env, &config, attempt) {
-            let state = if tui {
-                tui_start_state(
-                    &startup_tail(stderr),
-                    &found.holder.instance,
-                    exited.is_some(),
-                )
-            } else {
-                Some(if exited.is_some() {
-                    StartState::AlreadyRunning
-                } else {
-                    StartState::Running
-                })
-            };
+            // Only the engine this start launched is reported as running, and
+            // it is known by the instance ID it was given. Any other is
+            // another start's: while the child runs, look again.
+            let own = found.holder.instance == instance;
+            let state = start_state(own, exited.is_some(), tui);
             if let Some(state) = state {
-                match detached_reply(&mut found, state, tui, attempt) {
-                    Err(_) if remaining_until(attempt).is_zero() => {}
+                // bn-2dth0: this start's own engine is up, so its answer may
+                // take what is left of the start's time: the short attempt
+                // has been spent in part. The wait still ends when the child
+                // exits or the TUI cancels. A child that is gone keeps the
+                // short attempt: its own refusal is reported soon.
+                let result = if exited.is_some() {
+                    detached_reply(&mut found, state, tui, attempt, &mut || true)
+                } else {
+                    reply_while_running(child, &mut found, state, tui, deadline, cancelled)
+                };
+                // An exit during the call makes `state` and the result old,
+                // and a cancel ends the call: the next round takes either as
+                // one seen before the call.
+                if exited.is_none()
+                    && (exit_status(child)?.is_some() || (result.is_err() && cancelled()))
+                {
+                    continue;
+                }
+                match result {
+                    // Slow, not failed: ask again until the start's deadline.
+                    Err(error) if error.reason() == reason::ENGINE_BUSY => {}
                     result => return result,
                 }
             }
@@ -2267,20 +2322,39 @@ fn wait_up(child: &mut Child, watch: LaunchWatch<'_>) -> Result<Ready, CommandEr
     }
 }
 
-/// An engine may answer before the startup callback reports its instance.
-/// Wait for that receipt or the child exit before classifying the engine.
-/// The sandbox's PID namespace makes the wrapper's PID unsuitable for this.
-fn tui_start_state(tail: &str, instance: &str, exited: bool) -> Option<StartState> {
-    let receipt = tail
-        .lines()
-        .rev()
-        .find_map(|line| line.strip_prefix(TUI_START_RECEIPT));
-    if receipt == Some(instance) {
-        Some(StartState::Running)
-    } else if exited {
-        Some(StartState::AlreadyRunning)
-    } else {
-        None
+fn exit_status(child: &mut Child) -> Result<Option<ExitStatus>, CommandError> {
+    child
+        .try_wait()
+        .map_err(|error| CommandError::system("detach-failed", error.to_string()))
+}
+
+/// bn-2dth0: [`detached_reply`] while `child` runs: one request, and a look
+/// at the child and at `cancelled` every [`POLL`] while its answer is
+/// awaited. When the child exits, or the start is cancelled, the call ends at
+/// once; the caller looks at both before it uses the result.
+fn reply_while_running(
+    child: &mut Child,
+    found: &mut FoundEngine,
+    state: StartState,
+    tui: bool,
+    until: Instant,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Ready, CommandError> {
+    detached_reply(found, state, tui, until, &mut || {
+        matches!(child.try_wait(), Ok(None)) && !cancelled()
+    })
+}
+
+/// What the engine that welcomed this start is to it: `own` when it has the
+/// instance ID the start gave to its child. The child's pid says nothing: it
+/// may be a sandbox's wrapper. `None`: another engine answers while the child
+/// still runs, so it is not known yet how the child ends.
+const fn start_state(own: bool, exited: bool, tui: bool) -> Option<StartState> {
+    match (own, exited) {
+        (true, false) => Some(StartState::Running),
+        (true, true) if tui => Some(StartState::Running),
+        (_, true) => Some(StartState::AlreadyRunning),
+        (false, false) => None,
     }
 }
 
@@ -2289,13 +2363,14 @@ fn detached_reply(
     state: StartState,
     tui: bool,
     deadline: Instant,
+    go_on: &mut dyn FnMut() -> bool,
 ) -> Result<Ready, CommandError> {
-    let envelope = found.connection.call_bounded(
+    let envelope = found.connection.call_watched(
         "proxy.status",
         &serde_json::json!({}),
-        Confirmation::None,
-        &mut NoItems,
         deadline,
+        POLL,
+        go_on,
     )?;
     let engine = envelope
         .value
@@ -2381,6 +2456,385 @@ mod tests {
             Duration::from_secs(5),
         );
         assert_eq!(ok, Ok(()));
+    }
+
+    /// What a [`Slow`] engine does with a `proxy.status`.
+    #[derive(Clone, Copy)]
+    enum Status {
+        /// Answers after this long.
+        After(Duration),
+        /// Never answers.
+        Never,
+        /// Closes the connection.
+        Close,
+    }
+
+    /// bn-2dth0: a stand-in engine: it holds the project's lock, welcomes
+    /// every client at once, and is slow only with `proxy.status`. The
+    /// "background process" of the start is a separate `sleep`.
+    struct Slow {
+        tmp: tempfile::TempDir,
+        dir: ProjectDir,
+        env: Env,
+        _project: teapot_store::project::Acquired,
+        child: Child,
+        capture: File,
+        /// The instance ID the start gave its child; the engine's is `slow`.
+        instance: &'static str,
+    }
+
+    impl Slow {
+        /// The engine is the one the start launched, and the background
+        /// process keeps running.
+        fn own(status: Status) -> Self {
+            Self::start(status, "slow", "exec sleep 600")
+        }
+
+        /// The start gave its child the instance ID `instance`, and that
+        /// background process runs the shell script `script`.
+        fn start(status: Status, instance: &'static str, script: &str) -> Self {
+            use std::os::unix::net::UnixListener;
+            use teapot_api::socket::protocol::{
+                FrameDecoder, MAX_CLIENT_FRAME, MAX_SERVER_FRAME, PROTOCOL_VERSION, ServerFrame,
+                Welcome, encode,
+            };
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let env = Env::new().with("XDG_RUNTIME_DIR", tmp.path());
+            let dir = ProjectDir::new(tmp.path().join("p"));
+            let project = dir.acquire("slow").expect("a held project");
+            let key = project_key(&dir, true).expect("project key");
+            let runtime = dirs::runtime_dir(&env).expect("runtime dir");
+            let paths = SocketPaths::new(&runtime, &key).expect("paths");
+            paths.prepare().expect("socket directory");
+            let listener = UnixListener::bind(paths.socket()).expect("bind");
+            std::fs::set_permissions(paths.socket(), std::fs::Permissions::from_mode(0o600))
+                .expect("chmod");
+            let welcome = ServerFrame::Welcome(Welcome {
+                protocol: PROTOCOL_VERSION,
+                build: BUILD_VERSION.to_owned(),
+                project: key.to_string(),
+                instance: "slow".to_owned(),
+                pid: std::process::id(),
+            });
+            let welcome = encode(&welcome, MAX_SERVER_FRAME).expect("welcome");
+            let reply = ServerFrame::done(
+                1,
+                &Ok(Envelope {
+                    key: "proxy".into(),
+                    value: serde_json::json!({"running": true}),
+                    advice: Vec::new(),
+                    exit: Exit::Success,
+                }),
+            );
+            let reply = encode(&reply, MAX_SERVER_FRAME).expect("reply");
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let stream = stream.expect("accept");
+                    let (welcome, reply) = (welcome.clone(), reply.clone());
+                    std::thread::spawn(move || {
+                        use std::io::Read as _;
+                        let mut stream = teapot_test_support::sock::bounded(stream);
+                        stream.write_all(&welcome).expect("welcome");
+                        let mut decoder = FrameDecoder::new(MAX_CLIENT_FRAME);
+                        let mut buf = [0; 4096];
+                        let mut frames = 0;
+                        // The hello, then the request.
+                        while frames < 2 {
+                            match stream.read(&mut buf) {
+                                Ok(n) if n > 0 => decoder.push(&buf[..n]).expect("push"),
+                                _ => return,
+                            }
+                            while decoder.next_frame().expect("frame").is_some() {
+                                frames += 1;
+                            }
+                        }
+                        match status {
+                            Status::After(wait) => {
+                                std::thread::sleep(wait);
+                                // The client may have given up.
+                                let _ = stream.write_all(&reply);
+                            }
+                            Status::Never => {
+                                let _ = stream.read(&mut buf);
+                            }
+                            Status::Close => {}
+                        }
+                    });
+                }
+            });
+            let capture = File::options()
+                .create_new(true)
+                .read(true)
+                .append(true)
+                .open(tmp.path().join("capture"))
+                .expect("capture");
+            let child = std::process::Command::new("sh")
+                .args(["-c", script])
+                .stderr(capture.try_clone().expect("the child's stderr"))
+                .process_group(0)
+                .spawn()
+                .expect("sh");
+            Self {
+                tmp,
+                dir,
+                env,
+                _project: project,
+                child,
+                capture,
+                instance,
+            }
+        }
+
+        fn wait(&mut self, bound: Duration) -> Result<Ready, CommandError> {
+            self.wait_as(false, bound, &|| false)
+        }
+
+        fn wait_as(
+            &mut self,
+            tui: bool,
+            bound: Duration,
+            cancelled: &dyn Fn() -> bool,
+        ) -> Result<Ready, CommandError> {
+            wait_up_or_stop(
+                &mut self.child,
+                LaunchWatch {
+                    dir: &self.dir,
+                    env: &self.env,
+                    instance: self.instance,
+                    log_path: &self.tmp.path().join("no.log"),
+                    stderr: &self.capture,
+                    tui,
+                    deadline: deadline_after(bound),
+                    cancelled,
+                },
+            )
+        }
+
+        fn running(&mut self) -> bool {
+            self.child.try_wait().expect("the child's status").is_none()
+        }
+    }
+
+    impl Drop for Slow {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// bn-2dth0: an engine that takes longer than one short attempt for
+    /// every answer is up. The start waits for its answer, not for a faster
+    /// one, and leaves it running.
+    #[test]
+    fn a_start_waits_for_an_engine_that_answers_slowly() {
+        let mut engine = Slow::own(Status::After(Duration::from_millis(1500)));
+        let ready = engine
+            .wait(Duration::from_secs(20))
+            .map_err(|e| e.to_string())
+            .map(|ready| ready.reply.value.state);
+        assert_eq!(ready, Ok(StartState::Running));
+        assert!(engine.running(), "the engine was stopped");
+    }
+
+    /// bn-2dth0: an engine that never answers ends the start at its
+    /// deadline, as a start that timed out; the process it started is
+    /// stopped, and the error says so. An engine that still holds the
+    /// project is named.
+    #[test]
+    fn a_start_that_gets_no_answer_stops_its_engine_and_says_so() {
+        let mut engine = Slow::own(Status::Never);
+        let pid = engine.child.id();
+        let error = engine
+            .wait(Duration::from_millis(1500))
+            .err()
+            .expect("no answer");
+        assert_eq!(error.reason(), "engine-start-timeout", "{error}");
+        assert!(!engine.running(), "left running: {error}");
+        let text = error.message();
+        assert!(text.contains(&format!("(pid {pid}) was stopped")), "{text}");
+        assert!(
+            text.contains(&format!(
+                "an engine (pid {}) still runs for this project",
+                std::process::id()
+            )),
+            "{text}"
+        );
+        assert_eq!(error.fix(), Some("teapot proxy status"));
+    }
+
+    /// bn-2dth0: any other failure after the welcome stops it too: before,
+    /// only a timeout did, and the engine ran on unnoticed.
+    #[test]
+    fn a_start_whose_connection_is_lost_stops_its_engine_and_says_so() {
+        let mut engine = Slow::own(Status::Close);
+        let pid = engine.child.id();
+        let error = engine
+            .wait(Duration::from_secs(20))
+            .err()
+            .expect("the connection closed");
+        assert_eq!(error.reason(), reason::CONNECTION_LOST, "{error}");
+        assert!(!engine.running(), "left running: {error}");
+        assert!(
+            error
+                .message()
+                .contains(&format!("(pid {pid}) was stopped")),
+            "{error}"
+        );
+    }
+
+    /// bn-2dth0 (th-1d0xfv): what the start's capture holds says nothing
+    /// about whose engine answers. Empty (the disk is full), or full of what
+    /// was said after the engine came up: its own engine is running.
+    #[test]
+    fn a_start_knows_its_engine_whatever_the_capture_holds() {
+        for said in ["", "a line of the engine's noise\n"] {
+            let mut engine = Slow::own(Status::After(Duration::ZERO));
+            let noise = said.repeat(1000);
+            assert!(said.is_empty() || noise.len() as u64 > 2 * STDERR_TAIL);
+            engine.capture.write_all(noise.as_bytes()).expect("noise");
+            let state = engine
+                .wait(Duration::from_secs(5))
+                .map(|ready| ready.reply.value.state);
+            assert_eq!(state, Ok(StartState::Running), "{said:?}");
+            assert!(engine.running(), "{said:?}: the engine was stopped");
+        }
+    }
+
+    /// bn-2dth0 (th-3umqis): the start watches its process during the call
+    /// with what it has: with no descriptor left, the answer still counts.
+    #[test]
+    fn a_status_call_needs_no_new_descriptor() {
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+        let mut engine = Slow::own(Status::After(Duration::from_millis(100)));
+        let mut found = find_engine(&engine.dir, &engine.env, &DiscoveryConfig::default())
+            .expect("discovery")
+            .expect("an engine");
+        let limit = getrlimit(Resource::Nofile);
+        let none = Rlimit {
+            current: Some(0),
+            maximum: limit.maximum,
+        };
+        setrlimit(Resource::Nofile, none).expect("no descriptors left");
+        let refused = File::open(engine.tmp.path()).is_err();
+        let ready = reply_while_running(
+            &mut engine.child,
+            &mut found,
+            StartState::Running,
+            false,
+            deadline_after(Duration::from_secs(20)),
+            &|| false,
+        );
+        setrlimit(Resource::Nofile, limit).expect("the limit is back");
+        assert!(refused, "the limit did not hold");
+        let state = ready.map(|ready| ready.reply.value.state);
+        assert_eq!(state, Ok(StartState::Running));
+    }
+
+    /// bn-2dth0: the TUI's start waits for a slow answer too, not only for
+    /// one that comes within a short attempt. This stand-in's answer names no
+    /// engine, which the TUI refuses: the refusal shows the answer was read.
+    #[test]
+    fn a_tui_start_waits_for_an_engine_that_answers_slowly() {
+        let mut engine = Slow::own(Status::After(Duration::from_millis(1500)));
+        let error = engine
+            .wait_as(true, Duration::from_secs(20), &|| false)
+            .map(|ready| ready.reply.value.state)
+            .expect_err("no engine named");
+        assert!(
+            error.message().contains("did not identify itself"),
+            "{error}"
+        );
+    }
+
+    /// bn-2dth0: a TUI's cancel ends the wait for an answer that does not
+    /// come, and stops the engine it started.
+    #[test]
+    fn a_cancel_ends_the_wait_for_an_answer() {
+        let mut engine = Slow::own(Status::Never);
+        let clock = SystemClock::shared();
+        let began = clock.monotonic();
+        let took = || clock.monotonic().saturating_sub(began);
+        let error = engine
+            .wait_as(true, Duration::from_secs(60), &|| {
+                took() > Duration::from_millis(500)
+            })
+            .map(|ready| ready.reply.value.state)
+            .expect_err("cancelled");
+        assert_eq!(error.reason(), "engine-start-cancelled", "{error}");
+        assert!(took() < Duration::from_secs(20), "{:?}", took());
+        assert!(!engine.running(), "left running: {error}");
+    }
+
+    /// bn-2dth0: a TUI's engine whose reaper thread could not be made is
+    /// reaped when it is waited for.
+    #[test]
+    fn an_engine_without_a_reaper_thread_is_reaped_when_waited_for() {
+        let child = std::process::Command::new("sh")
+            .args(["-c", "sleep 0.2; exit 3"])
+            .spawn()
+            .expect("sh");
+        let reaper = Reaper::Here(std::sync::Arc::new(Mutex::new(child)));
+        assert!(reaper.wait(deadline_after(Duration::ZERO)).is_none());
+        let exit = reaper
+            .wait(deadline_after(Duration::from_secs(20)))
+            .expect("it exits")
+            .expect("reaped");
+        assert_eq!(exit.code(), Some(3));
+    }
+
+    /// The background process refuses to start after 300 ms: the start has
+    /// seen it run by then.
+    const REFUSES: &str = "sleep 0.3; echo 'Error: no room (no-room)' >&2; exit 2";
+
+    /// bn-2dth0 (th-254ozl): the background process exits while another
+    /// engine's slow answer is on its way. The start reports the refusal of
+    /// its own process, not a running engine.
+    #[test]
+    fn a_start_whose_process_exits_does_not_report_another_engines_answer() {
+        let mut engine = Slow::start(Status::After(Duration::from_millis(1500)), "other", REFUSES);
+        let error = engine
+            .wait(Duration::from_secs(20))
+            .map(|ready| ready.reply.value.state)
+            .expect_err("the process refused");
+        assert_eq!(error.reason(), "engine-start-failed", "{error}");
+        assert!(error.message().contains("no room"), "{error}");
+    }
+
+    /// bn-2dth0 (th-254ozl): nobody answers and the background process
+    /// exits: reported then, not at the start's deadline. Also when the call
+    /// is already on its way to this start's own engine (its process may be
+    /// a sandbox's).
+    #[test]
+    fn a_process_that_exits_ends_the_wait_for_an_answer() {
+        for instance in ["other", "slow"] {
+            let mut engine = Slow::start(Status::Never, instance, REFUSES);
+            let clock = SystemClock::shared();
+            let began = clock.monotonic();
+            let error = engine
+                .wait(Duration::from_secs(60))
+                .map(|ready| ready.reply.value.state)
+                .expect_err("the process refused");
+            assert_eq!(
+                error.reason(),
+                "engine-start-failed",
+                "{instance:?}: {error}"
+            );
+            assert!(error.message().contains("no room"), "{error}");
+            let took = clock.monotonic().saturating_sub(began);
+            assert!(took < Duration::from_secs(20), "{instance:?}: {took:?}");
+        }
+    }
+
+    /// bn-2dth0: an engine that answers at once but is not the one this
+    /// start launched is never reported as started: once the process has
+    /// given way to it, it was already running.
+    #[test]
+    fn another_starts_engine_is_reported_as_already_running() {
+        let mut engine = Slow::start(Status::After(Duration::ZERO), "other", REFUSES);
+        let state = engine
+            .wait(Duration::from_secs(20))
+            .map(|ready| ready.reply.value.state);
+        assert_eq!(state, Ok(StartState::AlreadyRunning));
     }
 
     use std::os::unix::fs::PermissionsExt as _;
@@ -2651,6 +3105,7 @@ mod tests {
             LaunchWatch {
                 dir: &project,
                 env: &env,
+                instance: "none",
                 log_path: &dir.path().join("none.log"),
                 stderr: capture,
                 tui: false,
@@ -2706,17 +3161,21 @@ mod tests {
         assert_eq!(names(&logs), Vec::<String>::new());
     }
 
+    /// Only the engine that has the instance ID the start gave its child is
+    /// that start's own.
     #[test]
-    fn a_tui_owns_only_the_instance_reported_by_its_child() {
-        let log = format!("starting\n{TUI_START_RECEIPT}mine\n");
-        assert_eq!(tui_start_state("starting", "mine", false), None);
+    fn a_start_owns_only_the_engine_with_the_instance_it_chose() {
+        for tui in [false, true] {
+            assert_eq!(start_state(true, false, tui), Some(StartState::Running));
+            assert_eq!(start_state(false, false, tui), None);
+            assert_eq!(
+                start_state(false, true, tui),
+                Some(StartState::AlreadyRunning)
+            );
+        }
+        assert_eq!(start_state(true, true, true), Some(StartState::Running));
         assert_eq!(
-            tui_start_state(&log, "mine", false),
-            Some(StartState::Running)
-        );
-        assert_eq!(tui_start_state(&log, "other", false), None);
-        assert_eq!(
-            tui_start_state(&log, "other", true),
+            start_state(true, true, false),
             Some(StartState::AlreadyRunning)
         );
     }

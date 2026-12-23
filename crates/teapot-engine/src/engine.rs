@@ -935,8 +935,24 @@ impl Resolve for NoResolver {
     }
 }
 
+/// bn-2dth0: the instance ID the start of a detached engine chose for it, so
+/// that it knows its own engine (`commands::proxy::detach`). Only with
+/// [`DETACHED_ENV`], and only exactly as [`instance_id`] makes one; else the
+/// engine makes its own.
+///
+/// [`DETACHED_ENV`]: teapot_core::child::DETACHED_ENV
+fn chosen_instance(env: &Env) -> Option<String> {
+    env.get(teapot_core::child::DETACHED_ENV)?;
+    let id = env.get(teapot_core::child::INSTANCE_ENV)?.to_str()?;
+    let exact = id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    exact.then(|| id.to_owned())
+}
+
 /// A fresh random instance ID: 16 bytes as 32 hex digits.
-fn instance_id() -> Result<String, EngineError> {
+pub(crate) fn instance_id() -> Result<String, EngineError> {
     let mut bytes = [0_u8; 16];
     getrandom::fill(&mut bytes).map_err(|e| EngineError::Instance(e.to_string()))?;
     Ok(bytes.iter().fold(String::with_capacity(32), |mut hex, b| {
@@ -1074,7 +1090,7 @@ pub fn run(
     ))));
 
     // 4. The project, under the engine lock.
-    let instance = instance_id()?;
+    let instance = chosen_instance(&env).map_or_else(instance_id, Ok)?;
     // bn-3mos: a schema upgrade that rebuilds an index can take a while, and
     // the log starts only once the project is open (step 5), so say how far
     // it has got here.
@@ -2193,6 +2209,36 @@ async fn watch_signals(
         } else {
             tracing::warn!(signal = name, "second signal, exiting now");
             std::process::exit(FORCED_EXIT_STATUS);
+        }
+    }
+}
+
+#[cfg(test)]
+mod instance_tests {
+    use super::{chosen_instance, instance_id};
+    use teapot_core::child::{DETACHED_ENV, INSTANCE_ENV};
+    use teapot_core::dirs::Env;
+
+    /// bn-2dth0: a detached engine takes the ID its starter chose, as the
+    /// generator writes it. Anything else, or an engine that is not
+    /// detached, makes its own.
+    #[test]
+    fn only_a_detached_engine_takes_a_well_formed_chosen_instance() {
+        let id = instance_id().expect("an ID");
+        let detached = |id: &str| Env::new().with(DETACHED_ENV, "1").with(INSTANCE_ENV, id);
+        assert_eq!(chosen_instance(&detached(&id)), Some(id.clone()));
+        assert_eq!(chosen_instance(&Env::new().with(INSTANCE_ENV, &id)), None);
+        assert_eq!(chosen_instance(&Env::new().with(DETACHED_ENV, "1")), None);
+        for bad in [
+            String::new(),
+            id[1..].to_owned(),
+            format!("{id}0"),
+            format!("{id}\n"),
+            format!(" {}", &id[1..]),
+            format!("{}g", &id[1..]),
+            format!("{}A", &id[1..]),
+        ] {
+            assert_eq!(chosen_instance(&detached(&bad)), None, "{bad:?}");
         }
     }
 }

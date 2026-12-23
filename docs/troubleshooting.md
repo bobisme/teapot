@@ -15,6 +15,24 @@ status`. The `waiting` field gives the idle time and what its requests wait
 on, for example a timing hold that drains the host. `scan start --wait`
 adds "nothing sent for N s" to its progress line.
 
+## The engine is busy or unresponsive
+
+A command that ends with exit 2 and the reason `engine-busy` reached an
+engine that did not answer in time. The engine may only be slow. The message
+gives the time teapot waited, and says one of three things:
+
+- No answer on the control socket: the command was not sent.
+- The engine did not take the whole request: the command did not run.
+- The request was sent, so its outcome is unknown: the command may have run,
+  or may still run. Look at the state it changes before you run it again.
+
+`teapot proxy status` says whether the engine answers now.
+
+`teapot proxy start --detach` waits up to 60 seconds for the engine it
+started. If the start fails, it stops that engine, and the message says so.
+If another engine still runs for the project, the message gives its process
+ID.
+
 ## The engine log
 
 An engine started with `teapot proxy start --detach` or `teapot demo
@@ -59,7 +77,7 @@ foreground to see everything.
 
 A program a detached engine starts (the browser it probes or launches, a
 `playpen` check) gets none of the engine's markers (`TEAPOT_ENGINE_LOG`,
-`TEAPOT_DETACHED`, `TEAPOT_STARTED_BY_TUI`) and, for a probe, `/dev/null` as
+`TEAPOT_DETACHED`, `TEAPOT_ENGINE_INSTANCE`, `TEAPOT_STARTED_BY_TUI`) and, for a probe, `/dev/null` as
 standard input. So a teapot started by such a program is not taken for that
 engine and does not fail on the engine's lock.
 

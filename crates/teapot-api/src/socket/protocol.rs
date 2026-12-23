@@ -272,7 +272,9 @@ pub mod reason {
     pub const IDLE_TIMEOUT: &str = "idle-timeout";
     /// A result too large for one frame.
     pub const RESULT_TOO_LARGE: &str = "result-too-large";
-    /// An engine holds the lock but did not answer the handshake in time.
+    /// An engine holds the lock but did not answer the handshake or a
+    /// request in time. The message says whether the request was sent, so
+    /// whether the command may have run (bn-2dth0).
     pub const ENGINE_BUSY: &str = "engine-busy";
     /// An engine holds the lock but its socket cannot be reached.
     pub const ENGINE_UNREACHABLE: &str = "engine-unreachable";

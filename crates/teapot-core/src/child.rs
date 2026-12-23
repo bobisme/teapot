@@ -4,10 +4,11 @@
 )]
 //! What a child process must not inherit from an engine (bn-3mc2).
 //!
-//! A detached engine (bn-mnt4) is started with three things that belong to
-//! it alone: [`ENGINE_LOG_ENV`] (the name of its log, which also says "my
+//! A detached engine (bn-mnt4) is started with things that belong to it
+//! alone: [`ENGINE_LOG_ENV`] (the name of its log, which also says "my
 //! standard input is my liveness lock"), [`DETACHED_ENV`] ("I run the engine
-//! in the foreground of my own process group") and, when the TUI started it,
+//! in the foreground of my own process group"), [`INSTANCE_ENV`] (the instance
+//! ID its starter knows it by, bn-2dth0) and, when the TUI started it,
 //! [`TUI_STARTED_ENV`]. A child teapot that inherits them takes itself for
 //! that engine: it looks for the lock on its standard input and fails closed
 //! when it is not there, so the child never starts. A child that inherits a
@@ -21,7 +22,7 @@
 //! through one of the two functions here.** `crates/teapot/tests/cli/
 //! child_spawns.rs` fails on a file that starts a process and does neither.
 //!
-//! - [`without_engine_markers`]: removes the three variables. For a child
+//! - [`without_engine_markers`]: removes these variables. For a child
 //!   whose standard input is its own already (a pipe, or the caller's
 //!   terminal).
 //! - [`plain_child`]: that, and a `/dev/null` standard input. For a probe or
@@ -68,8 +69,13 @@ pub const DETACHED_ENV: &str = "TEAPOT_DETACHED";
 /// Set for an engine the TUI started in the background.
 pub const TUI_STARTED_ENV: &str = "TEAPOT_STARTED_BY_TUI";
 
+/// bn-2dth0: the instance ID the process that starts a detached engine chose
+/// for it, so that it knows its own engine when one answers. An engine takes
+/// it only together with [`DETACHED_ENV`].
+pub const INSTANCE_ENV: &str = "TEAPOT_ENGINE_INSTANCE";
+
 /// The variables an engine's child must not inherit.
-pub const ENGINE_MARKERS: [&str; 3] = [ENGINE_LOG_ENV, DETACHED_ENV, TUI_STARTED_ENV];
+pub const ENGINE_MARKERS: [&str; 4] = [ENGINE_LOG_ENV, DETACHED_ENV, TUI_STARTED_ENV, INSTANCE_ENV];
 
 /// Removes [`ENGINE_MARKERS`] from `command`'s environment, for the child
 /// only. Leaves its standard input as it is.
@@ -126,11 +132,12 @@ mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt as _;
 
-    /// Prints what a child sees: the three variables, and where its
+    /// Prints what a child sees: the variables, and where its
     /// standard input points.
     const PROBE: &str = r#"echo "log=${TEAPOT_ENGINE_LOG-unset}"
 echo "detached=${TEAPOT_DETACHED-unset}"
 echo "tui=${TEAPOT_STARTED_BY_TUI-unset}"
+echo "instance=${TEAPOT_ENGINE_INSTANCE-unset}"
 echo "stdin=$(readlink /proc/$$/fd/0)""#;
 
     fn probe(command: &mut Command) -> String {
@@ -147,6 +154,7 @@ echo "stdin=$(readlink /proc/$$/fd/0)""#;
             .env(ENGINE_LOG_ENV, "engine-1-0000000000000000.log")
             .env(DETACHED_ENV, "1")
             .env(TUI_STARTED_ENV, "1")
+            .env(INSTANCE_ENV, "0123")
     }
 
     /// A file of the test's, open without `FD_CLOEXEC`, as a descriptor a
@@ -224,7 +232,7 @@ echo "stdin=$(readlink /proc/$$/fd/0)""#;
         let seen = probe(with_markers(&mut command));
         assert!(seen.contains("log=engine-1-0000000000000000.log"), "{seen}");
         assert!(
-            seen.contains("detached=1") && seen.contains("tui=1"),
+            seen.contains("detached=1") && seen.contains("tui=1") && seen.contains("instance=0123"),
             "{seen}"
         );
     }
@@ -234,7 +242,7 @@ echo "stdin=$(readlink /proc/$$/fd/0)""#;
         let mut command = Command::new("sh");
         let seen = probe(without_engine_markers(with_markers(&mut command)));
         assert!(
-            seen.contains("log=unset\ndetached=unset\ntui=unset\n"),
+            seen.contains("log=unset\ndetached=unset\ntui=unset\ninstance=unset\n"),
             "{seen}"
         );
     }

@@ -587,7 +587,8 @@ fn doctor_in_a_running_engine_finds_the_approval_and_probes_the_browser() {
 }
 
 /// bn-3mc2: a detached engine hands its children none of its own markers
-/// (`TEAPOT_ENGINE_LOG`, `TEAPOT_DETACHED`) and a `/dev/null` standard input,
+/// (`TEAPOT_ENGINE_LOG`, `TEAPOT_DETACHED`,
+/// `TEAPOT_ENGINE_INSTANCE`) and a `/dev/null` standard input,
 /// so a child that is itself a teapot starts and does its work instead of
 /// failing closed on a lock that is not its own.
 ///
@@ -611,6 +612,7 @@ case "$1" in --version) ;; *) exit 0 ;; esac
 {{
   echo "log=${{TEAPOT_ENGINE_LOG-unset}}"
   echo "detached=${{TEAPOT_DETACHED-unset}}"
+  echo "instance=${{TEAPOT_ENGINE_INSTANCE-unset}}"
   echo "stdin=$(readlink /proc/$$/fd/0)"
 }} > "{out}/env"
 "{teapot}" --project "{other}" proxy start --detach --listen 127.0.0.1:0 --json \
@@ -641,7 +643,7 @@ echo "Chromium 120.0.0.0"
     );
     let seen = fs::read_to_string(out.join("env")).expect("the browser was probed");
     assert_eq!(
-        seen, "log=unset\ndetached=unset\nstdin=/dev/null\n",
+        seen, "log=unset\ndetached=unset\ninstance=unset\nstdin=/dev/null\n",
         "the child saw the engine's markers or standard input"
     );
     let start_code = fs::read_to_string(out.join("start.code")).expect("the child teapot ran");

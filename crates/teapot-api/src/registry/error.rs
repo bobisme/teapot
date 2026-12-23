@@ -340,6 +340,14 @@ impl CommandError {
         self.fix.clone()
     }
 
+    /// bn-2dth0: adds a clause to the message (`<message>; <note>`), kept as
+    /// the record keeps free text; the class, reason, fix and advice stay.
+    #[must_use]
+    pub fn with_note(mut self, note: &str) -> Self {
+        let _ = write!(self.message, "; {}", message_for_record(note));
+        self
+    }
+
     /// Replaces the fix with a line this module already holds.
     pub(crate) fn set_fix(mut self, fix: String) -> Self {
         self.fix = Some(CommandLine::from_call_clean(fix));

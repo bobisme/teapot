@@ -180,6 +180,18 @@ pub enum ClientError {
         /// How long the client waited.
         waited: Duration,
     },
+    /// bn-2dth0: the engine welcomed the connection, then did not take or
+    /// answer a request in time. It is slow or stuck, not gone.
+    #[error("{}", timed_out_text(command, *waited, *sent))]
+    TimedOut {
+        /// The command asked for.
+        command: String,
+        /// How long the client waited.
+        waited: Duration,
+        /// Whether the whole request was sent, so the command may have run.
+        /// The engine never runs a request it has only a part of.
+        sent: bool,
+    },
     /// The handshake failed the client's checks.
     #[error(transparent)]
     Handshake(#[from] HandshakeError),
@@ -213,7 +225,7 @@ impl From<ClientError> for CommandError {
             ClientError::Connect { .. } => {
                 Self::system(reason::ENGINE_UNREACHABLE, message).with_fix("teapot proxy status")
             }
-            ClientError::Busy { .. } => {
+            ClientError::Busy { .. } | ClientError::TimedOut { .. } => {
                 Self::system(reason::ENGINE_BUSY, message).with_fix("teapot proxy status")
             }
             ClientError::Frame(_) | ClientError::Protocol(_) => {
@@ -224,6 +236,20 @@ impl From<ClientError> for CommandError {
                 Self::system(reason::CONNECTION_LOST, message)
             }
         }
+    }
+}
+
+/// The words of [`ClientError::TimedOut`].
+fn timed_out_text(command: &str, waited: Duration, sent: bool) -> String {
+    let ms = waited.as_millis();
+    if sent {
+        format!(
+            "the engine is busy or unresponsive: no answer to {command} within {ms} ms; the request was sent, so its outcome is unknown (it may have run, or may still run)"
+        )
+    } else {
+        format!(
+            "the engine is busy or unresponsive: it did not take the whole {command} request within {ms} ms, so the command did not run"
+        )
     }
 }
 
@@ -773,6 +799,9 @@ pub struct Connection {
     /// Set once the connection can no longer be used.
     broken: bool,
     deadline: Option<std::time::Instant>,
+    /// bn-2dth0: how often a read returns to a watched call
+    /// ([`Connection::call_watched`]); `None` for every other call.
+    tick: Option<Duration>,
     max_frame_bytes: usize,
     /// bn-1n7m: the filter of an engine on another host's replies.
     /// bn-1n7m: set by the constructor; read by [`Connection::read`] only.
@@ -1022,6 +1051,7 @@ impl Connection {
             next_id: 1,
             broken: false,
             deadline,
+            tick: None,
             max_frame_bytes: 0,
             origin,
         };
@@ -1183,12 +1213,17 @@ impl Connection {
         if self.broken {
             return Err(ClientError::Closed);
         }
-        let result = self.invoke_inner(command, args, confirmation, items, on_gap);
+        let result = self.invoke_inner(command, args, confirmation, items, on_gap, &mut || true);
+        self.close_after(&result);
+        result
+    }
+
+    /// A call that failed leaves nothing to use the connection for.
+    fn close_after<T>(&mut self, result: &Result<T, ClientError>) {
         if result.is_err() {
             self.broken = true;
             let _ = self.stream.shutdown(Shutdown::Both);
         }
-        result
     }
 
     /// [`Connection::invoke`] with the two kinds of failure folded into one
@@ -1244,17 +1279,66 @@ impl Connection {
         items: &mut dyn ItemSink,
         deadline: Instant,
     ) -> Result<Envelope, CommandError> {
+        self.within(deadline, |conn| {
+            conn.call(command, args, confirmation, items)
+        })
+    }
+
+    /// bn-2dth0: [`Self::call_bounded`] that asks `go_on` every `tick` while
+    /// it waits for the reply; when that says no, the call ends at once as
+    /// [`ClientError::Closed`]. It is one request, and it needs no thread and
+    /// no second handle on the stream, so there is nothing to set up that
+    /// could fail.
+    ///
+    /// # Errors
+    /// As [`Self::call_bounded`].
+    pub fn call_watched(
+        &mut self,
+        command: &str,
+        args: &Value,
+        deadline: Instant,
+        tick: Duration,
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Result<Envelope, CommandError> {
+        if self.broken {
+            return Err(ClientError::Closed.into());
+        }
+        self.within(deadline, |conn| {
+            conn.tick = Some(tick);
+            let result = conn.invoke_inner(
+                command,
+                args,
+                Confirmation::None,
+                &mut crate::registry::NoItems,
+                &mut |_| {},
+                go_on,
+            );
+            conn.tick = None;
+            conn.close_after(&result);
+            result?
+        })
+    }
+
+    /// Runs `call` with `deadline` on its reads and writes, then puts the
+    /// stream's own timeouts back. When that fails the connection is not
+    /// used again; the call's result stands.
+    fn within(
+        &mut self,
+        deadline: Instant,
+        call: impl FnOnce(&mut Self) -> Result<Envelope, CommandError>,
+    ) -> Result<Envelope, CommandError> {
         let old_read = self.stream.read_timeout().map_err(ClientError::from)?;
         let old_write = self.stream.write_timeout().map_err(ClientError::from)?;
         self.deadline = Some(deadline);
-        let result = self.call(command, args, confirmation, items);
+        let result = call(self);
         self.deadline = None;
-        self.stream
+        let restored = self
+            .stream
             .set_read_timeout(old_read)
-            .map_err(ClientError::from)?;
-        self.stream
-            .set_write_timeout(old_write)
-            .map_err(ClientError::from)?;
+            .and_then(|()| self.stream.set_write_timeout(old_write));
+        if restored.is_err() {
+            self.broken = true;
+        }
         result
     }
 
@@ -1266,7 +1350,8 @@ impl Connection {
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::TimedOut, "request deadline elapsed")
                 })?;
-            self.stream.set_read_timeout(Some(nonzero(remaining)))?;
+            let read = self.tick.map_or(remaining, |tick| tick.min(remaining));
+            self.stream.set_read_timeout(Some(nonzero(read)))?;
             self.stream.set_write_timeout(Some(nonzero(remaining)))?;
         }
         Ok(())
@@ -1279,6 +1364,7 @@ impl Connection {
         confirmation: Confirmation,
         items: &mut dyn ItemSink,
         on_gap: &mut dyn FnMut(u64),
+        go_on: &mut dyn FnMut() -> bool,
     ) -> Result<Result<Envelope, CommandError>, ClientError> {
         let id = self.next_id;
         self.next_id += 1;
@@ -1289,11 +1375,34 @@ impl Connection {
             confirmation,
         });
         let frame = encode(&request, MAX_CLIENT_FRAME)?;
+        // bn-2dth0: a timeout says so; it is never a lost connection.
+        let timed = |error: ClientError, since: Instant, sent: bool| match error {
+            ClientError::Io(e) if is_timeout(&e) => ClientError::TimedOut {
+                command: command.to_owned(),
+                waited: since.elapsed(),
+                sent,
+            },
+            other => other,
+        };
+        let began = Instant::now();
         self.write_frame(&frame)
-            .map_err(|e| self.closed_by_engine(e))?;
+            .map_err(|e| timed(self.closed_by_engine(e), began, false))?;
         let mut dropped = 0u64;
         loop {
-            match self.read()? {
+            // A deadline covers the whole call; a request timeout, the time
+            // without a frame.
+            let since = self.deadline.map_or_else(Instant::now, |_| began);
+            let answer = match self.read() {
+                // A watched call's tick: what was read of a frame is kept.
+                Err(ClientError::Io(e)) if self.early(&e) => {
+                    if go_on() {
+                        continue;
+                    }
+                    return Err(ClientError::Closed);
+                }
+                answer => answer.map_err(|e| timed(e, since, true))?,
+            };
+            match answer {
                 Answer::Item { id: got, item } if got == id => {
                     if items.send(item).is_err() {
                         return Err(ClientError::StreamClosed);
@@ -1328,13 +1437,21 @@ impl Connection {
         }
     }
 
+    /// bn-2dth0: whether `e` is a timeout that came before the call's
+    /// deadline. The kernel counts a socket's timeout in clock ticks, not on
+    /// the clock the deadline is on, so it may end a read or write early:
+    /// the caller tries again with the time that is left.
+    fn early(&self, e: &io::Error) -> bool {
+        is_timeout(e) && self.deadline.is_some_and(|d| Instant::now() < d)
+    }
+
     fn write_frame(&mut self, mut frame: &[u8]) -> io::Result<()> {
         while !frame.is_empty() {
             self.apply_deadline()?;
             match self.stream.write(frame) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(n) => frame = &frame[n..],
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted || self.early(&e) => {}
                 Err(e) => return Err(e),
             }
         }
@@ -1418,6 +1535,7 @@ impl Connection {
             let n = match self.stream.read(&mut scratch) {
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if self.tick.is_none() && self.early(&e) => continue,
                 Err(e) => return Err(e.into()),
             };
             if n == 0 {
@@ -1460,6 +1578,7 @@ mod deadline_tests {
     use crate::registry::{ClientKind, NoItems};
     use std::os::unix::net::UnixListener;
     use std::sync::mpsc;
+    use teapot_test_support::sock::{Bounded, bounded};
 
     #[test]
     fn startup_handshake_cannot_spend_the_rest_of_its_default_timeout() {
@@ -1511,6 +1630,125 @@ mod deadline_tests {
         assert!(started.elapsed() < Duration::from_secs(2), "{err}");
         done.send(()).expect("release peer");
         server.join().expect("peer");
+    }
+
+    /// A handshaken connection with `config`, and the engine's end of it.
+    fn welcomed(config: &ClientConfig) -> (Connection, Bounded<UnixStream>) {
+        let (ours, theirs) = UnixStream::pair().expect("a socket pair");
+        let mut peer = bounded(theirs);
+        let welcome = ServerFrame::Welcome(Welcome {
+            protocol: super::super::protocol::PROTOCOL_VERSION,
+            build: String::new(),
+            project: "test".to_owned(),
+            instance: "fixture".to_owned(),
+            pid: std::process::id(),
+        });
+        peer.write_all(&encode(&welcome, MAX_SERVER_FRAME).expect("welcome"))
+            .expect("send welcome");
+        let hello = Hello::new(ClientKind::Cli, None);
+        let conn =
+            Connection::handshake(ours, Path::new("/fixture"), &hello, config).expect("handshake");
+        (conn, peer)
+    }
+
+    const LIMIT: Duration = Duration::from_millis(150);
+
+    /// bn-2dth0: a socket timeout that ends before the call's deadline is
+    /// not the deadline. A socket that does not block gives the same
+    /// `EAGAIN` at once, every time. The call goes on and gets the reply.
+    #[test]
+    fn a_timeout_before_the_deadline_does_not_end_the_call() {
+        let (mut conn, mut peer) = welcomed(&ClientConfig::default());
+        let Stream::Unix(stream) = &conn.stream else {
+            panic!("a socket");
+        };
+        stream.set_nonblocking(true).expect("nonblocking");
+        let server = std::thread::spawn(move || {
+            std::thread::sleep(LIMIT);
+            let reply = Envelope {
+                key: "proxy".into(),
+                value: serde_json::json!({"running": true}),
+                advice: Vec::new(),
+                exit: crate::registry::Exit::Success,
+            };
+            let done = ServerFrame::done(1, &Ok(reply));
+            peer.write_all(&encode(&done, MAX_SERVER_FRAME).expect("done"))
+                .expect("send the reply");
+            peer
+        });
+        let reply = conn
+            .call_bounded(
+                "proxy.status",
+                &serde_json::json!({}),
+                Confirmation::None,
+                &mut NoItems,
+                deadline_after(Duration::from_secs(20)),
+            )
+            .expect("the reply came before the deadline");
+        assert_eq!(reply.value["running"], true);
+        server.join().expect("peer");
+    }
+
+    fn assert_says_timeout(error: &CommandError, outcome: &str) {
+        assert_eq!(error.reason(), reason::ENGINE_BUSY, "{error}");
+        assert_eq!(error.fix(), Some("teapot proxy status"), "{error}");
+        let text = error.message();
+        assert!(text.contains(outcome), "{text}");
+        assert!(text.contains("scope.add"), "{text}");
+        assert!(!text.contains("os error"), "{text}");
+        let waited: u128 = text
+            .split_once("within ")
+            .and_then(|(_, rest)| rest.split_once(" ms"))
+            .and_then(|(ms, _)| ms.parse().ok())
+            .unwrap_or_else(|| panic!("no wait in: {text}"));
+        assert!(waited >= LIMIT.as_millis() - 10, "{text}");
+    }
+
+    /// bn-2dth0: an engine that takes the request and does not answer: the
+    /// error is a timeout, with the wait, and the outcome is unknown. For a
+    /// request timeout and for a deadline.
+    #[test]
+    fn a_request_that_is_not_answered_in_time_says_its_outcome_is_unknown() {
+        let quick = ClientConfig {
+            request_timeout: Some(LIMIT),
+            ..ClientConfig::default()
+        };
+        let args = serde_json::json!({});
+        let (mut conn, _peer) = welcomed(&quick);
+        let error = conn
+            .call("scope.add", &args, Confirmation::None, &mut NoItems)
+            .expect_err("no answer");
+        assert_says_timeout(&error, "outcome is unknown");
+        assert!(!conn.reusable());
+
+        let (mut conn, _peer) = welcomed(&ClientConfig::default());
+        let error = conn
+            .call_bounded(
+                "scope.add",
+                &args,
+                Confirmation::None,
+                &mut NoItems,
+                deadline_after(LIMIT),
+            )
+            .expect_err("no answer");
+        assert_says_timeout(&error, "outcome is unknown");
+    }
+
+    /// bn-2dth0: an engine that does not read: the request was never whole,
+    /// so the command did not run, and the error says that.
+    #[test]
+    fn a_request_the_engine_does_not_take_says_it_did_not_run() {
+        let config = ClientConfig {
+            write_timeout: LIMIT,
+            ..ClientConfig::default()
+        };
+        let (mut conn, _peer) = welcomed(&config);
+        // More than a socket buffer holds.
+        let args = serde_json::json!({"fill": "x".repeat(MAX_CLIENT_FRAME - 1024)});
+        let error = conn
+            .call("scope.add", &args, Confirmation::None, &mut NoItems)
+            .expect_err("not taken");
+        assert_says_timeout(&error, "did not run");
     }
 }
 

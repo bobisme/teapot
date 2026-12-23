@@ -3698,7 +3698,7 @@ done
         for (failing, reason) in [
             ("test.fail", "test-failed"),
             ("test.garble", wire::MALFORMED_FRAME),
-            ("test.partial", wire::CONNECTION_LOST),
+            ("test.partial", wire::ENGINE_BUSY),
         ] {
             let error = stand.call_with(failing, &quick).expect_err(failing);
             assert_eq!(error.reason(), reason, "{failing}: {}", error.message());
