@@ -3288,3 +3288,7 @@
 1798040218036133	teapot-lead	itc:AQ		item.move	bn-3irzg	{"reason":"test: a short needle is not looked for in the test's own directory name (bn-3irzg)","state":"done"}	blake3:36MT8lOxIEI5qrYiF735T3JSscQ3BVpEtNpO8Y92yvY
 1798040514383648	teapot-lead	itc:AQ		item.move	bn-f05w8	{"state":"doing"}	blake3:DaCZW6a5izjXmSa7C48VTxdhGRR4zA5lTzsP4p-RK_c
 1798040514397808	teapot-lead	itc:AQ		item.assign	bn-f05w8	{"action":"assign","agent":"teapot-lead"}	blake3:XCdlRiuI6caw_jM1kvzDKbDGKMlcTrkAfAHvNWb8iTg
+1798040915847352	teapot-jend	itc:AQ		item.comment	bn-f05w8	{"body":"Reproduced on main 547bc8659 with a real engine and CONNECT proxy: both the auto switch and 'upstream backend set' turn a working host into connect-failed for every request. Fixing now."}	blake3:E90X8g0o_CFMsMWYqkxOHm7YvuJiHzCcdKzQxC3q-0E
+1798042675243261	teapot-jend	itc:AQ		item.comment	bn-f05w8	{"body":"Ready to land: f2fe17ba1, tree c726fa68; just check-all passed on it, both stamps match, workspace clean. Behind an upstream proxy no switch to impersonate happens (challenge or by hand); a stored host is refused with the proxy named and the command back to native."}	blake3:93BRE5uZC-HMbD1NQmbfMIkxysMJAsuAdP-YaTxD_ss
+1798042692783042	teapot-lead	itc:AQ		item.move	bn-16w2u	{"state":"doing"}	blake3:Ra4LLoCV9n0V5rpqbbe4wWTYLgT2tT0jPkuaSrE_JQs
+1798042692793602	teapot-lead	itc:AQ		item.assign	bn-16w2u	{"action":"assign","agent":"teapot-lead"}	blake3:eXMCu9Tlh89PeN8zK4L1rENed_bCbMOGIWTe6m0Cnfs
