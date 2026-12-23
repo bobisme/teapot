@@ -392,8 +392,15 @@ fn a_stalled_writer_stops_intake_at_the_bound_and_stop_is_acted_on_while_full() 
     }
     let refused = tx.try_start_flow(start()).expect_err("full");
     assert!(refused.is_full());
-    // Still full a moment later: the stalled writer took nothing.
-    std::thread::sleep(Duration::from_millis(150));
+    // Still full once the writer has tried again: stalled, it took nothing.
+    let tried = writer.stats().busy_retries;
+    wait_until("another refused try of the stalled writer", || {
+        let stats = writer.stats();
+        stats.busy_retries > tried
+            && stats
+                .oldest_uncommitted
+                .is_some_and(|age| age >= Duration::from_millis(100))
+    });
     let stats = writer.stats();
     assert_eq!(stats.queued_records, 20);
     assert!(stats.queued_bytes > 0);

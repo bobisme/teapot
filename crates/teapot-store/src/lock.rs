@@ -462,16 +462,20 @@ mod tests {
         let path = dir.path().join("lock");
         let lock = EngineLock::acquire(&path, "leaving").expect("lock");
         clear_record(&path);
-        let leaving = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(150));
-            drop(lock);
-        });
-        let began = std::time::Instant::now();
+        let unlocking = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let leaving = {
+            let unlocking = std::sync::Arc::clone(&unlocking);
+            std::thread::spawn(move || {
+                // Time for a holder check that does not wait to answer.
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                unlocking.store(true, std::sync::atomic::Ordering::SeqCst);
+                drop(lock);
+            })
+        };
         assert_eq!(EngineLock::holder(&path).expect("holder"), None);
         assert!(
-            began.elapsed() >= std::time::Duration::from_millis(100),
-            "said free while the lock was held: {:?}",
-            began.elapsed()
+            unlocking.load(std::sync::atomic::Ordering::SeqCst),
+            "said free while the lock was held"
         );
         drop(EngineLock::acquire(&path, "next").expect("free at once"));
         leaving.join().expect("thread");
@@ -485,10 +489,6 @@ mod tests {
         let path = dir.path().join("lock");
         let lock = EngineLock::acquire(&path, "silent").expect("lock");
         clear_record(&path);
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(RECORD_SETTLE + std::time::Duration::from_secs(1));
-            drop(lock);
-        });
         let began = std::time::Instant::now();
         match EngineLock::holder(&path) {
             Err(LockError::HeldUnknown { .. }) => {}
@@ -496,7 +496,7 @@ mod tests {
         }
         assert!(began.elapsed() >= RECORD_SETTLE);
         assert!(EngineLock::acquire(&path, "second").is_err(), "still held");
-        release.join().expect("thread");
+        drop(lock);
         assert_eq!(EngineLock::holder(&path).expect("holder"), None);
         // A malformed record is the same.
         let lock = EngineLock::acquire(&path, "garbled").expect("lock");

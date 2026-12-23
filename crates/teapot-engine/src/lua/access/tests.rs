@@ -135,10 +135,10 @@ fn a_refused_write_is_kept_and_written_at_stop() {
     access.store().set("s", "a", json!(1)).expect("set");
     // The refused try.
     assert_eq!(rx.recv_timeout(GUARD).expect("a try"), Vec::<Change>::new());
-    for _ in 0..1000 {
-        if access.store().stats().failed > 0 {
-            break;
-        }
+    let clock = crate::clock::SystemClock::shared();
+    let deadline = clock.monotonic() + GUARD;
+    while access.store().stats().failed == 0 {
+        assert!(clock.monotonic() < deadline, "no refused try");
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(

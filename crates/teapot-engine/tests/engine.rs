@@ -68,6 +68,21 @@ impl Scratch {
         options
     }
 
+    /// What a child engine has logged so far.
+    fn log(&self) -> String {
+        let logs = self
+            .project
+            .parent()
+            .expect("parent")
+            .join("state/teapot/logs");
+        std::fs::read_dir(logs)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| std::fs::read(entry.ok()?.path()).ok())
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .collect()
+    }
+
     fn lock_path(&self) -> PathBuf {
         ProjectDir::new(&self.project).lock_path()
     }
@@ -429,7 +444,13 @@ fn a_second_signal_exits_at_once() {
     // The engine lingers 60 s after the first signal; only the second ends it.
     let mut child = ChildEngine::start(&scratch, Some(60));
     child.signal(rustix::process::Signal::INT);
-    std::thread::sleep(Duration::from_millis(300));
+    // Until the engine has taken the first signal, a second one can merge
+    // with it. Hang guard only.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !scratch.log().contains("SIGINT received") {
+        assert!(Instant::now() < deadline, "the first signal was not taken");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert!(
         child.child.try_wait().expect("try_wait").is_none(),
         "exited on the first signal"

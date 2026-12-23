@@ -340,17 +340,24 @@ mod tests {
     #[test]
     fn restart_gives_the_next_operation_the_whole_bound() {
         let (mine, mut theirs) = UnixStream::pair().expect("pair");
-        let mut mine = bounded_within(mine, Duration::from_millis(400));
+        let mut mine = bounded_within(mine, Duration::from_secs(30));
+        // The deadline is moved into the past instead of waited for.
+        let expire = |s: &Bounded<UnixStream>| {
+            *s.deadline.lock().expect("deadline") = Instant::now();
+        };
         for round in 0..3 {
-            std::thread::sleep(Duration::from_millis(250));
+            expire(&mine);
+            let err = mine.read(&mut [0_u8; 1]).expect_err("past the deadline");
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err:?}");
             mine.restart();
             theirs.write_all(b"hello").expect("write");
             let mut got = [0_u8; 5];
             mine.read_exact(&mut got).expect("read");
             assert_eq!(&got, b"hello", "round {round}");
         }
-        // Without it the deadline of the first bound has long passed.
-        std::thread::sleep(Duration::from_millis(450));
+        // A clone shares the deadline.
+        let clone = mine.try_clone().expect("clone");
+        expire(&clone);
         let err = mine.read(&mut [0_u8; 1]).expect_err("past the deadline");
         assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err:?}");
     }

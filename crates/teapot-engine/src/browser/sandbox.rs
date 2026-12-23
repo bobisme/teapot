@@ -359,13 +359,13 @@ mod tests {
         // `--type=renderer` shell would be a renderer here).
         let root = child.id();
         // The sleep appears once the shell has forked it.
-        let mut found = Vec::new();
-        for _ in 0..200 {
-            found = descendants(root);
-            if !found.is_empty() {
-                break;
-            }
+        // The bound is a hang guard only.
+        let clock = crate::clock::SystemClock::shared();
+        let deadline = clock.monotonic() + Duration::from_secs(20);
+        let mut found = descendants(root);
+        while found.is_empty() && clock.monotonic() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
+            found = descendants(root);
         }
         assert_eq!(found.len(), 1, "the sleep: {found:?}");
         // It is not a renderer.

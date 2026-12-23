@@ -1463,16 +1463,21 @@ fn the_leader_stays_unreaped_until_its_group_is_killed() {
     let worker = std::thread::spawn(move || {
         crate::commands::doctor::RealSystem.version_of(&exe, &ProbeLimits::default())
     });
-    while !fs::read_to_string(&leader_file).is_ok_and(|p| !p.trim().is_empty()) {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    std::thread::sleep(Duration::from_millis(500));
-    let leader = fs::read_to_string(&leader_file).expect("leader pid");
-    assert_eq!(
-        proc_state(&leader),
-        Some('Z'),
-        "the exited leader must stay a zombie while the loop still runs"
-    );
+    // The leader writes its PID, then exits. A leader reaped too early never
+    // shows as a zombie. The bound is a hang guard only.
+    let clock = SystemClock::shared();
+    let deadline = clock.monotonic() + Duration::from_secs(30);
+    let leader = loop {
+        let leader = fs::read_to_string(&leader_file).unwrap_or_default();
+        if !leader.trim().is_empty() && proc_state(&leader) == Some('Z') {
+            break leader;
+        }
+        assert!(
+            !worker.is_finished() && clock.monotonic() < deadline,
+            "the exited leader must stay a zombie while the loop still runs"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
     let result = worker.join().expect("version thread");
     kill_holder(&pid_file);
     assert!(result.is_ok(), "{result:?}");

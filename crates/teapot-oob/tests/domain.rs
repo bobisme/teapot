@@ -290,6 +290,34 @@ fn udp(to: SocketAddr, msg: &[u8]) -> Option<Vec<u8>> {
     udp_within(to, msg, Duration::from_millis(1500))
 }
 
+/// Waits until the server has judged all `sent` queries of `sockets`: each
+/// was answered, or dropped at the limit `name`. Returns both counts.
+fn settled(f: &Fixture, sockets: &[&UdpSocket], name: &str, sent: u64) -> (u64, u64) {
+    // Hang guard only.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut buf = [0_u8; 512];
+    let mut answered = 0;
+    loop {
+        for socket in sockets {
+            socket
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .expect("timeout");
+            while socket.recv(&mut buf).is_ok() {
+                answered += 1;
+            }
+        }
+        let dropped = f.reached(name);
+        if answered + dropped >= sent {
+            assert_eq!(answered + dropped, sent, "{answered} answered");
+            return (answered, dropped);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{answered} answered, {dropped} dropped, {sent} sent"
+        );
+    }
+}
+
 /// A UDP message the server should drop: a short wait for no answer.
 fn udp_dropped(to: SocketAddr, msg: &[u8]) -> Option<Vec<u8>> {
     udp_within(to, msg, Duration::from_millis(300))
@@ -786,21 +814,13 @@ fn the_rate_bounds_drop_and_count() {
     for _ in 0..20 {
         socket.send_to(&msg, f.dns()).expect("send");
     }
-    let mut answered = 0;
     let mut buf = [0_u8; 512];
-    socket
-        .set_read_timeout(Some(Duration::from_millis(500)))
-        .expect("timeout");
-    while socket.recv(&mut buf).is_ok() {
-        answered += 1;
-    }
     // 5 a second: the 20 sent at once cannot all pass.
-    let dropped = f.reached("dns-per-source");
+    let (answered, dropped) = settled(&f, &[&socket], "dns-per-source", 20);
     assert!(
         answered >= 5 && dropped > 0,
         "{answered} answered, {dropped} dropped"
     );
-    assert_eq!(dropped + answered, 20);
     // Another source has its own count.
     let other = udp_from(OTHER);
     other.send_to(&msg, f.dns()).expect("send");
@@ -820,8 +840,7 @@ fn the_rate_bounds_drop_and_count() {
         a.send_to(&msg, f.dns()).expect("send");
         b.send_to(&msg, f.dns()).expect("send");
     }
-    std::thread::sleep(Duration::from_millis(300));
-    let global = f.reached("dns-global");
+    let (_, global) = settled(&f, &[&a, &b], "dns-global", 20);
     assert!(global > 0, "{global}");
     assert_eq!(f.reached("dns-per-source"), 0);
     // Over TCP, a query past the bound closes the connection.
