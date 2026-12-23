@@ -62,6 +62,11 @@ use super::m7_impersonate_concurrency::{
 /// A backend with one turn per host, and the seam at the cut of a request
 /// that has not started.
 pub fn one_turn() -> (Arc<ImpersonateBackend>, DispatchPause) {
+    one_turn_with(StreamPauses::default())
+}
+
+/// [`one_turn`] with the other seams of `pauses` too.
+fn one_turn_with(pauses: StreamPauses) -> (Arc<ImpersonateBackend>, DispatchPause) {
     let unsent_cut = DispatchPause::default();
     let backend = ImpersonateBackend::spawn_with_limits(
         "chrome-149",
@@ -77,7 +82,7 @@ pub fn one_turn() -> (Arc<ImpersonateBackend>, DispatchPause) {
     .with_stream_pauses_for_test(StreamPauses {
         before_unsent_cut: Some(unsent_cut.clone()),
         ungated: true,
-        ..StreamPauses::default()
+        ..pauses
     });
     (backend, unsent_cut)
 }
@@ -408,10 +413,20 @@ fn a_job_out_of_budget_that_is_stopped_never_sends_its_request_in_line() {
 
 /// bn-20hlw: `t.http.send_all` has several requests in flight in one task.
 /// When the script's operation is cancelled they end one after the other.
+///
+/// The batch starts both at once, and one task cuts both, in the order it
+/// started them. So the one it starts first must have the turn: if that one
+/// waited instead, the seam at its cut would block the very task that has to
+/// cut the other, until the lab gave up (bn-hnit1).
 #[test]
 fn a_cancelled_send_all_never_starts_its_request_waiting_for_a_turn() {
     let (address, lab) = h1_lab(usize::MAX);
-    let (backend, unsent_cut) = one_turn();
+    // Holds the batch's task once it has handed over its first request.
+    let first_sent = DispatchPause::default();
+    let (backend, unsent_cut) = one_turn_with(StreamPauses {
+        after_spawn: Some(first_sent.clone()),
+        ..StreamPauses::default()
+    });
     let clock = LabClock::default().shared();
     let gate = unbound(clock.clone());
     let replay = tcp_replay_client_with_time(
@@ -446,6 +461,7 @@ fn a_cancelled_send_all_never_starts_its_request_waiting_for_a_turn() {
             })
             .expect("batch task");
         wait_blocking(&cx, || lock(&lab).seen == 1).await;
+        first_sent.release();
         assert!(
             backend.wait_until_waiting_for_turn(1, HANG_GUARD),
             "the second request waits for the host's one turn"
