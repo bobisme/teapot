@@ -145,6 +145,8 @@ pub struct Shell {
     polling: bool,
     /// The engine cannot be reached any more (bn-dqg3).
     gone: bool,
+    /// Why it ended itself, when it said so (bn-2025i).
+    ended: Option<String>,
     /// bn-zir9: the pass-through findings already told.
     passthrough: PassthroughNotices,
 }
@@ -164,6 +166,7 @@ impl Default for Shell {
             since_poll: STATUS_EVERY,
             polling: false,
             gone: false,
+            ended: None,
             passthrough: PassthroughNotices::default(),
         }
     }
@@ -187,7 +190,19 @@ impl Shell {
     fn note_gone(&mut self) {
         self.gone = true;
         self.result_life = None;
-        self.status = Some((Role::Error, format!("{ENGINE_STOPPED}; q quits")));
+        let text = self.ended.as_ref().map_or_else(
+            || format!("{ENGINE_STOPPED}; q quits"),
+            |why| format!("{}; q quits", escape(why)),
+        );
+        self.status = Some((Role::Error, text));
+    }
+
+    /// The engine said why it ended itself: that is what the screen says.
+    pub fn engine_ended(&mut self, why: &str) {
+        if self.ended.is_none() {
+            self.ended = Some(why.to_owned());
+            self.note_gone();
+        }
     }
 
     /// The view with the focus.

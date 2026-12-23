@@ -230,6 +230,12 @@ impl ProjectDir {
             .map_err(|e| io_error(&self.root, e))?;
         if self.store.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             check_owned(&self.store)?;
+        } else if self.root_held()? {
+            // bn-2025i: an engine whose store was taken away still holds the
+            // project: leave no new store with only a lock file in it.
+            return Err(ProjectError::Changed {
+                path: self.root.clone(),
+            });
         }
         make_private_dir(&self.store)?;
         let lock = EngineLock::acquire(&self.lock_path(), instance)?;
@@ -552,7 +558,100 @@ pub struct Acquired {
     store_dir: File,
 }
 
+/// The store an engine opened, to see whether it is still in place.
+///
+/// bn-2025i: `.teapot/` and `project.db` by device and inode, looked up
+/// through the project directory's own handle, so a moved project is the same.
+#[derive(Debug, Clone)]
+pub struct StoreWatch {
+    root: Arc<File>,
+    store: Arc<File>,
+    /// Each entry's path under the root, and what it was when opened.
+    opened: [(&'static str, FileId); 2],
+}
+
+type FileId = (rustix::fs::Dev, u64);
+
+/// How a store was lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreLoss {
+    /// What, under the project directory.
+    pub entry: &'static str,
+    /// Something else is in its place.
+    pub replaced: bool,
+}
+
+impl std::fmt::Display for StoreLoss {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let how = if self.replaced { "replaced" } else { "removed" };
+        write!(f, "{} was {how} while it was in use", self.entry)
+    }
+}
+
+impl StoreWatch {
+    fn new(root: &Arc<File>, store: &File) -> io::Result<Self> {
+        let id = |entry| file_id(root, entry).map(|id| (entry, id));
+        Ok(Self {
+            root: Arc::clone(root),
+            store: Arc::new(store.try_clone()?),
+            opened: [id(STORE_DIR)?, id(".teapot/project.db")?],
+        })
+    }
+
+    /// The project through the handles this holds: the same project and store
+    /// wherever they were moved, whatever is at their old path now. What an
+    /// engine or a launcher writes or removes at its end goes through this.
+    /// Its paths are good only while this, or a clone of it, lives.
+    #[must_use]
+    pub fn held(&self) -> ProjectDir {
+        ProjectDir {
+            root: fd_path(&self.root),
+            store: fd_path(&self.store),
+        }
+    }
+
+    /// Whether the store is lost. It blocks as long as the file system does.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be told; that is not a loss.
+    pub fn look(&self) -> io::Result<Option<StoreLoss>> {
+        for (entry, opened) in self.opened {
+            let replaced = match file_id(&self.root, entry) {
+                Ok(found) if found == opened => continue,
+                Ok(_) => true,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    false
+                }
+                Err(e) => return Err(e),
+            };
+            return Ok(Some(StoreLoss { entry, replaced }));
+        }
+        Ok(None)
+    }
+}
+
+fn file_id(root: &File, entry: &str) -> io::Result<FileId> {
+    let stat = rustix::fs::statat(root, entry, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
+    Ok((stat.st_dev, stat.st_ino))
+}
+
 impl Acquired {
+    /// A watch on the store this opened.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be examined.
+    pub fn store_watch(&self) -> Result<StoreWatch, ProjectError> {
+        StoreWatch::new(&self.root_dir, &self.store_dir)
+            .map_err(|e| io_error(Path::new(STORE_DIR), e))
+    }
+
     /// The metadata of the project directory this holds locked, whatever its
     /// path names by now.
     ///
@@ -861,7 +960,9 @@ fn open_directory_following(path: &Path) -> Result<File, ProjectError> {
         .map_err(|e| io_error(path, e))
 }
 
-fn fd_path(dir: &File) -> PathBuf {
+/// `dir` by its handle: good while `dir` is open.
+#[must_use]
+pub fn fd_path(dir: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
 }
 
@@ -1195,6 +1296,61 @@ mod tests {
         let file = tmp.path().join("file");
         fs::write(&file, "").expect("file");
         assert!(ProjectDir::new(file).root_held().is_err());
+    }
+
+    /// bn-2025i: gone and replaced are told apart from what cannot be told,
+    /// and a moved project is still the same store.
+    #[test]
+    fn the_store_watch_knows_what_was_opened() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("p");
+        let dir = ProjectDir::new(&root);
+        let watch = dir
+            .acquire("one")
+            .expect("acquire")
+            .store_watch()
+            .expect("watch");
+        assert_eq!(watch.look().expect("look"), None);
+        let moved = tmp.path().join("moved");
+        fs::rename(&root, &moved).expect("move");
+        assert_eq!(watch.look().expect("look"), None);
+        fs::set_permissions(&moved, fs::Permissions::from_mode(0o600)).expect("chmod");
+        let untold = watch.look();
+        fs::set_permissions(&moved, fs::Permissions::from_mode(0o700)).expect("chmod");
+        assert!(untold.is_err(), "{untold:?}");
+
+        let said = || watch.look().expect("look").map(|loss| loss.to_string());
+        let db = moved.join(".teapot/project.db");
+        fs::rename(&db, tmp.path().join("db")).expect("take");
+        assert_eq!(
+            said().as_deref(),
+            Some(".teapot/project.db was removed while it was in use")
+        );
+        fs::write(&db, "").expect("another");
+        assert_eq!(
+            said().as_deref(),
+            Some(".teapot/project.db was replaced while it was in use")
+        );
+        fs::rename(moved.join(".teapot"), tmp.path().join("store")).expect("take");
+        assert_eq!(
+            said().as_deref(),
+            Some(".teapot was removed while it was in use")
+        );
+    }
+
+    /// bn-2025i: a start refused by an engine whose store was taken away
+    /// leaves no new store behind.
+    #[test]
+    fn a_refused_start_makes_no_store() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ProjectDir::new(tmp.path().join("p"));
+        let _held = dir.acquire("one").expect("acquire");
+        fs::rename(dir.store(), tmp.path().join("moved")).expect("take");
+        assert!(matches!(
+            dir.acquire("two"),
+            Err(ProjectError::Changed { .. })
+        ));
+        assert!(!dir.store().exists());
     }
 
     #[test]

@@ -33,6 +33,32 @@ started. If the start fails, it stops that engine, and the message says so.
 If another engine still runs for the project, the message gives its process
 ID.
 
+## The engine stopped because its store is gone
+
+An engine whose `.teapot` directory or `project.db` is deleted, renamed or
+replaced stops itself within a few seconds. It cuts the requests it is
+sending and ends with exit 2 and the reason `store-gone`. The message says
+which of the two was removed or replaced; it is on standard error, in the
+engine log and on the screen of an attached TUI. What the engine captured
+after that moment is not kept. Moving the whole project directory does not
+stop it, and neither does a missing `.teapot/lock` alone.
+
+To go on, put the store back or accept the new one, then run `teapot proxy
+start`. Stop the engine (`teapot proxy stop`) before you replace a store,
+for example with a backup. The engine does not write captured traffic or its
+own files into a store that took the place of its own. In the seconds before
+it stops, though, a command that changes the configuration changes the
+`config.toml` that is there then, and `teapot proxy capture resume` goes on
+in the store that is there then.
+
+Two limits remain. While `.teapot` cannot be read, for example after a
+`chmod`, the engine cannot tell whether its store is still there: it logs
+that once and goes on, within its pass and the pass's window, until the
+directory is readable again or you end the process. In an enforced run,
+Playpen writes its own report by path, so a copy of the project put at the
+old path during the run, with that run's `playpen-*` directory in its
+`.teapot`, can get that report.
+
 ## The engine log
 
 An engine started with `teapot proxy start --detach` or `teapot demo

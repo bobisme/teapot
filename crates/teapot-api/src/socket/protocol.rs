@@ -304,6 +304,9 @@ pub mod reason {
     pub const ENGINE_UNREACHABLE: &str = "engine-unreachable";
     /// The engine is shutting down and takes no more requests (bn-e4pn).
     pub const ENGINE_STOPPING: &str = "engine-stopping";
+    /// The engine stopped itself: its project's store was removed or
+    /// replaced (bn-2025i).
+    pub const STORE_GONE: &str = "store-gone";
     /// The connection closed in the middle of a request.
     pub const CONNECTION_LOST: &str = "connection-lost";
     /// The socket directory or socket is not safely the user's own.

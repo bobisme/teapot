@@ -394,4 +394,24 @@ mod tests {
         .expect("old");
         assert_eq!(read(&other, pass, "a"), 0);
     }
+
+    /// bn-2025i: written through the held store, the note goes with a moved
+    /// project and not to what is at its old path.
+    #[test]
+    fn a_moved_project_keeps_its_own_note() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (root, moved) = (tmp.path().join("p"), tmp.path().join("moved"));
+        let dir = ProjectDir::new(&root);
+        let store = dir
+            .acquire("one")
+            .expect("acquire")
+            .store_watch()
+            .expect("watch");
+        fs::rename(&root, &moved).expect("move");
+        fs::create_dir_all(dir.store()).expect("another");
+        let pass = Path::new("/pass");
+        write(&store.held(), pass, "id", 7).expect("write");
+        assert_eq!(read(&ProjectDir::new(&moved), pass, "id"), 7);
+        assert!(!path(&dir).exists());
+    }
 }

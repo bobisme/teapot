@@ -98,10 +98,11 @@ use asupersync::signal::{Signal, SignalKind, signal};
 use serde::Deserialize;
 use teapot_api::registry::{ArgClass, CommandLine, ErrorClass, Exit, Failure};
 use teapot_api::socket::dir::{BadProjectKey, ProjectKey, SocketDirError, SocketPaths};
+use teapot_api::socket::protocol::reason;
 use teapot_core::dirs::{self, DirsError, Env};
 use teapot_store::config::hosts::Hosts;
 use teapot_store::lock::{EngineLock, LockError};
-use teapot_store::project::{ProjectDir, ProjectError};
+use teapot_store::project::{ProjectDir, ProjectError, StoreWatch};
 use tempfile::TempDir;
 use thiserror::Error;
 use time::OffsetDateTime;
@@ -953,7 +954,14 @@ pub struct Launch {
     args: Vec<OsString>,
     paths: SocketPaths,
     project: ProjectDir,
+    /// The launch files, by the held store: however this ends, they are
+    /// removed there, never from a store that took its place.
     files: TempDir,
+    /// The same directory by its ordinary path, for playpen and the engine.
+    shared: PathBuf,
+    /// bn-2025i: the store the launch files are in. After `files`, whose path
+    /// goes through it.
+    store: StoreWatch,
     report_file: File,
     notes: Vec<String>,
     valid_until: OffsetDateTime,
@@ -985,20 +993,27 @@ impl Launch {
                 fix: no_enforce_command(spec.command, spec.project.root()),
             });
         }
-        let id = spec.project.acquire(CLEANUP_INSTANCE)?.id;
+        let acquired = spec.project.acquire(CLEANUP_INSTANCE)?;
+        let id = acquired.id;
+        let store = acquired.store_watch()?;
+        drop(acquired);
         let key = ProjectKey::parse(&id.to_string())?;
         let paths = SocketPaths::new(&dirs::runtime_dir(spec.env)?, &key)?;
         paths.prepare()?;
         let (pins, notes) = usable_pins(&loaded.pass, spec.only, spec.hosts);
-        let (files, report_file) = launch_files(spec.project.store()).map_err(|error| {
+        let (files, report_file) = launch_files(store.held().store()).map_err(|error| {
             EnforceError::Setup(format!("cannot reserve private launch files: {error}"))
         })?;
+        let shared = spec
+            .project
+            .store()
+            .join(files.path().file_name().unwrap_or_default());
         let args = playpen_args(
             spec.pass,
             spec.only,
             &pins,
             paths.dir(),
-            &files.path().join("report.json"),
+            &shared.join("report.json"),
             spec.display,
             spec.command,
         );
@@ -1008,6 +1023,8 @@ impl Launch {
             paths,
             project: spec.project.clone(),
             files,
+            shared,
+            store,
             report_file,
             notes,
             valid_until: loaded.pass.approval.valid_until,
@@ -1043,7 +1060,7 @@ impl Launch {
     /// The result side channel for this specific inner engine.
     #[must_use]
     fn result_path(&self) -> PathBuf {
-        self.files.path().join("result.json")
+        self.files.path().join(RESULT_FILE)
     }
 
     /// Runs playpen and waits for it, passing SIGTERM on (see the module
@@ -1064,14 +1081,30 @@ impl Launch {
         read_inner: impl FnOnce(&Path) -> T,
     ) -> Result<(Finished, T), EnforceError> {
         let status = self.spawn_and_wait()?;
+        // bn-2025i: the engine inside may not have been able to say why it
+        // ended: its result file went with the store.
+        let lost = self.store.look().ok().flatten();
+        let own = self.store.held();
         let read = Report::read_from(&self.report_file, &self.files.path().join("report.json"))
             .map(|(report, bytes)| {
-                if let Err(error) = publish_report(&self.project, &bytes) {
+                // The held store may have another database in it by now.
+                if lost.is_none()
+                    && let Err(error) = publish_report(&own, &bytes)
+                {
                     tracing::warn!(%error, "cannot publish the finished playpen report");
                 }
                 report
             });
-        let cleaned = cleanup(&self.project, &self.paths);
+        let cleaned = if lost.is_none() {
+            cleanup(&own, &self.project, &self.paths)
+        } else {
+            // The socket directory is outside the store and this run's own;
+            // one that holds another engine's socket is not empty.
+            if !self.project.root_held().unwrap_or(true) {
+                let _ = std::fs::remove_dir(self.paths.dir());
+            }
+            None
+        };
         // The engine's own stop before the window ends (exit 4 once its
         // self-stop moment has passed) is a window end like playpen's.
         let window_end = (self.clock.now_utc() + WINDOW_SLACK
@@ -1080,6 +1113,12 @@ impl Launch {
         let mut finished = translate(status, read, window_end)?;
         if let Some(line) = cleaned {
             finished.lines.push(line);
+        }
+        if let Some(loss) = lost
+            && finished.exit == Exit::System
+        {
+            finished.reason = Some(reason::STORE_GONE);
+            finished.stop_reason = Some(crate::engine::store_gone_message(&self.project, loss));
         }
         let inner = read_inner(&self.result_path());
         Ok((finished, inner))
@@ -1109,7 +1148,7 @@ impl Launch {
                 .args(&self.args)
                 .env(ENFORCED_ENV, self.paths.dir())
                 .env(PASS_DIGEST_ENV, self.pass_digest.to_string())
-                .env(ENGINE_RESULT_ENV, self.result_path())
+                .env(ENGINE_RESULT_ENV, self.shared.join(RESULT_FILE))
                 // bn-1zne: this launcher watches the test; inside playpen
                 // (perhaps a pid namespace) its pid means nothing.
                 .env_remove(crate::test_owner::TEST_OWNER_ENV),
@@ -1130,6 +1169,8 @@ impl Launch {
 
 /// The private result path passed to the inner engine by the launcher.
 pub(crate) const ENGINE_RESULT_ENV: &str = "TEAPOT_ENGINE_RESULT";
+/// Its name in the launch directory.
+pub(crate) const RESULT_FILE: &str = "result.json";
 
 fn launch_files(store: &Path) -> io::Result<(TempDir, File)> {
     let files = tempfile::Builder::new()
@@ -1205,16 +1246,18 @@ fn forward_term(child: &Child) {
 /// After playpen exited: when no engine holds the project, removes a socket
 /// a killed or crashed engine left and the empty socket directory, under the
 /// engine lock (only a lock holder removes a socket, bn-2rt). Returns a line
-/// for the operator when it removed a stale socket.
-fn cleanup(project: &ProjectDir, paths: &SocketPaths) -> Option<String> {
-    let lock = match EngineLock::acquire(&project.lock_path(), CLEANUP_INSTANCE) {
+/// for the operator when it removed a stale socket. `own` is the project of
+/// this run; what is at `project`, its path, may be a copy by now, whose
+/// engine has the same socket.
+fn cleanup(own: &ProjectDir, project: &ProjectDir, paths: &SocketPaths) -> Option<String> {
+    let lock = match EngineLock::acquire(&own.lock_path(), CLEANUP_INSTANCE) {
         Ok(lock) => lock,
         // Another engine started meanwhile: what is there is its own.
         Err(LockError::Held { .. }) => return None,
         Err(e) => return Some(format!("could not check for a stale control socket: {e}")),
     };
     // bn-3n727: one may run without its lock file.
-    if project.root_held().unwrap_or(true) {
+    if own.root_held().unwrap_or(true) || project.root_held().unwrap_or(true) {
         return None;
     }
     let socket = paths.socket();
@@ -2304,6 +2347,63 @@ esac
             EngineLock::holder(&s.project.lock_path()).expect("holder"),
             None
         );
+    }
+
+    /// bn-2025i (review cr-ehlpb5): however a launch ends, it removes its
+    /// files from the store it made them in, not from one that took its place.
+    #[test]
+    fn no_exit_of_a_launch_touches_a_store_that_took_the_place_of_its_own() {
+        let ends = ["cannot start", "leaves no report", "is dropped"];
+        for end in ends {
+            let s = scratch();
+            let program = s.dir.join("fails");
+            if end != "cannot start" {
+                std::fs::write(&program, "#!/bin/sh\nexit 1\n").expect("write");
+                let mode = std::fs::Permissions::from_mode(0o755);
+                std::fs::set_permissions(&program, mode).expect("chmod");
+            }
+            let launch = launch(&s, program);
+            let name = launch.files.path().file_name().expect("name").to_owned();
+            let (own, store) = (s.dir.join("own"), s.project.store());
+            std::fs::rename(store, &own).expect("take the store");
+            let copied = Command::new("cp").arg("-a").args([&own, store]).status();
+            assert!(copied.expect("cp").success());
+            let list = |dir: &Path| {
+                let mut all: Vec<_> = std::fs::read_dir(dir)
+                    .expect("ls")
+                    .map(|e| e.expect("entry").file_name())
+                    .collect();
+                all.sort();
+                all
+            };
+            let before = list(store);
+
+            if end == "is dropped" {
+                drop(launch);
+            } else {
+                launch.run().expect_err(end);
+            }
+            assert_eq!(list(store), before, "{end}");
+            assert!(store.join(&name).join("report.json").exists(), "{end}");
+            assert!(!own.join(&name).exists(), "{end}: its own files are left");
+        }
+    }
+
+    /// bn-2025i (review cr-ehlpb5): with only `project.db` replaced, `.teapot`
+    /// is the new database's store. The report is not kept there; the launch's
+    /// own files are still removed.
+    #[test]
+    fn no_report_is_kept_beside_another_database() {
+        let s = scratch();
+        let ran = r#"{"outcome":"ran","exit_code":0,"playpen_exit_status":0}"#;
+        let launch = launch(&s, stub(&s.dir, ran, 0));
+        let files = launch.files.path().file_name().expect("name").to_owned();
+        let other = s.dir.join("other.db");
+        std::fs::copy(s.project.db_path(), &other).expect("copy");
+        std::fs::rename(&other, s.project.db_path()).expect("replace");
+        launch.run().expect("ran");
+        assert!(!report::last_report_path(&s.project).exists());
+        assert!(!s.project.store().join(files).exists());
     }
 
     #[test]

@@ -248,7 +248,11 @@ fn role_engine() {
     let (text, exit) = match stopped {
         Ok(s) => (
             json!({"self_stop": s.self_stop, "capture_error": s.capture_error}),
-            window_end_exit(s.self_stop.as_ref()).unwrap_or(Exit::Success),
+            if s.store_gone.is_some() {
+                Exit::System
+            } else {
+                window_end_exit(s.self_stop.as_ref()).unwrap_or(Exit::Success)
+            },
         ),
         Err(e) => (json!({"error": e.to_string()}), Exit::System),
     };
@@ -911,4 +915,54 @@ fn real_playpen_an_engine_without_its_lock_file_is_found_from_outside() {
 
     let result = lab.finish();
     assert_eq!(result["exit_code"], 0, "{result}");
+}
+
+/// bn-2025i: under playpen's mounts the engine finds its store in place while
+/// it is (it runs well past two looks) and ends itself when another store
+/// takes its place. The launcher outside says why, though the result file went
+/// with the old store, and neither writes to the new one.
+#[test]
+#[ignore = "needs a real playpen and user namespaces; run by just enforce-tests"]
+fn real_playpen_an_engine_whose_store_is_replaced_ends_itself() {
+    require_lab();
+    let mut lab = Lab::start("nostore", "wait", hour());
+    lab.wait_for("engine.ready");
+    std::thread::sleep(Duration::from_secs(4));
+    let project = lab.project();
+    assert!(project.root_held().expect("root lock"), "it ended early");
+    let other = ProjectDir::new(lab.dir.join("other"));
+    drop(other.acquire("other").expect("another project"));
+    let before = files_under(other.store());
+    std::fs::rename(project.store(), lab.dir.join("moved")).expect("rename");
+    std::fs::rename(other.store(), project.store()).expect("replace");
+    let deadline = Instant::now() + RUN_GUARD;
+    while lab.child.try_wait().expect("wait").is_none() {
+        if Instant::now() > deadline {
+            lab.fail("the engine did not end itself");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Before `finish`, whose verify opens the database.
+    let after = files_under(project.store());
+    assert!(after == before, "written to: {:?}", after.keys());
+    let result = lab.finish();
+    assert_eq!(result["exit"], 2, "{result}");
+    assert_eq!(result["reason"], "store-gone", "{result}");
+}
+
+/// Every entry under `dir`, by its path there, with a file's contents.
+fn files_under(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut all = std::collections::BTreeMap::new();
+    let mut dirs = vec![dir.to_owned()];
+    while let Some(next) = dirs.pop() {
+        for entry in std::fs::read_dir(&next).expect("list") {
+            let path = entry.expect("entry").path();
+            let name = path.strip_prefix(dir).expect("under it").to_owned();
+            all.insert(name, std::fs::read(&path).unwrap_or_default());
+            if path.is_dir() {
+                dirs.push(path);
+            }
+        }
+    }
+    all
 }

@@ -3008,13 +3008,34 @@ impl CommitWatch for MarkWatch {
     }
 }
 
+/// How long a flow stream that finds no store waits for the engine to say
+/// that it is gone: two looks, a second apart, with room.
+const STORE_VERDICT: Duration = Duration::from_secs(3);
+
 impl StreamHandler<EngineCtx> for FlowsTail {
-    fn run(
+    async fn run(
         ctx: &EngineCtx,
         args: FlowsTailArgs,
         items: Items<'_, TailItem>,
-    ) -> impl Future<Output = Result<Reply<TailEnd>, CommandError>> + Send {
-        tail_engine(ctx, args, items)
+    ) -> Result<Reply<TailEnd>, CommandError> {
+        let ended = tail_engine(ctx, args, items).await;
+        // bn-2025i: an attached TUI learns here why the engine ends. A stream
+        // begun when the store is already gone waits until the engine is sure:
+        // the TUI would start it over until there is no engine to ask.
+        if ended.is_err()
+            && !ctx.project.exists()
+            && let Some(cx) = Cx::current()
+        {
+            let until = ctx.clock.monotonic() + STORE_VERDICT;
+            while ctx.shutdown.store_gone().is_none()
+                && ctx.clock.monotonic() < until
+                && !cx.is_cancel_requested()
+            {
+                asupersync::time::sleep(cx.now(), STORE_VERDICT / 60).await;
+            }
+        }
+        let gone = ctx.shutdown.store_gone();
+        gone.map_or(ended, |why| Err(super::proxy::store_gone_error(why)))
     }
 }
 

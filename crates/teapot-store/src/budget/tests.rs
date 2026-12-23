@@ -1101,3 +1101,106 @@ fn completion_deadline_reaps_the_result_of_an_already_claimed_job() {
         assert_eq!(caller.join().expect("caller").expect("claimed reply"), 42);
     });
 }
+
+/// bn-2025i: one look that finds the store lost, or one that cannot tell, is
+/// nothing; two in a row that find it lost end capture for good.
+#[test]
+fn a_store_is_lost_only_after_two_looks_in_a_row() {
+    let rig = rig();
+    let sup = CaptureSupervisor::start(rig.parts(writer_config(), budget()), &rig.acquired.lock)
+        .expect("start");
+    let loss = StoreLoss {
+        entry: "project.db",
+        replaced: true,
+    };
+    let looks = |script: Vec<io::Result<Option<StoreLoss>>>| {
+        let (seen, calls) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let count = script.len() as u64;
+        let mut script = script.into_iter();
+        let (looked, called) = (Arc::clone(&seen), Arc::clone(&calls));
+        sup.handle().watch_store(
+            move || {
+                let answer = script.next().unwrap_or(Ok(None));
+                looked.fetch_add(1, Ordering::SeqCst);
+                answer
+            },
+            move |_| {
+                called.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        // One more than the script (the monitor looks too): the last answer
+        // was acted on.
+        while seen.load(Ordering::SeqCst) <= count && calls.load(Ordering::SeqCst) == 0 {
+            sup.inner.look_at_store();
+        }
+        calls.load(Ordering::SeqCst)
+    };
+    let error = || Err(io::Error::other("stale"));
+    let single = vec![
+        Ok(Some(loss)),
+        Ok(None),
+        Ok(Some(loss)),
+        error(),
+        Ok(Some(loss)),
+        Ok(None),
+    ];
+    assert_eq!(looks(single), 0);
+    assert_eq!(looks(vec![error(), error(), error()]), 0);
+    assert!(matches!(sup.handle().state(), CaptureState::Capturing));
+
+    assert_eq!(looks(vec![Ok(Some(loss)), Ok(Some(loss))]), 1);
+    let state = sup.handle().state();
+    let reason = state.failure().map(|f| f.reason.code());
+    assert_eq!(reason, Some("store-gone"));
+    assert!(sup.resume(&rig.acquired.lock).is_err(), "it cannot resume");
+}
+
+/// bn-2025i: before the looks find a store replaced, bodies are neither
+/// written to nor collected from the store that took its place.
+#[test]
+fn a_replacement_store_gets_no_blobs_and_loses_none() {
+    let rig = rig();
+    let sup = rig.start();
+    let handle = sup.handle();
+    let tx = handle.sender().expect("sender");
+    send_flow(&tx, unique(1));
+    wait_until("the first flow", || {
+        rig.blob_files() == 1 && committed(&handle) == 4
+    });
+    delete_flows(&rig, "1 = 1");
+
+    // The new store has the same blob file.
+    let moved = rig.dir.root().join("moved");
+    let copy = std::process::Command::new("cp")
+        .arg("-a")
+        .args([rig.dir.store(), &moved])
+        .status();
+    assert!(copy.expect("cp").success());
+    let old = rig.dir.root().join("old");
+    std::fs::rename(rig.dir.store(), &old).expect("take the store");
+    std::fs::rename(&moved, rig.dir.store()).expect("put another there");
+
+    send_flow(&tx, unique(2));
+    wait_until("the second flow", || committed(&handle) == 8);
+    drop(tx);
+    sup.inner.core().gc_wanted = true;
+    let fanouts = || std::fs::read_dir(old.join("blobs")).expect("blobs");
+    let files = || {
+        fanouts()
+            .filter_map(|d| std::fs::read_dir(d.expect("entry").path()).ok())
+            .map(Iterator::count)
+            .sum::<usize>()
+    };
+    wait_until("the collection", || {
+        let mut core = sup.inner.core();
+        sup.inner.poll_gc(&mut core);
+        sup.inner.schedule_gc(&mut core);
+        drop(core);
+        files() == 1
+    });
+    assert_eq!(rig.blob_files(), 1, "the new store has what it had");
+    let first = blake3::hash(&unique(1)).to_hex();
+    let kept = rig.dir.blobs_dir().join(&first[..2]).join(&first[2..]);
+    assert!(kept.exists(), "the blob of the new store was collected");
+    sup.shutdown().expect("shutdown");
+}

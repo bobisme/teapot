@@ -1647,3 +1647,20 @@ fn finish_broker_tui(world: &World, tui: &mut Tui, pass: &Path, text: &str, acti
     }
     let _ = tui.quit();
 }
+
+/// bn-2025i: an engine that ends because its store is gone says so on the
+/// screen of an attached TUI.
+#[test]
+fn the_screen_says_that_the_store_is_gone() {
+    let world = World::new();
+    let mut tui = world.open_tui();
+    world.engine_up();
+    tui.wait_for("Flows");
+    fs::rename(world.project().join(".teapot"), world.root().join("moved")).expect("rename");
+    // Only changed cells are drawn: this part has none in common with the
+    // note that was there. The line is cut at the width of the screen, so
+    // what happened must come before the project's path.
+    tui.wait_for("while it was in use");
+    tui.quit();
+    no_leftovers(&world);
+}

@@ -69,6 +69,7 @@ use std::fmt;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
 use std::io::{self, BufWriter, Read, Seek as _, SeekFrom, Write as _};
 use std::marker::PhantomData;
+use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{
     DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
 };
@@ -297,6 +298,8 @@ pub enum Verify {
 /// make their own with [`Self::open`] (creating one writes nothing).
 pub struct BlobStore {
     dir: PathBuf,
+    /// What `dir` goes through after [`Self::hold_dir`].
+    held: Option<Arc<File>>,
     config: BlobConfig,
     fault: Option<FaultHook>,
 }
@@ -307,7 +310,7 @@ impl fmt::Debug for BlobStore {
             .field("dir", &self.dir)
             .field("config", &self.config)
             .field("fault", &self.fault.is_some())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -336,9 +339,24 @@ impl BlobStore {
         }
         Ok(Self {
             dir,
+            held: None,
             config,
             fault: None,
         })
+    }
+
+    /// Keeps to the `blobs/` that is there now, by its handle (bn-2025i): when
+    /// another store takes its place, nothing is written or collected there.
+    ///
+    /// # Errors
+    ///
+    /// [`BlobError::Io`] when it cannot be opened.
+    pub(crate) fn hold_dir(&mut self) -> Result<(), BlobError> {
+        let held = File::open(&self.dir).map_err(io_err(&self.dir))?;
+        // The dot: the directory itself, not the link to it.
+        self.dir = PathBuf::from(format!("/proc/self/fd/{}/.", held.as_raw_fd()));
+        self.held = Some(Arc::new(held));
+        Ok(())
     }
 
     /// The `blobs/` directory.
@@ -373,6 +391,7 @@ impl BlobStore {
     pub fn writer(&self) -> BlobWriter {
         BlobWriter {
             dir: self.dir.clone(),
+            held: self.held.clone(),
             config: self.config,
             hasher: blake3::Hasher::new(),
             captured: 0,
@@ -678,6 +697,7 @@ pub struct GcReport {
 /// write buffer, whatever the body's length.
 pub struct BlobWriter {
     dir: PathBuf,
+    held: Option<Arc<File>>,
     config: BlobConfig,
     hasher: blake3::Hasher,
     captured: u64,
@@ -723,7 +743,7 @@ impl BlobWriter {
                 buf.extend_from_slice(kept);
             }
             Sink::Memory(buf) => {
-                let mut temp = TempFile::create(&self.dir)?;
+                let mut temp = TempFile::create(&self.dir, self.held.clone())?;
                 temp.write(buf)?;
                 temp.write(kept)?;
                 self.sink = Sink::File(temp);
@@ -937,12 +957,14 @@ impl Read for BlobReader {
 #[derive(Debug)]
 struct TempFile {
     path: PathBuf,
+    /// Keeps the handle `path` may go through open.
+    _held: Option<Arc<File>>,
     out: BufWriter<File>,
     armed: bool,
 }
 
 impl TempFile {
-    fn create(dir: &Path) -> Result<Self, BlobError> {
+    fn create(dir: &Path, held: Option<Arc<File>>) -> Result<Self, BlobError> {
         let mut random = [0u8; TEMP_DIGITS / 2];
         getrandom::fill(&mut random).map_err(|e| BlobError::Random(e.to_string()))?;
         let mut name = String::with_capacity(TEMP_PREFIX.len() + TEMP_DIGITS);
@@ -964,6 +986,7 @@ impl TempFile {
             .map_err(io_err(&path))?;
         Ok(Self {
             path,
+            _held: held,
             out: BufWriter::with_capacity(IO_BUFFER, file),
             armed: true,
         })

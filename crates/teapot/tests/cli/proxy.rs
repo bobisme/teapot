@@ -1734,7 +1734,11 @@ fn a_held_project_that_cannot_be_reached_fails_loudly() {
     held(&["proxy", "stop"]);
     held(&["projects", "remove", "--yes"]);
     held(&["doctor"]);
-    // The project ID is gone too.
+    // The project ID is gone too. The engine is suspended: it would end
+    // itself (bn-2025i).
+    let pid = engine["pid"].as_u64().expect("pid").to_string();
+    let suspended = Command::new("kill").args(["-STOP", &pid]).status();
+    assert!(suspended.expect("kill").success());
     fs::rename(world.dir().store(), world.root().join("moved")).expect("rename");
     held(&["stop"]);
     held(&["doctor"]);
@@ -1873,5 +1877,288 @@ fn an_unreadable_project_directory_is_not_a_free_one() {
     }
     assert!(world.dir().exists(), "the live store was removed");
     assert_eq!(world.stop()["instance"], engine["instance"]);
+    world.assert_no_leftovers();
+}
+
+/// Starts an engine in the foreground and waits until it answers.
+fn start_foreground(world: &World) -> Child {
+    let child = world
+        .command(&["proxy", "start", "--listen", "127.0.0.1:0", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the engine");
+    wait_for("the engine", || world.status()["running"] == true);
+    child
+}
+
+/// The output of `child` once it has ended, which it must within [`GUARD`].
+fn ended(what: &str, mut child: Child) -> Output {
+    wait_for(what, || child.try_wait().expect("wait").is_some());
+    child.wait_with_output().expect("its output")
+}
+
+/// The entries under `dir` with the contents of the files, sorted.
+fn contents(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut all: Vec<_> = fs::read_dir(dir)
+        .expect("list")
+        .map(|entry| {
+            let path = entry.expect("entry").path();
+            let bytes = fs::read(&path).unwrap_or_default();
+            (path, bytes)
+        })
+        .collect();
+    all.sort();
+    all
+}
+
+/// bn-2025i: takes the store away from a running engine with `take` and
+/// checks that the engine ends itself: the request in flight is cut, the
+/// reason is in its exit, its log and its flow stream, and nothing is written
+/// where its store was.
+fn the_engine_ends_without_its_store(take: impl FnOnce(&World)) {
+    let world = World::new();
+    assert_eq!(world.json(&["projects", "init"]).0, 0);
+    assert_eq!(world.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    let engine = start_foreground(&world);
+    let origin = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}/slow", origin.local_addr().expect("address"));
+    let (arrived, request) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let accept = || {
+            let (stream, _) = origin.accept().expect("accept");
+            let mut stream = bounded_within(stream, GUARD);
+            stream.read_exact(&mut [0; 16]).expect("the request");
+            stream
+        };
+        let answer = b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+        accept().write_all(answer).expect("answer");
+        // Never answered; open until the test ends.
+        let stream = accept();
+        let _ = arrived.send(stream);
+    });
+    let client = |args: &[&str]| {
+        world
+            .command(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("teapot")
+    };
+    // The first flow, replayed, shows that the stream is attached.
+    assert_eq!(world.json(&["requests", "send", "GET", &url]).0, 0);
+    let mut tail = client(&["flows", "tail", "--since", "0", "--json"]);
+    let flows = LineReader::spawn(tail.stdout.take().expect("stdout"));
+    let _ = flows.expect_line("the first flow");
+    let send = client(&["requests", "send", "GET", &url, "--json"]);
+    let _held = request.recv_timeout(GUARD).expect("it is in flight");
+
+    take(&world);
+    let store = world.dir().store().to_owned();
+    let before = store.exists().then(|| contents(&store));
+
+    let engine = ended("the engine to end itself", engine);
+    assert_eq!(code(&engine), 2, "{}", stderr(&engine));
+    assert!(
+        stderr(&engine).contains("store-gone"),
+        "{}",
+        stderr(&engine)
+    );
+    let send = ended("the send", send);
+    assert_ne!(code(&send), 0, "{}", stdout(&send));
+    assert!(
+        stderr(&send).contains("while it was in use"),
+        "{}",
+        stderr(&send)
+    );
+    let tail = ended("the flow stream", tail);
+    assert_eq!(code(&tail), 2, "{}", stderr(&tail));
+    assert!(stderr(&tail).contains("store-gone"), "{}", stderr(&tail));
+    let logged = Command::new("grep")
+        .args(["-rlF", "the engine stopped itself"])
+        .arg(world.root().join("state"))
+        .output()
+        .expect("grep");
+    assert!(!logged.stdout.is_empty(), "the reason is in the log");
+
+    let after = store.exists().then(|| contents(&store));
+    assert_eq!(after, before, "something was written where the store was");
+    assert!(!world.dir().root_held().expect("root lock"), "still held");
+    world.assert_no_leftovers();
+}
+
+#[test]
+fn an_engine_whose_store_is_renamed_ends_itself() {
+    the_engine_ends_without_its_store(|world| {
+        fs::rename(world.dir().store(), world.root().join("moved")).expect("rename");
+    });
+}
+
+#[test]
+fn an_engine_whose_store_is_deleted_ends_itself() {
+    the_engine_ends_without_its_store(|world| {
+        fs::remove_dir_all(world.dir().store()).expect("remove");
+    });
+}
+
+/// The new store is a copy: it has the same project ID, and the files an
+/// engine removes when it stops.
+#[test]
+fn an_engine_whose_store_is_replaced_ends_itself() {
+    the_engine_ends_without_its_store(|world| {
+        let copy = world.root().join("copy");
+        copy_project(&world.project(), &copy);
+        fs::rename(world.dir().store(), world.root().join("moved")).expect("rename");
+        fs::rename(copy.join(".teapot"), world.dir().store()).expect("replace");
+    });
+}
+
+#[test]
+fn an_engine_whose_database_is_replaced_ends_itself() {
+    let world = World::new();
+    assert_eq!(world.json(&["projects", "init"]).0, 0);
+    let engine = start_foreground(&world);
+    let db = world.dir().db_path();
+    let other = world.root().join("other.db");
+    fs::copy(&db, &other).expect("copy");
+    let expected = fs::read(&other).expect("read");
+    fs::rename(&other, &db).expect("replace");
+    let engine = ended("the engine to end itself", engine);
+    assert_eq!(code(&engine), 2, "{}", stderr(&engine));
+    assert!(
+        stderr(&engine).contains("project.db was replaced"),
+        "{}",
+        stderr(&engine)
+    );
+    assert_eq!(
+        fs::read(&db).expect("read"),
+        expected,
+        "the new file changed"
+    );
+    // A log of the old file must not be replayed into the new one.
+    let wal = world.dir().store().join("project.db-wal");
+    assert!(
+        fs::metadata(&wal).map_or(0, |m| m.len()) == 0,
+        "a WAL is left"
+    );
+    let (exit, verified) = world.json(&["projects", "verify"]);
+    assert_eq!(exit, 0, "{verified:#}");
+}
+
+/// bn-2025i: a moved project is the same store, and a lost lock file alone is
+/// no reason: the engine runs on.
+#[test]
+fn an_engine_runs_on_when_its_project_moves_or_its_lock_file_goes() {
+    let world = World::new();
+    let engine = world.start_detached(&[]);
+    take_lock_file(&world, false);
+    let moved = world.root().join("moved");
+    fs::rename(world.project(), &moved).expect("move the project");
+    // Well past the two looks, a second apart, that find a lost store.
+    std::thread::sleep(Duration::from_secs(4));
+    let (exit, status) = json_at(&world, &moved, &["proxy", "status"]);
+    assert_eq!(exit, 0, "{status:#}");
+    assert_eq!(status["proxy"]["engine"]["instance"], engine["instance"]);
+    assert_eq!(status["proxy"]["health"]["capture"]["state"], "capturing");
+    let (exit, stopped) = json_at(&world, &moved, &["proxy", "stop"]);
+    assert_eq!(exit, 0, "{stopped:#}");
+    world.assert_no_leftovers();
+}
+
+/// bn-2025i (review cr-ehlpb5): the project moved and a copy is at its old
+/// path. The engine stops cleanly, removes its own policy marker in the moved
+/// project and touches nothing of the copy, whose marker names it too.
+#[test]
+fn an_engine_of_a_moved_project_leaves_a_copy_at_the_old_path_alone() {
+    let world = World::new();
+    world.start_detached(&["--lock-policy"]);
+    let (copy, moved) = (world.root().join("copy"), world.root().join("moved"));
+    copy_project(&world.project(), &copy);
+    fs::rename(world.project(), &moved).expect("move the project");
+    fs::rename(&copy, world.project()).expect("put the copy there");
+    let marker = Path::new(".teapot/policy-lock.json");
+    assert!(
+        world.project().join(marker).exists(),
+        "no marker was copied"
+    );
+    let before = contents(world.dir().store());
+
+    let (exit, stopped) = json_at(&world, &moved, &["proxy", "stop"]);
+    assert_eq!(exit, 0, "{stopped:#}");
+    world.assert_no_leftovers();
+    let after = contents(world.dir().store());
+    let names = |all: &[(PathBuf, Vec<u8>)]| all.iter().map(|e| e.0.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&after), names(&before));
+    assert!(after == before, "a file of the copy changed");
+    assert!(!moved.join(marker).exists(), "its own marker is left");
+}
+
+/// bn-2025i (review cr-ehlpb5): with only `project.db` replaced, `.teapot` is
+/// the new database's store. The engine leaves no note of unused units there,
+/// whether it ends itself or is stopped before it noticed.
+#[test]
+fn no_note_of_unused_units_is_left_beside_another_database() {
+    for (replaced, stopped) in [(false, true), (true, true), (true, false)] {
+        let world = World::new();
+        let stamp = |hours: i64| {
+            let at = OffsetDateTime::now_utc() + time::Duration::hours(hours);
+            at.format(&Rfc3339).expect("format")
+        };
+        let pass = world.root().join("unused.pass.toml");
+        let text = format!(
+            "format = 1\nid = \"unused\"\nname = \"unused\"\n\n[approval]\nowner = \"o\"\n\
+             reference = \"r\"\noperator = \"o\"\nvalid_from = {}\nvalid_until = {}\n\
+             revoked = false\n\n[[destination]]\nlabel = \"doc\"\naddress = \"192.0.2.20\"\n\
+             protocol = \"tcp\"\nports = 80\n\n[ceilings]\nrequests = 5\n",
+            stamp(-1),
+            stamp(1)
+        );
+        fs::write(&pass, text).expect("pass");
+        fs::set_permissions(&pass, fs::Permissions::from_mode(0o600)).expect("chmod");
+        let pass = pass.to_str().expect("UTF-8");
+        let engine = world.start_detached(&["--pass", pass]);
+        let pid = engine["pid"].as_u64().expect("pid").to_string();
+        if replaced {
+            let other = world.root().join("other.db");
+            fs::copy(world.dir().db_path(), &other).expect("copy");
+            fs::rename(&other, world.dir().db_path()).expect("replace");
+        }
+        if stopped {
+            let term = Command::new("kill").args(["-TERM", &pid]).status();
+            assert!(term.expect("kill").success());
+        }
+        wait_for("the engine to end", || {
+            !world.dir().root_held().expect("root lock")
+        });
+        world.assert_no_leftovers();
+        let note = world.dir().store().join("requests-unused.json");
+        assert_eq!(note.exists(), !replaced, "{replaced} {stopped}");
+    }
+}
+
+/// bn-2025i: a TUI whose flow stream starts over once the store is gone is
+/// told why the engine ends, not that there is no project: the stream waits
+/// for the engine to be sure.
+#[test]
+fn a_flow_stream_begun_without_a_store_says_that_it_is_gone() {
+    use teapot_api::registry::{ClientKind, Confirmation, NoItems};
+    use teapot_api::socket::client::{ClientConfig, Connection};
+    use teapot_api::socket::protocol::Hello;
+    let world = World::new();
+    let engine = world.start_detached(&[]);
+    let socket = PathBuf::from(engine["control_socket"].as_str().expect("socket"));
+    let hello = Hello::new(ClientKind::Tui, None);
+    let config = ClientConfig {
+        request_timeout: Some(GUARD),
+        ..ClientConfig::default()
+    };
+    let mut conn = Connection::connect(&socket, &hello, &config).expect("connect");
+    fs::rename(world.dir().store(), world.root().join("moved")).expect("rename");
+    let args = serde_json::json!({"watch_changes": true});
+    let error = conn
+        .invoke("flows.tail", &args, Confirmation::None, &mut NoItems)
+        .expect("an answer")
+        .expect_err("the engine ends");
+    assert_eq!(error.reason(), "store-gone", "{error}");
     world.assert_no_leftovers();
 }

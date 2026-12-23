@@ -121,7 +121,7 @@ use crate::blob::{BlobConfig, BlobError, BlobStore, GcReport};
 use crate::config::budget::{BadBudgetConfig, BudgetConfig};
 use crate::lock::EngineLock;
 use crate::open;
-use crate::project::ProjectDir;
+use crate::project::{ProjectDir, StoreLoss};
 use crate::queue::Sender;
 use crate::recovery::{self, RecoveryError, RecoveryReport};
 use crate::writer::noise::NoiseSlot;
@@ -198,6 +198,10 @@ impl<R> Drop for AsyncReply<R> {
 
 /// How often the monitor polls for a collection's answer between ticks.
 const GC_POLL: Duration = Duration::from_millis(20);
+/// How often the monitor looks whether the store is still in place.
+const STORE_LOOK: Duration = Duration::from_secs(1);
+/// How many looks in a row must find it lost.
+const STORE_MISSES: u32 = 2;
 
 /// The engine's wall clock (its `SharedClock::now_utc`), for `since`.
 pub type WallClock = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
@@ -468,11 +472,13 @@ pub enum FailReason {
     Database(String),
     /// The writer thread panicked.
     Panicked,
+    /// The store was removed or replaced (bn-2025i); not resumable.
+    StoreGone(StoreLoss),
 }
 
 impl FailReason {
     /// A stable code for status output: `budget-store`, `budget-free`,
-    /// `disk-full`, `stalled`, `io`, `database` or `panicked`.
+    /// `disk-full`, `stalled`, `io`, `database`, `panicked` or `store-gone`.
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
@@ -483,6 +489,7 @@ impl FailReason {
             Self::Io(_) => "io",
             Self::Database(_) => "database",
             Self::Panicked => "panicked",
+            Self::StoreGone(_) => "store-gone",
         }
     }
 }
@@ -497,6 +504,7 @@ impl From<&WriteError> for FailReason {
             WriteError::Sqlite(err) => Self::Database(err.to_string()),
             WriteError::Constraint(text) => Self::Database(text.clone()),
             WriteError::Panicked => Self::Panicked,
+            WriteError::StoreGone(loss) => Self::StoreGone(*loss),
         }
     }
 }
@@ -514,6 +522,7 @@ impl fmt::Display for FailReason {
             Self::Io(text) => write!(f, "I/O error writing the project: {text}"),
             Self::Database(text) => write!(f, "project database: {text}"),
             Self::Panicked => f.write_str("the store writer thread panicked"),
+            Self::StoreGone(loss) => write!(f, "{loss}"),
         }
     }
 }
@@ -854,9 +863,53 @@ struct Core {
     last_gc: Instant,
     resumes: u64,
     stop: bool,
+    store: Option<StoreGuard>,
+    /// Set for good once the store is lost.
+    store_lost: Option<StoreLoss>,
+}
+
+/// What [`CaptureHandle::watch_store`] was given, and what the looks found.
+struct StoreGuard {
+    look: Box<dyn FnMut() -> io::Result<Option<StoreLoss>> + Send>,
+    lost: Box<dyn FnOnce(StoreLoss) + Send>,
+    misses: u32,
+    warned: bool,
 }
 
 impl Inner {
+    /// One look at the store. The state is not locked while the file system
+    /// is asked: on a dead mount only this thread waits.
+    fn look_at_store(&self) {
+        let Some(mut guard) = self.core().store.take() else {
+            return;
+        };
+        match (guard.look)() {
+            Ok(None) => guard.misses = 0,
+            Ok(Some(loss)) => {
+                guard.misses += 1;
+                if guard.misses >= STORE_MISSES {
+                    let mut core = self.core();
+                    core.store_lost = Some(loss);
+                    // Nothing more is written: another store may be there.
+                    if let Some(writer) = &core.writer {
+                        writer.fail_capture(WriteError::StoreGone(loss));
+                    }
+                    self.fail(&mut core, FailReason::StoreGone(loss));
+                    drop(core);
+                    return (guard.lost)(loss);
+                }
+            }
+            Err(error) => {
+                guard.misses = 0;
+                if !guard.warned {
+                    tracing::warn!(%error, "cannot tell whether the project's store is still in place");
+                }
+                guard.warned = true;
+            }
+        }
+        self.core().store = Some(guard);
+    }
+
     fn notify_flow_reset(&self) {
         let watches: Vec<_> = {
             let mut core = self.core();
@@ -1040,10 +1093,18 @@ impl Inner {
 /// collected run after run without measuring the disk each time.
 fn monitor(inner: &Inner) {
     let mut next_tick = Instant::now() + inner.budget.check_interval;
+    let mut next_look = Instant::now() + STORE_LOOK;
     loop {
-        let mut core = inner.wait(next_tick);
+        let mut core = inner.wait(next_tick.min(next_look));
         if core.stop {
             return;
+        }
+        if Instant::now() >= next_look {
+            // A nudge stays set for the next turn.
+            drop(core);
+            inner.look_at_store();
+            next_look = Instant::now() + STORE_LOOK;
+            continue;
         }
         core.nudged = false;
         if Instant::now() >= next_tick {
@@ -1094,6 +1155,22 @@ impl fmt::Debug for CaptureHandle {
 }
 
 impl CaptureHandle {
+    /// bn-2025i: has the monitor `look` at the store about once a second.
+    /// When it is lost twice in a row, capture fails for good and `lost` is
+    /// called, once, on the monitor's thread.
+    pub fn watch_store(
+        &self,
+        look: impl FnMut() -> io::Result<Option<StoreLoss>> + Send + 'static,
+        lost: impl FnOnce(StoreLoss) + Send + 'static,
+    ) {
+        self.inner.core().store = Some(StoreGuard {
+            look: Box::new(look),
+            lost: Box::new(lost),
+            misses: 0,
+            warned: false,
+        });
+    }
+
     /// Watch the current and every subsequently resumed writer.
     pub fn watch_commits(&self, watch: &Arc<dyn crate::queue::CommitWatch>) {
         let mut core = self.inner.core();
@@ -1447,6 +1524,8 @@ impl CaptureSupervisor {
                 last_gc: Instant::now(),
                 resumes: 0,
                 stop: false,
+                store: None,
+                store_lost: None,
             }),
             wake: Condvar::new(),
             flows_not_captured: AtomicU64::new(0),
@@ -1556,6 +1635,9 @@ impl CaptureSupervisor {
         let (cleared, old) = {
             let mut core = self.inner.core();
             self.inner.observe_writer(&mut core);
+            if core.store_lost.is_some() {
+                return Err(ResumeError::NotFailed("ended (the store is gone)"));
+            }
             let cleared = match &core.state {
                 CaptureState::CaptureFailed(f) => f.clone(),
                 CaptureState::Resuming(_) => return Err(ResumeError::Busy),

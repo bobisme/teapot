@@ -49,7 +49,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -727,6 +727,8 @@ pub struct TailFilter {
     active: Arc<Mutex<Option<Arc<ChangeState>>>>,
     generation: Arc<Mutex<u64>>,
     source: Arc<Mutex<Option<Arc<CertifiedSource>>>>,
+    /// Why the engine ended itself, when it said so (bn-2025i).
+    ended: Arc<OnceLock<String>>,
 }
 
 /// The display state needed to restart its follower without owning the source.
@@ -1020,6 +1022,7 @@ impl CertifiedSource {
             active: Arc::default(),
             generation: Arc::default(),
             source: Arc::default(),
+            ended: Arc::default(),
         };
         lock(&filter.certified).enable();
         let scope = {
@@ -1314,6 +1317,7 @@ impl Attachment {
             active: Arc::default(),
             generation: Arc::default(),
             source: Arc::default(),
+            ended: Arc::default(),
         };
         {
             let (endpoint, feed, stop, filter, plug) = (
@@ -1919,6 +1923,10 @@ fn follow(endpoint: &Endpoint, feed: &Feed, stop: &Arc<AtomicBool>, filter: &Tai
         match result {
             Ok(()) => warned = false,
             Err(e) => {
+                if e.reason() == teapot_api::socket::protocol::reason::STORE_GONE {
+                    let _ = filter.ended.set(e.message().to_owned());
+                    feed.notice_intercept();
+                }
                 if !warned {
                     tracing::warn!(error = %e, "the flow stream from the engine ended; reconnecting");
                     warned = true;
@@ -2068,6 +2076,9 @@ impl App {
         if let Some((filter, followed)) = &mut self.tail_filter {
             *followed = generation;
             filter.set(wanted);
+            if let Some(why) = filter.ended.get() {
+                self.shell.engine_ended(why);
+            }
         }
     }
 
@@ -2328,6 +2339,7 @@ mod tests {
                 active: Arc::default(),
                 generation: Arc::default(),
                 source: Arc::default(),
+                ended: Arc::default(),
             },
             feed,
             state,

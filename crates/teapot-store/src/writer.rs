@@ -243,6 +243,7 @@ pub use crate::config::writer::WriterConfig;
 use crate::lock::EngineLock;
 use crate::open::{self, OpenError};
 use crate::project::ProjectDir;
+use crate::project::StoreLoss;
 use crate::queue::{Intake, Queued, Sender, Shared, Wait};
 
 /// Busy timeout of the writer's own connection. Short, so the writer's retry
@@ -300,6 +301,9 @@ pub enum WriteError {
     /// the disk filled.
     #[error("the disk budget is exhausted: {0}")]
     Budget(BudgetLimit),
+    /// The store was removed or replaced under the engine (bn-2025i).
+    #[error("{0}")]
+    StoreGone(StoreLoss),
 }
 
 /// The writer could not start.
@@ -513,7 +517,8 @@ impl Writer {
         blobs: BlobConfig,
         supervision: Supervision,
     ) -> Result<Self, StartError> {
-        let store = BlobStore::open(dir, blobs).map_err(StartError::Blob)?;
+        let mut store = BlobStore::open(dir, blobs).map_err(StartError::Blob)?;
+        store.hold_dir().map_err(StartError::Blob)?;
         config.validate()?;
         let conn = open::open_write(dir, lock)?;
         let checkpoint = open::open_write(dir, lock)?;

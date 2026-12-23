@@ -1193,12 +1193,14 @@ pub fn start(
         let (reply, _) = detach(&dir, argv, env, deadline, &|| false)?;
         return envelope(reply);
     }
+    // Under playpen: the launcher prints the one final envelope. Opened now:
+    // at the end another store may be at that path (bn-2025i).
+    let result_dir = Enforced::marker(env)
+        .and_then(|_| env.get(launcher::ENGINE_RESULT_ENV))
+        .and_then(|path| inner_result_dir(&dir, Path::new(path)));
     let result = start_in(&dir, &here, listen, request, emit);
-    if Enforced::marker(env).is_some()
-        && let Some(path) = env.get(launcher::ENGINE_RESULT_ENV).map(Path::new)
-    {
-        // Under playpen: the launcher prints the one final envelope.
-        write_inner_result(&dir, path, &result);
+    if let Some(result_dir) = &result_dir {
+        write_inner_result(result_dir, &result);
     }
     result
 }
@@ -1456,6 +1458,9 @@ fn run_here(
         }
     })
     .map_err(engine_error)?;
+    if let Some(why) = &stopped.store_gone {
+        return Err(store_gone_error(why));
+    }
     if let Some(exit) = window_end_exit(stopped.self_stop.as_ref()) {
         let why = stopped.self_stop.unwrap_or_default();
         return Err(
@@ -1481,6 +1486,11 @@ fn run_here(
         ));
     }
     Ok(reply)
+}
+
+/// The engine ended because its store is gone (bn-2025i): exit 2.
+pub(crate) fn store_gone_error(why: &str) -> CommandError {
+    CommandError::system(reason::STORE_GONE, why).with_fix("teapot proxy start")
 }
 
 /// The exit class a child's exit status stands for.
@@ -1520,17 +1530,23 @@ pub fn own_command(argv: &[OsString]) -> Result<Vec<OsString>, CommandError> {
 /// The largest inner result the launcher reads.
 const MAX_INNER_RESULT: u64 = 1024 * 1024;
 
-/// The inner engine's result, as its envelope body, for the launcher.
-fn write_inner_result(dir: &ProjectDir, path: &Path, result: &Result<Envelope, CommandError>) {
-    let Some(parent) = path.parent() else { return };
-    if parent.parent() != Some(dir.store())
-        || !parent
+/// The launch directory in the store of `dir` that `path`, the launcher's
+/// result file, is in.
+fn inner_result_dir(dir: &ProjectDir, path: &Path) -> Option<File> {
+    let parent = path.parent()?;
+    let expected = parent.parent() == Some(dir.store())
+        && parent
             .file_name()
             .is_some_and(|name| name.as_encoded_bytes().starts_with(b"playpen-"))
-        || path.file_name().is_none_or(|name| name != "result.json")
-    {
-        return;
-    }
+        && path
+            .file_name()
+            .is_some_and(|name| name == launcher::RESULT_FILE);
+    expected.then(|| File::open(parent).ok()).flatten()
+}
+
+/// The inner engine's result, as its envelope body, for the launcher.
+fn write_inner_result(dir: &File, result: &Result<Envelope, CommandError>) {
+    let parent = teapot_store::project::fd_path(dir);
     let body = match result {
         Ok(envelope) => envelope.to_value(),
         Err(e) => e.to_envelope().to_value(),
@@ -1542,15 +1558,14 @@ fn write_inner_result(dir: &ProjectDir, path: &Path, result: &Result<Envelope, C
     };
     teapot_core::redact::literal::mask_string(&mut text);
     let write = || -> std::io::Result<()> {
-        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+        let mut staged = tempfile::NamedTempFile::new_in(&parent)?;
         staged.as_file_mut().write_all(text.as_bytes())?;
-        staged.persist_noclobber(path)?;
+        staged.persist_noclobber(parent.join(launcher::RESULT_FILE))?;
         Ok(())
     };
     if let Err(e) = write() {
         stderr_line(&format!(
-            "teapot: cannot leave the engine's result in {}: {e}",
-            path.display()
+            "teapot: cannot leave the engine's result for the launcher: {e}"
         ));
     }
 }
@@ -1636,6 +1651,11 @@ fn run_enforced(
     let (finished, inner) = launch.run_and_read(read_inner_result)?;
     for line in &finished.lines {
         stderr_line(&format!("teapot: {line}"));
+    }
+    if finished.reason == Some(reason::STORE_GONE) {
+        return Err(store_gone_error(
+            finished.stop_reason.as_deref().unwrap_or_default(),
+        ));
     }
     if finished.exit != Exit::Success {
         // The owner's stop (from playpen's report) names the reason best;
@@ -3432,10 +3452,12 @@ mod tests {
         let launch = project.store().join("playpen-fixture");
         std::fs::create_dir_all(&launch).expect("launch");
         let result = launch.join("result.json");
+        let held = inner_result_dir(&project, &result).expect("the launch directory");
+        assert!(inner_result_dir(&project, &launch.join("other")).is_none());
         let first = Err(CommandError::system("fixture-first", "first result"));
-        write_inner_result(&project, &result, &first);
+        write_inner_result(&held, &first);
         let second = Err(CommandError::system("fixture-second", "second result"));
-        write_inner_result(&project, &result, &second);
+        write_inner_result(&held, &second);
         assert_eq!(
             read_inner_result(&result)
                 .expect("result")
@@ -3447,7 +3469,7 @@ mod tests {
         let target = dir.path().join("target");
         std::fs::rename(&result, &target).expect("save result");
         std::os::unix::fs::symlink(&target, &result).expect("result link");
-        write_inner_result(&project, &result, &second);
+        write_inner_result(&held, &second);
         assert!(read_inner_result(&result).is_none());
         assert_eq!(
             read_inner_result(&target)
@@ -3456,6 +3478,15 @@ mod tests {
                 .reason(),
             "fixture-first"
         );
+
+        // bn-2025i: another store at its path gets nothing.
+        let moved = dir.path().join("moved");
+        std::fs::rename(project.store(), &moved).expect("take the store");
+        std::fs::create_dir_all(&launch).expect("another");
+        std::fs::remove_file(moved.join("playpen-fixture/result.json")).expect("the link");
+        write_inner_result(&held, &second);
+        assert!(!result.exists());
+        assert!(moved.join("playpen-fixture/result.json").exists());
     }
 
     #[test]

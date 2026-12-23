@@ -244,6 +244,7 @@ struct ShutdownState {
     drain_result: std::sync::atomic::AtomicU8,
     decision: std::sync::Mutex<()>,
     admission: std::sync::Mutex<Option<crate::intercept::queue::InterceptQueue>>,
+    store_gone: std::sync::OnceLock<String>,
 }
 
 impl EngineShutdown {
@@ -254,7 +255,14 @@ impl EngineShutdown {
             drain_result: std::sync::atomic::AtomicU8::new(0),
             decision: std::sync::Mutex::new(()),
             admission: std::sync::Mutex::new(None),
+            store_gone: std::sync::OnceLock::new(),
         }))
+    }
+
+    /// Why the engine stops itself, when its store is gone (bn-2025i).
+    #[must_use]
+    pub fn store_gone(&self) -> Option<&str> {
+        self.0.store_gone.get().map(String::as_str)
     }
 
     /// Starts the graceful shutdown. Idempotent.
@@ -652,6 +660,21 @@ pub struct Stopped {
     /// Why an enforced engine stopped itself before its pass's window ended
     /// (bn-wzw), when it did.
     pub self_stop: Option<String>,
+    /// Why the engine stopped itself because its store was removed or
+    /// replaced (bn-2025i), when it did.
+    pub store_gone: Option<String>,
+}
+
+/// bn-2025i: what is said when the store of `project` is lost.
+/// What happened comes before the path: a status line may cut the end.
+pub(crate) fn store_gone_message(
+    project: &ProjectDir,
+    loss: teapot_store::project::StoreLoss,
+) -> String {
+    format!(
+        "the engine stopped itself: {loss}, in {}; what it captured since then is not kept",
+        project.root().display()
+    )
 }
 
 /// A status line for `proxy status` (bn-6vy): what the engine reports about
@@ -1108,6 +1131,11 @@ pub fn run(
     // bn-3n727: clients tell this project from a copy of it by this. Not
     // known is not proven, so a client then trusts only the lock file.
     let directory = acquired.root_metadata().ok().map(|m| DirectoryId::from(&m));
+    // bn-2025i: what this engine writes or removes at its end goes through
+    // `own`, not by path: another project may be at that path by then. `store`
+    // keeps the handles open and so is dropped after all that uses them.
+    let store = acquired.store_watch()?;
+    let own = store.held();
     // bn-6vy: the lock, and later the supervisor and indexer, live here so
     // `proxy capture resume` can reach them; dropped last.
     let control = Arc::new(crate::commands::proxy::EngineControl::new(
@@ -1116,7 +1144,7 @@ pub fn run(
     ));
     // bn-3p1: tell the CLI's own process that this engine's policy is locked.
     let policy_marker = policy_lock
-        .publish(&project, &instance, pass_in_force(&gate))
+        .publish(&own, &instance, pass_in_force(&gate))
         .map_err(EngineError::PolicyLock)?;
 
     // 5. Logging, keyed by the project, written only by the lock holder.
@@ -1787,7 +1815,7 @@ pub fn run(
     let conn_ctx = Arc::new(
         ConnContext {
             minter,
-            capture: Some(capture),
+            capture: Some(capture.clone()),
             clearance_capture,
             counters,
             bus: bus.clone(),
@@ -1887,6 +1915,24 @@ pub fn run(
     // bn-wzw, bn-33l: stop originated traffic before the window ends; under
     // playpen also stop the engine, before its window-end SIGTERM.
     let self_stop_shutdown = enforced.is_some().then(|| shutdown.clone());
+    // bn-2025i: an engine without its store can no longer be found by a
+    // command, so it cuts what it sends and ends.
+    let store_shutdown = shutdown.clone();
+    let watch = store.clone();
+    {
+        let (stop, shutdown) = (engine_ctx.stop.clone(), shutdown.clone());
+        capture.watch_store(
+            move || watch.look(),
+            move |loss| {
+                let why = store_gone_message(&project, loss);
+                tracing::error!("{why}");
+                eprintln!("teapot: {why}");
+                let _ = shutdown.0.store_gone.set(why.clone());
+                stop.stop(crate::stop::StopReason::EngineStopping, why);
+                shutdown.request();
+            },
+        );
+    }
     let listen_addr = bound.addr;
     bus.publish_engine(EngineEvent::ListenerUp(listen_addr));
     let result = rt.runtime.block_on(async move {
@@ -2098,7 +2144,16 @@ pub fn run(
             control_error,
             capture_error,
             self_stop,
+            store_gone: None,
         })
+    });
+    let store_gone = store_shutdown.store_gone().map(str::to_owned);
+    // The held store may have another database in it by now. Looked at once
+    // more: a stop may come before the second look.
+    let lost = store_gone.is_some() || matches!(store.look(), Ok(Some(_)));
+    let result = result.map(|stopped| Stopped {
+        store_gone,
+        ..stopped
     });
     tracing::info!("engine stopped");
     // bn-mnt4: a detached engine that stops cleanly counts its own files
@@ -2110,7 +2165,8 @@ pub fn run(
     // bn-3akz: nothing reserves any more; what no request used stays spent
     // in hallpass's ledger (it has no refund), so the project notes it for
     // the next engine (bn-isq4). Still under the engine lock (`control`).
-    if let (Some(start), Some(unused)) = (&start_pass, stopping_allocator.unused_at_stop()) {
+    if !lost && let (Some(start), Some(unused)) = (&start_pass, stopping_allocator.unused_at_stop())
+    {
         if unused > 0 {
             tracing::info!(
                 unused,
@@ -2118,12 +2174,13 @@ pub fn run(
             );
         }
         if let Err(error) =
-            crate::allocator::stranded::write(&project, &start.path, &start.pass.id, unused)
+            crate::allocator::stranded::write(&own, &start.path, &start.pass.id, unused)
         {
             tracing::warn!(%error, "the unused request units were not noted; they are lost, and `pass show` counts them as spent");
         }
     }
     drop(policy_marker);
+    drop(store);
     drop(control);
     result
 }
