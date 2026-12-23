@@ -587,14 +587,22 @@ fn replay_uses_the_checked_head_and_refuses_alternate_raw_and_race() {
 
 #[test]
 fn unavailable_backend_never_falls_back_or_receives_upstream_proxy_credentials() {
-    for setup in [BackendSetup::NativeOnly, BackendSetup::UpstreamProxy] {
-        let run = world(setup, |cx, world| async move {
+    for (setup, status, why) in [
+        (
+            BackendSetup::NativeOnly,
+            "HTTP/1.1 502",
+            "upstream backend 'impersonate' is unavailable",
+        ),
+        // bn-f05w8: the refusal names the proxy.
+        (
+            BackendSetup::UpstreamProxy,
+            "HTTP/1.1 403",
+            "teapot sends through the upstream proxy http://192.0.2.12:80, and this backend cannot send through a proxy",
+        ),
+    ] {
+        let run = world(setup, move |cx, world| async move {
             let reply = relay(&cx, &world, ALT, "/unavailable").await;
-            assert!(reply.starts_with("HTTP/1.1 502"), "{reply}");
-            assert!(
-                reply.contains("upstream backend") && reply.contains("unavailable"),
-                "{reply}"
-            );
+            assert!(reply.starts_with(status), "{reply}");
             assert!(!reply.contains("upstream-secret"), "{reply}");
             let refusal = world
                 .replay
@@ -602,8 +610,9 @@ fn unavailable_backend_never_falls_back_or_receives_upstream_proxy_credentials()
                 .await
                 .expect_err("alternate backend unavailable");
             let reason = refusal.to_string();
+            assert!(reason.contains(why), "{reason}");
             assert!(
-                reason.contains("upstream backend 'impersonate' is unavailable"),
+                reason.contains("teapot upstream backend unset alternate.example.test"),
                 "{reason}"
             );
             assert!(!reason.contains("upstream-secret"), "{reason}");

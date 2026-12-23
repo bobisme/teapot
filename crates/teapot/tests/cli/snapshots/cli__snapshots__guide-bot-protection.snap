@@ -31,7 +31,7 @@ Diagnose bot protection without widening the test
 9. Inspect one exact host's clearance; drop it with teapot clearances drop when the host should challenge again
    teapot clearances show app.example.test
 
-10. Present a browser fingerprint for one host that stayed on native after a challenge. This sets that host's entry only; other hosts keep their backends. Restart the engine to apply it
+10. Present a browser fingerprint for one host that stayed on native after a challenge. This sets that host's entry only; other hosts keep their backends. Restart the engine to apply it. It is refused while teapot uses an upstream proxy, which that backend cannot send through
    teapot upstream backend set app.example.test impersonate
 
 11. See which hosts have a backend entry

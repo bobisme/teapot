@@ -139,7 +139,8 @@ DELETE. It refuses:
   default)
 - a `User-Agent` or client hint that names a browser version with no profile
 - a host that is an IP address
-- every request while teapot itself uses an upstream proxy
+- every request while teapot itself uses an upstream proxy (see
+  [Behind an upstream proxy](#behind-an-upstream-proxy))
 
 **Headers.** Header order follows the browser profile, not the request. A name
 that repeats (`Cookie`, a custom `X-A`) keeps every value in the order given,
@@ -236,6 +237,22 @@ To get the old behaviour, set `teapot config set challenge.auto-impersonate true
 and restart. The first challenge then switches the exact host for the engine's
 lifetime, across its ports, and audits the change. Configs that already set
 this key keep their value.
+
+### Behind an upstream proxy
+
+The impersonate backend cannot send through an upstream proxy
+(`--mode upstream:...` or `proxy.mode`). While teapot uses one:
+
+- A challenge never switches its host, whatever `auto-impersonate` says. The
+  notice says that the host stayed on native and why, and offers no command.
+- `teapot upstream backend set HOST impersonate`, and the same change through
+  `teapot config set upstream.backend`, is refused before anything is stored
+  (`impersonate-behind-proxy`). With no engine running, `proxy.mode` decides.
+- A host that was already stored as impersonate keeps its entry, and every
+  request to it is refused (`backend-refused`). Teapot never sends it with
+  native on its own. The refusal names the proxy and the command back to
+  native, `teapot upstream backend unset HOST`; restart the engine after it.
+  `teapot upstream backend list` warns about such hosts.
 
 ### Recover a host that a challenge switched
 

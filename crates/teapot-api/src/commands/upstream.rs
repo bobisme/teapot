@@ -102,7 +102,8 @@ impl Command for UpstreamBackendSet {
          comments. A running engine reads the map at start, so restart it to apply. The \
          impersonate backend sends GET, HEAD, POST, PUT, PATCH and DELETE, request bodies \
          up to the proxy buffer limit, up to `[jobs] concurrency` requests at once to one \
-         host with the rest queued.",
+         host with the rest queued. It cannot send through an upstream proxy, so setting \
+         it is refused while the engine or `proxy.mode` uses one.",
     )
     .mutating()
     .offline()

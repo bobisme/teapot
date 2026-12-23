@@ -1553,7 +1553,11 @@ pub fn run(
         Arc::new(crate::commands::projects::EngineAudit::new(capture.clone())),
         Arc::new(move || pass_in_force(&switch_gate)),
         clock.clone(),
-    );
+    )
+    .behind_upstream_proxy(matches!(
+        listener_mode,
+        teapot_core::mode::Mode::Upstream { .. }
+    ));
     let clearance_cookie_names = challenge_section
         .clearance_cookie_names()
         .map_err(EngineError::ClearanceConfig)?;

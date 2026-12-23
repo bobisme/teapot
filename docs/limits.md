@@ -28,7 +28,8 @@ The impersonate backend is a reachability aid with narrow limits:
   to the proxy buffer limit (`buffer-limit-bytes`). It refuses other methods
   (`OPTIONS` included), upgrades and WebSockets, raw sends, races, malformed
   requests, request trailers, chunk extensions and a repeated framing header.
-- It needs a DNS name, and does not work while teapot uses an upstream proxy.
+- It needs a DNS name, and does not work while teapot uses an upstream proxy:
+  no host is switched to it then, by a challenge or by hand.
 - It runs up to `[jobs] concurrency` requests at once to one host. The rest
   wait, at most 64 in all.
 - The wait for a turn, the connection and the response head each have the limit

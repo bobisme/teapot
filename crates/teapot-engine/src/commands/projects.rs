@@ -85,6 +85,12 @@ pub trait ProjectCtx: Sync {
         false
     }
 
+    /// The listener mode a running engine runs in (bn-f05w8: `--mode` may
+    /// differ from `config.toml`), or `None` without an engine.
+    fn running_mode(&self) -> Option<&teapot_core::mode::Mode> {
+        None
+    }
+
     /// The scope a running engine enforces (bn-3hf), or `None` for a process
     /// that holds no engine: `config.toml`'s `[[scope]]` is then the scope.
     fn scope_in_force(&self) -> Option<std::sync::Arc<teapot_core::scope::Scope>> {
@@ -119,6 +125,10 @@ impl ProjectCtx for EngineCtx {
 
     fn engine_running(&self) -> bool {
         true
+    }
+
+    fn running_mode(&self) -> Option<&teapot_core::mode::Mode> {
+        Some(&self.mode)
     }
 
     fn scope_in_force(&self) -> Option<std::sync::Arc<teapot_core::scope::Scope>> {

@@ -18,7 +18,12 @@ use teapot_api::commands::upstream::{
     BackendChange, BackendRule, UpstreamBackendList, UpstreamBackendSet, UpstreamBackendSetArgs,
     UpstreamBackendUnset, UpstreamBackendUnsetArgs,
 };
-use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, NoArgs, Reply};
+use teapot_api::registry::{
+    Advice, AdviceLevel, ArgClass, CommandError, CommandLine, Handler, NoArgs, Reply,
+};
+use teapot_core::flow::connection::UpstreamBackend;
+use teapot_core::mode::Mode;
+use teapot_store::config::proxy::Proxy;
 use teapot_store::config::upstream::{Upstream, backend_key, remove_backend, set_backend};
 use teapot_store::config::{Config, ConfigError, ConfigLock, SECTIONS};
 
@@ -50,13 +55,96 @@ fn load(ctx: &impl ProjectCtx, must_exist: bool) -> Result<Config, CommandError>
     Config::load_with(&path, SECTIONS).map_err(|e| config_error(&e))
 }
 
+/// bn-f05w8: the upstream proxy that keeps the impersonate backend from
+/// working, as `http://host:port`: the running engine's, or the one
+/// `config.toml` sets for the next start. An unreadable `[proxy]` section
+/// counts as none (the engine refuses to start with it).
+pub(crate) fn upstream_proxy(ctx: &impl ProjectCtx, config: &Config) -> Option<String> {
+    let shown = |mode: &Mode| match mode {
+        Mode::Upstream { .. } => {
+            let text = mode.to_string();
+            Some(text.strip_prefix("upstream:").unwrap_or(&text).to_owned())
+        }
+        _ => None,
+    };
+    ctx.running_mode().and_then(shown).or_else(|| {
+        let settings = config.section::<Proxy>().ok()?.settings().ok()?;
+        shown(&settings.mode)
+    })
+}
+
+/// [`upstream_proxy`] for a command that has not read `config.toml`.
+pub(crate) fn behind_upstream_proxy(ctx: &impl ProjectCtx) -> bool {
+    load(ctx, false).map_or_else(
+        |_| matches!(ctx.running_mode(), Some(Mode::Upstream { .. })),
+        |config| upstream_proxy(ctx, &config).is_some(),
+    )
+}
+
+/// bn-f05w8: refuses to store impersonate for `host` while teapot uses an
+/// upstream proxy: every request to the host would then be refused. Called
+/// with the `edited` config before it is saved.
+///
+/// The fix keeps the host on native. It never offers to leave the proxy: that
+/// would send the traffic from another address.
+///
+/// # Errors
+///
+/// `impersonate-behind-proxy`, a usage error.
+pub(crate) fn refuse_behind_proxy(
+    ctx: &impl ProjectCtx,
+    edited: &Config,
+    host: &str,
+) -> Result<(), CommandError> {
+    let Some(proxy) = upstream_proxy(ctx, edited) else {
+        return Ok(());
+    };
+    Err(CommandError::usage(
+        "impersonate-behind-proxy",
+        format!(
+            "{host} cannot use the impersonate backend while teapot sends through the upstream \
+             proxy {proxy}: that backend cannot send through a proxy, so every request to the \
+             host would be refused. Nothing was changed. The native backend works through the proxy"
+        ),
+    )
+    .with_fix(CommandLine::with_classed(
+        "teapot upstream backend set {} native",
+        &[(ArgClass::Filter, &host)],
+    )))
+}
+
+/// The first host key that `edited` sends with impersonate and `before` does
+/// not (`config set upstream.backend` can change several).
+pub(crate) fn newly_impersonated(before: &Config, edited: &Config) -> Option<String> {
+    let impersonated = |config: &Config| -> Vec<String> {
+        config.section::<Upstream>().map_or_else(
+            |_| Vec::new(),
+            |upstream| {
+                upstream
+                    .backend_entries()
+                    .filter(|(_, backend)| is_impersonate(backend))
+                    .map(|(host, _)| host.to_owned())
+                    .collect()
+            },
+        )
+    };
+    let before = impersonated(before);
+    impersonated(edited)
+        .into_iter()
+        .find(|host| !before.contains(host))
+}
+
+fn is_impersonate(backend: &str) -> bool {
+    backend == UpstreamBackend::Impersonate.to_string()
+}
+
 fn host_key(raw: &str) -> Result<String, CommandError> {
     backend_key(raw).map_err(|why| {
         CommandError::usage(
             "invalid-host",
             format!("`{}` is not usable: {why}", display_safe(raw)),
         )
-        .with_fix("teapot upstream backend set app.example.test impersonate")
+        .with_fix("teapot upstream backend list")
     })
 }
 
@@ -80,8 +168,38 @@ fn list(ctx: &impl ProjectCtx) -> Result<Reply<Vec<BackendRule>>, CommandError> 
         })
         .collect();
     let none = rules.is_empty();
+    let proxy = upstream_proxy(ctx, &config);
+    let refused: Vec<&str> = rules
+        .iter()
+        .filter(|rule| is_impersonate(&rule.backend))
+        .map(|rule| rule.host.as_str())
+        .collect();
+    let stuck = proxy.as_ref().filter(|_| !refused.is_empty()).map(|proxy| {
+        Advice::new(
+            AdviceLevel::Warn,
+            "impersonate-behind-proxy",
+            format!(
+                "teapot sends through the upstream proxy {proxy}, which the impersonate \
+                     backend cannot: every request to {} is refused until its entry is removed \
+                     and the engine restarted",
+                refused.join(", ")
+            ),
+        )
+    });
     let reply = Reply::new(rules);
-    Ok(if none {
+    let reply = match stuck {
+        Some(advice) => reply.advise(advice),
+        None => reply,
+    };
+    Ok(if none && proxy.is_some() {
+        // bn-f05w8: no next step: impersonate does not work here.
+        reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "nothing-set",
+            "no host has a backend entry; every host uses native, the only backend that works \
+             through an upstream proxy",
+        ))
+    } else if none {
         reply
             .advise(Advice::new(
                 AdviceLevel::Info,
@@ -104,6 +222,9 @@ fn set(
     let mut config = load(ctx, true)?;
     let previous = set_backend(&mut config, &key, backend).map_err(|e| config_error(&e))?;
     config.validate().map_err(|e| config_error(&e))?;
+    if is_impersonate(backend) {
+        refuse_behind_proxy(ctx, &config, &key)?;
+    }
     let saved = previous.as_deref() != Some(backend) && !args.dry_run;
     if saved {
         config.save().map_err(|e| config_error(&e))?;

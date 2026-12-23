@@ -554,6 +554,48 @@ fn the_default_config_stays_native_and_advises_the_exact_switch_command() {
     );
 }
 
+/// bn-f05w8: the impersonate backend cannot send through an upstream proxy, so
+/// neither setting switches a host there, and neither offers the switch; an
+/// address is not told to use a name for it either.
+#[test]
+fn behind_an_upstream_proxy_nothing_switches_and_nothing_is_offered() {
+    for auto_impersonate in [true, false] {
+        for host in ["app.example.test", "192.0.2.7"] {
+            let audit = Arc::new(MemorySink::new());
+            let (switch, backends) = switcher(
+                ChallengeConfig {
+                    auto_impersonate,
+                    ..ChallengeConfig::default()
+                },
+                true,
+                immediate(audit.clone()),
+            );
+            let canonical = canonicalize_server_name(host.as_bytes()).expect("host");
+            let mut scope = Scope::default();
+            assert_eq!(scope.add(ScopeEntry::exact(&canonical)), Ok(true));
+            switch.scope.replace(scope);
+            let switch = switch.behind_upstream_proxy(true);
+            let notice = ready(switch.consider(
+                host,
+                "cloudflare",
+                Some(teapot_core::flow::connection::UpstreamBackend::Native),
+                None,
+            ))
+            .expect("first challenge notice");
+            assert_eq!(notice.outcome, SwitchOutcome::UpstreamProxy, "{host}");
+            assert_eq!(audit.records().len(), 0);
+            assert_eq!(
+                backends.for_host(&canonical),
+                teapot_core::flow::connection::UpstreamBackend::Native
+            );
+            let advice = switch_advice(&notice);
+            assert_eq!(advice.command, None);
+            assert!(advice.message.contains("upstream proxy"), "{advice:?}");
+            assert!(!advice.message.contains("backend set"), "{advice:?}");
+        }
+    }
+}
+
 #[test]
 fn config_off_and_out_of_scope_stay_native_without_an_audit_row() {
     for (config, in_scope, outcome) in [

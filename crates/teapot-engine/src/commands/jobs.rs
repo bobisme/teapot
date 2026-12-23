@@ -183,13 +183,21 @@ fn challenge_advices(ctx: &impl JobsCtx, id: u64) -> Vec<Advice> {
     // it ended, whether the notice was kept in memory or read from the
     // stored result.
     let backends = live.as_ref().map(|live| live.backends);
+    // bn-f05w8: a kept notice may be older than the upstream proxy teapot
+    // uses now, so its offer to switch the host no longer works.
+    let proxied = !summary.notices.is_empty() && super::upstream::behind_upstream_proxy(ctx);
     let mut advice: Vec<Advice> = summary
         .notices
         .iter()
         .map(
             |notice| match crate::challenge::OverrideNow::of(backends, &notice.host) {
                 Some(now) if notice.switched() => {
-                    crate::challenge::ended_switch_advice(notice, now)
+                    crate::challenge::ended_switch_advice(notice, now, proxied)
+                }
+                _ if proxied && notice.offers_switch() => {
+                    let mut notice = notice.clone();
+                    notice.outcome = crate::challenge::SwitchOutcome::UpstreamProxy;
+                    crate::challenge::switch_advice(&notice)
                 }
                 _ => crate::challenge::switch_advice(notice),
             },
@@ -1581,6 +1589,27 @@ mod challenge_tests {
         );
     }
 
+    /// bn-f05w8: behind an upstream proxy the switch cannot work, so the kept
+    /// notice of job 41 no longer offers it.
+    fn assert_no_switch_offered_behind_a_proxy(ctx: &Offline, project: &std::path::Path) {
+        let config = teapot_store::project::ProjectDir::new(project).config_path();
+        let kept = std::fs::read_to_string(&config).unwrap_or_default();
+        std::fs::write(
+            &config,
+            format!("{kept}\n[proxy]\nmode = \"upstream:http://127.0.0.1:3128\"\n"),
+        )
+        .expect("proxy mode");
+        let proxied = challenge_advice(ctx, 41, Reply::new(()));
+        let switch = proxied
+            .advice
+            .iter()
+            .find(|advice| advice.kind == "challenge-backend")
+            .expect("persisted switch advice");
+        assert_eq!(switch.command, None, "{switch:?}");
+        assert!(switch.message.contains("upstream proxy"), "{switch:?}");
+        assert!(!switch.message.contains("backend set"), "{switch:?}");
+    }
+
     #[test]
     fn offline_job_status_recovers_switch_undo_and_solve_failure_from_the_store() {
         let tmp = tempfile::tempdir().expect("project");
@@ -1671,6 +1700,7 @@ mod challenge_tests {
             "{switch:?}"
         );
         assert!(switch.message.contains("(flow 7, tag `challenge`)"));
+        assert_no_switch_offered_behind_a_proxy(&ctx, tmp.path());
         let solve = reply
             .advice
             .iter()

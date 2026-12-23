@@ -1751,7 +1751,7 @@ pub const TOPICS: &[Topic] = &[
             ),
             // bn-2fg4: one host's backend, without replacing the map.
             step(
-                "Present a browser fingerprint for one host that stayed on native after a challenge. This sets that host's entry only; other hosts keep their backends. Restart the engine to apply it",
+                "Present a browser fingerprint for one host that stayed on native after a challenge. This sets that host's entry only; other hosts keep their backends. Restart the engine to apply it. It is refused while teapot uses an upstream proxy, which that backend cannot send through",
                 "teapot upstream backend set app.example.test impersonate",
             ),
             step(

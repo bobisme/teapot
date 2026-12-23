@@ -68,6 +68,9 @@
 //!   a job's backend refuses is kept per host by `SessionSend`
 //!   ([`crate::jobs::backend_refusals`]) and shown by
 //!   [`backend_refusal_advice`].
+//! - bn-f05w8: while teapot sends through an upstream proxy no host is
+//!   switched ([`SwitchOutcome::UpstreamProxy`]), and no advice offers the
+//!   switch: the impersonate backend cannot send through a proxy.
 //! - A job keeps one [`HostBlocks`] and records every verdict with
 //!   [`HostBlocks::record`]; [`HostVerdict::Stopped`] says the job stops
 //!   work on that host, with the reason for its result.
@@ -179,6 +182,10 @@ pub enum SwitchOutcome {
     /// cannot carry (its TLS server name must be a DNS name), so a switch
     /// would only make every later request to the host fail.
     AddressHost,
+    /// bn-f05w8: teapot sends through an upstream proxy, which the
+    /// impersonate backend cannot, so a switch would only make every later
+    /// request to the host fail.
+    UpstreamProxy,
     /// bn-2zg9: an operator cleared this host's override with `upstream
     /// override clear`, so automatic switching stays off for it until the
     /// engine stops. Reported once, on the first challenge after the clear.
@@ -208,6 +215,16 @@ impl SwitchNotice {
     #[must_use]
     pub const fn switched(&self) -> bool {
         matches!(self.outcome, SwitchOutcome::Switched)
+    }
+
+    /// Whether the advice offers the command that switches the host to the
+    /// impersonate backend.
+    #[must_use]
+    pub const fn offers_switch(&self) -> bool {
+        matches!(
+            self.outcome,
+            SwitchOutcome::Disabled | SwitchOutcome::Cleared
+        )
     }
 
     /// One truthful line for CLI and TUI envelopes.
@@ -247,6 +264,13 @@ impl SwitchNotice {
                 self.flow
                     .map_or_else(String::new, |id| format!(" (flow {id}, tag `challenge`)")),
             ),
+            SwitchOutcome::UpstreamProxy => format!(
+                "{} is behind {} bot protection; the host stayed on native because teapot sends through an upstream proxy and the impersonate backend cannot, so a switch would refuse every request to it. The challenge is recorded{}",
+                self.host,
+                self.vendor,
+                self.flow
+                    .map_or_else(String::new, |id| format!(" (flow {id}, tag `challenge`)")),
+            ),
             SwitchOutcome::OutOfScope => format!(
                 "{} is behind {} bot protection; the host stayed on native because it is no longer in scope",
                 self.host, self.vendor
@@ -265,10 +289,7 @@ pub fn switch_advice(notice: &SwitchNotice) -> Advice {
     let mut advice = Advice::new(AdviceLevel::Warn, "challenge-backend", notice.message());
     if let Some(undo) = &notice.undo {
         advice = advice.with_command(undo.clone());
-    } else if matches!(
-        notice.outcome,
-        SwitchOutcome::Disabled | SwitchOutcome::Cleared
-    ) {
+    } else if notice.offers_switch() {
         advice = advice.with_command(impersonate_command(&notice.host));
     }
     advice
@@ -319,21 +340,38 @@ impl OverrideNow {
 ///
 /// It is evidence of what the job did, not a live
 /// state, so it offers no `upstream override clear` (that would fail); the
-/// command is the persistent way to present the fingerprint again.
+/// command is the persistent way to present the fingerprint again. Behind an
+/// upstream proxy (`proxied`) that way does not work, so it is not offered
+/// (bn-f05w8).
 #[must_use]
-pub fn ended_switch_advice(notice: &SwitchNotice, now: OverrideNow) -> Advice {
+pub fn ended_switch_advice(notice: &SwitchNotice, now: OverrideNow, proxied: bool) -> Advice {
     let why = now.why();
     let message = format!(
-        "{} is behind {} bot protection; this job switched it to the impersonate backend{}, but {why}, so the host uses its configured backend. To present a browser fingerprint for this host again, run `{}` and restart the engine",
+        "{} is behind {} bot protection; this job switched it to the impersonate backend{}, but {why}, so the host uses its configured backend",
         notice.host,
         notice.vendor,
         notice
             .flow
             .map_or_else(String::new, |id| format!(" (flow {id}, tag `challenge`)")),
-        impersonate_command(&notice.host),
     );
-    Advice::new(AdviceLevel::Warn, "challenge-backend", message)
-        .with_command(impersonate_command(&notice.host))
+    if proxied {
+        return Advice::new(
+            AdviceLevel::Warn,
+            "challenge-backend",
+            format!(
+                "{message}. Teapot sends through an upstream proxy now, which the impersonate backend cannot"
+            ),
+        );
+    }
+    let again = impersonate_command(&notice.host);
+    Advice::new(
+        AdviceLevel::Warn,
+        "challenge-backend",
+        format!(
+            "{message}. To present a browser fingerprint for this host again, run `{again}` and restart the engine"
+        ),
+    )
+    .with_command(again)
 }
 
 /// bn-zpj2: the advice for the requests of one host that the selected
@@ -409,6 +447,8 @@ pub struct ChallengeSwitcher {
     audit: Arc<dyn SwitchAudit>,
     pass: Arc<PassNow>,
     clock: SharedClock,
+    /// bn-f05w8: the engine sends through an upstream proxy.
+    proxied: bool,
     attempted: Arc<Mutex<HashSet<String>>>,
     /// bn-2zg9: cleared hosts already told that they stay native.
     told_cleared: Arc<Mutex<HashSet<String>>>,
@@ -441,9 +481,18 @@ impl ChallengeSwitcher {
             audit,
             pass,
             clock,
+            proxied: false,
             attempted: Arc::default(),
             told_cleared: Arc::default(),
         }
+    }
+
+    /// bn-f05w8: whether the engine sends through an upstream proxy, where no
+    /// host is switched ([`SwitchOutcome::UpstreamProxy`]).
+    #[must_use]
+    pub const fn behind_upstream_proxy(mut self, proxied: bool) -> Self {
+        self.proxied = proxied;
+        self
     }
 
     /// Acts only on the first challenged response observed from `host` on
@@ -497,6 +546,11 @@ impl ChallengeSwitcher {
 
         if !self.scope.current().covers_host(&canonical) {
             return Some(notice(SwitchOutcome::OutOfScope));
+        }
+        // bn-f05w8: before the address and config checks, whose advice names
+        // the impersonate backend: nothing reaches it from behind a proxy.
+        if self.proxied {
+            return Some(notice(SwitchOutcome::UpstreamProxy));
         }
         // bn-zpj2: before the config check: neither the switch nor the
         // `upstream backend set` it would advise can work for an address.

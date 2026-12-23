@@ -1870,7 +1870,20 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         }
         let backend: &dyn Backend<D::Stream> = match selected {
             UpstreamBackend::Native => &self.native,
-            UpstreamBackend::Impersonate if self.native.proxy.is_none() => {
+            // bn-f05w8: a host stored as impersonate behind an upstream proxy
+            // stays refused (never native on its own), and the refusal names
+            // the proxy and the command back to native.
+            _ if let Some(proxy) = &self.native.proxy => {
+                let kind = ConnectErrorKind::BackendRefused {
+                    reason: Cow::Owned(format!(
+                        "teapot sends through the upstream proxy {}, and this backend cannot send through a proxy",
+                        proxy.shown()
+                    )),
+                    route,
+                };
+                return Err(fail(kind, record, elapsed()));
+            }
+            UpstreamBackend::Impersonate => {
                 let Some(backend) = self.alternate.as_deref() else {
                     return Err(fail(
                         ConnectErrorKind::BackendUnavailable(selected, route),

@@ -672,12 +672,12 @@ pub(crate) fn set(
     check_section(key, &parts, asked)?;
     // bn-1yqm (review th-30yu3f): held from the read to the write.
     let _held = held_config(ctx)?;
-    let config = load(ctx, registry, true)?;
-    let previous = lookup(&config, &parts).map(to_json);
+    let before = load(ctx, registry, true)?;
+    let previous = lookup(&before, &parts).map(to_json);
     let mut first_error = None;
     let mut chosen = None;
     for candidate in candidates(args.value.expose()) {
-        let mut trial = config.clone();
+        let mut trial = before.clone();
         apply(&mut trial, key, &parts, candidate)?;
         match trial.validate() {
             Ok(()) => {
@@ -695,6 +695,10 @@ pub(crate) fn set(
             |e| set_error(&e, key, &parts, args.value.expose(), asked),
         ));
     };
+    // bn-f05w8: the same refusal as `upstream backend set`.
+    if let Some(host) = super::upstream::newly_impersonated(&before, &config) {
+        super::upstream::refuse_behind_proxy(ctx, &config, &host)?;
+    }
     let value = lookup(&config, &parts).map(to_json);
     let changed = value != previous;
     if changed && !args.dry_run {

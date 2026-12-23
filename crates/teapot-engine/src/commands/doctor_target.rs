@@ -179,8 +179,17 @@ fn clearance_advice(message: &str, url: &str) -> DoctorTargetAdvice {
     }
 }
 
-fn challenged_advice(backend: UpstreamBackend, url: &str) -> Vec<DoctorTargetAdvice> {
+fn challenged_advice(
+    backend: UpstreamBackend,
+    url: &str,
+    proxied: bool,
+) -> Vec<DoctorTargetAdvice> {
     let first = match backend {
+        // bn-f05w8: the browser-profile backend cannot send through a proxy.
+        UpstreamBackend::Native if proxied => clearance_advice(
+            "native transport reached bot protection, and the browser-profile backend cannot send through the upstream proxy teapot uses; obtain clearance manually in the browser",
+            url,
+        ),
         UpstreamBackend::Native => advice(
             "impersonate-needed",
             "native transport reached bot protection; an owner-approved browser-profile backend may help",
@@ -247,6 +256,7 @@ fn backend_report(
     request_sent: Option<bool>,
     blocked: Option<&Blocked>,
     url: &str,
+    proxied: bool,
 ) -> DoctorTargetBackend {
     match blocked {
         Some(Blocked::Challenge { vendor, .. }) => DoctorTargetBackend {
@@ -257,7 +267,7 @@ fn backend_report(
             challenged: Some(true),
             vendor: Some(vendor.clone()),
             error: None,
-            advice: challenged_advice(backend, url),
+            advice: challenged_advice(backend, url, proxied),
         },
         Some(Blocked::EgressBlocked) => DoctorTargetBackend {
             backend,
@@ -535,6 +545,7 @@ pub async fn run(
                 evidence,
                 hop.blocked.as_ref(),
                 url,
+                ctx.replay.has_upstream_proxy(),
             ));
         }
         requests = sent_count;
@@ -591,7 +602,7 @@ mod tests {
 
     #[test]
     fn challenged_impersonate_advises_manual_clearance_and_allowlist() {
-        let rows = challenged_advice(UpstreamBackend::Impersonate, "https://127.0.0.1/a'b");
+        let rows = challenged_advice(UpstreamBackend::Impersonate, "https://127.0.0.1/a'b", false);
         assert_eq!(rows[0].kind, "clearance-needed");
         assert_eq!(
             rows[0].command.as_deref(),
@@ -600,13 +611,28 @@ mod tests {
         assert_eq!(rows[1].kind, "owner-allowlist");
     }
 
+    /// bn-f05w8: the browser-profile backend cannot send through a proxy, so
+    /// it is not what a challenged native preflight is told to try there.
+    #[test]
+    fn a_native_challenge_behind_an_upstream_proxy_does_not_advise_impersonate() {
+        let url = "https://app.example.test/";
+        let kinds = |proxied| {
+            challenged_advice(UpstreamBackend::Native, url, proxied)
+                .into_iter()
+                .map(|row| row.kind)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(false), ["impersonate-needed", "owner-allowlist"]);
+        assert_eq!(kinds(true), ["clearance-needed", "owner-allowlist"]);
+    }
+
     /// The `teapot browser <url>` line is built from the URL as the
     /// audit log records it; a line recording changed is not a command.
     #[test]
     fn clearance_advice_never_carries_the_urls_credentials() {
         let url = "https://bob:D1user-5b9e3a7c1d@h.test/a?token=D2token-2c8f6a4e0b&ref=AKIAD3MARKQ7Z3X9W2V4";
         for backend in [UpstreamBackend::Impersonate, UpstreamBackend::Native] {
-            let rows = challenged_advice(backend, url);
+            let rows = challenged_advice(backend, url, false);
             let json = serde_json::to_string(&rows).expect("json");
             for marker in [
                 "D1user-5b9e3a7c1d",

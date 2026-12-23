@@ -62,12 +62,15 @@ pub const SURFACE: Surface = Surface {
 #[cfg(feature = "impersonate")]
 mod live {
     use std::fs;
-    use std::net::TcpListener;
+    use std::io::{self, Read as _, Write as _};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use serde_json::Value;
 
     use crate::macros_run::{World, nothing_connected, serve};
+    use teapot_test_support::sock::bounded_within;
 
     /// bn-zpj2: a name, pinned to loopback with `hosts add`. The impersonate
     /// backend carries a DNS name only (its TLS server name), so a challenge
@@ -350,6 +353,234 @@ mod live {
         assert_eq!(exit, 4, "{value:#}");
         assert_ne!(value["error"]["reason"], "backend-refused", "{value:#}");
         assert!(nothing_connected(&unlisted));
+    }
+
+    /// bn-f05w8: a CONNECT proxy on `w.a` (the pass lists its port). It tunnels
+    /// to the loopback address asked for and keeps each `CONNECT` target.
+    fn connect_proxy(w: &World) -> Arc<Mutex<Vec<String>>> {
+        let listener = w.a.try_clone().expect("proxy listener");
+        listener.set_nonblocking(false).expect("blocking proxy");
+        let targets = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&targets);
+        std::thread::spawn(move || {
+            while let Ok((client, _)) = listener.accept() {
+                let seen = Arc::clone(&seen);
+                std::thread::spawn(move || {
+                    let _ = tunnel(client, &seen);
+                });
+            }
+        });
+        targets
+    }
+
+    fn tunnel(client: TcpStream, seen: &Mutex<Vec<String>>) -> io::Result<()> {
+        let mut down = bounded_within(client.try_clone()?, GUARD);
+        let mut head = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && down.read(&mut byte)? == 1 {
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8_lossy(&head).into_owned();
+        let target = head.split(' ').nth(1).unwrap_or_default().to_owned();
+        assert!(target.starts_with("127.0.0.1:"), "{head}");
+        seen.lock().expect("targets").push(target.clone());
+        let origin = TcpStream::connect(&target)?;
+        let mut up = bounded_within(origin.try_clone()?, GUARD);
+        (&client).write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")?;
+        let (mut to_client, mut to_origin) = (client, origin);
+        let back = std::thread::spawn(move || {
+            let _ = io::copy(&mut up, &mut to_client);
+            let _ = to_client.shutdown(Shutdown::Write);
+        });
+        let _ = io::copy(&mut down, &mut to_origin);
+        let _ = to_origin.shutdown(Shutdown::Write);
+        let _ = back.join();
+        Ok(())
+    }
+
+    /// Stops the engine of `w` and starts it again, in `mode` when given.
+    fn restart(w: &World, mode: Option<&str>) {
+        let (exit, value) = w.json(&["proxy", "stop", "--timeout", "10"]);
+        assert_eq!(exit, 0, "{value:#}");
+        let pass = w.pass_path().to_string_lossy().into_owned();
+        let mut args = vec![
+            "proxy",
+            "start",
+            "--detach",
+            "--listen",
+            "127.0.0.1:0",
+            "--pass",
+            &pass,
+        ];
+        if let Some(mode) = mode {
+            args.extend(["--mode", mode]);
+        }
+        let (exit, value) = w.json(&args);
+        assert_eq!(exit, 0, "{value:#}");
+    }
+
+    fn upstream_mode(w: &World) -> String {
+        format!("upstream:http://{}", w.authority_a())
+    }
+
+    fn get(w: &World) -> (i32, Value) {
+        w.json(&[
+            "requests",
+            "send",
+            "GET",
+            &format!("{}/", named(&w.tb_origin())),
+        ])
+    }
+
+    fn assert_native(w: &World, proxied: &Mutex<Vec<String>>) {
+        let before = proxied.lock().expect("targets").len();
+        let (exit, sent) = get(w);
+        assert_eq!(exit, 0, "{sent:#}");
+        assert_eq!(sent["sent"]["hops"][0]["backend"], "native", "{sent:#}");
+        assert_eq!(
+            proxied.lock().expect("targets").len(),
+            before + 1,
+            "the request went through the proxy"
+        );
+    }
+
+    /// bn-f05w8: with `challenge.auto-impersonate` on and an upstream proxy, a
+    /// challenge leaves the host on native. The impersonate backend cannot
+    /// send through a proxy, so the switch made every later request fail.
+    #[test]
+    fn a_challenge_behind_an_upstream_proxy_leaves_the_host_working() {
+        let w = world();
+        let proxied = connect_proxy(&w);
+        restart(&w, Some(&upstream_mode(&w)));
+        assert_native(&w, &proxied);
+
+        let scanned = scan_challenge(&w);
+        assert_native(&w, &proxied);
+        assert!(overrides(&w).is_empty(), "nothing was switched");
+        let told = advice_with(&scanned, "upstream proxy")
+            .unwrap_or_else(|| panic!("no reason: {scanned:#}"));
+        assert!(told["command"].is_null(), "{told:#}");
+        assert!(!scanned.to_string().contains("backend set"), "{scanned:#}");
+        // The finished job's record says the same, with no engine too.
+        let job = scanned["crawl"]["job"].to_string();
+        let kept = |w: &World| {
+            let (exit, kept) = w.json(&["crawl", "status", &job]);
+            assert!(matches!(exit, 0 | 3), "{kept:#}");
+            assert!(advice_with(&kept, "upstream proxy").is_some(), "{kept:#}");
+            assert!(!kept.to_string().contains("backend set"), "{kept:#}");
+        };
+        kept(&w);
+        let (exit, value) = w.json(&["proxy", "stop", "--timeout", "10"]);
+        assert_eq!(exit, 0, "{value:#}");
+        kept(&w);
+    }
+
+    /// bn-f05w8: the switch by hand is refused, with nothing stored, while the
+    /// engine runs behind an upstream proxy.
+    #[test]
+    fn a_switch_by_hand_behind_an_upstream_proxy_is_refused_and_the_host_works() {
+        let w = world();
+        let proxied = connect_proxy(&w);
+        let mode = upstream_mode(&w);
+        restart(&w, Some(&mode));
+        assert_native(&w, &proxied);
+
+        let config = w.project().join(".teapot/config.toml");
+        let stored = fs::read_to_string(&config).expect("config");
+        let whole = format!("{{\"{HOST}\" = \"impersonate\"}}");
+        let by_hand = ["upstream", "backend", "set", HOST, "impersonate"];
+        for switch in [&by_hand[..], &["config", "set", "upstream.backend", &whole]] {
+            let (exit, refused) = w.json(switch);
+            assert_eq!(exit, 1, "{refused:#}");
+            let error = &refused["error"];
+            assert_eq!(error["reason"], "impersonate-behind-proxy", "{refused:#}");
+            let message = error["message"].as_str().expect("message");
+            assert!(message.contains(&w.authority_a()), "{message}");
+            assert_eq!(
+                line(&error["fix"]),
+                format!("teapot upstream backend set {HOST} native")
+            );
+            assert_eq!(fs::read_to_string(&config).expect("config"), stored);
+        }
+        let (exit, listed) = w.json(&["upstream", "backend", "list"]);
+        assert_eq!(exit, 0, "{listed:#}");
+        assert!(
+            !listed.to_string().contains("HOST impersonate"),
+            "{listed:#}"
+        );
+        // The printed fix works, now and after a restart.
+        let (exit, value) = w.json(&["upstream", "backend", "set", HOST, "native"]);
+        assert_eq!(exit, 0, "{value:#}");
+        restart(&w, Some(&mode));
+        assert_native(&w, &proxied);
+    }
+
+    /// bn-f05w8: with no engine, `proxy.mode` decides: the switch is refused
+    /// before it is stored.
+    #[test]
+    fn a_switch_by_hand_with_no_engine_reads_the_configured_upstream_proxy() {
+        let w = world();
+        let (exit, value) = w.json(&["proxy", "stop", "--timeout", "10"]);
+        assert_eq!(exit, 0, "{value:#}");
+        let (exit, value) = w.json(&["config", "set", "proxy.mode", &upstream_mode(&w)]);
+        assert_eq!(exit, 0, "{value:#}");
+        let set = ["upstream", "backend", "set", HOST, "impersonate"];
+        let (exit, refused) = w.json(&set);
+        assert_eq!(exit, 1, "{refused:#}");
+        assert_eq!(
+            refused["error"]["reason"], "impersonate-behind-proxy",
+            "{refused:#}"
+        );
+        let (exit, value) = w.json(&["config", "unset", "proxy.mode"]);
+        assert_eq!(exit, 0, "{value:#}");
+        let (exit, value) = w.json(&set);
+        assert_eq!(exit, 0, "{value:#}");
+    }
+
+    /// bn-f05w8: a host stored as impersonate before the engine started behind
+    /// an upstream proxy is refused, never sent by native on its own. The
+    /// refusal names the proxy and the command back, and that command works.
+    #[test]
+    fn a_host_stored_as_impersonate_is_refused_behind_an_upstream_proxy() {
+        let w = world();
+        let (exit, value) = w.json(&["upstream", "backend", "set", HOST, "impersonate"]);
+        assert_eq!(exit, 0, "{value:#}");
+        let proxied = connect_proxy(&w);
+        let mode = upstream_mode(&w);
+        restart(&w, Some(&mode));
+
+        let (exit, refused) = get(&w);
+        assert_eq!(exit, 4, "{refused:#}");
+        let error = &refused["error"];
+        assert_eq!(error["reason"], "backend-refused", "{refused:#}");
+        let message = error["message"].as_str().expect("message");
+        let unset = format!("teapot upstream backend unset {HOST}");
+        for needle in [
+            "cannot send through a proxy",
+            &w.authority_a(),
+            "nothing was sent",
+            &unset,
+        ] {
+            assert!(message.contains(needle), "{needle:?} in {message}");
+        }
+        assert_eq!(line(&error["fix"]), unset, "{refused:#}");
+        assert!(
+            proxied.lock().expect("targets").is_empty(),
+            "nothing went out"
+        );
+        // The choice is kept, and the list says what it does here.
+        let (exit, listed) = w.json(&["upstream", "backend", "list"]);
+        assert_eq!(exit, 0, "{listed:#}");
+        assert!(
+            listed.to_string().contains("impersonate-behind-proxy"),
+            "{listed:#}"
+        );
+        assert!(listed["hosts"].to_string().contains(HOST), "{listed:#}");
+
+        let (exit, value) = w.json(&["upstream", "backend", "unset", HOST]);
+        assert_eq!(exit, 0, "{value:#}");
+        restart(&w, Some(&mode));
+        assert_native(&w, &proxied);
     }
 
     /// bn-zpj2: a crawl of the testbed by its address meets the challenge and
