@@ -52,9 +52,12 @@ This covers what the scope covers: teapot's own requests, and proxied requests
 that a rule, a script or an intercept edit changed. Your client's unchanged
 traffic is not bound by scope, and a scope change does not cut it.
 
-Messages that you inject into a WebSocket are not covered by this rule yet.
-Teapot checks the scope when it queues the message. Whether a scope change can
-come between that check and the write is being looked at in `bn-168tn`.
+A message that you inject into a WebSocket toward the server follows the same
+rule. It may be waiting for its host's turn, for a message that is still open,
+for an earlier injection or for a slow server. If its host has left the scope
+before its first byte is written, it is refused as `out-of-scope` and the
+WebSocket stays open. Its request unit goes back, except one that a job started
+with `--ref` reserved, and a job counts the refusal with its others.
 
 ## Pinned clients and pass-through
 
