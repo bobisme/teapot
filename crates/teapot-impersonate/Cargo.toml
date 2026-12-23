@@ -15,6 +15,7 @@ default = []
 backend = [
     "dep:futures-util",
     "dep:tokio",
+    "dep:tower",
     "dep:url",
     "dep:wreq",
     "dep:wreq-util",
@@ -25,6 +26,7 @@ test-hooks = []
 [dependencies]
 futures-util = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["sync"] }
+tower = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 wreq = { workspace = true, optional = true }
 wreq-util = { workspace = true, optional = true }

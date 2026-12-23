@@ -7,9 +7,10 @@ use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     fmt,
-    future::poll_fn,
+    future::{Future, poll_fn},
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    pin::Pin,
     rc::Rc,
     sync::{
         Arc, Mutex, PoisonError,
@@ -23,14 +24,14 @@ use std::{
 
 use futures_util::StreamExt;
 
-// bn-10k0i: no limit on a whole exchange. The authorization's deadlines
-// (`Authorization::valid_until`, the connector's connect deadline in the
-// engine, and any dispatch deadline) bound it up to the response head. The
-// body then streams for as long as the consumer reads it: the engine reads
-// it as it reads a native upstream, under the native idle timeout between
-// reads and the native body limits, and drops the stream when one of them
-// ends it, which cancels the request here. Revocation, the client's stop
-// and the request's cancel end a body still streaming.
+// bn-10k0i, bn-26unk: no limit on a whole exchange. Up to the response head
+// each phase has its own limit (`PhaseLimits`): the wait for a turn, the
+// connect, then the response head. The body then streams for as long as the
+// consumer reads it: the engine reads it as it reads a native upstream,
+// under the native idle timeout between reads and the native body limits,
+// and drops the stream when one of them ends it, which cancels the request
+// here. The dispatch deadline cuts every phase up to the head; revocation,
+// the client's stop and the request's cancel end a body still streaming too.
 const RESPONSE_CHUNKS: usize = 4;
 const MAX_CHUNK_BYTES: usize = 64 * 1024;
 /// bn-8og9q: transport clients kept for reuse, one per exact transport
@@ -44,6 +45,170 @@ tokio::task_local! {
     /// request's task, so that each request's address evidence is its own
     /// even while other requests dial through the same client.
     static REQUEST_DIALS: Cell<usize>;
+    /// bn-26unk: when the connection one request waits on was open.
+    static REQUEST_CONNECT: Arc<ConnectClock>;
+}
+
+/// bn-26unk: how long each phase of a request may last, each from the end of
+/// the one before.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PhaseLimits {
+    /// The wait for a turn on the host.
+    pub turn: Duration,
+    /// The TCP connect and the TLS handshake. A request on a connection
+    /// that is open already has no such phase.
+    pub connect: Duration,
+    /// From the open connection to the response head. The transport does not
+    /// say when the request's last byte left, so sending it counts too.
+    pub head: Duration,
+    /// Not a phase: from the hand-over, how long the request may take in all
+    /// once [`RequestCancellation::give_way`] was called.
+    pub give_way: Duration,
+}
+
+/// bn-26unk: a phase of a request that ran out of its own time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Phase {
+    /// The wait for a turn: nothing was sent.
+    Turn,
+    /// The connect: no connection opened, so nothing of the request was sent.
+    Connect,
+    /// The wait for the response head: the request may have been sent.
+    Head,
+}
+
+/// bn-26unk: one request's connect, as [`WatchConnect`] sees it.
+struct ConnectClock {
+    limit: Duration,
+    state: Mutex<ConnectState>,
+    changed: tokio::sync::Notify,
+}
+
+#[derive(Clone, Copy)]
+enum ConnectState {
+    /// Not handed to the HTTP client yet.
+    Idle,
+    /// It waits for a connection being opened for it.
+    Connecting,
+    /// It has had a connection since then.
+    Open(Instant),
+    /// The connect ran out of time.
+    TimedOut,
+}
+
+impl ConnectClock {
+    fn new(limit: Duration) -> Self {
+        Self {
+            limit,
+            state: Mutex::new(ConnectState::Idle),
+            changed: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn state(&self) -> ConnectState {
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set(&self, state: ConnectState) {
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner) = state;
+        self.changed.notify_waiters();
+    }
+
+    /// The connect ended, or the request no longer waits for it.
+    fn opened(&self) {
+        if matches!(self.state(), ConnectState::Connecting) {
+            self.set(ConnectState::Open(Instant::now()));
+        }
+    }
+
+    /// Whether the task polling now is this clock's request.
+    fn is_current(self: &Arc<Self>) -> bool {
+        REQUEST_CONNECT
+            .try_with(|current| Arc::ptr_eq(current, self))
+            .unwrap_or(false)
+    }
+
+    /// Ends once the request has had a connection for `limit`.
+    async fn head_overdue(&self, limit: Duration) {
+        loop {
+            let mut changed = std::pin::pin!(self.changed.notified());
+            changed.as_mut().enable();
+            if let ConnectState::Open(since) = self.state() {
+                tokio::select! {
+                    () = tokio::time::sleep(limit.saturating_sub(since.elapsed())) => return,
+                    () = changed => {}
+                }
+            } else {
+                changed.await;
+            }
+        }
+    }
+}
+
+/// bn-26unk: a layer around wreq's connector, the one place that sees a
+/// connect (TCP and TLS) begin and end. It bounds the connect by the limit
+/// of the request that began it.
+///
+/// wreq races a connect against its pool. When a pooled connection comes
+/// first, the request goes on there and wreq finishes the connect in a task
+/// of its own: a poll outside the request's task says so.
+#[derive(Clone)]
+struct WatchConnect;
+
+impl<S> tower::Layer<S> for WatchConnect {
+    type Service = WatchedConnect<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        WatchedConnect(inner)
+    }
+}
+
+#[derive(Clone)]
+struct WatchedConnect<S>(S);
+
+impl<S, R> tower::Service<R> for WatchedConnect<S>
+where
+    S: tower::Service<R, Error = Box<dyn std::error::Error + Send + Sync>>,
+    S::Future: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<S::Response, S::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
+        self.0.poll_ready(cx)
+    }
+
+    fn call(&mut self, target: R) -> Self::Future {
+        let connect = self.0.call(target);
+        // wreq starts a connect inside the poll of the request that needs it.
+        let Ok(clock) = REQUEST_CONNECT.try_with(Arc::clone) else {
+            return Box::pin(async { Err("a connect began outside every request".into()) });
+        };
+        clock.set(ConnectState::Connecting);
+        Box::pin(async move {
+            let mut connect = Box::pin(connect);
+            let mut limit = std::pin::pin!(tokio::time::sleep(clock.limit));
+            poll_fn(move |cx| {
+                let waited_for = clock.is_current();
+                if !waited_for {
+                    clock.opened();
+                }
+                if let Poll::Ready(result) = connect.as_mut().poll(cx) {
+                    clock.opened();
+                    return Poll::Ready(result);
+                }
+                if limit.as_mut().poll(cx).is_ready() {
+                    if waited_for {
+                        clock.set(ConnectState::TimedOut);
+                    }
+                    return Poll::Ready(Err("the connect timed out".into()));
+                }
+                Poll::Pending
+            })
+            .await
+        })
+    }
 }
 
 /// bn-8og9q: the default requests in flight at once to one host, as
@@ -375,6 +540,8 @@ fn profile_name_error() -> String {
 /// Its [`fmt::Debug`] output uses the redacted form of the approved scope.
 #[derive(Clone)]
 pub struct Authorization {
+    /// Until when the request may be handed to the transport. From then on
+    /// the request's [`PhaseLimits`] and the live controls bound it.
     valid_until: Instant,
     dispatch_deadline: Option<DispatchDeadline>,
     generation: u64,
@@ -787,6 +954,8 @@ pub struct Request {
     /// cut, so no read of the body waits longer than this for the peer.
     /// Required and above zero: the engine passes its native idle timeout.
     pub body_idle: Duration,
+    /// bn-26unk: how long each phase up to the response head may last.
+    pub limits: PhaseLimits,
 }
 
 impl Request {
@@ -815,6 +984,7 @@ impl fmt::Debug for Request {
             )
             .field("alpn", &self.alpn)
             .field("body_idle", &self.body_idle)
+            .field("limits", &self.limits)
             .finish()
     }
 }
@@ -1147,12 +1317,16 @@ impl TransactionEvidence {
 struct TransactionState {
     cancelled: bool,
     evidence: TransactionEvidence,
+    /// bn-26unk: the phase that ran out of time and ended the request.
+    timed_out: Option<Phase>,
 }
 
 /// Per-transaction cancellation shared with the private transport worker.
 #[derive(Clone, Debug)]
 pub struct RequestCancellation {
     control: Arc<WakeFlag>,
+    /// bn-26unk: something waits for the request to end.
+    waited_for: Arc<WakeFlag>,
     state: Arc<Mutex<TransactionState>>,
 }
 
@@ -1160,9 +1334,11 @@ impl Default for RequestCancellation {
     fn default() -> Self {
         Self {
             control: Arc::new(WakeFlag::default()),
+            waited_for: Arc::new(WakeFlag::default()),
             state: Arc::new(Mutex::new(TransactionState {
                 cancelled: false,
                 evidence: TransactionEvidence::Dormant,
+                timed_out: None,
             })),
         }
     }
@@ -1211,6 +1387,35 @@ impl RequestCancellation {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .evidence
+    }
+
+    /// bn-26unk: something waits for this request to end (a clearance or
+    /// backend change). Up to its response head it is cut once it has taken
+    /// [`PhaseLimits::give_way`]; until then it goes on.
+    pub fn give_way(&self) {
+        self.waited_for.set();
+    }
+
+    /// Ends once the request must give way.
+    async fn gives_way(&self, handed_over: tokio::time::Instant, after: Duration) {
+        Arc::clone(&self.waited_for).wait().await;
+        tokio::time::sleep_until(handed_over + after).await;
+    }
+
+    /// bn-26unk: the phase whose own limit ended the request, if one did.
+    #[must_use]
+    pub fn timed_out(&self) -> Option<Phase> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .timed_out
+    }
+
+    fn time_out(&self, phase: Phase) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .timed_out = Some(phase);
     }
 
     /// Whether a control has cancelled this transaction.
@@ -1829,17 +2034,20 @@ async fn deliver_one(worker: Rc<Worker>, command: SendCommand) {
         terminal,
     } = command;
     let mut head = Some(head);
+    let clock = Arc::new(ConnectClock::new(request.limits.connect));
+    let exchange = send_one(
+        &worker,
+        *request,
+        cancellation,
+        &reservation,
+        &clock,
+        &mut head,
+        &body,
+    );
     let result = REQUEST_DIALS
         .scope(
             Cell::new(0),
-            send_one(
-                &worker,
-                *request,
-                cancellation,
-                &reservation,
-                &mut head,
-                &body,
-            ),
+            REQUEST_CONNECT.scope(Arc::clone(&clock), exchange),
         )
         .await;
     if let Err(error) = result {
@@ -1869,6 +2077,9 @@ impl Drop for TurnWait<'_> {
     }
 }
 
+/// Why a request that gave way ended ([`RequestCancellation::give_way`]).
+const GAVE_WAY: &str = "teapot cut it for a clearance or backend change, which waits for a request with a clearance no longer than the connect timeout";
+
 /// How an exchange that started ended early.
 enum Ended {
     /// This request alone was cut (its cancellation or a deadline): wreq
@@ -1881,38 +2092,33 @@ enum Ended {
     Failed(String),
 }
 
+/// bn-8og9q: the wait for a turn on the host. Every control cuts it,
+/// and a request cut here never reached the start decision, so its
+/// evidence stays dormant: nothing was sent.
+///
+/// # Errors
+///
+/// What ended the wait.
 #[allow(
     clippy::future_not_send,
     reason = "a request's task runs on the worker's LocalSet and shares its Rc state"
 )]
-async fn send_one(
+async fn wait_for_turn(
     worker: &Worker,
-    request: Request,
-    cancellation: RequestCancellation,
+    dispatch_deadline: Option<DispatchDeadline>,
+    approved_generation: u64,
+    (limits, handed_over): (PhaseLimits, tokio::time::Instant),
     reservation: &Reservation,
-    head: &mut Option<mpsc::SyncSender<Result<ResponseHead, String>>>,
-    body: &tokio::sync::mpsc::Sender<Vec<u8>>,
-) -> Result<(), String> {
-    validate_authorization(&request, &worker.generation, worker.gate_id, false)?;
-    let valid_until = request.authorization.valid_until;
-    let dispatch_deadline = request.authorization.dispatch_deadline.clone();
-    let approved_generation = request.authorization.generation;
-    let body_idle = request.body_idle;
-
-    // bn-8og9q: the wait for a turn on the host. Every control cuts it,
-    // and a request cut here never reached the start decision, so its
-    // evidence stays dormant: nothing was sent.
+    cancellation: &RequestCancellation,
+) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
     let waiting = TurnWait::new(&reservation.admission);
-    let _turn = tokio::select! {
+    let turn = tokio::select! {
         biased;
-        () = watch_dispatch_deadline(dispatch_deadline.clone()) => {
+        () = watch_dispatch_deadline(dispatch_deadline) => {
             return Err(
                 "request authorization dispatch deadline expired while it waited for a turn"
                     .to_owned(),
             );
-        }
-        () = tokio::time::sleep_until(tokio::time::Instant::from_std(valid_until)) => {
-            return Err("request authorization deadline expired while it waited for a turn".to_owned());
         }
         () = Arc::clone(&worker.generation).changed_from(approved_generation) => {
             return Err("request authorization was revoked while it waited for a turn".to_owned());
@@ -1926,6 +2132,13 @@ async fn send_one(
         turn = Arc::clone(&reservation.turns).acquire_owned() => {
             turn.map_err(|_| "the host's turns were closed".to_owned())?
         }
+        () = cancellation.gives_way(handed_over, limits.give_way) => {
+            return Err(GAVE_WAY.to_owned());
+        }
+        () = tokio::time::sleep(limits.turn) => {
+            cancellation.time_out(Phase::Turn);
+            return Err(format!("no turn on the host within {}", duration_text(limits.turn)));
+        }
     };
 
     drop(waiting);
@@ -1934,20 +2147,47 @@ async fn send_one(
     if cancellation.is_cancelled() {
         return Err("impersonate request was cancelled while it waited for a turn".to_owned());
     }
-    // bn-10k0i: up to the response head, the authorization's deadlines
-    // bound the exchange (the connect deadline it was granted for, and any
-    // dispatch deadline), with every control.
+    Ok(turn)
+}
+
+#[allow(
+    clippy::future_not_send,
+    reason = "a request's task runs on the worker's LocalSet and shares its Rc state"
+)]
+async fn send_one(
+    worker: &Worker,
+    request: Request,
+    cancellation: RequestCancellation,
+    reservation: &Reservation,
+    clock: &ConnectClock,
+    head: &mut Option<mpsc::SyncSender<Result<ResponseHead, String>>>,
+    body: &tokio::sync::mpsc::Sender<Vec<u8>>,
+) -> Result<(), String> {
+    validate_authorization(&request, &worker.generation, worker.gate_id, false)?;
+    let limits = request.limits;
+    let handed_over = tokio::time::Instant::now();
+    let dispatch_deadline = request.authorization.dispatch_deadline.clone();
+    let approved_generation = request.authorization.generation;
+    let body_idle = request.body_idle;
+
+    let _turn = wait_for_turn(
+        worker,
+        dispatch_deadline.clone(),
+        approved_generation,
+        (limits, handed_over),
+        reservation,
+        &cancellation,
+    )
+    .await?;
+    clock.set(ConnectState::Open(Instant::now()));
+    // bn-26unk: the connect ends by its own limit, in [`WatchConnect`]; the
+    // response head has its limit from the open connection.
     let mut used = None;
     let head_result = tokio::select! {
         biased;
         () = watch_dispatch_deadline(dispatch_deadline) => Err(Ended::Cut(
             "request authorization dispatch deadline expired during transport".to_owned(),
         )),
-        () = tokio::time::sleep_until(tokio::time::Instant::from_std(valid_until)) => {
-            Err(Ended::Cut(
-                "request authorization deadline expired before the response head".to_owned(),
-            ))
-        }
         () = Arc::clone(&worker.generation).changed_from(approved_generation) => Err(
             Ended::Failed("request authorization was revoked during execution".to_owned()),
         ),
@@ -1957,8 +2197,28 @@ async fn send_one(
         () = cancellation.clone().cancelled() => Err(Ended::Cut(
             "impersonate request was cancelled during execution".to_owned(),
         )),
-        result = send_one_inner(request, cancellation.clone(), worker, &mut used, head) => {
-            result.map_err(Ended::Failed)
+        result = send_one_inner(request, cancellation.clone(), worker, clock, &mut used, head) => {
+            result.map_err(|error| {
+                if matches!(clock.state(), ConnectState::TimedOut) {
+                    cancellation.time_out(Phase::Connect);
+                    Ended::Cut(format!(
+                        "the connection was not open within {}",
+                        duration_text(limits.connect)
+                    ))
+                } else {
+                    Ended::Failed(error)
+                }
+            })
+        }
+        () = cancellation.gives_way(handed_over, limits.give_way) => {
+            Err(Ended::Cut(GAVE_WAY.to_owned()))
+        }
+        () = clock.head_overdue(limits.head) => {
+            cancellation.time_out(Phase::Head);
+            Err(Ended::Cut(format!(
+                "no response head within {} of the open connection",
+                duration_text(limits.head)
+            )))
         }
     };
     // bn-10k0i: then the body streams with no limit of its own on time.
@@ -2101,6 +2361,7 @@ async fn send_one_inner(
     mut request: Request,
     cancellation: RequestCancellation,
     worker: &Worker,
+    clock: &ConnectClock,
     used: &mut Option<(TransportIdentity, u64)>,
     head: &mut Option<mpsc::SyncSender<Result<ResponseHead, String>>>,
 ) -> Result<wreq::Response, String> {
@@ -2132,6 +2393,9 @@ async fn send_one_inner(
         validate_authorization(&request, &worker.generation, worker.gate_id, false)
     })?;
 
+    // On a pooled connection the head's limit counts from here; a connect
+    // that begins in the first poll below stops this count until it ends.
+    clock.set(ConnectState::Open(Instant::now()));
     let response = builder
         .orig_headers(order)
         .send()
@@ -2235,7 +2499,7 @@ impl Worker {
             .redirect(wreq::redirect::Policy::none())
             .tls_cert_store(self.trust.clone())
             .tls_cert_verification(!scope.accept_invalid_certificate)
-            .connect_timeout(Duration::from_secs(5))
+            .connector_layer(WatchConnect)
             .build()
             .map_err(|error| format!("build wreq client: {}", wreq_error_kind(&error)))?;
         if cache.clients.len() >= MAX_CACHED_CLIENTS
@@ -2362,7 +2626,9 @@ fn validate_authorization(
     if generation.current() != authorization.generation {
         return Err("request authorization generation is stale or revoked".to_owned());
     }
-    if Instant::now() >= authorization.valid_until {
+    // bn-26unk: checked once, when the request is handed over; its phases
+    // then have their own limits.
+    if claim && Instant::now() >= authorization.valid_until {
         return Err("request authorization deadline has expired".to_owned());
     }
     if authorization
@@ -2794,6 +3060,7 @@ mod tests {
             body: Vec::new(),
             alpn: AlpnPolicy::Profile,
             body_idle: TEST_IDLE,
+            limits: TEST_LIMITS,
         }
     }
 
@@ -2840,6 +3107,12 @@ mod tests {
     const HEAD_BOUND: Duration = Duration::from_secs(30);
     /// A body's idle bound: long, so only a test that means it is cut by it.
     const TEST_IDLE: Duration = HEAD_BOUND;
+    const TEST_LIMITS: PhaseLimits = PhaseLimits {
+        turn: Duration::from_secs(30),
+        connect: Duration::from_secs(30),
+        give_way: Duration::from_secs(30),
+        head: Duration::from_secs(30),
+    };
 
     fn serve_one_response(wire_response: Vec<u8>) -> (SocketAddr, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
@@ -3402,6 +3675,7 @@ mod tests {
             body: Vec::new(),
             alpn: AlpnPolicy::Profile,
             body_idle: TEST_IDLE,
+            limits: TEST_LIMITS,
         };
 
         let request_debug =
@@ -4162,17 +4436,17 @@ mod tests {
             lab.wait_for("the first request", |counts| counts.seen == 1);
 
             let scope = ordinary_scope(lab.address);
-            let valid_for = if control == "deadline" {
-                Duration::from_millis(300)
-            } else {
-                Duration::from_secs(30)
-            };
+            let mut limits = TEST_LIMITS;
+            if control == "deadline" {
+                limits.turn = Duration::from_millis(300);
+            }
             let waiting = Request {
-                authorization: gate.authorize_for(valid_for, &scope).expect("authorize"),
+                authorization: authorization(&gate, &scope),
                 scope,
                 body: Vec::new(),
                 alpn: AlpnPolicy::Profile,
                 body_idle: TEST_IDLE,
+                limits,
             };
             let cancellation = RequestCancellation::new();
             let second = {
@@ -4198,7 +4472,7 @@ mod tests {
                 .expect_err("the waiting request is cut");
             let expected = match control {
                 "cancellation" => "cancelled",
-                "deadline" => "deadline",
+                "deadline" => "no turn on the host",
                 "revocation" => "revoked",
                 _ => "stopped",
             };
@@ -4349,6 +4623,188 @@ mod tests {
         }
         let (seen, most, answered, _) = lab.counts();
         assert_eq!((seen, answered, most), (3, 3, 1));
+    }
+
+    /// A host that takes connections and never answers one.
+    fn silent_host() -> (TcpListener, SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind silent host");
+        let address = listener.local_addr().expect("silent host address");
+        (listener, address)
+    }
+
+    /// Sends `request` and says how it ended, with its phase that ran out.
+    fn ended(client: &ImpersonateClient, request: Request) -> (String, Option<Phase>) {
+        let cancellation = RequestCancellation::new();
+        let error = client
+            .reserve(&request.scope)
+            .and_then(|permit| permit.send_controlled(request, &cancellation))
+            .expect_err("the request ends without a head");
+        (error, cancellation.timed_out())
+    }
+
+    /// bn-26unk: the head has its own limit from the open connection, on a
+    /// fresh connection and on one that is reused, which has no connect.
+    #[test]
+    fn the_response_head_has_its_own_limit_past_the_connects() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow host");
+        let address = listener.local_addr().expect("slow host address");
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("one connection");
+            for _ in 0..2 {
+                read_request_head(&stream, HEAD_BOUND).expect("read request");
+                thread::sleep(Duration::from_millis(700));
+                (&stream)
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .expect("answer");
+            }
+            // The third request is never answered.
+            read_request_head(&stream, HEAD_BOUND).expect("read request");
+            stream
+        });
+        let (gate, client) = test_client();
+        let mut limits = TEST_LIMITS;
+        limits.connect = Duration::from_millis(200);
+        for evidence in [
+            AddressEvidence::FreshCheckedDial,
+            AddressEvidence::ReusedExactTransport,
+        ] {
+            let mut request = ordinary_request(&gate, address);
+            request.limits = limits;
+            let response = send(&client, request).expect("a slow head is a head");
+            assert_eq!(response.address_evidence, evidence);
+            assert_eq!(response.body.collect_limited(2).expect("body"), b"ok");
+        }
+        let mut request = ordinary_request(&gate, address);
+        request.limits = PhaseLimits {
+            head: Duration::from_millis(300),
+            ..limits
+        };
+        let (error, phase) = ended(&client, request);
+        assert_eq!(phase, Some(Phase::Head), "{error}");
+        assert!(error.contains("no response head within 300 ms"), "{error}");
+        server.join().expect("join slow host");
+        assert!(client.wait_until_idle(HEAD_BOUND), "nothing is left");
+    }
+
+    /// bn-26unk: a TLS handshake that gets no answer ends by the connect's
+    /// limit, long before the head's.
+    #[test]
+    fn a_connect_ends_by_its_own_limit() {
+        let (_listener, address) = silent_host();
+        let (gate, client) = test_client();
+        let mut scope = ordinary_scope(address);
+        scope.scheme = "https".to_owned();
+        let mut request = request(&gate, scope);
+        request.limits.connect = Duration::from_millis(300);
+        let (error, phase) = ended(&client, request);
+        assert_eq!(phase, Some(Phase::Connect), "{error}");
+        assert!(error.contains("not open within 300 ms"), "{error}");
+        assert_control_waiters(&client, ControlWaiters::default(), "after the connect");
+    }
+
+    /// bn-26unk: past the connect's limit every control still ends the wait
+    /// for the head at once.
+    #[test]
+    fn controls_end_the_wait_for_a_head_past_the_connect_limit() {
+        for control in [
+            "dispatch-deadline",
+            "cancellation",
+            "revocation",
+            "client-stop",
+        ] {
+            let (listener, address) = silent_host();
+            let (gate, client) = test_client();
+            let mut request = ordinary_request(&gate, address);
+            request.limits.connect = Duration::from_millis(200);
+            if control == "dispatch-deadline" {
+                let origin = Instant::now();
+                request
+                    .authorization
+                    .limit_dispatch_until(Duration::from_millis(600), move || origin.elapsed())
+                    .expect("dispatch deadline");
+            }
+            let cancellation = RequestCancellation::new();
+            let started = Instant::now();
+            let error = thread::scope(|scope| {
+                let sending = scope.spawn(|| {
+                    client
+                        .reserve(&request.scope)
+                        .and_then(|permit| permit.send_controlled(request.clone(), &cancellation))
+                        .map(|_| ())
+                });
+                let (stream, _) = listener.accept().expect("the request's connection");
+                read_request_head(&stream, HEAD_BOUND).expect("the request");
+                thread::sleep(Duration::from_millis(500).saturating_sub(started.elapsed()));
+                match control {
+                    "cancellation" => {
+                        cancellation.cancel();
+                    }
+                    "revocation" => gate.revoke(),
+                    "client-stop" => client.stop.set(),
+                    _ => {}
+                }
+                sending.join().expect("sender").expect_err("cut")
+            });
+            let expected = match control {
+                "dispatch-deadline" => "dispatch deadline expired",
+                "cancellation" => "cancelled",
+                "revocation" => "revoked",
+                _ => "stopped",
+            };
+            assert!(error.contains(expected), "{control}: {error}");
+            assert_eq!(cancellation.timed_out(), None, "{control}");
+            assert!(started.elapsed() < Duration::from_secs(20), "{control}");
+        }
+    }
+
+    /// A connector whose connect never ends.
+    #[derive(Clone)]
+    struct NeverConnects;
+
+    impl tower::Service<()> for NeverConnects {
+        type Response = ();
+        type Error = Box<dyn std::error::Error + Send + Sync>;
+        type Future = std::future::Pending<Result<(), Self::Error>>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, (): ()) -> Self::Future {
+            std::future::pending()
+        }
+    }
+
+    /// bn-26unk: when a pooled connection beats a connect, wreq finishes the
+    /// connect in its own task. The request then has its connection: its
+    /// head's limit runs, and the connect's end is not the request's.
+    #[test]
+    fn a_connect_left_to_the_background_starts_the_heads_limit() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let clock = Arc::new(ConnectClock::new(Duration::from_millis(200)));
+            let mut service = tower::Layer::layer(&WatchConnect, NeverConnects);
+            let mut connect = None;
+            REQUEST_CONNECT
+                .scope(Arc::clone(&clock), async {
+                    let connect = connect.insert(tower::Service::call(&mut service, ()));
+                    let first = poll_fn(|cx| Poll::Ready(connect.as_mut().poll(cx))).await;
+                    assert!(first.is_pending());
+                })
+                .await;
+            let connect = connect.expect("the connect");
+            assert!(matches!(clock.state(), ConnectState::Connecting));
+            let background = tokio::spawn(connect);
+            tokio::time::timeout(HEAD_BOUND, clock.head_overdue(Duration::ZERO))
+                .await
+                .expect("the head's limit runs");
+            let ended = background.await.expect("the background connect ends");
+            ended.expect_err("by its own limit");
+            assert!(matches!(clock.state(), ConnectState::Open(_)));
+        });
     }
 
     #[test]
@@ -4742,6 +5198,7 @@ mod tests {
             body: Vec::new(),
             alpn: AlpnPolicy::Profile,
             body_idle: TEST_IDLE,
+            limits: TEST_LIMITS,
         };
         let started = Instant::now();
         let response = send(&client, request).expect("the head comes before the deadline");
@@ -5080,6 +5537,7 @@ mod tests {
             body: body.to_vec(),
             alpn: AlpnPolicy::Profile,
             body_idle: TEST_IDLE,
+            limits: TEST_LIMITS,
         }
     }
 

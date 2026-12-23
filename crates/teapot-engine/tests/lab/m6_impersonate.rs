@@ -96,8 +96,8 @@ const REPLAY_TIME: RequestTime = RequestTime {
     body_idle: Duration::from_secs(2),
 };
 /// bn-6rnb: for an impersonate transaction the engine's head timer runs from
-/// the synthetic flush, so it also covers the time the worker sits dormant at
-/// a test barrier. A test that stops or revokes at that barrier must not race
+/// the turn, so it also covers the time the worker sits dormant at a test
+/// barrier. A test that stops or revokes at that barrier must not race
 /// it: `gate.recheck()` alone waits out hallpass's 250 ms settle period for a
 /// pass file written just before, longer than [`REPLAY_TIME`]'s 100 ms.
 pub(super) const DORMANT_TIME: RequestTime = RequestTime {
@@ -1573,6 +1573,125 @@ fn backend_mutation_after_backend_open_refuses_before_peer_connect() {
     assert_no_peer(&listener);
 }
 
+/// bn-26unk: a request held in its connect while a change waits for it ends
+/// by the connect's limit (known unsent) or by the change (unknown), which
+/// fall at the same moment: both count the connect timeout.
+fn assert_cut_in_its_connect(
+    sent: Result<teapot_engine::sessions::SessionSent, teapot_engine::sessions::SessionSendError>,
+) {
+    match sent {
+        Ok(sent) => {
+            let hop = sent.replayed.hops.first().expect("one replay hop");
+            assert!(matches!(hop.outcome, Outcome::Unknown { .. }), "{hop:?}");
+            assert_eq!(hop.sent_bytes, 0, "no byte was counted");
+        }
+        Err(error) => {
+            let error = error.to_string();
+            assert!(error.contains("upstream-connect-timeout-secs"), "{error}");
+        }
+    }
+}
+
+/// bn-26unk: the lease of a request with a clearance lasts until its
+/// response head, which has the response timeout (30 s here). A change that
+/// waits for the lease does not wait that long: after the connect timeout
+/// (2 s) it ends the request, whose outcome says why.
+#[test]
+fn a_change_cuts_a_request_with_no_head_after_the_connect_timeout() {
+    let origin = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = origin.local_addr().expect("peer address");
+    let key = KeyPair::generate().expect("origin TLS key");
+    let certificate = CertificateParams::new(vec![HOST.to_owned()])
+        .expect("origin certificate parameters")
+        .self_signed(&key)
+        .expect("origin certificate");
+    let mut server =
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("origin TLS versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certificate.der().clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+            )
+            .expect("origin TLS server config");
+    server.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let (seen_tx, seen) = mpsc::sync_channel(1);
+    let peer = thread::spawn(move || {
+        let (stream, _) = origin.accept().expect("one checked connection");
+        let stream = bounded_within(stream, Duration::from_secs(25));
+        let connection = ServerConnection::new(Arc::new(server)).expect("server connection");
+        let mut tls = StreamOwned::new(connection, stream);
+        let mut request = Vec::new();
+        let mut piece = [0_u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = tls.read(&mut piece).expect("read request head");
+            assert_ne!(read, 0, "request head ended early");
+            request.extend_from_slice(&piece[..read]);
+        }
+        seen_tx.send(()).expect("publish the request");
+        // No answer: until the request is cut.
+        let _ = tls.read(&mut piece);
+    });
+
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let backends = backend_choice();
+    let clearances = Clearances::memory(clock.clone());
+    clearances.bind_configured_egress(ConfiguredEgress::new(
+        generation(),
+        None,
+        Arc::clone(&backends),
+    ));
+    clearances
+        .record(
+            &Destination {
+                scheme: Scheme::Https,
+                host: HOST.to_owned(),
+                port: address.port(),
+            },
+            clearance(None),
+        )
+        .expect("record clearance");
+    let (replay, _stop) = replay_client_with_stop_and_time(
+        clock.clone(),
+        &gate,
+        backends,
+        ImpersonateBackend::spawn("chrome-149", &[]).expect("backend"),
+        address,
+        DORMANT_TIME,
+    );
+    let sender = SessionSend::new(replay, Sessions::new(clock)).with_clearances(clearances.clone());
+    let request = SessionRequest::new(replay_request(address, Scheme::Https), None);
+    let sending =
+        thread::spawn(move || on_runtime(move |cx| async move { sender.send(&cx, request).await }));
+    seen.recv_timeout(Duration::from_secs(20))
+        .expect("the request reached the host");
+
+    let (changed_tx, changed) = mpsc::sync_channel(1);
+    let change = thread::spawn(move || {
+        let revoked = clearances.revoke(HOST).expect("revoke clearance");
+        changed_tx.send(revoked).expect("report the change");
+    });
+    assert!(
+        changed.recv_timeout(Duration::from_millis(500)).is_err(),
+        "the change gives the request its connect timeout"
+    );
+    assert!(
+        changed
+            .recv_timeout(Duration::from_secs(15))
+            .expect("the change does not wait for the response timeout")
+    );
+    let sent = sending.join().expect("sender").expect("a recorded outcome");
+    let hop = sent.replayed.hops.first().expect("one replay hop");
+    let Outcome::Unknown { reason } = &hop.outcome else {
+        panic!("{hop:?}");
+    };
+    assert!(reason.contains("a clearance or backend change"), "{reason}");
+    change.join().expect("change");
+    peer.join().expect("peer");
+}
+
 #[test]
 fn clearance_mutation_after_worker_handoff_waits_behind_live_lease() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
@@ -1581,12 +1700,7 @@ fn clearance_mutation_after_worker_handoff_waits_behind_live_lease() {
     let request = SessionRequest::new(replay_request(address, Scheme::Https), None);
     let (result_tx, result_rx) = mpsc::sync_channel(1);
     let sending = thread::spawn(move || {
-        let sent = on_runtime(move |cx| async move {
-            sender
-                .send(&cx, request)
-                .await
-                .expect("request admitted before later mutation")
-        });
+        let sent = on_runtime(move |cx| async move { sender.send(&cx, request).await });
         result_tx.send(sent).expect("send result");
     });
     pause.wait_until_arrived();
@@ -1600,14 +1714,12 @@ fn clearance_mutation_after_worker_handoff_waits_behind_live_lease() {
         "clearance mutation must wait behind the live emission lease"
     );
     let sent = result_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("head timeout cancels the still-paused dispatch");
-    let hop = sent.replayed.hops.first().expect("one replay hop");
-    assert!(matches!(hop.outcome, Outcome::Unknown { .. }), "{hop:?}");
-    assert_eq!(hop.sent_bytes, 0, "pre-dispatch cancellation is unsent");
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the still-paused connect ends");
+    assert_cut_in_its_connect(sent);
     assert!(
         mutation_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(20))
             .expect("mutation completes")
     );
     assert_no_peer(&listener);
@@ -1625,12 +1737,7 @@ fn backend_mutation_after_worker_handoff_waits_behind_live_lease() {
     let request = SessionRequest::new(replay_request(address, Scheme::Https), None);
     let (result_tx, result_rx) = mpsc::sync_channel(1);
     let sending = thread::spawn(move || {
-        let sent = on_runtime(move |cx| async move {
-            sender
-                .send(&cx, request)
-                .await
-                .expect("request admitted before later mutation")
-        });
+        let sent = on_runtime(move |cx| async move { sender.send(&cx, request).await });
         result_tx.send(sent).expect("send result");
     });
     pause.wait_until_arrived();
@@ -1647,11 +1754,9 @@ fn backend_mutation_after_worker_handoff_waits_behind_live_lease() {
         "backend mutation must wait behind the live emission lease"
     );
     let sent = result_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("head timeout cancels the still-paused dispatch");
-    let hop = sent.replayed.hops.first().expect("one replay hop");
-    assert!(matches!(hop.outcome, Outcome::Unknown { .. }), "{hop:?}");
-    assert_eq!(hop.sent_bytes, 0, "pre-dispatch cancellation is unsent");
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the still-paused connect ends");
+    assert_cut_in_its_connect(sent);
     mutation_rx
         .recv_timeout(Duration::from_secs(2))
         .expect("mutation completes");

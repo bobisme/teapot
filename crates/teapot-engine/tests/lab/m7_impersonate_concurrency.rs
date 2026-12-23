@@ -535,7 +535,7 @@ fn a_stop_inside_the_flush_poll_is_reported_as_the_stop() {
 }
 
 /// bn-1ek8s: the same inside a read of the response's body: the request was
-/// sent, so its outcome is unknown, and the reason is the stop.
+/// sent and its head came, so it is stopped, its byte count unknown.
 #[test]
 fn a_stop_inside_a_body_read_poll_is_reported_as_the_stop() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind lab host");
@@ -583,10 +583,13 @@ fn a_stop_inside_a_body_read_poll_is_reported_as_the_stop() {
 
     let sent = sender.join().expect("sender").expect("a recorded outcome");
     let hop = sent.hops.first().expect("one hop");
-    let Outcome::Unknown { reason } = &hop.outcome else {
+    let Outcome::Stopped { interruption } = &hop.outcome else {
         panic!("{hop:?}");
     };
-    assert!(reason.contains("stop inside the body's poll"), "{reason}");
+    assert!(
+        interruption.message.contains("stop inside the body's poll"),
+        "{interruption:?}"
+    );
     assert!(!hop.sent_bytes_known, "{hop:?}");
     peer.join().expect("lab host");
 }

@@ -2910,6 +2910,19 @@ where
             ended: self.client_ended,
         };
         let limit = self.ctx.relay.upstream_idle;
+        #[cfg(feature = "impersonate")]
+        leg.conn.stream.yield_to_change(fl.clearance_lease.as_mut());
+        // bn-26unk: an alternate transport's flush lasts until the response
+        // head, and it bounds each phase itself.
+        #[cfg(feature = "impersonate")]
+        let limit = leg
+            .conn
+            .stream
+            .limit_response(
+                self.ctx.relay.upstream_response,
+                crate::upstream::impersonate::RESPONSE_SETTING,
+            )
+            .unwrap_or(limit);
         let mut chunk = vec![0_u8; self.ctx.streaming.piece];
         let mut progress = upload::Progress::default();
         let read = leg.pending.is_empty();
@@ -3004,6 +3017,16 @@ where
             }
             got
         };
+        // bn-26unk: only when the transport's own error is what ended it.
+        #[cfg(feature = "impersonate")]
+        let timed_out = matches!(
+            &got,
+            Watched::Done(Ok(Ok(
+                upload::Sent::Written(Err(_)) | upload::Sent::Answer(Err(_))
+            )))
+        )
+        .then(|| leg.conn.stream.timed_out())
+        .flatten();
         #[cfg(feature = "impersonate")]
         {
             let cut = matches!(
@@ -3023,7 +3046,12 @@ where
                 // serialized. Once the synchronized worker wins dispatch,
                 // preserve action evidence without inventing an exact byte
                 // count or raw request representation.
-                if evidence.is_some_and(teapot_impersonate::TransactionEvidence::may_have_emitted) {
+                let unconnected =
+                    matches!(timed_out, Some((teapot_impersonate::Phase::Connect, _)));
+                if !unconnected
+                    && evidence
+                        .is_some_and(teapot_impersonate::TransactionEvidence::may_have_emitted)
+                {
                     fl.wire_unknown = true;
                     fl.ex.note_originated_written();
                 }
@@ -3034,6 +3062,13 @@ where
             fl.unstarted = None;
         }
         fl.sent.wrote(progress.written, progress.flushed);
+        #[cfg(feature = "impersonate")]
+        if let Some((_, why)) = timed_out {
+            leg.eof = true;
+            leg.broken = true;
+            fl.cause = Cause::TimedOut(TimeoutKind::Upstream);
+            return Ok(Some(abort(&why, 504, "Gateway Timeout")));
+        }
         let rest = bytes.get(progress.written..).unwrap_or_default();
         let got = match got {
             Watched::Done(Err(stopped)) => {

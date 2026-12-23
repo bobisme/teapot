@@ -621,6 +621,38 @@ impl<S> UpstreamStream<S> {
         }
     }
 
+    /// bn-26unk: [`super::impersonate::ImpersonateStream::limit_response`];
+    /// `None` on a native stream.
+    #[cfg(feature = "impersonate")]
+    pub(crate) fn limit_response(
+        &mut self,
+        limit: Duration,
+        setting: &'static str,
+    ) -> Option<Duration> {
+        match self {
+            Self::Impersonate(stream) => Some(stream.limit_response(limit, setting)),
+            _ => None,
+        }
+    }
+
+    /// bn-26unk: [`super::impersonate::ImpersonateStream::yield_to_change`].
+    #[cfg(feature = "impersonate")]
+    pub(crate) fn yield_to_change(&self, lease: Option<&mut crate::clearance::EmissionLease>) {
+        if let (Self::Impersonate(stream), Some(lease)) = (self, lease) {
+            stream.yield_to_change(lease);
+        }
+    }
+
+    /// bn-26unk: the phase of an impersonated request that ran out of time,
+    /// in words.
+    #[cfg(feature = "impersonate")]
+    pub(crate) fn timed_out(&self) -> Option<(teapot_impersonate::Phase, String)> {
+        match self {
+            Self::Impersonate(stream) => stream.timed_out(),
+            _ => None,
+        }
+    }
+
     /// bn-1wv04: the refusal of an impersonated request that a scope change
     /// withdrew before it started.
     #[cfg(feature = "impersonate")]
@@ -887,6 +919,12 @@ impl<'a> CheckedRequest<'a> {
     pub(super) fn failed_with(self, cx: &Cx, kind: ConnectErrorKind) -> ConnectError {
         let elapsed = since(self.start, cx.now());
         fail(kind, self.record, elapsed)
+    }
+
+    /// The whole connect timeout, for messages.
+    #[cfg(feature = "impersonate")]
+    pub(super) const fn connect_limit(&self) -> Duration {
+        self.limit
     }
 
     /// The remaining portion of the original connect deadline.

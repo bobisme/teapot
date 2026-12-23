@@ -85,6 +85,10 @@ mod m7_impersonate_containment;
 // native idle timeout and body limits, with no whole-exchange cap.
 #[path = "lab/m7_impersonate_streaming.rs"]
 mod m7_impersonate_streaming;
+// bn-26unk: the impersonate backend's turn, connect and response head each
+// have the limit they have on native.
+#[path = "lab/m7_impersonate_phases.rs"]
+mod m7_impersonate_phases;
 #[path = "lab/macros_run.rs"]
 mod macros_run;
 #[path = "lab/minimise.rs"]

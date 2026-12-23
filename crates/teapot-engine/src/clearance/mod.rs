@@ -396,6 +396,24 @@ struct EmissionState {
     readers: usize,
     writer: bool,
     waiting_writers: usize,
+    #[cfg_attr(
+        not(feature = "impersonate"),
+        allow(dead_code, reason = "only an impersonated request is told")
+    )]
+    next_id: u64,
+    /// bn-26unk: the readers to tell that a writer waits for them.
+    told: Vec<(u64, GiveWay)>,
+}
+
+/// bn-26unk: tells the holder of a lease that a change waits for it. Must
+/// not block.
+#[derive(Clone)]
+pub(crate) struct GiveWay(pub(crate) Arc<dyn Fn() + Send + Sync>);
+
+impl fmt::Debug for GiveWay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GiveWay")
+    }
 }
 
 /// Writer-preferring lifecycle barrier shared by clearance records, their
@@ -417,12 +435,22 @@ impl EmissionBarrier {
         drop(state);
         Some(EmissionRead {
             barrier: Arc::clone(self),
+            told: None,
         })
     }
 
     pub(crate) fn write(self: &Arc<Self>) -> EmissionWrite {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.waiting_writers += 1;
+        let told: Vec<_> = state.told.iter().map(|(_, tell)| tell.clone()).collect();
+        if !told.is_empty() {
+            // Outside the lock: a request that ends drops its lease.
+            drop(state);
+            for GiveWay(tell) in told {
+                tell();
+            }
+            state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        }
         while state.writer || state.readers != 0 {
             state = self
                 .changed
@@ -440,6 +468,30 @@ impl EmissionBarrier {
 
 struct EmissionRead {
     barrier: Arc<EmissionBarrier>,
+    told: Option<u64>,
+}
+
+#[cfg(feature = "impersonate")]
+impl EmissionRead {
+    fn give_way(&mut self, tell: &GiveWay) {
+        if self.told.is_some() {
+            return;
+        }
+        let mut state = self
+            .barrier
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let id = state.next_id;
+        state.next_id += 1;
+        state.told.push((id, tell.clone()));
+        let waits = state.waiting_writers != 0;
+        drop(state);
+        self.told = Some(id);
+        if waits {
+            (tell.0)();
+        }
+    }
 }
 
 impl Drop for EmissionRead {
@@ -450,6 +502,9 @@ impl Drop for EmissionRead {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         state.readers = state.readers.saturating_sub(1);
+        if let Some(id) = self.told {
+            state.told.retain(|(told, _)| *told != id);
+        }
         let drained = state.readers == 0;
         drop(state);
         if drained {
@@ -478,7 +533,11 @@ impl Drop for EmissionWrite {
 /// A validated exact clearance held only while credential-bearing request
 /// bytes cross their protocol's emission boundary. Cancellation drops it.
 pub struct EmissionLease {
-    _read: EmissionRead,
+    #[cfg_attr(
+        not(feature = "impersonate"),
+        allow(dead_code, reason = "held for its Drop")
+    )]
+    read: EmissionRead,
     manager: Clearances,
     destination: Destination,
     applied: Applied,
@@ -504,6 +563,13 @@ impl EmissionLease {
     pub(crate) fn revalidate_on(&self, wire: Option<AlpnOffer>) -> Result<(), ApplyError> {
         self.applied.check_wire(wire)?;
         self.revalidate()
+    }
+
+    /// bn-26unk: calls `tell` once a change waits for this lease. Only the
+    /// first call counts.
+    #[cfg(feature = "impersonate")]
+    pub(crate) fn give_way(&mut self, tell: &GiveWay) {
+        self.read.give_way(tell);
     }
 
     /// Deadline carried by the exact record. A held race gives every member's
@@ -1042,7 +1108,7 @@ impl Clearances {
             .ok_or(ApplyError::NoLongerActive)?;
         self.validate_applied(destination, expected)?;
         Ok(EmissionLease {
-            _read: read,
+            read,
             manager: self.clone(),
             destination: destination.clone(),
             applied: expected.clone(),

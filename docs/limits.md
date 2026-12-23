@@ -31,10 +31,12 @@ The impersonate backend is a reachability aid with narrow limits:
 - It needs a DNS name, and does not work while teapot uses an upstream proxy.
 - It runs up to `[jobs] concurrency` requests at once to one host. The rest
   wait, at most 64 in all.
-- The wait for a turn, the connection and the response head must all fit in the
-  upstream connect timeout (30 s by default), where native gives the response
-  head 120 s of its own (`bn-26unk`). The body then streams under the same idle
-  timeout and body limits as on native, with no limit on the whole exchange.
+- The wait for a turn, the connection and the response head each have the limit
+  they have on native (120 s, 30 s and 120 s by default). The time to send the
+  request counts towards the response head, and the client must deliver the
+  whole request body within the connect timeout. The response body then streams
+  under the same idle timeout and body limits as on native, with no limit on the
+  whole exchange.
   With `event-stream-idle-timeout-secs = 0` an event stream through it is still
   cut after the upstream idle timeout.
 - It offers HTTP/2 with the profile's fingerprint only when the Host field is

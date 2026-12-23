@@ -55,6 +55,8 @@ tokio = { version = "=1.54.1", default-features = false, features = [
   "time",
   "macros",
 ] }
+# bn-26unk: the trait of the layer that watches wreq's connects; wreq's own.
+tower = { version = "=0.5.3", default-features = false }
 wreq = { version = "=6.0.0-rc.31", default-features = true, features = [
   "stream",
 ] }

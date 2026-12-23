@@ -23,7 +23,7 @@ use teapot_core::flow::Scheme;
 use teapot_engine::gate::window::RequestTime;
 use teapot_engine::replay::outcome::{Hop, Outcome};
 use teapot_engine::stop::StopReason;
-use teapot_engine::upstream::impersonate::ImpersonateBackend;
+use teapot_engine::upstream::impersonate::{DispatchPause, ImpersonateBackend, StreamPauses};
 use teapot_lab::clock::LabClock;
 use teapot_test_support::sock::bounded_within;
 
@@ -77,6 +77,8 @@ struct Plan {
     piece: &'static [u8],
     pieces: usize,
     gap: Duration,
+    /// How long the host thinks before it sends the head.
+    think: Duration,
 }
 
 impl Plan {
@@ -147,6 +149,7 @@ fn serve_h1(stream: TcpStream, plan: Plan, written: &mpsc::SyncSender<()>) -> Af
         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\n\r\n",
         plan.declared
     );
+    thread::sleep(plan.think);
     stream
         .write_all(response.as_bytes())
         .expect("response head");
@@ -242,6 +245,7 @@ fn serve_h2(
             _ => {}
         }
     };
+    thread::sleep(plan.think);
     // `:status: 200` (static index 8), then the body as DATA frames.
     tls.write_all(&h2_frame(1, 0x4, id, &[0x88]))
         .expect("response HEADERS");
@@ -258,6 +262,16 @@ fn serve_h2(
     }
     let _ = written.send(());
     if plan.whole() {
+        // A close with bytes unread is a reset, which can discard the body:
+        // read until the client's answer to this PING.
+        let _ = tls
+            .write_all(&h2_frame(6, 0, 0, &[7; 8]))
+            .and_then(|()| tls.flush());
+        while let Ok((kind, flags, ..)) = read_frame(&mut tls) {
+            if kind == 6 && flags & 1 != 0 {
+                break;
+            }
+        }
         return After::Whole;
     }
     loop {
@@ -327,6 +341,7 @@ fn trickle_outlasts_the_old_cap(proto: Proto) {
         piece: b"0123456789",
         pieces: 10,
         gap: Duration::from_millis(300),
+        think: Duration::ZERO,
     };
     let lab = lab(proto, plan);
     let backend = backend();
@@ -354,6 +369,26 @@ fn a_body_trickling_past_the_old_cap_arrives_whole_over_h2() {
     trickle_outlasts_the_old_cap(Proto::H2);
 }
 
+/// bn-26unk: over HTTP/2 too, a head later than the connect timeout is an
+/// answer (`m7_impersonate_phases` has HTTP/1).
+#[test]
+fn a_head_past_the_connect_timeout_arrives_over_h2() {
+    let plan = Plan {
+        declared: 10,
+        piece: b"0123456789",
+        pieces: 1,
+        gap: Duration::ZERO,
+        think: OLD_CAP + Duration::from_millis(500),
+    };
+    let lab = lab(Proto::H2, plan);
+    let backend = backend();
+    let (hop, _stop) = replay(&lab, Proto::H2, &backend, TIME, None);
+    let hop = hop.recv_timeout(HANG_GUARD).expect("the replay ends");
+    assert_eq!(hop.outcome, Outcome::Complete, "{hop:?}");
+    assert_eq!(hop.length, Some(10));
+    assert_nothing_left(&backend, "after a slow head");
+}
+
 /// A host that stops sending mid-body is cut by the idle timeout: the
 /// outcome is unknown with the timeout's reason, the flow is not complete,
 /// the exchange is cut at the host, and nothing is left in the transport.
@@ -363,6 +398,7 @@ fn a_stalled_body_is_cut_by_the_idle_timeout(proto: Proto) {
         piece: b"0123456789",
         pieces: 3,
         gap: Duration::ZERO,
+        think: Duration::ZERO,
     };
     let lab = lab(proto, plan);
     let backend = backend();
@@ -413,6 +449,7 @@ fn the_body_limit_applies(proto: Proto) {
         piece: &[b'x'; 100],
         pieces: 10,
         gap: Duration::from_millis(50),
+        think: Duration::ZERO,
     };
     let lab = lab(proto, plan);
     let backend = backend();
@@ -446,27 +483,38 @@ fn a_stop_ends_a_streaming_body(proto: Proto) {
         piece: b"0123456789",
         pieces: 2,
         gap: Duration::ZERO,
+        think: Duration::ZERO,
     };
     let lab = lab(proto, plan);
-    let backend = backend();
+    // The reader has the head once it waits for more.
+    let waits = DispatchPause::default();
+    let backend = backend().with_stream_pauses_for_test(StreamPauses {
+        empty_read: Some(waits.clone()),
+        ungated: true,
+        ..StreamPauses::default()
+    });
     let (hop, stop) = replay(&lab, proto, &backend, NO_IDLE, None);
     lab.written
         .recv_timeout(HANG_GUARD)
         .expect("the body is streaming");
+    waits.wait_until_arrived();
+    waits.release();
     let stopped = stop.stop(StopReason::Operator, "stop while a body streams");
     assert_eq!(stopped.cancelled.len(), 1, "{proto:?}: the replay's ticket");
     let hop = hop
         .recv_timeout(HANG_GUARD)
         .expect("the stop ends the streaming body");
-    // The request went out, so the stop leaves its outcome unknown (an
-    // alternate transport has no exact byte count), with the stop's reason.
-    let Outcome::Unknown { reason } = &hop.outcome else {
+    // bn-26unk: the head came, so this is a stop, as on native; how many
+    // bytes the request was stays unknown.
+    let Outcome::Stopped { interruption } = &hop.outcome else {
         panic!("{proto:?}: {hop:?}");
     };
     assert!(
-        reason.contains("stop while a body streams"),
-        "{proto:?}: {reason}"
+        interruption.message.contains("stop while a body streams"),
+        "{proto:?}: {interruption:?}"
     );
+    assert!(!interruption.sent_before_stop_known, "{proto:?}");
+    assert!(!hop.sent_bytes_known, "{proto:?}");
     assert_ne!(
         hop.state,
         teapot_core::flow::FlowState::Complete,

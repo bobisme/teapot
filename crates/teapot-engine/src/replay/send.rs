@@ -253,7 +253,7 @@ impl Flush {
 }
 
 /// A time limit in words: whole seconds, or milliseconds below a second.
-fn limit_text(limit: Duration) -> String {
+pub(crate) fn limit_text(limit: Duration) -> String {
     if limit.subsec_nanos() == 0 {
         format!("{} s", limit.as_secs())
     } else {
@@ -316,6 +316,25 @@ fn impersonate_flush_read(
         other => other,
     };
     (read, true)
+}
+
+/// bn-26unk: the read of an impersonate request whose `phase` ran out of
+/// time, and whether the physical byte count is unknown. Without a turn or a
+/// connection nothing left, as on a native connect that timed out.
+#[cfg(feature = "impersonate")]
+fn timed_out_read(
+    phase: teapot_impersonate::Phase,
+    why: String,
+    evidence: teapot_impersonate::TransactionEvidence,
+    head: Duration,
+) -> (Read, bool) {
+    use teapot_impersonate::Phase;
+    match phase {
+        Phase::Turn | Phase::Connect => (Read::Unsent(why), false),
+        Phase::Head if may_have_left(evidence) => (Read::Unknown(why), true),
+        // The worker never got to the start of the request.
+        Phase::Head => (Flush::TimedOut.unsent(head), false),
+    }
 }
 
 /// The response as it is read.
@@ -1355,6 +1374,19 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 rec.end(cx, FlowState::Interrupted, end, Some(error)).await;
                 (outcome, FlowState::Interrupted)
             }
+            // bn-26unk: once the response head came the request was sent, so
+            // a stop is a stop, as on native; how many bytes it was stays
+            // unknown (`Interruption::sent_before_stop_known`).
+            Read::Stopped(mut interruption) if !sent_bytes_known && answer.response.is_some() => {
+                interruption.sent_before_stop_known = false;
+                for event in interruption.capture_events(end) {
+                    if let CaptureEvent::Tag(tag) = &event {
+                        rec.tags.push(tag.clone());
+                    }
+                    rec.put(cx, event).await;
+                }
+                (Outcome::Stopped { interruption }, FlowState::Interrupted)
+            }
             Read::Stopped(interruption) if !sent_bytes_known => {
                 let outcome = Outcome::Unknown {
                     reason: format!(
@@ -1698,7 +1730,9 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         connected: Connected<D::Stream>,
         now: OffsetDateTime,
         rec: &mut Rec<'_>,
-        emission_lease: Option<crate::clearance::EmissionLease>,
+        #[cfg_attr(not(feature = "impersonate"), allow(unused_mut))] mut emission_lease: Option<
+            crate::clearance::EmissionLease,
+        >,
         (permit, units): (&Permit, &mut Option<Units>),
     ) -> Result<Exchanged, SendError> {
         let Leg { prepared, hold, .. } = *leg;
@@ -1871,8 +1905,21 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 failed = Some(Read::Withheld(error.to_string()));
             }
             if failed.is_none() {
+                #[cfg(feature = "impersonate")]
+                stream.yield_to_change(emission_lease.as_mut());
+                // bn-26unk: an alternate transport's flush lasts until the
+                // response head, and it bounds each phase itself.
+                #[cfg(feature = "impersonate")]
+                let limit = stream
+                    .limit_response(
+                        self.settings.time.head,
+                        "`upstream-response-timeout-secs`, or `--timeout`",
+                    )
+                    .unwrap_or(self.settings.time.head);
+                #[cfg(not(feature = "impersonate"))]
+                let limit = self.settings.time.head;
                 match self
-                    .flush_request(cx, ticket, &pass_lease, &mut stream)
+                    .flush_request(cx, ticket, &pass_lease, &mut stream, limit)
                     .await
                 {
                     Ok(()) if impersonate_transaction => {
@@ -1894,7 +1941,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                     }
                     Ok(()) => {}
                     Err(flush) => {
-                        let head = self.settings.time.head;
+                        let head = limit;
                         #[cfg(feature = "impersonate")]
                         {
                             // Cancellation and the physical-send decision use
@@ -1903,8 +1950,15 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                             // that won is exactly unsent (bn-6rnb).
                             let read = match stream.cancel_transaction() {
                                 Some(evidence) if impersonate_transaction => {
-                                    let (read, unknown) =
-                                        impersonate_flush_read(flush, evidence, head);
+                                    let (read, unknown) = match (&flush, stream.timed_out()) {
+                                        (Flush::Failed(_), Some((phase, why))) => timed_out_read(
+                                            phase,
+                                            why,
+                                            evidence,
+                                            self.settings.time.head,
+                                        ),
+                                        _ => impersonate_flush_read(flush, evidence, head),
+                                    };
                                     wire_unknown = unknown;
                                     match (read, stream.scope_refusal()) {
                                         (Read::Unsent(_), Some(refusal)) => {
@@ -2175,6 +2229,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         ticket: &Ticket,
         pass_lease: &Lease,
         stream: &mut S,
+        limit: Duration,
     ) -> Result<(), Flush>
     where
         S: asupersync::io::AsyncWrite + Unpin + Send,
@@ -2182,7 +2237,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         ticket
             .check()
             .map_err(|interruption| Flush::Cut(Read::Stopped(interruption)))?;
-        let flush = timeout(cx.now(), self.settings.time.head, stream.flush());
+        let flush = timeout(cx.now(), limit, stream.flush());
         let flush = ticket.cut(cx, pass_lease.cut(cx, flush)).await;
         match flush {
             Err(interruption) => Err(Flush::Cut(Read::Stopped(interruption))),

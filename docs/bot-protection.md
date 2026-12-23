@@ -173,11 +173,27 @@ The backend runs up to `[jobs] concurrency` requests at once to one host (4 by
 default). The others wait for a turn. At most 64 requests wait, for all hosts
 together, and one more is refused before anything is sent.
 
-The wait for a turn, the connection and the response head share one limit: the
-upstream connect timeout, 30 seconds by default. On native, the response head
-has its own limit of 120 seconds after the connection (`bn-26unk`). So on a slow
-host, a request can run out of time here that would succeed on native, or run
-out of time while it waits, with nothing sent.
+Each phase of a request has its own limit, as on native. A time-out names the
+phase and the setting:
+
+| Phase | Limit | When it runs out |
+| --- | --- | --- |
+| The wait for a turn | `upstream-response-timeout-secs`, 120 seconds by default. Native gives a request the same time to get a stream on a full HTTP/2 connection. | Nothing was sent. |
+| The connection, with its TLS handshake | `upstream-connect-timeout-secs`, 30 seconds by default, with the name look-up. A request on an open connection skips this phase. | Nothing was sent. |
+| The response head | `upstream-response-timeout-secs`, from the open connection | The request may have been sent, so its outcome is unknown. |
+
+`teapot requests send --timeout` replaces the response timeout, for the turn
+too. A relayed request that runs out of time gets a 504.
+
+While a request with a clearance waits for its response head, a clearance or
+backend change waits for it too: at most the connect timeout, then teapot cuts
+the request and its outcome is unknown. Without such a change, the request has
+its full time.
+
+Two counts differ from native. The transport does not say when a request's last
+byte left, so the time to send the request counts towards the response head. And
+teapot must have the whole request body from the client within the connect
+timeout, because it holds the body before it sends it.
 
 The response body then streams with no limit on the whole exchange. It has the
 same idle timeout between reads and the same size limits as on native. A body cut
@@ -189,7 +205,8 @@ that wait and only then cuts the running ones. A turn that comes free is never
 given to a request that is ending too. This holds for a stop, a revoked or
 expired pass, the end of a job, a client that closes its HTTP/2 connection, a
 closed browser session and the engine's shutdown. Nothing is sent for the
-requests that waited. A response body still streaming ends as well.
+requests that waited. A response body still streaming ends as well. A replay cut
+there is recorded as stopped, with the request's byte count unknown.
 
 - A job that used up its request budget or reached its refusal cap starts
   nothing new, but the requests it already admitted finish. `teapot jobs stop`

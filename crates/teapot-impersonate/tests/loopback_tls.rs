@@ -19,6 +19,14 @@ use teapot_impersonate::{
 };
 use teapot_test_support::sock::bounded_within;
 
+/// No phase of these requests runs out of time.
+const LIMITS: teapot_impersonate::PhaseLimits = teapot_impersonate::PhaseLimits {
+    turn: Duration::from_secs(30),
+    connect: Duration::from_secs(30),
+    give_way: Duration::from_secs(30),
+    head: Duration::from_secs(30),
+};
+
 const FIREFOX_UA: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:151.0) Gecko/20100101 Firefox/151.0";
 const CHROME_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
 
@@ -274,6 +282,7 @@ fn request(gate: &AuthorizationGate, address: SocketAddr, insecure: bool) -> Req
         body: Vec::new(),
         alpn: AlpnPolicy::Profile,
         body_idle: Duration::from_secs(30),
+        limits: LIMITS,
     }
 }
 
@@ -446,6 +455,7 @@ fn checked_address_and_profile_control_the_client_hello() {
             body: Vec::new(),
             alpn: AlpnPolicy::Profile,
             body_idle: Duration::from_secs(30),
+            limits: LIMITS,
         };
         let error = client
             .reserve(&request.scope)
@@ -482,6 +492,7 @@ fn checked_address_and_profile_control_the_client_hello() {
             body: Vec::new(),
             alpn: AlpnPolicy::Profile,
             body_idle: Duration::from_secs(30),
+            limits: LIMITS,
         };
         client
             .reserve(&request.scope)
@@ -564,6 +575,7 @@ fn profile_hello(profile: BrowserProfile) -> Vec<u8> {
             body: Vec::new(),
             alpn: AlpnPolicy::Profile,
             body_idle: Duration::from_secs(30),
+            limits: LIMITS,
         };
         client
             .reserve(&request.scope)
@@ -700,6 +712,7 @@ fn send_recorded(
         body: Vec::new(),
         alpn,
         body_idle: Duration::from_secs(30),
+        limits: LIMITS,
     };
     let response = client
         .reserve(&request.scope)
@@ -1008,6 +1021,7 @@ fn h2_request(gate: &AuthorizationGate, address: SocketAddr, path: &str) -> Requ
         body: Vec::new(),
         alpn: AlpnPolicy::Profile,
         body_idle: Duration::from_secs(30),
+        limits: LIMITS,
     }
 }
 

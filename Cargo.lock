@@ -3676,6 +3676,7 @@ dependencies = [
  "teapot-test-support",
  "teapot-testbed",
  "tokio",
+ "tower",
  "url",
  "wreq",
  "wreq-util",

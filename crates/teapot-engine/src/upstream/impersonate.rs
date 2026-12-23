@@ -13,6 +13,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::thread;
+use std::time::Duration;
 
 use asupersync::Cx;
 use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -23,9 +24,11 @@ use teapot_core::names::canonical::WireHost;
 use teapot_impersonate::WireDispatchPause;
 use teapot_impersonate::{
     AddressEvidence, AlpnPolicy, AuthorizationGate, BodyFraming, BrowserProfile, Concurrency,
-    ImpersonateClient, Method, Protocol, RequestCancellation, RequestScope, SendPermit,
-    TransactionEvidence, profile_for_request,
+    ImpersonateClient, Method, Phase, PhaseLimits, Protocol, RequestCancellation, RequestScope,
+    SendPermit, TransactionEvidence, profile_for_request,
 };
+
+use teapot_store::config::proxy::ProxySettings;
 
 use super::backend::{Backend, BackendOpen};
 use super::connector::CheckedRequest;
@@ -43,14 +46,31 @@ const RESPONSE_QUEUE: usize = 4;
 /// still cut after the upstream idle timeout: the transport's reads are
 /// always bounded.
 #[must_use]
-pub fn native_body_idle(proxy: &teapot_store::config::proxy::ProxySettings) -> std::time::Duration {
+pub fn native_body_idle(proxy: &ProxySettings) -> Duration {
     proxy
         .upstream_idle_timeout
         .max(proxy.event_stream_idle_timeout.unwrap_or_default())
 }
 
-fn default_body_idle() -> std::time::Duration {
-    native_body_idle(&teapot_store::config::proxy::ProxySettings::default())
+/// The setting behind [`ImpersonateStream::limit_response`]'s limit.
+pub(crate) const RESPONSE_SETTING: &str = "`upstream-response-timeout-secs`";
+
+/// What a flush may take past the sum of its phases' limits: the transport
+/// starts each count a little after the engine's.
+const PHASE_GRACE: Duration = Duration::from_secs(5);
+
+/// bn-26unk: the limits a response timeout gives; the connect has its own.
+const fn response_limits(response: Duration) -> PhaseLimits {
+    PhaseLimits {
+        turn: response,
+        connect: Duration::ZERO,
+        give_way: Duration::ZERO,
+        head: response,
+    }
+}
+
+fn default_body_idle() -> Duration {
+    native_body_idle(&ProxySettings::default())
 }
 
 /// Engine-lifetime owner of the optional wreq worker and its authorization gate.
@@ -65,7 +85,7 @@ pub struct ImpersonateBackend {
     /// the peer ([`native_body_idle`]). The engine's reader of the body
     /// applies its own idle timeout too; this bounds the transport's body
     /// for itself.
-    body_idle: std::time::Duration,
+    body_idle: Duration,
     #[cfg(feature = "test-hooks")]
     dispatch_pause: Option<DispatchPause>,
     #[cfg(feature = "test-hooks")]
@@ -185,7 +205,7 @@ impl ImpersonateBackend {
         trust_anchors: &[Vec<u8>],
         body_limit: u64,
         concurrency: Concurrency,
-        body_idle: std::time::Duration,
+        body_idle: Duration,
     ) -> Result<Arc<Self>, String> {
         let default_profile = BrowserProfile::parse_configured(default_profile)?;
         let gate = AuthorizationGate::new();
@@ -315,7 +335,7 @@ impl ImpersonateBackend {
     /// turn on their host, and says whether they do.
     #[doc(hidden)]
     #[must_use]
-    pub fn wait_until_waiting_for_turn(&self, count: usize, bound: std::time::Duration) -> bool {
+    pub fn wait_until_waiting_for_turn(&self, count: usize, bound: Duration) -> bool {
         self.client.wait_until_waiting_for_turn(count, bound)
     }
 
@@ -324,7 +344,7 @@ impl ImpersonateBackend {
     /// no place reserved on any host. Says whether that holds.
     #[doc(hidden)]
     #[must_use]
-    pub fn wait_until_idle(&self, bound: std::time::Duration) -> bool {
+    pub fn wait_until_idle(&self, bound: Duration) -> bool {
         self.client.wait_until_idle(bound)
     }
 
@@ -386,7 +406,13 @@ impl<S> Backend<S> for ImpersonateBackend {
                 body: Vec::new(),
                 alpn: AlpnPolicy::Profile,
                 body_idle: self.body_idle,
+                limits: PhaseLimits {
+                    connect: checked.remaining(cx),
+                    give_way: checked.connect_limit(),
+                    ..response_limits(ProxySettings::default().upstream_response_timeout)
+                },
             };
+            let connect_limit = checked.connect_limit();
             // bn-8og9q: a place on the request's host, in flight or waiting
             // for a turn. Only a full queue refuses, here, before the final
             // spend and before any byte is sent.
@@ -399,6 +425,7 @@ impl<S> Backend<S> for ImpersonateBackend {
                 request,
                 expected,
                 BodyIntake::new(framing, self.body_limit),
+                connect_limit,
             );
             #[cfg(feature = "test-hooks")]
             {
@@ -611,6 +638,13 @@ pub struct ImpersonateStream {
     lease_bound: bool,
     /// bn-1wv04: a scope change withdraws the request until it starts.
     scope: Option<crate::gate::scope::ScopeHold>,
+    /// bn-26unk: each phase's limit ([`Self::limit_response`]).
+    limits: PhaseLimits,
+    /// The whole connect timeout, of which `limits.connect` is what the
+    /// look-up before it left.
+    connect_limit: Duration,
+    /// The setting `limits.turn` and `limits.head` come from.
+    response_setting: &'static str,
     response: Arc<SharedResponse>,
     current: Option<(Vec<u8>, usize)>,
     /// bn-2xtfq: the TLS hello's ALPN offer (`Request::offers_http2`).
@@ -692,7 +726,9 @@ impl ImpersonateStream {
         request: teapot_impersonate::Request,
         expected: Vec<u8>,
         body: BodyIntake,
+        connect_limit: Duration,
     ) -> Self {
+        let limits = request.limits;
         let cancellation = RequestCancellation::new();
         let dispatch_cancel: crate::stop::DispatchCancelHandle = Arc::new(cancellation.clone());
         let response = Arc::new(SharedResponse {
@@ -721,6 +757,9 @@ impl ImpersonateStream {
             ticket_bound: false,
             lease_bound: false,
             scope: None,
+            limits,
+            connect_limit,
+            response_setting: RESPONSE_SETTING,
             response,
             current: None,
             gate_bound: GateBinding::Unchecked,
@@ -845,6 +884,72 @@ impl ImpersonateStream {
         self.cancellation.cancel()
     }
 
+    /// bn-26unk: gives the request the native response timeout, `limit`,
+    /// twice, as native does: for the wait for a turn (native: for a stream
+    /// of a full HTTP/2 connection), and for the response head once the
+    /// connection is open. `setting` names it in a time-out's message.
+    /// Returns how long the flush may take in all; the transport ends each
+    /// phase itself, so only a transport that hangs reaches it.
+    pub(super) const fn limit_response(
+        &mut self,
+        limit: Duration,
+        setting: &'static str,
+    ) -> Duration {
+        if let Some(request) = self.request.as_mut() {
+            self.limits = PhaseLimits {
+                connect: self.limits.connect,
+                give_way: self.limits.give_way,
+                ..response_limits(limit)
+            };
+            request.limits = self.limits;
+            self.response_setting = setting;
+        }
+        let PhaseLimits {
+            turn,
+            connect,
+            head,
+            give_way: _,
+        } = self.limits;
+        turn.saturating_add(connect)
+            .saturating_add(head)
+            .saturating_add(PHASE_GRACE)
+    }
+
+    /// bn-26unk: lets a clearance or backend change that waits for `lease`
+    /// cut the request after the connect timeout. The lease lasts until the
+    /// response head, which may take the response timeout, and while a change
+    /// waits no other request with a clearance starts.
+    pub(super) fn yield_to_change(&self, lease: &mut crate::clearance::EmissionLease) {
+        let cancellation = self.cancellation.clone();
+        lease.give_way(&crate::clearance::GiveWay(Arc::new(move || {
+            cancellation.give_way();
+        })));
+    }
+
+    /// bn-26unk: the phase that ran out of time, and what to say about it:
+    /// the phase, its limit and the setting that changes it.
+    pub(super) fn timed_out(&self) -> Option<(Phase, String)> {
+        let phase = self.cancellation.timed_out()?;
+        let limit = |limit| crate::replay::send::limit_text(limit);
+        let text = match phase {
+            Phase::Turn => format!(
+                "the request waited {} ({}) for its turn on the host, whose requests in flight did not end; nothing was sent",
+                limit(self.limits.turn),
+                self.response_setting
+            ),
+            Phase::Connect => format!(
+                "the connection was not open within {} (`upstream-connect-timeout-secs`); nothing was sent",
+                limit(self.connect_limit)
+            ),
+            Phase::Head => format!(
+                "the server sent no response head within {} ({}) of the open connection",
+                limit(self.limits.head),
+                self.response_setting
+            ),
+        };
+        Some((phase, text))
+    }
+
     /// bn-1wv04: why a scope change withdrew the request, if one did.
     pub(super) fn scope_refusal(&self) -> Option<crate::gate::Refusal> {
         self.scope.as_ref()?.refusal()
@@ -884,10 +989,10 @@ impl ImpersonateStream {
         // only shorten, never extend, the translated calendar deadline.
         let monotonic_now = clock.monotonic();
         let remaining = expires_at - clock.now_utc();
-        let remaining = match std::time::Duration::try_from(remaining) {
+        let remaining = match Duration::try_from(remaining) {
             Ok(remaining) => remaining,
-            Err(_) if remaining.is_negative() => std::time::Duration::ZERO,
-            Err(_) => std::time::Duration::MAX,
+            Err(_) if remaining.is_negative() => Duration::ZERO,
+            Err(_) => Duration::MAX,
         };
         let valid_until = monotonic_now.saturating_add(remaining);
         self.request
@@ -1413,9 +1518,11 @@ fn rebuilt_response_head(status: u16, headers: &[(String, Vec<u8>)]) -> Vec<u8> 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use super::{
-        BodyFraming, BodyIntake, RequestCancellation, TransactionEvidence, bind_ticket_control,
+        BodyFraming, BodyIntake, PhaseLimits, RequestCancellation, TransactionEvidence,
+        bind_ticket_control,
     };
 
     /// Feeds `wire` one byte at a time and then whole, so a split anywhere
@@ -1659,10 +1766,16 @@ mod tests {
             body: Vec::new(),
             alpn: teapot_impersonate::AlpnPolicy::Profile,
             body_idle: HANG_GUARD,
+            limits: PhaseLimits {
+                turn: HANG_GUARD,
+                connect: HANG_GUARD,
+                give_way: HANG_GUARD,
+                head: HANG_GUARD,
+            },
         }
     }
 
-    const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
+    const HANG_GUARD: Duration = Duration::from_secs(30);
 
     /// A host that counts the requests it reads; it answers them, or holds
     /// them until its test ends.
