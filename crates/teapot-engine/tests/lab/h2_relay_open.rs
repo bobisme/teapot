@@ -50,7 +50,7 @@ enum Cut {
     Deadline,
 }
 
-struct RemapPort;
+pub struct RemapPort;
 
 impl Stage for RemapPort {
     fn name(&self) -> &'static str {

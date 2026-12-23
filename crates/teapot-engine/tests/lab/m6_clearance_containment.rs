@@ -8,6 +8,10 @@
 //! an origin or job label is a command adapter.
 
 #![cfg(feature = "impersonate")]
+#![allow(
+    clippy::redundant_pub_crate,
+    reason = "the fixtures are shared with the sibling m7 containment tests"
+)]
 
 use std::fs;
 use std::future::Future;
@@ -58,8 +62,8 @@ use teapot_test_support::pair;
 
 use super::m6_impersonate::{on_runtime, serve_responses_and_count};
 
-const HOST: &str = "m6-contained-path.example.test";
-const OTHER_NAME: &str = "other-contained-path.example.test";
+pub(super) const HOST: &str = "m6-contained-path.example.test";
+pub(super) const OTHER_NAME: &str = "other-contained-path.example.test";
 const PATH_MARKER: &str = "m6-contained-path-marker";
 const TIME: RequestTime = RequestTime {
     connect: Duration::from_secs(3),
@@ -67,7 +71,7 @@ const TIME: RequestTime = RequestTime {
     body_idle: Duration::from_secs(3),
 };
 
-fn pass_text(address: SocketAddr, name: &str) -> String {
+pub(super) fn pass_text(address: SocketAddr, name: &str) -> String {
     format!(
         r#"format = 1
 id = "m6-clearance-containment"
@@ -94,11 +98,22 @@ names = ["{name}"]
 }
 
 fn gate(address: SocketAddr, pass_name: &str, in_scope: bool) -> (tempfile::TempDir, Arc<Gate>) {
+    gate_at(LabClock::default().shared(), address, pass_name, in_scope)
+}
+
+/// The pass file of [`gate_at`], in its directory.
+pub(super) const PASS_FILE: &str = "engagement.pass.toml";
+
+pub(super) fn gate_at(
+    clock: teapot_engine::clock::SharedClock,
+    address: SocketAddr,
+    pass_name: &str,
+    in_scope: bool,
+) -> (tempfile::TempDir, Arc<Gate>) {
     let dir = tempfile::tempdir().expect("pass directory");
-    let path = dir.path().join("engagement.pass.toml");
+    let path = dir.path().join(PASS_FILE);
     std::fs::write(&path, pass_text(address, pass_name)).expect("pass");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("pass mode");
-    let clock = LabClock::default().shared();
     let gate = Arc::new(load::open(
         Some(&PassLocation {
             path,
@@ -121,7 +136,7 @@ fn gate(address: SocketAddr, pass_name: &str, in_scope: bool) -> (tempfile::Temp
     (dir, gate)
 }
 
-fn backend_choice() -> Arc<BackendChoice> {
+pub(super) fn backend_choice() -> Arc<BackendChoice> {
     let config = Config::parse_with(
         Path::new("config.toml"),
         &format!("[upstream.backend]\n\"{HOST}\" = \"impersonate\""),
@@ -137,11 +152,21 @@ fn replay_client(
     gate: &Arc<Gate>,
     resolver: &Arc<ScriptedResolver>,
 ) -> ReplayClient<ScriptedResolver, TcpDialer> {
-    let settings = ConnSettings::new(Duration::from_secs(3), Duration::from_secs(3));
+    let backend = ImpersonateBackend::spawn("chrome-149", &[]).expect("browser-profile backend");
+    replay_client_with(clock, gate, resolver, backend, TIME)
+}
+
+pub(super) fn replay_client_with(
+    clock: teapot_engine::clock::SharedClock,
+    gate: &Arc<Gate>,
+    resolver: &Arc<ScriptedResolver>,
+    backend: Arc<ImpersonateBackend>,
+    time: RequestTime,
+) -> ReplayClient<ScriptedResolver, TcpDialer> {
+    let settings = ConnSettings::new(time.connect, time.connect);
     let mut parts = RelayParts::new(Arc::clone(gate), Vec::new());
     parts.backends = backend_choice();
-    parts.impersonate =
-        Some(ImpersonateBackend::spawn("chrome-149", &[]).expect("browser-profile backend"));
+    parts.impersonate = Some(backend);
     parts.tls = Some(
         UpstreamTls::new(clock.clone(), &TrustSettings::system()).expect("system trust roots"),
     );
@@ -150,7 +175,7 @@ fn replay_client(
     let stop = StopController::new((**gate).clone(), clock.clone());
     ReplayClient::new(ReplayParts {
         connector: Arc::new(connector),
-        window: Window::new((**gate).clone(), stop, clock.clone(), TIME),
+        window: Window::new((**gate).clone(), stop, clock.clone(), time),
         gate: (**gate).clone(),
         allocator: Allocator::off(),
         capture: None,
@@ -159,11 +184,11 @@ fn replay_client(
             Counters::shared(),
         ),
         clock,
-        settings: ReplaySettings::new(TIME),
+        settings: ReplaySettings::new(time),
     })
 }
 
-fn request(address: SocketAddr, origin: Origin) -> ReplaySend {
+pub(super) fn request(address: SocketAddr, origin: Origin) -> ReplaySend {
     let authority = format!("{HOST}:{}", address.port());
     let mut headers = Headers::new();
     headers.push("host", authority.as_bytes());
@@ -321,7 +346,7 @@ fn scripted_resolver_and_counting_peer_prove_the_shared_impersonate_transport_co
     assert_shared_impersonate_transport();
 }
 
-fn assert_untouched(listener: &TcpListener, label: &str) {
+pub(super) fn assert_untouched(listener: &TcpListener, label: &str) {
     listener.set_nonblocking(true).expect("nonblocking peer");
     thread::sleep(Duration::from_millis(25));
     let Err(error) = listener.accept() else {

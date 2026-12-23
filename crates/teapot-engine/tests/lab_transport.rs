@@ -77,6 +77,10 @@ mod m7_impersonate_shutdown;
 #[cfg(feature = "impersonate")]
 #[path = "lab/m7_impersonate_listener_close.rs"]
 mod m7_impersonate_listener_close;
+// bn-2qgic: the containment suite for bodies, HTTP/2 and queued requests.
+#[cfg(feature = "impersonate")]
+#[path = "lab/m7_impersonate_containment.rs"]
+mod m7_impersonate_containment;
 // bn-10k0i: the impersonate backend streams response bodies under the
 // native idle timeout and body limits, with no whole-exchange cap.
 #[path = "lab/m7_impersonate_streaming.rs"]

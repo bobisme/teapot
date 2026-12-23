@@ -89,6 +89,9 @@ mod h2_replay;
 // bn-1wv04: a request that waits on a shared connection is not sent out of scope.
 #[path = "lab/h2_scope_change.rs"]
 mod h2_scope_change;
+// bn-2qgic: the same for a relayed request a rule redirects and a job's.
+#[path = "lab/h2_scope_relay.rs"]
+mod h2_scope_relay;
 // bn-1wv04: scope changes against many starting requests, on real threads.
 #[path = "lab/h2_translation.rs"]
 mod h2_translation;

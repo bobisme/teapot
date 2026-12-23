@@ -430,16 +430,16 @@ fn capture_and_use_clearance(world: &World) -> u64 {
 }
 
 fn restart(world: &World) {
+    restart_with(world, &[]);
+}
+
+fn restart_with(world: &World, more: &[&str]) {
     let pass = world.pass_path();
-    let (exit, value) = world.json(&[
-        "proxy",
-        "start",
-        "--detach",
-        "--listen",
-        "127.0.0.1:0",
-        "--pass",
-        &pass.to_string_lossy(),
-    ]);
+    let pass = pass.to_string_lossy();
+    let mut args = vec!["proxy", "start", "--detach", "--listen", "127.0.0.1:0"];
+    args.extend(["--pass", &pass]);
+    args.extend(more);
+    let (exit, value) = world.json(&args);
     assert_eq!(exit, 0, "{value:#}");
 }
 
@@ -918,6 +918,16 @@ headers = [["X-Containment-Path", "{PATH_MARKER}"]]
             url,
             flow,
         }
+    }
+
+    fn listener(&self) -> SocketAddr {
+        let (exit, status) = self.world.json(&["proxy", "status"]);
+        assert_eq!(exit, 0, "{status:#}");
+        status["proxy"]["engine"]["listener"]
+            .as_str()
+            .expect("proxy listener")
+            .parse()
+            .expect("proxy listener address")
     }
 
     fn assert_denied_peer_untouched(&self) {
@@ -1401,13 +1411,7 @@ fn doctor_case(lab: &mut CommandContainment) {
 
 #[cfg(feature = "impersonate")]
 fn proxy_path_case(lab: &CommandContainment) {
-    let (exit, status) = lab.world.json(&["proxy", "status"]);
-    assert_eq!(exit, 0, "{status:#}");
-    let listener: SocketAddr = status["proxy"]["engine"]["listener"]
-        .as_str()
-        .expect("proxy listener")
-        .parse()
-        .expect("proxy listener address");
+    let listener = lab.listener();
     let before = lab.world.testbed().recorder().request_count();
     let flows_before = lab.flow_ids();
     let stream = TcpStream::connect(listener).expect("proxy connection");
@@ -1432,6 +1436,123 @@ fn proxy_path_case(lab: &CommandContainment) {
     );
     lab.assert_denied_peer_untouched();
     lab.assert_new_flows("proxy", &flows_before, BackendExpectation::Proxy);
+}
+
+/// bn-2qgic: one proxied request for `url`, answered whole.
+#[cfg(feature = "impersonate")]
+fn proxied(listener: SocketAddr, method: &str, url: &str, headers: &str, body: &str) -> String {
+    let stream = TcpStream::connect(listener).expect("proxy connection");
+    let mut stream = bounded_within(stream, Duration::from_secs(30));
+    let authority = url.split('/').nth(2).expect("authority");
+    write!(
+        stream,
+        "{method} {url} HTTP/1.1\r\nHost: {authority}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .expect("proxy request");
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).expect("proxy reply");
+    String::from_utf8(reply).expect("UTF-8 reply")
+}
+
+/// bn-2qgic: POSTs with a body, over HTTP/1 and HTTP/2, one sent and the
+/// others waiting for the host's one turn. The origin gets each with its own
+/// secret alone: no other request's, no cookie an earlier answer set, and
+/// nothing that names teapot. A POST for a port the pass does not list
+/// reaches no peer.
+#[cfg(feature = "impersonate")]
+#[test]
+fn queued_impersonate_posts_carry_only_their_own_secret_over_http1_and_http2() {
+    const POSTS: usize = 4;
+    let lab = CommandContainment::new();
+    let world = &lab.world;
+    let h2 = teapot_testbed::server::Testbed::start_with(teapot_testbed::server::Options {
+        offer_h2: true,
+        ..teapot_testbed::server::Options::default()
+    })
+    .expect("HTTP/2 testbed");
+    let (http, https) = (world.testbed().http_addr(), h2.https_addr());
+    stop(world);
+    let pass = fs::read_to_string(world.pass_path()).expect("pass");
+    let listed = pass.replace("ports = [", &format!("ports = [{}, ", https.port()));
+    assert_ne!(pass, listed);
+    fs::write(world.pass_path(), listed).expect("pass with the TLS port");
+    let set = world.run(&["config", "set", "jobs.concurrency", "1"]);
+    assert_eq!(code(&set), 0, "{}", stderr(&set));
+    restart_with(world, &["--insecure"]);
+    let listener = lab.listener();
+
+    for (scheme, port, recorder) in [
+        ("http", http.port(), world.testbed().recorder()),
+        ("https", https.port(), h2.recorder()),
+    ] {
+        let posts_seen = || {
+            let conns = recorder.connections();
+            let targets = conns.iter().flat_map(|conn| &conn.targets);
+            targets.filter(|t| t.starts_with("POST /echo")).count()
+        };
+        let origin = format!("{scheme}://{HOST}:{port}");
+        let form = proxied(listener, "GET", &format!("{origin}/app/csrf/form"), "", "");
+        assert!(form.contains("csrf_bind="), "sets a cookie: {form}");
+
+        let (seen_before, flows_before) = (posts_seen(), lab.flow_ids());
+        let first = recorder.hold_next_request("POST /echo");
+        let secret = |n: usize| format!("m7-own-secret-{scheme}-{n}-end");
+        let posting: Vec<_> = (0..POSTS)
+            .map(|n| {
+                let (url, secret) = (format!("{origin}/echo?n={n}"), secret(n));
+                thread::spawn(move || {
+                    let headers =
+                        format!("Authorization: Bearer {secret}\r\nCookie: own={secret}\r\n");
+                    proxied(listener, "POST", &url, &headers, &format!("body={secret}"))
+                })
+            })
+            .collect();
+        assert!(first.wait_entered(Duration::from_secs(30)), "one is sent");
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(posts_seen() - seen_before, 1, "{scheme}: the others wait");
+        first.release();
+
+        for (n, thread) in posting.into_iter().enumerate() {
+            let reply = thread.join().expect("sender");
+            let (head, echo) = reply.split_once("\r\n\r\n").expect("reply head");
+            assert!(head.starts_with("HTTP/1.1 200"), "{reply}");
+            assert_eq!(echo.matches(&secret(n)).count(), 2, "{scheme} {n}: {echo}");
+            for other in (0..POSTS).filter(|other| *other != n) {
+                assert!(!echo.contains(&secret(other)), "{scheme} {n}: {echo}");
+            }
+            assert!(!echo.contains("csrf_bind"), "{scheme} {n}: {echo}");
+            assert!(!echo.to_lowercase().contains("teapot"), "{echo}");
+            let body =
+                teapot_testbed::server::RecordedBody::of(format!("body={}", secret(n)).as_bytes());
+            let sha: String = body.sha256.iter().fold(String::new(), |mut hex, byte| {
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            });
+            assert!(echo.contains(&format!("body-sha256: {sha}")), "{echo}");
+        }
+        assert_eq!(
+            posts_seen() - seen_before,
+            POSTS,
+            "{scheme}: each sent once"
+        );
+        lab.assert_new_flows("queued posts", &flows_before, BackendExpectation::Proxy);
+
+        // The same name on a port the pass does not list.
+        let unlisted = TcpListener::bind("127.0.0.1:0").expect("unlisted peer");
+        let port = unlisted.local_addr().expect("address").port();
+        let url = format!("{scheme}://{HOST}:{port}/echo");
+        let refused = proxied(listener, "POST", &url, "", "never=sent");
+        assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+        unlisted.set_nonblocking(true).expect("nonblocking");
+        let error = unlisted.accept().expect_err("unlisted peer was reached");
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    }
+    let conns = h2.recorder().connections();
+    let tls: Vec<_> = conns.iter().filter(|c| c.tls && c.requests > 0).collect();
+    assert!(!tls.is_empty(), "no request over TLS");
+    assert!(tls.iter().all(|c| c.alpn.as_deref() == Some("h2")));
+    lab.assert_denied_peer_untouched();
 }
 
 #[cfg(feature = "impersonate")]

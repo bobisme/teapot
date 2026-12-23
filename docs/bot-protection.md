@@ -123,44 +123,83 @@ any result as an observation of that exchange. Manual clearance is scoped to
 its exact host and recorded identity. The target owner can allowlist an
 authorized test source.
 
-The impersonate backend is a reachability aid. It sends GET, HEAD, POST, PUT,
-PATCH and DELETE. It runs up to `[jobs] concurrency` requests at once to one
-host (4 by default); the rest wait for a turn, and a request that cannot wait
-(64 already wait) is refused before anything is sent. The wait counts against
-the request's own response timeout, and a stop ends it. A request body
-goes out whole: under the request's own `Content-Length`, or chunked when the
-request is chunked, with the framing header in its place. Teapot holds the
-whole body before it sends it, so a body larger than the proxy buffer limit
-(`[proxy] buffer-limit-bytes`, 8 MiB by default) is refused before anything is
-sent. A header name that repeats (`Cookie`, a custom `X-A`) keeps every value
-in the order given; the profile places the name once, and its values stay
-together there. A repeated `Content-Length` or `Transfer-Encoding` is still
-refused, as are chunk extensions, request trailers and upgrades. The response
-head must come within the upstream connect timeout. The body then streams as
-it arrives, with no limit on the whole exchange, under the same idle timeout
-between reads and the same body limits as a native upstream's; a body cut
-there leaves the flow interrupted, and a stop ends a body still streaming.
-With `event-stream-idle-timeout-secs = 0` an event stream through this backend
-is still cut after the upstream idle timeout.
-Its TLS handshake follows the browser
-profile, and so does its ALPN offer, `h2` then `http/1.1`. Over HTTP/2 it sends
-the profile's SETTINGS, connection window and pseudo-header order; a server
-that picks `http/1.1` gets HTTP/1.1. It offers `h2` only when the Host field
-is the TLS name (with the port unless it is 443), because the HTTP/2
-`:authority` comes from the TLS name; any other Host field gets an
-`http/1.1`-only offer. The flow's `upstream_alpn` says which protocol the
-server chose. Over HTTP/2 a request body goes out as DATA frames: the
-request's `Content-Length` is kept, and a chunked request goes without a
-length, since HTTP/2 has no chunked encoding. HTTP/2 could carry request
-trailers, but the backend does not send them, so a request with trailers or
-with a chunk extension (which has no HTTP/2 form) is refused before any byte
-leaves, as on HTTP/1. It carries a DNS name only: the name is
-the TLS server name, so a host that is an IP address (`127.0.0.1`,
-`192.0.2.10`) cannot use it. A challenge from an address is reported and
-recorded, and the host stays on native (the notice says it is an IP address;
-reach the host by a name to use the impersonate backend). A request the backend
-refuses names the check that failed, for example "the checked request scope is
+### What the impersonate backend can and cannot send
+
+The impersonate backend is a reachability aid. It rebuilds each request with a
+browser's TLS and HTTP/2 fingerprint, and refuses, before anything is sent, a
+request it cannot send unchanged. It sends GET, HEAD, POST, PUT, PATCH and
+DELETE. It refuses:
+
+- every other method, `OPTIONS` (a browser's CORS preflight) included
+- upgrades, so WebSockets too
+- raw sends, races and malformed requests, which need the native backend
+- request trailers, chunk extensions, and a repeated `Content-Length` or
+  `Transfer-Encoding`
+- a body over the proxy buffer limit (`[proxy] buffer-limit-bytes`, 8 MiB by
+  default)
+- a `User-Agent` or client hint that names a browser version with no profile
+- a host that is an IP address
+- every request while teapot itself uses an upstream proxy
+
+**Headers.** Header order follows the browser profile, not the request. A name
+that repeats (`Cookie`, a custom `X-A`) keeps every value in the order given,
+but the values stay together at the profile's place for that name.
+
+**Bodies.** Teapot holds the whole body before it sends it. The body goes out
+under the request's own `Content-Length`, or chunked when the request is
+chunked, with the framing header in its place. Over HTTP/2 it goes out as DATA
+frames. The `Content-Length` is kept, and a chunked request goes without a
+length, since HTTP/2 has no chunked encoding.
+
+**HTTP/2.** The TLS handshake offers `h2`, then `http/1.1`, as the browser
+profile does. Over HTTP/2 teapot sends the profile's SETTINGS, connection window
+and pseudo-header order. A server that picks `http/1.1` gets HTTP/1.1. Teapot
+offers `h2` only when the Host field is the TLS name (with the port unless it is
+443), because the HTTP/2 `:authority` comes from the TLS name. Any other Host
+field gets an `http/1.1`-only offer. The flow's `upstream_alpn` says which
+protocol the server chose.
+
+**Names.** The host's DNS name is the TLS server name, so an address
+(`127.0.0.1`, `192.0.2.10`) cannot use this backend. A challenge from an address
+is reported and recorded, and the host stays on native. The notice says that it
+is an IP address. To use the impersonate backend, reach the host by a name.
+
+A refusal names the check that failed, for example "the checked request scope is
 invalid: DNS name must not be an IP literal or alternate numeric IP spelling".
+
+### Turns, time limits and stops
+
+The backend runs up to `[jobs] concurrency` requests at once to one host (4 by
+default). The others wait for a turn. At most 64 requests wait, for all hosts
+together, and one more is refused before anything is sent.
+
+The wait for a turn, the connection and the response head share one limit: the
+upstream connect timeout, 30 seconds by default. On native, the response head
+has its own limit of 120 seconds after the connection (`bn-26unk`). So on a slow
+host, a request can run out of time here that would succeed on native, or run
+out of time while it waits, with nothing sent.
+
+The response body then streams with no limit on the whole exchange. It has the
+same idle timeout between reads and the same size limits as on native. A body cut
+there leaves the flow interrupted. With `event-stream-idle-timeout-secs = 0`, an
+event stream through this backend is still cut after the upstream idle timeout.
+
+When something ends several requests together, teapot first withdraws the ones
+that wait and only then cuts the running ones. A turn that comes free is never
+given to a request that is ending too. This holds for a stop, a revoked or
+expired pass, the end of a job, a client that closes its HTTP/2 connection, a
+closed browser session and the engine's shutdown. Nothing is sent for the
+requests that waited. A response body still streaming ends as well.
+
+- A job that used up its request budget or reached its refusal cap starts
+  nothing new, but the requests it already admitted finish. `teapot jobs stop`
+  cuts those too.
+- Once the engine shuts down, no request is admitted. A new one is refused with
+  `engine-stopping`.
+- A scope change withdraws the waiting requests that it no longer covers. See
+  [Changing the scope while requests wait](scope.md#changing-the-scope-while-requests-wait).
+
+### Switching a host
 
 Teapot does not switch a host on its own. `[challenge] auto-impersonate`
 defaults to `false`. On the first challenge from a host on the native backend,

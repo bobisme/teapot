@@ -22,24 +22,44 @@ isolated hostname that resolves exclusively to loopback and is unavailable in
 upstream-proxy mode. See
 [Packaging](packaging.md) and [Protocols and bot protection](protocols.md).
 
-The impersonate backend is a reachability aid with narrow limits: GET, HEAD,
-POST, PUT, PATCH and DELETE only, request bodies up to the proxy buffer limit
-(`buffer-limit-bytes`), up to `[jobs] concurrency` requests at once to one host
-with the rest queued (at most 64 waiting). The response head must come within
-the upstream connect timeout; the body then streams under the same idle
-timeout and body limits as a native upstream's, with no limit on the whole
-exchange. With `event-stream-idle-timeout-secs = 0` an event stream through
-it is still cut after the upstream idle timeout. It offers HTTP/2 with the
-profile's fingerprint only when the
-Host field is the TLS name (with the port unless it is 443); any other Host
-field gets HTTP/1.1. A repeated header name (`Cookie`) keeps every value in
-order. It refuses a repeated framing header, chunk extensions, request trailers
-and upgrades. `[challenge]
-auto-impersonate` is off by default, so a challenge does not switch a host. The
-first challenge prints the command that does. Concurrency and streamed bodies
-for this backend (`bn-3v5y`) moved from release 1.1 to M7 and are done
-(`bn-8og9q`, `bn-10k0i`). See
+The impersonate backend is a reachability aid with narrow limits:
+
+- It sends GET, HEAD, POST, PUT, PATCH and DELETE only, with request bodies up
+  to the proxy buffer limit (`buffer-limit-bytes`). It refuses other methods
+  (`OPTIONS` included), upgrades and WebSockets, raw sends, races, malformed
+  requests, request trailers, chunk extensions and a repeated framing header.
+- It needs a DNS name, and does not work while teapot uses an upstream proxy.
+- It runs up to `[jobs] concurrency` requests at once to one host. The rest
+  wait, at most 64 in all.
+- The wait for a turn, the connection and the response head must all fit in the
+  upstream connect timeout (30 s by default), where native gives the response
+  head 120 s of its own (`bn-26unk`). The body then streams under the same idle
+  timeout and body limits as on native, with no limit on the whole exchange.
+  With `event-stream-idle-timeout-secs = 0` an event stream through it is still
+  cut after the upstream idle timeout.
+- It offers HTTP/2 with the profile's fingerprint only when the Host field is
+  the TLS name (with the port unless it is 443). Any other Host field gets
+  HTTP/1.1.
+- Header order follows the browser profile. A repeated header name (`Cookie`)
+  keeps every value in order.
+- On a job's listener, a refusal because the queue is full shows only
+  `backend-refused`, not the reason (`bn-16w2u`).
+
+`[challenge] auto-impersonate` is off by default, so a challenge does not switch
+a host. The first challenge prints the command that does. Bodies, HTTP/2,
+concurrency and streamed responses came in M7 (`bn-3v5y`). See
 [Bot protection](bot-protection.md).
+
+A scope change withdraws requests that have not started
+([Scope](scope.md#changing-the-scope-while-requests-wait)). Two rare cases remain
+(`bn-1wv04`). If the connection takes no byte at the first attempt to write and
+the scope changes before the next, the request is not sent but its unit is used.
+On HTTP/2, teapot must then also end the shared connection, and the other
+requests on it end as with any lost connection.
+
+At engine shutdown, a native request that passed its last check and is still
+connecting counts as started. It can be sent until the shutdown cuts it
+(`bn-1n7ys`).
 
 ## Input and protocol support
 

@@ -26,6 +26,36 @@ exists, the flow table shows only the suggested hosts (the filter bar says
 
 See [enforcement limits](limits.md#engagement-enforcement-and-accounting).
 
+## Changing the scope while requests wait
+
+`teapot scope remove` and `teapot scope clear` apply at once, also to requests
+that teapot has already accepted. The rule is the same for the native and the
+impersonate backend. When the command has returned:
+
+- **A request that has not started and is no longer in scope is not sent.** It
+  may be waiting for its host's turn, for a request unit, for a connection or
+  for a free HTTP/2 stream. It gets the usual `out-of-scope` refusal: exit 4
+  from a command, `403` through the proxy. A job counts it with its other
+  refusals, lists it, and goes on. Its request unit goes back, except the one a
+  `requests send --ref` reserved, which stays used.
+- **A request that has started finishes,** its response included. It has started
+  once the connection has taken its first byte, or, on the impersonate backend,
+  once its turn has come and teapot has begun to send it. A race has started when
+  its first bytes are out, although each member still holds back its last byte.
+- **A request that is still in scope keeps its place.**
+
+A connection that is being made when the scope changes may still be completed,
+but the withdrawn request is not sent on it. Adding the host again does not bring
+a withdrawn request back: send it again.
+
+This covers what the scope covers: teapot's own requests, and proxied requests
+that a rule, a script or an intercept edit changed. Your client's unchanged
+traffic is not bound by scope, and a scope change does not cut it.
+
+Messages that you inject into a WebSocket are not covered by this rule yet.
+Teapot checks the scope when it queues the message. Whether a scope change can
+come between that check and the write is being looked at in `bn-168tn`.
+
 ## Pinned clients and pass-through
 
 A client that pins the server's certificate rejects teapot's certificate.
