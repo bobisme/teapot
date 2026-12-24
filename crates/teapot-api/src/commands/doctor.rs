@@ -63,6 +63,11 @@ pub struct DoctorCheck {
     /// The command or step that fixes it; absent when the status is `ok`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix: Option<crate::registry::CommandLine>,
+    /// On the `ca` check, the type of the root's key, by the names `ca show`
+    /// uses (`ecdsa-p384`, `ecdsa-p256`, ...). Absent from every other check,
+    /// and when there is no root or it does not load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_type: Option<String>,
     /// `doctor --target`'s bounded traffic report. Absent from installation
     /// checks and from `doctor` without a target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -161,8 +166,8 @@ impl Command for Doctor {
     .about(
         "Runs independent checks and reports each as ok, warn or fail with a one-line \
          finding and a fix: platform and kernel, the I/O reactor, directories and their \
-         modes, config.toml (ranges included), the project database, the CA (modes and \
-         expiry), whether an engine holds the project and answers, SOCKS5 availability and listener exposure, \
+         modes, config.toml (ranges included), the project database, the CA (modes, expiry \
+         and key type), whether an engine holds the project and answers, SOCKS5 availability and listener exposure, \
          the pass file (from `TEAPOT_PASS` or `[pass] path` in config.toml), free \
          disk space against the budget, playpen, and the file-descriptor limit against \
          the connection cap. Without `--target` it changes nothing, uses no network and works with or without \
@@ -183,7 +188,8 @@ impl Command for Doctor {
          challenge, follows a redirect, or sends a method other than GET. `--dry-run` prints the \
          exact request count, sends nothing and spends nothing. Exits 0 when no check failed and \
          3 when one did (warnings do not fail). With --json each installation check has `id`, \
-         `status`, `ok`, `detail` and `fix`; the target row also has a structured `target` report.",
+         `status`, `ok`, `detail` and `fix`; the `ca` row also has `key_type`, and the target row \
+         a structured `target` report.",
     )
     .mutating()
     .offline()

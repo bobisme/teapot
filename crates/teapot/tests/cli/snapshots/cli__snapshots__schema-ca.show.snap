@@ -284,6 +284,10 @@ expression: pretty(schema)
             "description": "The key file (its location only).",
             "type": "string"
           },
+          "key_type": {
+            "description": "The root's key: `ecdsa-p384` (what teapot makes now), `ecdsa-p256` (what\nit made before), or for a root you put there yourself `ecdsa-p521`,\n`ed25519`, `rsa-<bits>` or `other`.",
+            "type": "string"
+          },
           "not_after": {
             "description": "End of validity, RFC 3339.",
             "type": "string"
@@ -328,6 +332,7 @@ expression: pretty(schema)
           "subject",
           "serial",
           "fingerprint_sha256",
+          "key_type",
           "spki_sha256",
           "spki_pin",
           "not_before",

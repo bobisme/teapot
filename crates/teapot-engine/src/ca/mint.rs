@@ -9,19 +9,50 @@
 //! so it never outlives the root.
 //!
 //! Everything that varies is a parameter: the key algorithm (a [`KeySource`];
-//! production P-256, lab Ed25519 for fixed-length signatures, bn-1gh), the
+//! production [`RingKeys::production_leaf`], lab Ed25519 for fixed-length
+//! signatures, bn-1gh), the
 //! randomness for the serial ([`Randomness`]) and "now" (read by the caller from
 //! the engine's [`Clock`](crate::clock::Clock)). This file never reads the wall
 //! clock.
 //!
 //! # Decision: a new key per leaf
 //!
-//! Each leaf gets its own key, as in spike 1. Generating a P-256 key is part of
-//! the measured 44 µs per mint, and the cache means a name is minted once per
+//! Each leaf gets its own key, as in spike 1. Generating a P-256 key takes 15 µs
+//! of the 0.1 ms per mint, and the cache means a name is minted once per
 //! run, so a shared leaf key would save microseconds per new name and nothing
 //! per handshake. Per-leaf keys keep every leaf independent (a leaf key handed
 //! to a script or seen in a dump speaks for one name only) and let bn-1gh make
 //! each key from a seed.
+//!
+//! # Decision: a P-384 root and P-256 leaves (bn-1it7i)
+//!
+//! The root is P-384 because of what its key can do and for how long: whoever
+//! has it can speak for every site to every device that trusts the root, for
+//! three years, and its public half lies in every trust store.
+//!
+//! A leaf key speaks for one name. It exists only in the engine's memory, and a
+//! new run makes a new one. The certificate itself is valid for
+//! [`LEAF_VALIDITY`], so a leaf key that got out would be good for that name
+//! until then.
+//!
+//! The cost of each choice, in µs of CPU time (2026-12-24, Threadripper 9970X; the
+//! handshake is a full TLS 1.3 one with X25519MLKEM768). Each figure is the lowest
+//! median of at least 10 runs of 3,000, because the machine was busy; most runs
+//! were up to 1.5 times as slow, in the same proportions.
+//!
+//! | root, leaf | mint a leaf | handshake, teapot | handshake, client |
+//! |---|---|---|---|
+//! | P-256, P-256 (before) | 38 | 69 | 160 |
+//! | P-384, P-256 | 78 | 69 | 240 |
+//! | P-384, P-384 | 198 | 109 | 325 |
+//!
+//! The last row has aws-lc-rs make the leaf key too; `ring`, which makes it now,
+//! would need 590 µs for that mint. With `ring` also signing for the root, the
+//! second row's mint is 327 µs, which is why it does not (`root_key.rs`).
+//!
+//! A mint happens once per name and run, but every new connection pays for the
+//! handshake. That is too much for a key that speaks for one name, so leaves stay
+//! P-256.
 //!
 //! Owner: bn-2t4. Read by bn-1gh.
 
@@ -62,7 +93,8 @@ const LEAF_ORGANIZATION: &str = "teapot local interception";
 
 /// Makes key pairs for certificates.
 ///
-/// Production uses [`RingKeys::ecdsa_p256`]. Lab tests use
+/// Production uses [`RingKeys::production_root`] and
+/// [`RingKeys::production_leaf`]. Lab tests use
 /// [`RingKeys::ed25519`], or a source of their own that derives each key from a
 /// seed (bn-1gh).
 pub trait KeySource: fmt::Debug + Send + Sync {
@@ -84,11 +116,32 @@ pub struct RingKeys {
 }
 
 impl RingKeys {
-    /// ECDSA P-256 with SHA-256: production (plan 6.3).
+    /// The key of every new production root: ECDSA P-384. The first start and
+    /// `ca regenerate` both take it from here.
+    #[must_use]
+    pub fn production_root() -> Self {
+        Self::ecdsa_p384()
+    }
+
+    /// The key of every production leaf: ECDSA P-256 (the module docs say why).
+    #[must_use]
+    pub fn production_leaf() -> Self {
+        Self::ecdsa_p256()
+    }
+
+    /// ECDSA P-256 with SHA-256.
     #[must_use]
     pub fn ecdsa_p256() -> Self {
         Self {
             alg: &rcgen::PKCS_ECDSA_P256_SHA256,
+        }
+    }
+
+    /// ECDSA P-384 with SHA-384.
+    #[must_use]
+    pub fn ecdsa_p384() -> Self {
+        Self {
+            alg: &rcgen::PKCS_ECDSA_P384_SHA384,
         }
     }
 

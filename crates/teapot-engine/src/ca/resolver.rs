@@ -66,7 +66,7 @@ impl MinterParts {
     #[must_use]
     pub fn production(clock: SharedClock) -> Self {
         Self {
-            keys: RingKeys::ecdsa_p256().shared(),
+            keys: RingKeys::production_leaf().shared(),
             rng: OsRandom::shared(),
             clock,
             provider: teapot_tls::provider(),

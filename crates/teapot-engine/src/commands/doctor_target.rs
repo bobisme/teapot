@@ -404,6 +404,7 @@ fn target_check(report: DoctorTargetReport) -> DoctorCheck {
         ok: !failed,
         detail,
         fix: None,
+        key_type: None,
         target: Some(report),
     }
 }

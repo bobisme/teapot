@@ -17,6 +17,7 @@ use time::{Duration, OffsetDateTime};
 use super::*;
 use crate::ca::authority::{CaStore, CaSubject, CertificateAuthority as Authority, ROOT_VALIDITY};
 use crate::ca::mint::RingKeys;
+use crate::ca::old_root;
 use crate::ca::serial::OsRandom;
 use crate::clock::Clock;
 use crate::commands::projects::tests::call;
@@ -457,6 +458,66 @@ fn ca_absent_is_ok_and_a_fresh_one_is_ok() {
     assert_eq!(ca.not_after().date(), (now + ROOT_VALIDITY).date());
 }
 
+/// The `ca` row and whether `doctor` fails, for the root in `world` at `now`.
+fn ca_row(world: &World, now: OffsetDateTime) -> (DoctorCheck, bool) {
+    let mut cx = world.cx();
+    cx.clock = clock_at(now);
+    let rows = run_checks(&cx, &[&CertificateAuthority]);
+    let row = rows[0].clone();
+    (row, reply(rows).gate.is_some())
+}
+
+#[test]
+fn a_p256_root_is_ok_with_a_note_and_a_new_root_has_none() {
+    let old = World::new();
+    let store = CaStore::at(old.ca_dir());
+    old_root::install(&store);
+    let before = old_root::files(store.dir());
+    let (row, failed) = ca_row(&old, old_root::MADE);
+    assert_eq!((row.status, row.ok, failed), (CheckStatus::Ok, true, false));
+    assert_eq!(row.key_type.as_deref(), Some("ecdsa-p256"));
+    assert_eq!(row.fix, None, "information has no fix");
+    for part in [
+        "its key is ECDSA P-256",
+        "New roots use ECDSA P-384",
+        "`teapot ca regenerate`",
+        "on each device remove the old root and install the new one",
+    ] {
+        assert!(row.detail.contains(part), "{part}: {}", row.detail);
+    }
+    assert_eq!(old_root::files(store.dir()), before);
+
+    let new = World::new();
+    CaStore::at(new.ca_dir())
+        .regenerate(
+            &CaSubject::new("tester"),
+            &RingKeys::production_root(),
+            &OsRandom,
+            base_time(),
+        )
+        .expect("ca");
+    let (row, failed) = ca_row(&new, base_time());
+    assert_eq!((row.status, failed), (CheckStatus::Ok, false));
+    assert_eq!(row.key_type.as_deref(), Some("ecdsa-p384"));
+    assert!(row.detail.ends_with("its key is ECDSA P-384"), "{row:?}");
+}
+
+#[test]
+fn an_expiring_or_expired_root_still_names_its_key_and_no_root_names_none() {
+    let world = World::new();
+    let (row, _) = ca_row(&world, old_root::MADE);
+    assert_eq!(row.key_type, None);
+    old_root::install(&CaStore::at(world.ca_dir()));
+    for (days, status) in [
+        (3 * 365 - 10, CheckStatus::Warn),
+        (4 * 365, CheckStatus::Fail),
+    ] {
+        let (row, _) = ca_row(&world, old_root::MADE + Duration::days(days));
+        assert_eq!(row.status, status);
+        assert_eq!(row.key_type.as_deref(), Some("ecdsa-p256"));
+    }
+}
+
 #[test]
 fn ca_warns_near_expiry_and_fails_once_expired() {
     let world = World::new();
@@ -860,6 +921,7 @@ fn the_reply_is_a_failed_gate_exactly_when_a_check_failed() {
         ok: status != CheckStatus::Fail,
         detail: "d".to_owned(),
         fix: (status != CheckStatus::Ok).then(|| CommandLine::fixed("teapot ca regenerate")),
+        key_type: None,
         target: None,
     };
     let clean = reply(vec![

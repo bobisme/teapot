@@ -10,7 +10,7 @@
 //! in the cache and mints into it outside the cache lock; requests that arrive
 //! meanwhile wait on that cell (`OnceLock::get_or_init`) and get the same leaf,
 //! so concurrent handshakes for one name mint once. The wait is one mint (about
-//! 44 µs) and happens inside rustls' synchronous certificate callback; no lock
+//! 0.1 ms) and happens inside rustls' synchronous certificate callback; no lock
 //! is held across an await because there is none. A failed mint is shared with
 //! its waiters and then dropped from the cache, so the next request tries
 //! again.

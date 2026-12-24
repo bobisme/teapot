@@ -47,6 +47,7 @@ expression: "scrub(&envelope, host.dir.path())"
     ],
     "fingerprint_sha256": "[varies]",
     "key_path": "<tmp>/data/ca/teapot-ca.key",
+    "key_type": "ecdsa-p384",
     "not_after": "2033-03-03T05:06:07Z",
     "not_before": "2030-03-03T05:06:07Z",
     "safe": true,

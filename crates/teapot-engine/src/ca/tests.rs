@@ -22,7 +22,9 @@ use x509_parser::extensions::GeneralName;
 
 use super::authority::{CaError, CaStore, CaSubject, CertificateAuthority, InvalidCa};
 use super::cache::REFRESH_MARGIN;
+use super::key_type::KeyType;
 use super::mint::{KeySource, LEAF_BACKDATE, LEAF_VALIDITY, LeafName, MintError, RingKeys};
+use super::old_root;
 use super::resolver::{Minter, MinterParts};
 use super::serial::{OsRandom, RandomError, Randomness, SERIAL_LEN};
 use crate::clock::{Clock, ClockTimeProvider, SharedClock};
@@ -112,12 +114,13 @@ fn minter_with(
     Arc::new(Minter::new(Arc::new(ca), parts))
 }
 
-/// A P-256 minter at `START` with OS randomness.
-fn p256_minter(capacity: usize) -> (Arc<Minter>, Arc<TestClock>) {
+/// A minter with production's root and leaf keys, at `START`, with OS
+/// randomness.
+fn production_minter(capacity: usize) -> (Arc<Minter>, Arc<TestClock>) {
     let clock = TestClock::new(START);
-    let keys = RingKeys::ecdsa_p256();
-    let ca = root(&keys, &OsRandom, START);
-    let minter = minter_with(ca, clock.clone(), keys, OsRandom::shared(), capacity);
+    let ca = root(&RingKeys::production_root(), &OsRandom, START);
+    let leaves = RingKeys::production_leaf();
+    let minter = minter_with(ca, clock.clone(), leaves, OsRandom::shared(), capacity);
     (minter, clock)
 }
 
@@ -235,7 +238,7 @@ fn first_use_creates_a_private_directory_and_key() {
     let tmp = tempfile::tempdir().expect("tmp");
     let data = tmp.path().join("share").join("teapot");
     let store = CaStore::under_data_dir(&data);
-    let keys = RingKeys::ecdsa_p256();
+    let keys = RingKeys::production_root();
     let (ca, created) = store
         .load_or_create(&subject(), &keys, &OsRandom, START)
         .expect("create");
@@ -272,14 +275,14 @@ fn first_use_creates_a_private_directory_and_key() {
 fn a_loaded_root_signs_leaves_its_certificate_verifies() {
     let tmp = tempfile::tempdir().expect("tmp");
     let store = CaStore::at(tmp.path().join("ca"));
-    let keys = RingKeys::ecdsa_p256();
     let written = store
-        .regenerate(&subject(), &keys, &OsRandom, START)
+        .regenerate(&subject(), &RingKeys::production_root(), &OsRandom, START)
         .expect("write");
     let loaded = store.load().expect("load");
     let clock = TestClock::new(START);
     let shared: SharedClock = clock;
-    let minter = minter_with(loaded, shared.clone(), keys, OsRandom::shared(), 8);
+    let leaves = RingKeys::production_leaf();
+    let minter = minter_with(loaded, shared.clone(), leaves, OsRandom::shared(), 8);
     let client = client_trusting(written.cert_der(), &shared);
     handshake(
         client,
@@ -293,7 +296,7 @@ fn created_store() -> (tempfile::TempDir, CaStore) {
     let tmp = tempfile::tempdir().expect("tmp");
     let store = CaStore::at(tmp.path().join("ca"));
     store
-        .regenerate(&subject(), &RingKeys::ecdsa_p256(), &OsRandom, START)
+        .regenerate(&subject(), &RingKeys::production_root(), &OsRandom, START)
         .expect("create");
     (tmp, store)
 }
@@ -312,7 +315,8 @@ fn a_key_others_can_access_is_refused_with_the_fix() {
         assert!(text.contains("chmod 600"), "{text}");
         assert!(text.contains(&store.key_path().display().to_string()));
         // load_or_create must refuse too, not replace the key.
-        let again = store.load_or_create(&subject(), &RingKeys::ecdsa_p256(), &OsRandom, START);
+        let again =
+            store.load_or_create(&subject(), &RingKeys::production_root(), &OsRandom, START);
         assert!(matches!(again, Err(CaError::KeyTooOpen { .. })));
     }
     // Owner-only modes are fine.
@@ -342,10 +346,10 @@ fn files_owned_by_another_user_are_refused() {
         text.contains("teapot ca regenerate") && text.contains("chown"),
         "{text}"
     );
-    let again = foreign.load_or_create(&subject(), &RingKeys::ecdsa_p256(), &OsRandom, START);
+    let again = foreign.load_or_create(&subject(), &RingKeys::production_root(), &OsRandom, START);
     assert!(matches!(again, Err(CaError::NotOwned { .. })));
     assert!(matches!(
-        foreign.regenerate(&subject(), &RingKeys::ecdsa_p256(), &OsRandom, START),
+        foreign.regenerate(&subject(), &RingKeys::production_root(), &OsRandom, START),
         Err(CaError::NotOwned { .. })
     ));
 }
@@ -408,7 +412,7 @@ fn broken_pairs_are_refused_not_replaced() {
     let (_tmp, store) = created_store();
     fs::remove_file(store.cert_path()).expect("rm");
     let err = store
-        .load_or_create(&subject(), &RingKeys::ecdsa_p256(), &OsRandom, START)
+        .load_or_create(&subject(), &RingKeys::production_root(), &OsRandom, START)
         .expect_err("incomplete");
     assert!(matches!(err, CaError::Incomplete { .. }), "{err:?}");
     assert!(store.key_path().exists(), "the key is not overwritten");
@@ -448,7 +452,13 @@ fn broken_pairs_are_refused_not_replaced() {
     let (_tmp, store) = created_store();
     let ca = store.load().expect("load");
     let clock: SharedClock = TestClock::new(START);
-    let minter = minter_with(ca, clock, RingKeys::ecdsa_p256(), OsRandom::shared(), 4);
+    let minter = minter_with(
+        ca,
+        clock,
+        RingKeys::production_leaf(),
+        OsRandom::shared(),
+        4,
+    );
     let leaf = minter.leaf(&dns("leaf.test")).expect("leaf");
     let leaf_pem = pem(leaf.leaf_der());
     fs::write(store.cert_path(), leaf_pem).expect("write");
@@ -484,7 +494,7 @@ fn regenerate_replaces_the_root_and_keeps_the_modes() {
     let (_tmp, store) = created_store();
     let old = store.load().expect("old");
     let new = store
-        .regenerate(&subject(), &RingKeys::ecdsa_p256(), &OsRandom, START)
+        .regenerate(&subject(), &RingKeys::production_root(), &OsRandom, START)
         .expect("regenerate");
     assert_ne!(old.cert_der(), new.cert_der());
     assert_ne!(old.spki_der(), new.spki_der());
@@ -503,7 +513,13 @@ fn nothing_prints_key_material() {
         .filter(|l| !l.starts_with("-----"))
         .collect();
     let clock: SharedClock = TestClock::new(START);
-    let minter = minter_with(ca, clock, RingKeys::ecdsa_p256(), OsRandom::shared(), 4);
+    let minter = minter_with(
+        ca,
+        clock,
+        RingKeys::production_leaf(),
+        OsRandom::shared(),
+        4,
+    );
     let leaf = minter.leaf(&dns("debug.test")).expect("leaf");
     let secret = minter.authority().private_key_pem();
     assert_eq!(secret.expose(), key_pem, "export gives the stored key");
@@ -521,12 +537,147 @@ fn nothing_prints_key_material() {
     }
 }
 
+// --- The root's key -------------------------------------------------------
+
+/// The signature algorithm in `cert`, dotted.
+fn signed_with(cert: &CertificateDer<'_>) -> String {
+    parse(cert).signature_algorithm.algorithm.to_id_string()
+}
+
+const ECDSA_WITH_SHA256: &str = "1.2.840.10045.4.3.2";
+const ECDSA_WITH_SHA384: &str = "1.2.840.10045.4.3.3";
+
+/// A handshake at each TLS version with a client that trusts only `root`.
+fn serves(minter: &Arc<Minter>, root: &CertificateDer<'static>, clock: &SharedClock) {
+    for version in [&rustls::version::TLS13, &rustls::version::TLS12] {
+        let mut roots = RootCertStore::empty();
+        roots.add(root.clone()).expect("root");
+        let time = ClockTimeProvider::new(clock.clone()).into_provider();
+        let client = ClientConfig::builder_with_details(provider(), time)
+            .with_protocol_versions(&[version])
+            .expect("version")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        handshake(
+            Arc::new(client),
+            server_for(minter, None),
+            server_name("site.test"),
+        )
+        .unwrap_or_else(|e| panic!("{:?}: {e}", version.version));
+    }
+}
+
+#[test]
+fn a_new_root_is_p384_and_signs_p256_leaves_with_sha384() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let store = CaStore::at(tmp.path().join("ca"));
+    let (made, created) = store
+        .load_or_create(&subject(), &RingKeys::production_root(), &OsRandom, START)
+        .expect("create");
+    assert!(created);
+    // As made and as loaded again: the key file must be one that loads.
+    for ca in [made, store.load().expect("load")] {
+        assert!(
+            ca.issuer().key().signs_with_provider(),
+            "ring needs about five times as long for a P-384 signature"
+        );
+        assert_eq!(ca.key_type(), KeyType::EcdsaP384);
+        assert_eq!(signed_with(ca.cert_der()), ECDSA_WITH_SHA384);
+        let root = ca.cert_der().clone();
+        let clock: SharedClock = TestClock::new(START);
+        let minter = Arc::new(Minter::new(
+            Arc::new(ca),
+            MinterParts::production(clock.clone()),
+        ));
+        let leaf = minter.leaf(&dns("site.test")).expect("leaf");
+        assert_eq!(KeyType::of(&parse(leaf.leaf_der())), KeyType::EcdsaP256);
+        assert_eq!(signed_with(leaf.leaf_der()), ECDSA_WITH_SHA384);
+        serves(&minter, &root, &clock);
+    }
+}
+
+#[test]
+fn a_p256_root_from_before_is_used_as_it_is_and_its_files_are_not_touched() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let store = CaStore::at(tmp.path().join("ca"));
+    old_root::install(&store);
+    let before = old_root::files(store.dir());
+
+    // What an engine start does today.
+    let (ca, created) = store
+        .load_or_create(
+            &subject(),
+            &RingKeys::production_root(),
+            &OsRandom,
+            old_root::MADE,
+        )
+        .expect("the old root loads");
+    assert!(!created);
+    assert_eq!(ca.key_type(), KeyType::EcdsaP256);
+    assert_eq!(ca.cert_pem(), old_root::CERT_PEM);
+    assert_eq!(ca.private_key_pem().expose(), old_root::KEY_PEM);
+
+    let root = ca.cert_der().clone();
+    assert_eq!(pem_text(&root), old_root::CERT_PEM);
+    let clock: SharedClock = TestClock::new(old_root::MADE);
+    let minter = Arc::new(Minter::new(
+        Arc::new(ca),
+        MinterParts::production(clock.clone()),
+    ));
+    let leaf = minter.leaf(&dns("site.test")).expect("leaf");
+    assert_eq!(KeyType::of(&parse(leaf.leaf_der())), KeyType::EcdsaP256);
+    assert_eq!(signed_with(leaf.leaf_der()), ECDSA_WITH_SHA256);
+    serves(&minter, &root, &clock);
+
+    assert_eq!(old_root::files(store.dir()), before);
+}
+
+/// `der` as teapot writes a certificate file.
+fn pem_text(der: &CertificateDer<'_>) -> String {
+    use base64::Engine as _;
+    let body = base64::engine::general_purpose::STANDARD.encode(der.as_ref());
+    let lines: Vec<&str> = body
+        .as_bytes()
+        .chunks(64)
+        .map(|line| std::str::from_utf8(line).expect("ASCII"))
+        .collect();
+    format!(
+        "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+        lines.join("\n")
+    )
+}
+
+#[test]
+fn every_key_type_has_its_name() {
+    use teapot_test_support::tls_signatures as signed;
+    for (root, name, shown) in [
+        (signed::P256_SHA512.root, "ecdsa-p256", "ECDSA P-256"),
+        (signed::P384_SHA512.root, "ecdsa-p384", "ECDSA P-384"),
+        (signed::P521_SHA512.root, "ecdsa-p521", "ECDSA P-521"),
+        (signed::RSA2048_SHA256.root, "rsa-2048", "RSA 2048"),
+        (signed::RSA1024_CA.root, "rsa-1024", "RSA 1024"),
+        (
+            signed::ML_DSA_65.root,
+            "other",
+            "of a type teapot does not know",
+        ),
+    ] {
+        let key = KeyType::of(&parse(root));
+        assert_eq!(
+            (key.name().as_str(), key.to_string().as_str()),
+            (name, shown)
+        );
+    }
+    let lab = root(&RingKeys::ed25519(), &OsRandom, START);
+    assert_eq!(lab.key_type().name(), "ed25519");
+}
+
 // --- The root's profile ---------------------------------------------------
 
 #[test]
 fn the_root_is_constrained_and_names_itself() {
     let now = datetime!(2030-03-04 05:06:07.891 UTC);
-    let ca = root(&RingKeys::ecdsa_p256(), &OsRandom, now);
+    let ca = root(&RingKeys::production_root(), &OsRandom, now);
     let cert = parse(ca.cert_der());
     let bc = cert.basic_constraints().expect("bc").expect("present");
     assert!(bc.critical);
@@ -560,8 +711,9 @@ fn a_hostile_owner_cannot_break_the_subject() {
     let subject = CaSubject::new(
         "evil\n\u{1b}[31m\u{0}name-that-is-very-long-indeed-and-goes-on-and-on-forever",
     );
-    let ca = CertificateAuthority::generate(&subject, &RingKeys::ecdsa_p256(), &OsRandom, START)
-        .expect("root");
+    let ca =
+        CertificateAuthority::generate(&subject, &RingKeys::production_root(), &OsRandom, START)
+            .expect("root");
     let cert = parse(ca.cert_der());
     let cn = cert
         .subject()
@@ -582,7 +734,7 @@ fn a_hostile_owner_cannot_break_the_subject() {
 
 #[test]
 fn a_leaf_is_what_browsers_accept() {
-    let (minter, _clock) = p256_minter(8);
+    let (minter, _clock) = production_minter(8);
     let leaf = minter.leaf(&dns("Shop.Example.TEST.")).expect("leaf");
     let cert = parse(leaf.leaf_der());
     let san = cert
@@ -619,7 +771,7 @@ fn a_leaf_is_what_browsers_accept() {
 
 #[test]
 fn an_address_gets_an_ip_subject_alternative_name() {
-    let (minter, _clock) = p256_minter(8);
+    let (minter, _clock) = production_minter(8);
     for (addr, octets) in [
         (
             IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
@@ -653,7 +805,7 @@ fn an_address_gets_an_ip_subject_alternative_name() {
 fn a_long_name_has_no_common_name_but_still_verifies() {
     let label = "a".repeat(63);
     let long = format!("{label}.{label}.{label}.test");
-    let (minter, clock) = p256_minter(8);
+    let (minter, clock) = production_minter(8);
     let leaf = minter.leaf(&dns(&long)).expect("leaf");
     let cert = parse(leaf.leaf_der());
     assert!(cert.subject().iter_common_name().next().is_none());
@@ -671,7 +823,7 @@ fn every_certificate_has_a_20_byte_positive_serial() {
     // 20 roots and 400 leaves, each with its own key: the old key-derived
     // serial was short about 1 time in 128.
     for _ in 0..20 {
-        let (minter, _clock) = p256_minter(1);
+        let (minter, _clock) = production_minter(1);
         let root_serial = parse(minter.authority().cert_der()).raw_serial().to_vec();
         assert_eq!(root_serial.len(), SERIAL_LEN);
         assert!(root_serial[0] & 0x80 == 0 && root_serial[0] != 0);
@@ -686,7 +838,7 @@ fn every_certificate_has_a_20_byte_positive_serial() {
 
 #[test]
 fn validity_dates_follow_the_injected_clock() {
-    let (minter, clock) = p256_minter(8);
+    let (minter, clock) = production_minter(8);
     let later = datetime!(2031-07-08 09:10:11.5 UTC);
     clock.set(later);
     let leaf = minter.leaf(&dns("clock.test")).expect("leaf");
@@ -699,7 +851,7 @@ fn validity_dates_follow_the_injected_clock() {
 
 #[test]
 fn a_leaf_never_outlives_its_root() {
-    let (minter, clock) = p256_minter(8);
+    let (minter, clock) = production_minter(8);
     // A year before the root ends, a full-length leaf would pass its end.
     let root_end = minter.authority().not_after();
     clock.set(root_end - Duration::days(100));
@@ -716,7 +868,7 @@ fn a_leaf_never_outlives_its_root() {
 
 #[test]
 fn a_client_trusting_only_the_root_accepts_a_minted_leaf() {
-    let (minter, clock) = p256_minter(8);
+    let (minter, clock) = production_minter(8);
     let shared: SharedClock = clock;
     let client = client_trusting(minter.authority().cert_der(), &shared);
     handshake(
@@ -734,7 +886,7 @@ fn a_client_trusting_only_the_root_accepts_a_minted_leaf() {
     .expect("SNI wins over the fallback");
 
     // A client that trusts a different root refuses.
-    let (other, _) = p256_minter(1);
+    let (other, _) = production_minter(1);
     let stranger = client_trusting(other.authority().cert_der(), &shared);
     let err = handshake(
         stranger,
@@ -750,7 +902,7 @@ fn a_client_trusting_only_the_root_accepts_a_minted_leaf() {
 
 #[test]
 fn a_bare_ip_target_gets_an_ip_leaf_from_the_connect_authority() {
-    let (minter, clock) = p256_minter(8);
+    let (minter, clock) = production_minter(8);
     let shared: SharedClock = clock;
     let client = client_trusting(minter.authority().cert_der(), &shared);
     let fallback = LeafName::from_authority(b"192.0.2.10:443").expect("authority");
@@ -772,7 +924,7 @@ fn a_bare_ip_target_gets_an_ip_leaf_from_the_connect_authority() {
 
 #[test]
 fn a_leaf_expires_by_the_clock_and_the_cache_mints_a_new_one() {
-    let (minter, clock) = p256_minter(8);
+    let (minter, clock) = production_minter(8);
     let shared: SharedClock = clock.clone();
     let name = dns("expiry.test");
     let first = minter.leaf(&name).expect("leaf");
@@ -816,7 +968,7 @@ fn a_leaf_expires_by_the_clock_and_the_cache_mints_a_new_one() {
 
 #[test]
 fn a_clock_set_back_before_not_before_mints_again() {
-    let (minter, clock) = p256_minter(8);
+    let (minter, clock) = production_minter(8);
     let name = dns("back.test");
     clock.set(START + Duration::days(10));
     let first = minter.leaf(&name).expect("leaf");
@@ -839,7 +991,7 @@ impl ResolvesServerCert for Fixed {
 
 #[test]
 fn invented_names_do_not_grow_the_cache_past_its_bound() {
-    let (minter, _clock) = p256_minter(32);
+    let (minter, _clock) = production_minter(32);
     for i in 0..1_000 {
         minter
             .leaf(&dns(&format!("invented-{i}.spray.test")))
@@ -865,7 +1017,7 @@ fn the_default_bound_is_about_two_thousand() {
 
 #[test]
 fn concurrent_requests_for_one_name_mint_once() {
-    let (minter, _clock) = p256_minter(64);
+    let (minter, _clock) = production_minter(64);
     let threads = 32;
     let barrier = Arc::new(Barrier::new(threads));
     // Collected so every thread is spawned before any is joined (the barrier
@@ -891,7 +1043,7 @@ fn concurrent_requests_for_one_name_mint_once() {
 
 #[test]
 fn spellings_of_one_host_share_one_leaf() {
-    let (minter, _clock) = p256_minter(8);
+    let (minter, _clock) = production_minter(8);
     let a = minter.leaf(&dns("Example.COM.")).expect("a");
     let b = minter
         .certified_key_for_server_name(b"example.com")
@@ -906,7 +1058,7 @@ fn spellings_of_one_host_share_one_leaf() {
 
 #[test]
 fn hostile_server_names_are_refused_before_minting() {
-    let (minter, _clock) = p256_minter(8);
+    let (minter, _clock) = production_minter(8);
     let long_label = format!("{}.test", "a".repeat(64));
     let long_name = format!("{}.test", ["abcdefghi"; 30].join("."));
     let huge = "a".repeat(5_000);
@@ -956,7 +1108,7 @@ fn hostile_server_names_are_refused_before_minting() {
 
 #[test]
 fn a_refused_sni_fails_the_handshake_without_falling_back() {
-    let (minter, _clock) = p256_minter(8);
+    let (minter, _clock) = production_minter(8);
     let resolver = minter.resolver(Some(dns("fallback.test")));
     assert!(matches!(
         resolver.name_for(Some("bad_.-x")),
@@ -999,7 +1151,7 @@ proptest! {
 
 fn shared_prop_minter() -> Arc<Minter> {
     static MINTER: OnceLock<Arc<Minter>> = OnceLock::new();
-    MINTER.get_or_init(|| p256_minter(16).0).clone()
+    MINTER.get_or_init(|| production_minter(16).0).clone()
 }
 
 // --- Determinism ----------------------------------------------------------
@@ -1061,7 +1213,10 @@ fn many_ed25519_leaves_all_have_one_length() {
 
 /// Serves minted leaves on loopback to curl, and to Chromium when
 /// `TEAPOT_CHROME` names a `chrome-headless-shell` binary (it must support
-/// `--dump-dom` and exit; Chrome's own `--headless=new` does not). Run with
+/// `--dump-dom` and exit; Chrome's own `--headless=new` does not). Chromium
+/// loads each page twice: with the root's key pinned, as `teapot browser` does,
+/// and with the root installed in its NSS database and nothing pinned, so that
+/// Chromium itself verifies the chain (this needs `certutil`). Run with
 /// `cargo test -p teapot-engine --lib ca::tests::real_chromium_and_curl -- --ignored`.
 #[test]
 #[ignore = "runs curl, and Chromium when TEAPOT_CHROME is set"]
@@ -1075,13 +1230,18 @@ fn real_chromium_and_curl_accept_leaves_for_a_name_and_a_bare_ip() {
     let clock = crate::clock::SystemClock::shared();
     let tmp = tempfile::tempdir().expect("tmp");
     let store = CaStore::at(tmp.path().join("ca"));
-    let keys = RingKeys::ecdsa_p256();
     let (ca, _) = store
-        .load_or_create(&subject(), &keys, &OsRandom, clock.now_utc())
+        .load_or_create(
+            &subject(),
+            &RingKeys::production_root(),
+            &OsRandom,
+            clock.now_utc(),
+        )
         .expect("ca");
     let spki =
         base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(ca.spki_der()));
-    let minter = minter_with(ca, clock, keys, OsRandom::shared(), 16);
+    let leaves = RingKeys::production_leaf();
+    let minter = minter_with(ca, clock, leaves, OsRandom::shared(), 16);
     // The fallback is what bn-3cn passes from `CONNECT 127.0.0.1:port`.
     let config = server_for(&minter, Some(ip(IpAddr::V4(Ipv4Addr::LOCALHOST))));
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
@@ -1137,26 +1297,71 @@ fn real_chromium_and_curl_accept_leaves_for_a_name_and_a_bare_ip() {
     }
 
     if let Some(chrome) = std::env::var_os("TEAPOT_CHROME") {
-        for url in &urls {
-            let profile = tempfile::tempdir().expect("profile");
-            let out = Command::new(&chrome)
-                .args([
-                    "--no-first-run",
-                    "--disable-background-networking",
-                    "--disable-component-update",
-                    "--disable-sync",
-                    "--dump-dom",
-                    // Loopback only: every other name fails to resolve.
-                    "--host-resolver-rules=MAP example.test 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-                ])
-                .arg(format!("--user-data-dir={}", profile.path().display()))
-                .arg(format!("--ignore-certificate-errors-spki-list={spki}"))
-                .arg(url)
+        chromium_verifies(&chrome, &urls, &cacert, &spki, tmp.path());
+    }
+}
+
+/// Loads each of `urls` in Chromium: with the root's key pinned, with the root
+/// installed in its NSS database, and with neither, which must fail.
+fn chromium_verifies(
+    chrome: &std::ffi::OsStr,
+    urls: &[String],
+    cacert: &std::path::Path,
+    spki: &str,
+    dir: &std::path::Path,
+) {
+    use std::process::Command;
+
+    // Two homes: one trusts the root, and one trusts nothing.
+    let [trusting, bare] = ["trusting", "bare"].map(|name| {
+        let db = dir.join(name).join(".pki/nssdb");
+        std::fs::create_dir_all(&db).expect("NSS directory");
+        let certutil = |args: &[&str]| {
+            let out = Command::new("certutil")
+                .arg("-d")
+                .arg(format!("sql:{}", db.display()))
+                .args(args)
                 .output()
-                .expect("chrome");
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            assert!(stdout.contains("teapot-ok"), "chrome {url}: {stdout}");
-            eprintln!("Chromium loaded {url}");
+                .expect("certutil");
+            assert!(out.status.success(), "certutil {args:?}: {out:?}");
+        };
+        certutil(&["-N", "--empty-password"]);
+        if name == "trusting" {
+            let cert = cacert.to_str().expect("UTF-8");
+            certutil(&["-A", "-n", "root", "-t", "C,,", "-i", cert]);
         }
+        dir.join(name)
+    });
+    let pin = format!("--ignore-certificate-errors-spki-list={spki}");
+    for (url, home, pin, loads) in urls.iter().flat_map(|url| {
+        [
+            (url, &bare, Some(&pin), true),
+            (url, &trusting, None, true),
+            // Shows that the two above mean something.
+            (url, &bare, None, false),
+        ]
+    }) {
+        let profile = tempfile::tempdir().expect("profile");
+        let out = Command::new(chrome)
+            .env("HOME", home)
+            .env_remove("XDG_DATA_HOME")
+            .args([
+                "--no-first-run",
+                "--disable-background-networking",
+                "--disable-component-update",
+                "--disable-sync",
+                "--dump-dom",
+                // Loopback only: every other name fails to resolve.
+                "--host-resolver-rules=MAP example.test 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+            ])
+            .arg(format!("--user-data-dir={}", profile.path().display()))
+            .args(pin)
+            .arg(url)
+            .output()
+            .expect("chrome");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let what = format!("{url}, home {}, pin {}", home.display(), pin.is_some());
+        assert_eq!(stdout.contains("teapot-ok"), loads, "{what}: {stdout}");
+        eprintln!("Chromium, {what}: loaded {loads}");
     }
 }

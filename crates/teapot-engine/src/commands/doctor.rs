@@ -64,7 +64,9 @@ use teapot_store::project::{Located, ProjectDir};
 use teapot_store::schema;
 
 use super::Offline;
+use super::ca::P256_ROOT_NOTE;
 use crate::ca::authority::CaStore;
+use crate::ca::key_type::KeyType;
 use crate::clock::{SharedClock, SystemClock};
 use crate::dispatch::SocksDispatch;
 use crate::engine::EngineCtx;
@@ -110,6 +112,8 @@ pub struct Outcome {
     pub detail: String,
     /// What to do about it; absent for ok.
     pub fix: Option<CommandLine>,
+    /// The type of the root's key, from the `ca` check only.
+    pub key_type: Option<KeyType>,
 }
 
 impl Outcome {
@@ -118,6 +122,7 @@ impl Outcome {
             status: CheckStatus::Ok,
             detail: one_line(&detail.into()),
             fix: None,
+            key_type: None,
         }
     }
 
@@ -126,6 +131,7 @@ impl Outcome {
             status: CheckStatus::Warn,
             detail: one_line(&detail.into()),
             fix: Some(fix.into()),
+            key_type: None,
         }
     }
 
@@ -134,7 +140,14 @@ impl Outcome {
             status: CheckStatus::Fail,
             detail: one_line(&detail.into()),
             fix: Some(fix.into()),
+            key_type: None,
         }
+    }
+
+    /// The same finding, with the type of the root's key.
+    const fn with_key_type(mut self, key_type: KeyType) -> Self {
+        self.key_type = Some(key_type);
+        self
     }
 
     /// The worst of several findings about one check: the worst status, every
@@ -158,6 +171,7 @@ impl Outcome {
             status,
             detail,
             fix,
+            key_type: parts.iter().find_map(|p| p.key_type),
         }
     }
 }
@@ -585,6 +599,7 @@ pub fn run_checks(cx: &DoctorCx, checks: &[&dyn Check]) -> Vec<DoctorCheck> {
                 ok: outcome.status != CheckStatus::Fail,
                 detail: outcome.detail,
                 fix: outcome.fix,
+                key_type: outcome.key_type.map(KeyType::name),
                 target: None,
             }
         })
@@ -1071,6 +1086,9 @@ fn read_header(path: &Path) -> Result<[u8; 100], String> {
 // -- CA
 
 /// The CA is present, loads with safe modes, and is not near its end.
+///
+/// It names the type of the root's key. That a root is P-256 is information: the
+/// check stays ok and the detail says how to change it (bn-1it7i).
 #[derive(Debug, Clone, Copy)]
 pub struct CertificateAuthority;
 
@@ -1109,6 +1127,7 @@ impl Check for CertificateAuthority {
         let now = cx.clock.now_utc();
         let not_after = ca.not_after();
         let days = (not_after - now).whole_days();
+        let key_type = ca.key_type();
         if days < 0 {
             return Outcome::fail(
                 format!(
@@ -1117,18 +1136,25 @@ impl Check for CertificateAuthority {
                     -days
                 ),
                 "teapot ca regenerate",
-            );
+            )
+            .with_key_type(key_type);
         }
         if days <= CA_WARN_DAYS {
             return Outcome::warn(
                 format!("the CA expires on {} ({days} days left)", not_after.date()),
                 "teapot ca regenerate",
-            );
+            )
+            .with_key_type(key_type);
         }
-        Outcome::ok(format!(
-            "the CA loads with safe modes and is valid until {} ({days} days)",
+        let mut detail = format!(
+            "the CA loads with safe modes and is valid until {} ({days} days); its key is {key_type}",
             not_after.date()
-        ))
+        );
+        if key_type == KeyType::EcdsaP256 {
+            detail.push_str(". ");
+            detail.push_str(P256_ROOT_NOTE);
+        }
+        Outcome::ok(detail).with_key_type(key_type)
     }
 }
 

@@ -152,6 +152,47 @@ pass the same gate.
 - Windows has no printed command and no check: you compare both fingerprints
   by hand.
 
+### The root's key
+
+teapot makes its root with an ECDSA P-384 key. Older versions made P-256 roots.
+`teapot ca show` and `teapot doctor` name the key type; in JSON it is `key_type`
+(`ecdsa-p384` or `ecdsa-p256`).
+
+A P-256 root keeps working, and teapot never replaces it by itself: every device
+that trusts it would stop trusting teapot. New roots use P-384 because a root is
+trusted for three years, and current guidance for CA keys is P-384 or stronger.
+The dates browsers have announced for P-256 CA keys (15 March 2027) are for public
+CAs. They do not cover a root you installed yourself
+([Chrome](https://blog.google/security/keeping-https-connections-safe-in-chrome/),
+[Edge](https://learn.microsoft.com/en-us/microsoft-edge/web-platform/site-impacting-changes),
+[Firefox](https://groups.google.com/a/mozilla.org/g/dev-security-policy/c/Hz2eddjL68c),
+[Apple](https://github.com/apple/apple-root-program/blob/main/policy.md); read on
+2026-12-24).
+
+To change a P-256 root to P-384:
+
+1. Run `teapot ca regenerate`. It prints the removal steps for the old root.
+2. On each device that trusts the old root, run those steps and check that each
+   prints `removed` or `not present`.
+3. Install the new root there: `teapot ca install`, or `teapot proxy setup` for a
+   phone.
+
+Do not leave out step 2. The old root stays trusted on a device until you remove
+it there, and whoever has its key can still forge certificates for that device. `teapot browser` needs none of this: it takes the new root at its next
+start.
+
+teapot does not make roots with a post-quantum key (ML-DSA), because not every
+client accepts one yet. As of 2026-12-24:
+
+| Client | A private root with an ML-DSA key |
+|---|---|
+| Chrome | Yes, since Chrome 150, June 2026 ([FAQ](https://googlechrome.github.io/chromerootprogram/cqrp/faq/)) |
+| Firefox | Only in Nightly; planned for Firefox 164, 26 January 2027 ([tracker](https://hadamard.com/post-quantum-tracker/firefox/)) |
+| Safari | No ([Cloudflare's list](https://developers.cloudflare.com/ssl/post-quantum-cryptography/pqc-support/)) |
+| Android apps | No documentation found |
+| OpenSSL, and curl built with it | Yes, since OpenSSL 3.5.0, 8 April 2025 ([changes](https://github.com/openssl/openssl/blob/openssl-3.5.5/CHANGES.md), [curl](https://pqc.directory/curl/)) |
+| rustls with aws-lc-rs | Yes, by default since 0.23.44, 7 September 2026 ([release](https://github.com/rustls/rustls/releases/tag/v/0.23.44)) |
+
 ### Regenerating the CA
 
 `teapot ca regenerate` does not revoke the old root. It replaces the files in

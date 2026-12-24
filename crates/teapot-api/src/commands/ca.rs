@@ -61,6 +61,10 @@ pub struct CaInfo {
     /// SHA-256 of the certificate's DER, as colon-separated hexadecimal. This
     /// is what browsers and `openssl x509 -fingerprint -sha256` show.
     pub fingerprint_sha256: String,
+    /// The root's key: `ecdsa-p384` (what teapot makes now), `ecdsa-p256` (what
+    /// it made before), or for a root you put there yourself `ecdsa-p521`,
+    /// `ed25519`, `rsa-<bits>` or `other`.
+    pub key_type: String,
     /// SHA-256 of the public key's DER (`SubjectPublicKeyInfo`), as
     /// colon-separated hexadecimal.
     pub spki_sha256: String,
@@ -104,8 +108,8 @@ impl Command for CaShow {
         "ca",
     )
     .about(
-        "Reports the interception root: subject, serial, SHA-256 fingerprints of the \
-         certificate and of its public key, validity, where its files are, and whether \
+        "Reports the interception root: subject, serial, key type, SHA-256 fingerprints of \
+         the certificate and of its public key, validity, where its files are, and whether \
          their modes and owner are safe. It never reads out the key. It does not create \
          the CA: the engine does that on first start (`teapot proxy start`).",
     )
@@ -479,8 +483,8 @@ impl Command for CaRegenerate {
         "regenerated",
     )
     .about(
-        "Creates a new root key and certificate and replaces the old ones. Every browser \
-         profile, device and tool that trusted the old root does not trust teapot's new \
+        "Creates a new root key (ECDSA P-384) and certificate and replaces the old ones. \
+         Every browser profile, device and tool that trusted the old root does not trust teapot's new \
          certificates until it trusts the new root (`teapot ca install`). This is NOT \
          revocation: the old root stays trusted wherever it was installed, and a copy of \
          the old key can still forge certificates there, until you remove the old root \
@@ -488,8 +492,8 @@ impl Command for CaRegenerate {
          under the CA directory in retired/ and prints the removal steps for exactly \
          that fingerprint (`teapot ca removal --certificate` prints them again later). It refuses \
          when the current certificate cannot be read, because the old root could then not be \
-         identified; `--force` replaces it anyway. Use it when the key may have leaked or the root \
-         has expired. \
+         identified; `--force` replaces it anyway. Use it when the key may have leaked, the root \
+         has expired, or to change a P-256 root to P-384. \
          A running engine switches to the new root at once. Needs `--yes` when not \
          interactive; `--dry-run` shows what would be replaced.",
     )

@@ -264,6 +264,13 @@ expression: pretty(schema)
             "description": "The check's name: `platform`, `reactor`, `directories`, `config`,\n`database`, `ca`, `engine`, `socks5`, `pass`, `disk`, `playpen`, `fds`.",
             "type": "string"
           },
+          "key_type": {
+            "description": "On the `ca` check, the type of the root's key, by the names `ca show`\nuses (`ecdsa-p384`, `ecdsa-p256`, ...). Absent from every other check,\nand when there is no root or it does not load.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "ok": {
             "description": "True unless the check failed: a warning does not make `doctor` fail.",
             "type": "boolean"

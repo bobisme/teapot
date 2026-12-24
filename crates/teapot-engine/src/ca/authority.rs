@@ -4,9 +4,15 @@
 //! The CA private key is the most sensitive file teapot owns: anyone who has it
 //! can intercept the user's TLS wherever the root is trusted. So:
 //!
-//! * It is generated locally ([`KeySource`]; production ECDSA P-256) and never
-//!   leaves the machine except through `ca export --with-key` (plan 13, bn-p77),
-//!   which reads it with [`CertificateAuthority::private_key_pem`].
+//! * It is generated locally ([`KeySource`]; production ECDSA P-384, see
+//!   [`RingKeys::production_root`](super::mint::RingKeys::production_root)) and
+//!   never leaves the machine except through `ca export --with-key` (plan 13,
+//!   bn-p77), which reads it with [`CertificateAuthority::private_key_pem`].
+//! * A root is only ever replaced by `ca regenerate`. Roots made before
+//!   bn-1it7i are P-256: they load, sign and export as before, and nothing
+//!   rewrites their files, because every device that trusts such a root would
+//!   stop trusting teapot. `doctor` and `ca show` name the key
+//!   ([`CertificateAuthority::key_type`]) and say how to change it.
 //! * The directory is created mode 0700 and the key file mode 0600 by the call
 //!   that creates them (no `chmod` afterwards, so there is no moment when either
 //!   is wider). Both files are written to a temporary name, synced and renamed,
@@ -48,7 +54,9 @@ use rustls::pki_types::CertificateDer;
 use teapot_core::dirs::{DirsError, Env, data_dir};
 use time::{Duration, OffsetDateTime};
 
+use super::key_type::KeyType;
 use super::mint::{KeySource, whole_seconds};
+use super::root_key::RootKey;
 use super::serial::{RandomError, Randomness, fixed_len_serial};
 
 /// Name of the CA directory under the data directory.
@@ -73,7 +81,8 @@ pub const ROOT_VALIDITY: Duration = Duration::days(3 * 365);
 /// How far before creation a new root's validity starts (client clock skew).
 pub const ROOT_BACKDATE: Duration = Duration::days(1);
 
-/// Largest key or certificate file read, in bytes. Ours are under 1 KiB.
+/// Largest key or certificate file read, in bytes. Ours, P-384 included, are
+/// about 1 KiB at most.
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 
 /// Organization of every root.
@@ -258,9 +267,10 @@ impl CaStore {
 
 /// The root certificate and its signing key, in memory.
 pub struct CertificateAuthority {
-    issuer: Issuer<'static, KeyPair>,
+    issuer: Issuer<'static, RootKey>,
     cert_der: CertificateDer<'static>,
     cert_pem: String,
+    key_type: KeyType,
     not_before: OffsetDateTime,
     not_after: OffsetDateTime,
 }
@@ -291,12 +301,15 @@ impl CertificateAuthority {
         params.not_before = now - ROOT_BACKDATE;
         params.not_after = now + ROOT_VALIDITY;
         let cert = params.self_signed(&key).map_err(CaError::Generate)?;
+        let key_type = x509_parser::parse_x509_certificate(cert.der())
+            .map_or(KeyType::Other, |(_, x509)| KeyType::of(&x509));
         Ok(Self {
+            key_type,
             cert_der: cert.der().clone(),
             cert_pem: cert.pem(),
             not_before: params.not_before,
             not_after: params.not_after,
-            issuer: Issuer::new(params, key),
+            issuer: Issuer::new(params, RootKey::new(key)),
         })
     }
 
@@ -321,18 +334,20 @@ impl CertificateAuthority {
         if x509.public_key().raw != key.subject_public_key_info().as_slice() {
             return Err(InvalidCa::Mismatch);
         }
+        let key_type = KeyType::of(&x509);
         let validity = x509.validity();
         let not_before = OffsetDateTime::from_unix_timestamp(validity.not_before.timestamp())
             .map_err(|_| InvalidCa::Certificate)?;
         let not_after = OffsetDateTime::from_unix_timestamp(validity.not_after.timestamp())
             .map_err(|_| InvalidCa::Certificate)?;
         drop(x509);
-        let issuer =
-            Issuer::from_ca_cert_der(&cert_der, key).map_err(|_| InvalidCa::Certificate)?;
+        let issuer = Issuer::from_ca_cert_der(&cert_der, RootKey::new(key))
+            .map_err(|_| InvalidCa::Certificate)?;
         Ok(Self {
             issuer,
             cert_pem: pem_of(&cert_der),
             cert_der,
+            key_type,
             not_before,
             not_after,
         })
@@ -357,6 +372,12 @@ impl CertificateAuthority {
         self.issuer.key().subject_public_key_info()
     }
 
+    /// The kind of the root's key, for `doctor`.
+    #[must_use]
+    pub const fn key_type(&self) -> KeyType {
+        self.key_type
+    }
+
     /// Start of the root's validity.
     #[must_use]
     pub const fn not_before(&self) -> OffsetDateTime {
@@ -374,11 +395,11 @@ impl CertificateAuthority {
     /// key file here. Never log it.
     #[must_use]
     pub fn private_key_pem(&self) -> SecretPem {
-        SecretPem(self.issuer.key().serialize_pem())
+        SecretPem(self.issuer.key().pair().serialize_pem())
     }
 
     /// The signer for leaves.
-    pub(super) const fn issuer(&self) -> &Issuer<'static, KeyPair> {
+    pub(super) const fn issuer(&self) -> &Issuer<'static, RootKey> {
         &self.issuer
     }
 }

@@ -58,7 +58,8 @@ Playwright's install when present).
   private mount namespace and uses `/mnt/XXXXXX` as `XDG_CACHE_HOME`; the host's `/mnt` is not
   touched. The checkout and the Chromium must not be under `/mnt` (the lab says so if they are).
 - It needs: Chromium (Playwright's `~/.cache/ms-playwright`, or on `PATH`), cargo-nextest,
-  `unshare` and `ip` (util-linux, iproute2), `curl`.
+  `unshare` and `ip` (util-linux, iproute2), `curl`, `certutil` (nss; libnss3-tools on Debian and
+  Ubuntu).
 - **Which Chromium (bn-3lki).** Teapot's discovery (`crates/teapot-engine/src/browser/discover.rs`)
   takes a browser on `PATH` (the first of `chromium`, `chromium-browser`, `google-chrome`, ...,
   `microsoft-edge`) before Playwright's cache, and most tests inherit the script's `PATH`. So on

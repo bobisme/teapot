@@ -779,6 +779,7 @@ fn outcome(status: CheckStatus, detail: impl Into<String>, fix: Option<CommandLi
         status,
         detail: detail.into(),
         fix,
+        key_type: None,
     }
 }
 

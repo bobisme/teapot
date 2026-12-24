@@ -43,11 +43,11 @@ Global options:
 
 Runs independent checks and reports each as ok, warn or fail with a one-line
 finding and a fix: platform and kernel, the I/O reactor, directories and their
-modes, config.toml (ranges included), the project database, the CA (modes and
-expiry), whether an engine holds the project and answers, SOCKS5 availability
-and listener exposure, the pass file (from `TEAPOT_PASS` or `[pass] path` in
-config.toml), free disk space against the budget, playpen, and the
-file-descriptor limit against the connection cap.
+modes, config.toml (ranges included), the project database, the CA (modes,
+expiry and key type), whether an engine holds the project and answers, SOCKS5
+availability and listener exposure, the pass file (from `TEAPOT_PASS` or
+`[pass] path` in config.toml), free disk space against the budget, playpen, and
+the file-descriptor limit against the connection cap.
 
 Without `--target` it changes nothing, uses no network and works with or without
 an engine. The registry classifies an actual target invocation as mutating and
@@ -79,7 +79,8 @@ spends nothing. Exits 0 when no check failed and 3 when one did (warnings do not
 fail).
 
 With --json each installation check has `id`, `status`, `ok`, `detail` and
-`fix`; the target row also has a structured `target` report.
+`fix`; the `ca` row also has `key_type`, and the target row a structured
+`target` report.
 
 Examples:
   # Check everything

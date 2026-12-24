@@ -59,6 +59,7 @@ use super::Offline;
 use crate::ca::authority::{
     CERT_MODE, CaError, CaStore, CaSubject, CertificateAuthority, DIR_MODE, KEY_MODE,
 };
+use crate::ca::key_type::KeyType;
 use crate::ca::mint::RingKeys;
 use crate::ca::serial::OsRandom;
 use crate::clock::{SharedClock, SystemClock};
@@ -69,6 +70,10 @@ const MAX_FILE_BYTES: u64 = 64 * 1024;
 /// The name under which the root is stored in NSS databases.
 const NSS_NICKNAME: &str = "teapot interception root";
 // A root is installed under `NSS_NICKNAME` plus the start of its fingerprint.
+
+/// Said about a P-256 root by `ca show` and `doctor`. It is information: teapot
+/// uses the root as before, and only `ca regenerate` replaces it.
+pub(super) const P256_ROOT_NOTE: &str = "New roots use ECDSA P-384, because a root is trusted for years and current guidance for CA keys is P-384 or stronger. teapot keeps using this root until you replace it: run `teapot ca regenerate`, then on each device remove the old root and install the new one";
 
 /// What the handlers need from their surroundings; see the module docs.
 pub trait CaHost: Sync {
@@ -286,6 +291,7 @@ struct CertFacts {
     subject: String,
     serial: String,
     fingerprint: String,
+    key_type: KeyType,
     spki: String,
     spki_pin: String,
     not_before: OffsetDateTime,
@@ -329,6 +335,7 @@ impl CertFacts {
             subject: x509.subject().to_string(),
             serial: x509.raw_serial_as_string(),
             fingerprint: fingerprint(der),
+            key_type: KeyType::of(&x509),
             spki: colon_hex(&spki),
             spki_pin: STANDARD.encode(spki),
             not_before: at(validity.not_before)?,
@@ -509,6 +516,7 @@ fn show(host: &impl CaHost) -> Result<Reply<CaInfo>, CommandError> {
         subject: facts.subject.clone(),
         serial: facts.serial.clone(),
         fingerprint_sha256: facts.fingerprint.clone(),
+        key_type: facts.key_type.name(),
         spki_sha256: facts.spki.clone(),
         spki_pin: facts.spki_pin.clone(),
         not_before: rfc3339(facts.not_before)?,
@@ -524,6 +532,13 @@ fn show(host: &impl CaHost) -> Result<Reply<CaInfo>, CommandError> {
         files,
     };
     let mut reply = Reply::new(info);
+    if facts.key_type == KeyType::EcdsaP256 {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "p256-root",
+            format!("The root's key is ECDSA P-256. {P256_ROOT_NOTE}"),
+        ));
+    }
     if !safe || reply.value.expired || !reply.value.usable {
         reply = reply.advise(Advice::new(
             AdviceLevel::Warn,
@@ -1051,7 +1066,12 @@ fn regenerate(
     };
     let now = host.clock().now_utc();
     let ca = store
-        .regenerate(&host.subject(), &RingKeys::ecdsa_p256(), &OsRandom, now)
+        .regenerate(
+            &host.subject(),
+            &RingKeys::production_root(),
+            &OsRandom,
+            now,
+        )
         .map_err(CaCommandError::from)?;
     let current = CertFacts::from_der(&store.cert_path(), ca.cert_der().as_ref())?.summary()?;
     let engine_updated = host.adopt(&Arc::new(ca));

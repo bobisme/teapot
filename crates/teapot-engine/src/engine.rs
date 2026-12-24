@@ -1141,7 +1141,7 @@ pub fn run(
     let ca_subject = CaSubject::new(&user);
     let (ca, ca_created) = ca_store.load_or_create(
         &ca_subject,
-        &RingKeys::ecdsa_p256(),
+        &RingKeys::production_root(),
         &OsRandom,
         clock.now_utc(),
     )?;

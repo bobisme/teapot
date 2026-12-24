@@ -352,7 +352,7 @@ Versions current on crates.io on 2026-11-18. Pin the two pre-1.0 libraries exact
 |---|---|---|
 | Async runtime, TCP, DNS, timers, channels, signals | `asupersync =0.6.2` | Features: `tls`, `tls-native-roots`, `compression`; never `simd-intrinsics`. Confirmed in spikes 1, 3 and 4. Set the worker count and the listener backlog explicitly (5.4) |
 | TLS | `rustls 0.23` (aws-lc-rs since bn-3mmjy, for the post-quantum key exchange; ring before) through asupersync's `TlsAcceptor` / `TlsConnector` | Both accept a raw rustls config and any stream (confirmed, spike 1). teapot builds its own `ClientConfig` (6.3). The provider comes from `teapot_tls::provider` alone |
-| Certificates | `rcgen 0.14` | CA and leaf minting; about 44 µs per leaf |
+| Certificates | `rcgen 0.14` | CA and leaf minting; about 0.1 ms per leaf |
 | TUI | Every `ftui-*` crate pinned `=0.7.0`, with `ftui-runtime/native-backend`; not the `ftui` facade, whose default features pull in crossterm | Newest release that builds on stable (1.2); confirmed under load in spike 2. `ftui-extras` features `syntax` and `clipboard`; `ftui-core` feature `serde` for the TOML keymap; `ftui-harness =0.7.0` as a dev-dependency (it brings crossterm and proptest into the test build only). `theme` not checked |
 | Lua | `mlua 0.12`, features `lua54`, `vendored`, `serialize` (an alias for `serde`) | Builds on stable; Lua compiled in, no system dependency. Not `send` (each state stays on its own thread) and not `async` (coroutines are driven with `Thread::resume`); spike 3 |
 | Storage | `rusqlite 0.43`, bundled, with FTS5 | Used directly on our own thread, not through asupersync |
@@ -445,8 +445,8 @@ Connection handling:
 
 Certificates:
 
-- CA generated on first run in `~/.local/share/teapot/ca/`, key mode 0600, ECDSA P-256. `teapot ca show|export|install|regenerate`.
-- Leaf certificates are ECDSA P-256, minted in about 44 µs (spike 1), and built to what current browsers accept: a subject alternative name (DNS or IP), not a CA, server-authentication usage, start time backdated a day for clock skew, valid for under 398 days, and a fixed-length 20-byte serial (rcgen's default serial is one byte shorter about 1 time in 128). They are cached in memory by name in a bounded least-recently-used cache (about 2,000 entries), so a client cannot grow it without limit by inventing names. A cache miss is not a performance problem.
+- CA generated on first run in `~/.local/share/teapot/ca/`, key mode 0600, ECDSA P-384 (bn-1it7i; P-256 before, and such a root is kept until `ca regenerate`). `teapot ca show|export|install|regenerate`.
+- Leaf certificates are ECDSA P-256, minted in about 0.1 ms under the P-384 root (44 µs under P-256, spike 1), and built to what current browsers accept: a subject alternative name (DNS or IP), not a CA, server-authentication usage, start time backdated a day for clock skew, valid for under 398 days, and a fixed-length 20-byte serial (rcgen's default serial is one byte shorter about 1 time in 128). They are cached in memory by name in a bounded least-recently-used cache (about 2,000 entries), so a client cannot grow it without limit by inventing names. A cache miss is not a performance problem.
 - The minter takes its key algorithm and its clock as parameters, so lab tests can use Ed25519 and virtual time (section 14).
 - `http://teapot.invalid/` served through the proxy offers the CA for download with per-platform instructions (mitmproxy's `mitm.it` idea). It answers `GET` and `HEAD` only and is off in reverse mode, where it could shadow the target.
 

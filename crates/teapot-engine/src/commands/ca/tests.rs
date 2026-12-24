@@ -30,6 +30,7 @@ use time::macros::datetime;
 use super::CaHost;
 use crate::ca::authority::{CaStore, CaSubject, CertificateAuthority};
 use crate::ca::mint::{LeafName, RingKeys};
+use crate::ca::old_root;
 use crate::ca::resolver::{Minter, MinterParts};
 use crate::ca::serial::OsRandom;
 use crate::clock::{Clock, SharedClock};
@@ -56,6 +57,7 @@ struct TestHost {
     /// Whether this host stands for an engine with a minter to swap.
     engine: bool,
     last_adopted: Mutex<Option<Arc<CertificateAuthority>>>,
+    now: OffsetDateTime,
 }
 
 impl TestHost {
@@ -65,6 +67,7 @@ impl TestHost {
             adopted: AtomicUsize::new(0),
             engine: false,
             last_adopted: Mutex::new(None),
+            now: NOW,
         }
     }
 
@@ -76,8 +79,23 @@ impl TestHost {
     fn with_ca() -> Self {
         let host = Self::new();
         host.store()
-            .load_or_create(&host.subject(), &RingKeys::ecdsa_p256(), &OsRandom, NOW)
+            .load_or_create(
+                &host.subject(),
+                &RingKeys::production_root(),
+                &OsRandom,
+                NOW,
+            )
             .expect("create");
+        host
+    }
+
+    /// A P-256 root made before new roots were P-384.
+    fn with_old_ca() -> Self {
+        let host = Self {
+            now: old_root::MADE,
+            ..Self::new()
+        };
+        old_root::install(&host.store());
         host
     }
 
@@ -94,7 +112,7 @@ impl CaHost for TestHost {
         Ok(self.store())
     }
     fn clock(&self) -> SharedClock {
-        Arc::new(FixedClock(NOW))
+        Arc::new(FixedClock(self.now))
     }
     fn subject(&self) -> CaSubject {
         CaSubject::new("test")
@@ -294,6 +312,90 @@ fn show_reports_the_ca_and_snapshots() {
     assert!(
         sink.records().is_empty(),
         "a read-only level 1 command is not audited"
+    );
+}
+
+/// The advice of kind `kind` in an envelope.
+fn advice<'a>(envelope: &'a Value, kind: &str) -> Option<&'a Value> {
+    envelope["advice"]
+        .as_array()
+        .expect("advice")
+        .iter()
+        .find(|a| a["type"] == kind)
+}
+
+#[test]
+fn show_names_the_key_type_and_says_how_to_change_a_p256_root() {
+    let sink = Arc::new(MemorySink::new());
+    let registry = registry(&sink);
+    let new = TestHost::with_ca();
+    let envelope = ok(&registry, &new, "ca.show", json!({}), Confirmation::None);
+    assert_eq!(envelope["ca"]["key_type"], "ecdsa-p384");
+    assert_eq!(advice(&envelope, "p256-root"), None);
+
+    let old = TestHost::with_old_ca();
+    let envelope = ok(&registry, &old, "ca.show", json!({}), Confirmation::None);
+    assert_eq!(envelope["ca"]["key_type"], "ecdsa-p256");
+    assert_eq!(envelope["ca"]["usable"], true);
+    let note = advice(&envelope, "p256-root").expect("the note");
+    assert_eq!(note["level"], "info", "information, not a warning");
+    let text = note["message"].as_str().expect("message");
+    assert!(text.contains("`teapot ca regenerate`"), "{text}");
+    assert!(
+        text.contains("remove the old root and install the new one"),
+        "{text}"
+    );
+    assert_eq!(advice(&envelope, "ca-needs-attention"), None);
+}
+
+#[test]
+fn only_regenerate_changes_the_files_of_a_p256_root() {
+    let host = TestHost::with_old_ca();
+    let sink = Arc::new(MemorySink::new());
+    let registry = registry(&sink);
+    let dir = host.store().dir().to_owned();
+    let before = old_root::files(&dir);
+    for (command, args) in [
+        ("ca.show", json!({})),
+        ("ca.install", json!({})),
+        ("ca.removal", json!({})),
+        ("ca.regenerate", json!({"dry_run": true})),
+    ] {
+        ok(&registry, &host, command, args, Confirmation::None);
+        assert_eq!(old_root::files(&dir), before, "{command}");
+    }
+    let exported = ok(&registry, &host, "ca.export", json!({}), Confirmation::None);
+    assert_eq!(exported["export"]["pem"], old_root::CERT_PEM);
+    assert_eq!(old_root::files(&dir), before, "ca.export");
+
+    let envelope = ok(
+        &registry,
+        &host,
+        "ca.regenerate",
+        json!({}),
+        Confirmation::Yes,
+    );
+    let shown = ok(&registry, &host, "ca.show", json!({}), Confirmation::None);
+    assert_eq!(shown["ca"]["key_type"], "ecdsa-p384");
+    // The old certificate is kept as it was, and the reply says to remove it
+    // from the trust stores and how.
+    let result = &envelope["regenerated"];
+    let retired = result["retired_certificate"].as_str().expect("retired");
+    assert_eq!(
+        fs::read_to_string(retired).expect("retired file"),
+        old_root::CERT_PEM
+    );
+    let warning = advice(&envelope, "old-root-still-trusted").expect("warning");
+    assert_eq!(warning["level"], "warn");
+    assert!(
+        warning["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("Remove the old root from every store")),
+        "{warning}"
+    );
+    assert!(
+        result["removal"].as_array().is_some_and(|r| !r.is_empty()),
+        "{result}"
     );
 }
 

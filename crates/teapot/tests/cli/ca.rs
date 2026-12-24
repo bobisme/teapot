@@ -12,6 +12,10 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
+use teapot_engine::ca::authority::{CaStore, CaSubject};
+use teapot_engine::ca::mint::RingKeys;
+use teapot_engine::ca::serial::OsRandom;
+use teapot_engine::clock::{Clock as _, SystemClock};
 
 /// A temporary home: the child sees only this.
 struct Home(tempfile::TempDir);
@@ -258,4 +262,84 @@ fn an_unsafe_key_mode_shows_as_unsafe() {
     let value = home.json(&["ca", "show"]);
     assert_eq!(value["ca"]["safe"], false);
     assert_eq!(value["ca"]["usable"], false);
+}
+
+/// Starts an engine for a project in `home`, runs `during`, and stops it.
+fn with_engine(home: &Home, during: impl FnOnce()) {
+    let run = home.path().join("run");
+    fs::create_dir_all(&run).expect("run directory");
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).expect("chmod");
+    let project = home.path().join("p");
+    let project = project.to_str().expect("utf-8");
+    let out = home.run(&[
+        "--project",
+        project,
+        "proxy",
+        "start",
+        "--detach",
+        "--listen",
+        "127.0.0.1:0",
+    ]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    during();
+    let out = home.run(&["--project", project, "proxy", "stop"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    teapot_test_support::procs::wait_none_left(home.path(), std::time::Duration::from_secs(60))
+        .expect("the engine is gone");
+}
+
+#[test]
+fn the_first_engine_start_makes_a_p384_root() {
+    let home = Home::new();
+    with_engine(&home, || {
+        assert_eq!(home.json(&["ca", "show"])["ca"]["key_type"], "ecdsa-p384");
+    });
+}
+
+/// A root made before new roots were P-384. (Made here and not read from the
+/// engine's fixture, because the binary reads the real clock.)
+#[test]
+fn an_engine_keeps_a_p256_root_and_only_regenerate_replaces_it() {
+    let home = Home::new();
+    let store = CaStore::at(home.ca_dir());
+    store
+        .regenerate(
+            &CaSubject::new("tester"),
+            &RingKeys::ecdsa_p256(),
+            &OsRandom,
+            SystemClock::shared().now_utc(),
+        )
+        .expect("P-256 root");
+    let files = || {
+        [store.key_path(), store.cert_path()].map(|path| {
+            let meta = fs::metadata(&path).expect("meta");
+            (
+                fs::read(&path).expect("read"),
+                meta.permissions().mode(),
+                meta.modified().expect("mtime"),
+            )
+        })
+    };
+    let before = files();
+    with_engine(&home, || {
+        assert_eq!(home.json(&["ca", "show"])["ca"]["key_type"], "ecdsa-p256");
+        // `json` asserts that doctor exits 0.
+        let doctor = home.json(&["doctor"]);
+        let row = doctor["checks"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["id"] == "ca"))
+            .expect("the ca check");
+        assert_eq!(row["status"], "ok", "{row}");
+        assert_eq!(row["key_type"], "ecdsa-p256", "{row}");
+        let text = stdout(&home.run(&["ca", "show"]));
+        assert!(text.contains("ecdsa-p256"), "{text}");
+    });
+    assert_eq!(files(), before, "an engine start and stop changed the root");
+
+    let replaced = home.json(&["ca", "regenerate", "--yes"]);
+    assert_eq!(home.json(&["ca", "show"])["ca"]["key_type"], "ecdsa-p384");
+    let retired = replaced["regenerated"]["retired_certificate"]
+        .as_str()
+        .expect("the old certificate is kept");
+    assert_eq!(fs::read(retired).expect("retired"), before[1].0);
 }

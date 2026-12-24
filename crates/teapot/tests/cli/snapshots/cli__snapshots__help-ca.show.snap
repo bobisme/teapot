@@ -35,10 +35,10 @@ Global options:
                             engine pipe); --project is then the remote directory
                             (teapot guide remote)
 
-Reports the interception root: subject, serial, SHA-256 fingerprints of the
-certificate and of its public key, validity, where its files are, and whether
-their modes and owner are safe. It never reads out the key. It does not create
-the CA: the engine does that on first start (`teapot proxy start`).
+Reports the interception root: subject, serial, key type, SHA-256 fingerprints
+of the certificate and of its public key, validity, where its files are, and
+whether their modes and owner are safe. It never reads out the key. It does not
+create the CA: the engine does that on first start (`teapot proxy start`).
 
 Examples:
   # Show the CA

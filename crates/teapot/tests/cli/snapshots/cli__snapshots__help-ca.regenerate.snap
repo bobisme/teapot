@@ -38,9 +38,9 @@ Global options:
                             engine pipe); --project is then the remote directory
                             (teapot guide remote)
 
-Creates a new root key and certificate and replaces the old ones. Every browser
-profile, device and tool that trusted the old root does not trust teapot's new
-certificates until it trusts the new root (`teapot ca install`).
+Creates a new root key (ECDSA P-384) and certificate and replaces the old ones.
+Every browser profile, device and tool that trusted the old root does not trust
+teapot's new certificates until it trusts the new root (`teapot ca install`).
 
 This is NOT revocation: the old root stays trusted wherever it was installed,
 and a copy of the old key can still forge certificates there, until you remove
@@ -52,8 +52,8 @@ in retired/ and prints the removal steps for exactly that fingerprint
 
 It refuses when the current certificate cannot be read, because the old root
 could then not be identified; `--force` replaces it anyway. Use it when the key
-may have leaked or the root has expired. A running engine switches to the new
-root at once.
+may have leaked, the root has expired, or to change a P-256 root to P-384. A
+running engine switches to the new root at once.
 
 Needs `--yes` when not interactive; `--dry-run` shows what would be replaced.
 
