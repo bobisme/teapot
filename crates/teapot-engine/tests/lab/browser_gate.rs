@@ -3,11 +3,15 @@
 //!
 //! A `teapot browser` session (`browser::launch::Session`, the product's
 //! launch path) runs Playwright's Chromium against a stand-in proxy that
-//! records, for each request it reads, whether the session's
-//! [`SandboxGate`] was open at that moment. The normal path must still
-//! work: the gate opens on the blank page's renderer, the page loads, and
-//! not one request for the target reached the proxy before the gate
-//! opened. Headed runs only with a display.
+//! records, for each request it reads, the session's [`SandboxGate`] epoch
+//! at that moment. The normal path must still work: the gate opens on the
+//! blank page's renderer, the page loads, and not one request for the target
+//! reached the proxy before the gate opened. Headed runs only with a display.
+//!
+//! The gate closes with the browser, and this proxy is not gated, so it can
+//! still read a request (the page's favicon) after that (bn-1d9kw). Such a
+//! request is not one from before the gate opened: the epoch tells the two
+//! apart, `is_open` does not.
 //!
 //! The deterministic tests of the gate (no renderer yet, an unsandboxed
 //! renderer, the order of `DevTools` commands) are in
@@ -36,9 +40,9 @@ use crate::crawl_driver::real::disk_tempdir;
 const TARGET: &str = "http://gate.test/";
 const PAGE: &str = "<!doctype html><title>gated</title><p>ok</p>";
 
-/// Each request line the stand-in proxy read, and whether the gate was open
-/// then.
-type Seen = Arc<Mutex<Vec<(String, bool)>>>;
+/// Each request line the stand-in proxy read, and the gate's epoch then
+/// ([`SandboxGate::epoch`]): 0 until the gate first opens, never 0 again.
+type Seen = Arc<Mutex<Vec<(String, u64)>>>;
 
 /// A stand-in proxy on loopback: answers a GET for [`TARGET`] with
 /// [`PAGE`], anything else with `403`.
@@ -62,7 +66,7 @@ fn proxy(gate: &SandboxGate) -> (SocketAddr, Seen) {
                     if reader.read_line(&mut first).unwrap_or(0) == 0 {
                         return;
                     }
-                    let open = gate.is_open();
+                    let epoch = gate.epoch();
                     loop {
                         let mut line = String::new();
                         if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
@@ -73,7 +77,7 @@ fn proxy(gate: &SandboxGate) -> (SocketAddr, Seen) {
                     record
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
-                        .push((first.clone(), open));
+                        .push((first.clone(), epoch));
                     let mut out = &stream;
                     let reply = if first.starts_with(&format!("GET {TARGET} ")) {
                         format!(
@@ -142,18 +146,22 @@ fn spec(
     }
 }
 
-/// Every request for the target came after the gate opened; returns how
-/// many there were.
+/// Every request for the target came after the gate opened, and the page's
+/// own while it was open; returns how many there were.
 fn target_requests_after_the_gate(seen: &Seen) -> usize {
     let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    let target: Vec<&(String, bool)> = seen
+    let target: Vec<&(String, u64)> = seen
         .iter()
         .filter(|(l, _)| l.contains("gate.test"))
         .collect();
-    for (line, open) in &target {
-        assert!(
-            *open,
+    for (line, epoch) in &target {
+        assert_ne!(
+            *epoch, 0,
             "{line} reached the proxy before the gate opened: {seen:?}"
+        );
+        assert!(
+            SandboxGate::epoch_open(*epoch) || !line.starts_with(&format!("GET {TARGET} ")),
+            "{line} reached the proxy after the gate closed: {seen:?}"
         );
     }
     target.len()
