@@ -98,13 +98,14 @@ impl Reached {
                 "forward_paused": matches!(policy, StopPolicy::ForwardPaused),
             });
             let (mut connection, _handle) = self.endpoint.dial()?;
-            let result = connection.call_until(
+            let answer = connection.call_until(
                 teapot_api::commands::proxy::STOP,
                 &args,
                 Confirmation::None,
                 &mut NoItems,
                 deadline,
-            )?;
+            );
+            let result = proxy::stop_answer(answer, &found.holder.instance)?;
             proxy::finish_stop_until(&self.dir, &found, deadline, timeout, result)?;
         }
         self.wait_for_launcher(deadline)

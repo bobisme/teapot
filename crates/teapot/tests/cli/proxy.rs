@@ -1394,7 +1394,16 @@ fn an_enforced_foreground_start_prints_its_items_then_one_final_envelope() {
 
 /// A stub engine: it may answer `proxy stop`, but never exits.
 struct Stub {
-    stall_reply: bool,
+    reply: StubReply,
+}
+
+/// How a [`Stub`] answers `proxy stop`.
+#[derive(Clone, Copy)]
+enum StubReply {
+    Accepted,
+    Never,
+    /// As an engine that is already far into its end (bn-2b6i8).
+    Stopping,
 }
 
 impl Handler<Stub> for ProxyStop {
@@ -1402,10 +1411,14 @@ impl Handler<Stub> for ProxyStop {
         ctx: &Stub,
         _args: ProxyStopArgs,
     ) -> impl Future<Output = Result<Reply<ProxyStopped>, CommandError>> + Send {
-        let stall_reply = ctx.stall_reply;
+        let reply = ctx.reply;
         async move {
-            if stall_reply {
-                return std::future::pending().await;
+            match reply {
+                StubReply::Accepted => {}
+                StubReply::Never => return std::future::pending().await,
+                StubReply::Stopping => {
+                    return Err(CommandError::system("engine-stopping", "stopping"));
+                }
             }
             Ok(Reply::new(ProxyStopped {
                 was_running: true,
@@ -1428,7 +1441,7 @@ struct StubEngine {
 }
 
 impl StubEngine {
-    fn start(world: &World, stall_reply: bool) -> Self {
+    fn start(world: &World, reply: StubReply) -> Self {
         let out = world.run(&["projects", "init"]);
         assert_eq!(code(&out), 0, "{}", stderr(&out));
         let dir = world.dir();
@@ -1461,7 +1474,7 @@ impl StubEngine {
                         .serve(
                             &cx,
                             Arc::new(registry),
-                            Arc::new(Stub { stall_reply }),
+                            Arc::new(Stub { reply }),
                             now,
                             ServerConfig::default(),
                             shutdown,
@@ -1490,8 +1503,19 @@ impl Drop for StubEngine {
 
 #[test]
 fn a_stop_the_engine_accepts_but_never_finishes_is_exit_2_with_the_fix() {
+    a_stop_that_never_ends(StubReply::Accepted);
+}
+
+/// bn-2b6i8: the stop is asked for again while the engine is ending and takes
+/// no more commands. It is waited for all the same.
+#[test]
+fn a_stop_of_an_engine_that_is_already_stopping_waits_for_its_end() {
+    a_stop_that_never_ends(StubReply::Stopping);
+}
+
+fn a_stop_that_never_ends(reply: StubReply) {
     let world = World::new();
-    let stub = StubEngine::start(&world, false);
+    let stub = StubEngine::start(&world, reply);
     let (exit, refused) = world.json(&["proxy", "stop", "--timeout", "1"]);
     assert_eq!(exit, 2, "{refused:#}");
     assert_eq!(
@@ -1514,7 +1538,7 @@ fn a_stop_the_engine_accepts_but_never_finishes_is_exit_2_with_the_fix() {
 #[test]
 fn stop_timeout_bounds_the_control_rpc_that_never_replies() {
     let world = World::new();
-    let stub = StubEngine::start(&world, true);
+    let stub = StubEngine::start(&world, StubReply::Never);
     let (exit, refused) = world.json(&["proxy", "stop", "--timeout", "1"]);
     assert_eq!(exit, 2, "{refused:#}");
     assert_eq!(

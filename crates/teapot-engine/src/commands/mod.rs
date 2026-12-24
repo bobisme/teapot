@@ -704,6 +704,7 @@ pub fn engine_registry(engine: &EngineCtx) -> Result<Registry<EngineCtx>, Regist
     for register in ENGINE {
         register(&mut registry)?;
     }
+    registry.set_in_flight(engine.audited.clone());
     // bn-1922t: first, since what follows may read the project by its path.
     registry.add_middleware(moved::MovedProject {
         project: engine.project.clone(),

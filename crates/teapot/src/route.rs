@@ -301,13 +301,14 @@ impl Backend for RemoteBackend {
             // engine's answer, within the same deadline.
             let timeout = serde_json::from_value::<proxy_api::ProxyStopArgs>(args.clone())
                 .map_or(proxy_api::DEFAULT_STOP_TIMEOUT_SECS, |value| value.timeout);
-            return self.connection.call_until(
+            let answer = self.connection.call_until(
                 &call.command,
                 &args,
                 call.confirmation,
                 items,
                 proxy::stop_deadline(timeout),
             );
+            return proxy::stop_answer(answer, &self.connection.welcome().instance);
         }
         let mut envelope = self
             .connection
@@ -383,13 +384,14 @@ fn call_engine(
             let timeout = serde_json::from_value::<proxy_api::ProxyStopArgs>(args.clone())
                 .map_or(proxy_api::DEFAULT_STOP_TIMEOUT_SECS, |value| value.timeout);
             let deadline = proxy::stop_deadline(timeout);
-            let envelope = found.connection.call_until(
+            let answer = found.connection.call_until(
                 &call.command,
                 &args,
                 call.confirmation,
                 items,
                 deadline,
-            )?;
+            );
+            let envelope = proxy::stop_answer(answer, &found.holder.instance)?;
             return proxy::finish_stop_until(dir, found, deadline, timeout, envelope);
         }
         let envelope = found

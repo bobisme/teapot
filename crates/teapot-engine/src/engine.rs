@@ -71,7 +71,7 @@ use asupersync::Cx;
 use asupersync::runtime::RuntimeHandle;
 use asupersync::signal::{ShutdownController, ShutdownReceiver, SignalKind, signal};
 use serde::Serialize;
-use teapot_api::registry::{CommandError, RegistryError};
+use teapot_api::registry::{CommandError, InFlight, RegistryError};
 use teapot_api::socket::dir::{BadProjectKey, ProjectKey, SocketDirError, SocketPaths};
 use teapot_api::socket::handshake::EngineIdentity;
 use teapot_api::socket::protocol::DirectoryId;
@@ -515,6 +515,8 @@ pub struct EngineCtx {
     pub bus: EventBus,
     /// Capture to the store: state, writer numbers, senders.
     pub capture: CaptureHandle,
+    /// The audited commands that run now (bn-2b6i8).
+    pub audited: InFlight,
     /// The connections' minter, swapped by `ca regenerate`.
     pub minter: Arc<MinterSlot>,
     /// The CA's location.
@@ -1651,6 +1653,7 @@ pub fn run(
     let websocket_inject = crate::websocket::inject::Registry::default();
     let engine_ctx = Arc::new_cyclic(|weak| EngineCtx {
         self_ref: weak.clone(),
+        audited: InFlight::default(),
         mutations,
         decoded_body_cache: Arc::default(),
         instance: instance.clone(),
@@ -1948,6 +1951,11 @@ pub fn run(
         // notes/m1-region-overhead.md: a region per connection costs 54 %.
         regions: RegionMode::Shared,
     };
+    let rows_within = if enforced.is_some() {
+        ENFORCED_ROWS_WAIT
+    } else {
+        ROWS_WAIT
+    };
     // bn-2bfz: `teapot browser` sessions open listeners like this one.
     engine_ctx.browser.install(
         Arc::clone(&conn_ctx),
@@ -2175,6 +2183,21 @@ pub fn run(
         // still runs (`crate::sessions::Sessions::stop`; nothing sends now).
         lua_ctx.sessions.sessions().stop();
         watched_end.step();
+        // bn-2b6i8: a command writes its audit row once its handler has
+        // returned, and `proxy stop` returns only after it has asked for this
+        // end. The jobs, sends and browser sessions that a command may wait
+        // for ended above, and so did the drain of `proxy stop
+        // --forward-paused`.
+        let missing = rows_handed_in(&cx, &lua_ctx.audited, rows_within).await;
+        if !missing.is_empty() {
+            crate::end_watch::say(move || {
+                tracing::error!(
+                    commands = missing.join(", "),
+                    "commands still ran when the audit log closed: their rows are missing"
+                );
+            });
+        }
+        watched_end.step();
         // Connections are gone: drain the store writer before the socket goes,
         // so a client that asks for status until the end sees capture stop.
         capture_stop.request();
@@ -2275,6 +2298,29 @@ pub fn run(
     drop(control);
     drop(end);
     result
+}
+
+/// The longest wait of an ending engine for the audit rows of the commands in
+/// flight (bn-2b6i8). Nothing in flight, nothing to wait for.
+const ROWS_WAIT: Duration = Duration::from_secs(5);
+
+/// [`ROWS_WAIT`] under playpen, whose SIGKILL comes 3 s after its SIGTERM: the
+/// connections may take half of that, and the writer needs the rest.
+const ENFORCED_ROWS_WAIT: Duration = Duration::from_millis(500);
+
+/// Refuses every further audited command and waits, at most `limit`, until
+/// those in flight have handed in their rows. Returns the ones that have not.
+async fn rows_handed_in(cx: &Cx, audited: &InFlight, limit: Duration) -> Vec<&'static str> {
+    audited.close();
+    let waiting = async {
+        while !audited.commands().is_empty() {
+            asupersync::time::sleep(cx.now(), Duration::from_millis(5)).await;
+        }
+    };
+    match asupersync::time::timeout(cx.now(), limit, waiting).await {
+        Ok(()) => Vec::new(),
+        Err(_) => audited.commands(),
+    }
 }
 
 /// At shutdown, answer every paused flow and wait for admitted exchanges to
@@ -2450,5 +2496,60 @@ mod shutdown_choice_tests {
         forwarding.request_with_forwarding(true);
         forwarding.request();
         assert!(forwarding.0.forward_paused.load(Ordering::Acquire));
+    }
+}
+
+#[cfg(test)]
+mod audit_rows_tests {
+    use super::*;
+    use teapot_api::registry::{Client, ClientKind, NoItems, Registry, Request};
+    use teapot_api::registry::{Command, CommandSpec, Example, Handler, NoArgs, Reply};
+
+    struct Never;
+
+    const EX: &[Example] = &[Example::new("Never ends", "teapot test never")];
+
+    impl Command for Never {
+        type Args = NoArgs;
+        type Output = bool;
+        const SPEC: CommandSpec = CommandSpec::new("test.never", "Never ends", "never")
+            .mutating()
+            .examples(EX)
+            .workflow(EX);
+    }
+
+    impl Handler<()> for Never {
+        async fn run((): &(), _: NoArgs) -> Result<Reply<bool>, CommandError> {
+            std::future::pending().await
+        }
+    }
+
+    /// bn-2b6i8: a command that does not end holds the engine's end only for
+    /// the limit, and is named.
+    #[test]
+    fn a_command_that_never_ends_is_named_at_the_limit() {
+        let audited = InFlight::default();
+        let mut registry = Registry::new();
+        registry.register::<Never>().expect("test.never");
+        registry.set_in_flight(audited.clone());
+        let request = Request::new(
+            "test.never",
+            serde_json::json!({}),
+            Client::new(ClientKind::Cli),
+            SystemClock::shared().now_utc(),
+        );
+        let mut items = NoItems;
+        let mut never = pin!(registry.invoke(&(), &request, &mut items));
+        let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(never.as_mut().poll(&mut task).is_pending());
+        let runtime = asupersync::runtime::RuntimeBuilder::multi_thread()
+            .worker_threads(1)
+            .build()
+            .expect("runtime");
+        let missing = runtime.block_on(async {
+            let cx = Cx::current().expect("context");
+            rows_handed_in(&cx, &audited, Duration::from_millis(20)).await
+        });
+        assert_eq!(missing, ["test.never"]);
     }
 }

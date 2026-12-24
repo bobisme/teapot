@@ -1462,3 +1462,51 @@ fn a_resolved_call_message_keeps_its_selectors_through_the_record() {
     );
     assert_ne!(error.advice()[0].message, compact);
 }
+
+// bn-2b6i8: the audited commands in flight.
+
+/// Fails a row that is written when its command is not counted any more.
+struct Counted(InFlight, MemorySink);
+
+impl AuditSink for Counted {
+    fn write(&self, record: &AuditRecord) -> Result<(), AuditError> {
+        assert_eq!(self.0.commands(), [record.command.as_str()]);
+        self.1.write(record)
+    }
+}
+
+/// A command counts until its row is handed in, whether it ended, was refused
+/// by a middleware before the audit log, or its caller went away. Once closed
+/// an audited command does not run; one that is not audited does.
+#[test]
+fn an_audited_command_is_in_flight_until_its_row_is_handed_in() {
+    let in_flight = InFlight::default();
+    let sink = Arc::new(Counted(in_flight.clone(), MemorySink::new()));
+    let mut r = registry();
+    r.register::<WaitsHold>().expect("waits.hold");
+    r.set_in_flight(in_flight.clone());
+    r.add_middleware(Lock(&["items.delete"]));
+    r.add_middleware(AuditLog::new(sink.clone()));
+    let ctx = Ctx::default();
+
+    let create = request("sessions.create", json!({"name": "admin"}));
+    invoke(&r, &create).expect("runs");
+    invoke(&r, &request("items.delete", json!({"ids": [1]}))).expect_err("locked");
+    assert_eq!(sink.1.records().len(), 2);
+    assert_eq!(in_flight.commands(), [""; 0]);
+
+    let req = request("waits.hold", json!({}));
+    let mut items = NoItems;
+    let mut held = Box::pin(r.invoke(&ctx, &req, &mut items));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(held.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(in_flight.commands(), ["waits.hold"]);
+    in_flight.close();
+    let late = invoke(&r, &create).expect_err("refused");
+    assert_eq!(late.reason(), "engine-stopping");
+    invoke(&r, &request("flows.tail", json!({}))).expect("not audited");
+    assert_eq!(sink.1.records().len(), 2);
+    drop(held);
+    assert_eq!(sink.1.records().len(), 3);
+    assert_eq!(in_flight.commands(), [""; 0]);
+}

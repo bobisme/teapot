@@ -17,13 +17,18 @@ use std::time::{Duration, Instant};
 
 use rustix::process::{Signal, getpid, kill_process};
 use serde_json::{Value, json};
-use teapot_api::registry::{Client, ClientKind, CollectItems, Confirmation, NoItems, Request};
+use teapot_api::registry::{
+    Client, ClientKind, CollectItems, Command, CommandError, CommandSpec, Confirmation, Example,
+    Handler, NoArgs, NoItems, Reply, Request,
+};
 use teapot_api::socket::client::{ClientConfig, Connection};
 use teapot_api::socket::protocol::Hello;
 use teapot_core::dirs::Env;
 use teapot_engine::capture::bus::{EngineEvent, EventKind, Item};
 use teapot_engine::commands::proxy as proxy_command;
-use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped, TestProbes};
+use teapot_engine::engine::{
+    self, EngineCtx, EngineError, EngineOptions, Started, Stopped, TestProbes,
+};
 use teapot_store::budget::Probes;
 use teapot_store::project::ProjectDir;
 use teapot_test_support::pipe::LineReader;
@@ -647,4 +652,124 @@ fn an_end_that_makes_no_progress_exits_the_process() {
         std::thread::sleep(Duration::from_millis(5));
     };
     assert_eq!(status.code(), Some(engine::FORCED_EXIT_STATUS));
+}
+
+/// Whether the handler of [`AuditHold`] runs, and whether it may return.
+static HOLDS: AtomicBool = AtomicBool::new(false);
+static MAY_RETURN: AtomicBool = AtomicBool::new(false);
+
+/// An audited command that returns when the test lets it.
+struct AuditHold;
+
+const HOLD: &[Example] = &[Example::new("Hold", "teapot test hold")];
+
+impl Command for AuditHold {
+    type Args = NoArgs;
+    type Output = bool;
+    const SPEC: CommandSpec = CommandSpec::new("test.hold", "Hold", "held")
+        .mutating()
+        .examples(HOLD)
+        .workflow(HOLD);
+}
+
+impl Handler<EngineCtx> for AuditHold {
+    async fn run(_: &EngineCtx, _: NoArgs) -> Result<Reply<bool>, CommandError> {
+        HOLDS.store(true, Ordering::SeqCst);
+        let cx = asupersync::Cx::current().expect("context");
+        while !MAY_RETURN.load(Ordering::SeqCst) {
+            asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
+        }
+        Ok(Reply::new(true))
+    }
+}
+
+/// An audited command that returns at once.
+struct AuditProbe;
+
+const PROBE: &[Example] = &[Example::new("Probe", "teapot test probe")];
+
+impl Command for AuditProbe {
+    type Args = NoArgs;
+    type Output = bool;
+    const SPEC: CommandSpec = CommandSpec::new("test.probe", "Probe", "probed")
+        .mutating()
+        .examples(PROBE)
+        .workflow(PROBE);
+}
+
+impl Handler<EngineCtx> for AuditProbe {
+    fn run(
+        _: &EngineCtx,
+        _: NoArgs,
+    ) -> impl Future<Output = Result<Reply<bool>, CommandError>> + Send {
+        std::future::ready(Ok(Reply::new(true)))
+    }
+}
+
+/// bn-2b6i8: a command whose handler returns only once the end of the engine
+/// has reached the store's writer has its audit row all the same. One that
+/// comes after that point is refused and does not run without a row.
+#[test]
+fn a_command_in_flight_when_the_engine_ends_has_its_audit_row() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let (tmp, options) = scratch("[proxy]\nport = 0\n");
+    let (tx, rx) = mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        engine::run(options, |started| tx.send(started.clone()).expect("send"))
+    });
+    let started = rx.recv_timeout(GUARD).expect("the engine started");
+    let ctx = Arc::clone(&started.engine);
+    let mut registry = teapot_engine::commands::engine_registry(&ctx).expect("registry");
+    registry.register::<AuditHold>().expect("test.hold");
+    registry.register::<AuditProbe>().expect("test.probe");
+    let registry = Arc::new(registry);
+    let invoke = move |command: &str| {
+        let request = Request::new(
+            command,
+            json!({}),
+            Client::new(ClientKind::Cli),
+            OffsetDateTime::UNIX_EPOCH,
+        );
+        asupersync::runtime::RuntimeBuilder::multi_thread()
+            .worker_threads(1)
+            .build()
+            .expect("command runtime")
+            .block_on(registry.invoke(&ctx, &request, &mut NoItems))
+    };
+    let held = std::thread::spawn({
+        let invoke = invoke.clone();
+        move || invoke("test.hold")
+    });
+    let began = Instant::now();
+    while !HOLDS.load(Ordering::SeqCst) {
+        assert!(began.elapsed() < GUARD, "the command did not start");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    started.shutdown.request();
+    // The writer is about to close, or closed.
+    let mut probed = 0;
+    let refused = loop {
+        assert!(began.elapsed() < GUARD, "the end did not reach the writer");
+        if started.engine.capture.audit_sender().is_none() {
+            break None;
+        }
+        match invoke("test.probe") {
+            Ok(_) => probed += 1,
+            Err(error) => break Some(error),
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    MAY_RETURN.store(true, Ordering::SeqCst);
+    held.join().expect("command thread").expect("held");
+    thread.join().expect("engine thread").expect("stopped");
+
+    let dir = ProjectDir::new(tmp.path().join("p"));
+    let conn = teapot_store::open::open_read(&dir).expect("open");
+    let rows = teapot_store::audit::recent(&conn, 100_000).expect("rows");
+    let of = |command: &str| rows.iter().filter(|r| r.command == command).count();
+    assert_eq!(of("test.hold"), 1, "{rows:?}");
+    assert_eq!(of("test.probe"), probed);
+    let refused = refused.expect("a late command is refused");
+    assert_eq!(refused.reason(), "engine-stopping", "{refused}");
 }

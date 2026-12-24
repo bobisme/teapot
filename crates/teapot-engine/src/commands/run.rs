@@ -273,17 +273,15 @@ impl EngineFor {
         }
         let args = json!({"timeout": STOP_TIMEOUT.as_secs()});
         let deadline = proxy::stop_deadline(STOP_TIMEOUT.as_secs());
-        let stopped = self
-            .found
-            .connection
-            .call_until(
-                proxy_api::STOP,
-                &args,
-                Confirmation::None,
-                &mut NoItems,
-                deadline,
-            )
-            .and_then(|envelope| {
+        let stopped = self.found.connection.call_until(
+            proxy_api::STOP,
+            &args,
+            Confirmation::None,
+            &mut NoItems,
+            deadline,
+        );
+        let stopped =
+            proxy::stop_answer(stopped, &self.found.holder.instance).and_then(|envelope| {
                 proxy::finish_stop_until(
                     &self.dir,
                     &self.found,

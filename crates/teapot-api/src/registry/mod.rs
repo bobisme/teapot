@@ -27,6 +27,7 @@ pub mod audit;
 pub mod command;
 pub mod envelope;
 pub mod error;
+pub mod in_flight;
 pub mod middleware;
 pub mod paths;
 pub mod redaction;
@@ -59,6 +60,7 @@ pub use envelope::{
     from_wire, reading_wire,
 };
 pub use error::{CommandError, ErrorBody, ErrorClass, Exit, Failure, RegistryError, reason};
+pub use in_flight::InFlight;
 pub use middleware::{Invocation, Middleware, Outcome, Prepare, Prepared, Replacement};
 pub use paths::resolve_paths;
 pub use redaction::{
@@ -289,6 +291,8 @@ pub trait Dynamic<C>: Send + Sync {
 pub struct Registry<C> {
     commands: BTreeMap<&'static str, Entry<C>>,
     middleware: Vec<Box<dyn Middleware>>,
+    // bn-2b6i8: the audited commands that run.
+    in_flight: Option<InFlight>,
     // bn-1nb: the argument hook (`@sel`).
     prepare: Option<Box<dyn Prepare>>,
     // bn-6keo: run-time commands (scripts).
@@ -300,6 +304,7 @@ impl<C> Default for Registry<C> {
         Self {
             commands: BTreeMap::new(),
             middleware: Vec::new(),
+            in_flight: None,
             prepare: None,
             dynamic: None,
         }
@@ -311,6 +316,7 @@ impl<C> std::fmt::Debug for Registry<C> {
         f.debug_struct("Registry")
             .field("commands", &self.commands.keys().collect::<Vec<_>>())
             .field("middleware", &self.middleware.len())
+            .field("in_flight", &self.in_flight)
             .field("prepare", &self.prepare.is_some())
             .field("dynamic", &self.dynamic.is_some())
             .finish()
@@ -452,6 +458,35 @@ impl<C: Sync + 'static> Registry<C> {
         self.middleware.push(Box::new(middleware));
     }
 
+    /// bn-2b6i8: counts every audited command in `in_flight`, from before the
+    /// first middleware until the last one's `after` has returned, however the
+    /// command ends. Once that is closed an audited command is refused before
+    /// any middleware runs: nothing could record it.
+    pub fn set_in_flight(&mut self, in_flight: InFlight) {
+        self.in_flight = Some(in_flight);
+    }
+
+    fn admit(
+        &self,
+        invocation: &Invocation<'_>,
+    ) -> Result<Option<in_flight::Running>, CommandError> {
+        match &self.in_flight {
+            Some(in_flight) if invocation.is_audited() => {
+                in_flight.begin(invocation.name()).map(Some).ok_or_else(|| {
+                    CommandError::system(
+                        crate::socket::protocol::reason::ENGINE_STOPPING,
+                        format!(
+                            "the engine is stopping and can no longer record {} in the audit log, so it was not run",
+                            invocation.command.spec().words()
+                        ),
+                    )
+                    .with_fix("teapot proxy status")
+                })
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// bn-1nb: sets the hook that may rewrite arguments before every
     /// invocation (see [`middleware`]).
     pub fn set_prepare(&mut self, prepare: impl Prepare + 'static) {
@@ -579,6 +614,8 @@ impl<C: Sync + 'static> Registry<C> {
             destructive,
             effect,
         };
+        // Dropped after `unfinished`, so after the audit row is handed in.
+        let _running = self.admit(&invocation)?;
 
         let before = self
             .middleware
@@ -653,6 +690,7 @@ impl<C: Sync + 'static> Registry<C> {
             destructive,
             effect: info.spec().effect,
         };
+        let _running = self.admit(&invocation)?;
         let before = self
             .middleware
             .iter()

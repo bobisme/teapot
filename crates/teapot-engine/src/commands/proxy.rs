@@ -64,9 +64,9 @@ use teapot_api::commands::proxy::{
 };
 use teapot_api::commands::version::{AnsweredBy, BuildFeatures, Version, VersionInfo};
 use teapot_api::registry::{
-    Advice, AdviceLevel, AuditRecord, AuditSink as _, Client, ClientKind, CommandError,
-    CommandInfo, Confirmation, Destructive, Envelope, ErrorClass, Exit, Handler, Items, NoArgs,
-    NoItems, Reply, StreamHandler,
+    Advice, AdviceLevel, AuditRecord, AuditSink as _, Client, ClientKind, Command as _,
+    CommandError, CommandInfo, Confirmation, Destructive, Envelope, ErrorClass, Exit, Handler,
+    Items, NoArgs, NoItems, Reply, StreamHandler,
 };
 use teapot_api::socket::client::{
     ClientConfig, Connection, RelayedHello, deadline_after, remaining_until,
@@ -1075,6 +1075,33 @@ fn says_it_is_ending(found: &FoundEngine, deadline: Instant) -> bool {
                     status.value.pointer("/health/stop/ending") == Some(&Value::Bool(true))
                 })
     })
+}
+
+/// The answer to `proxy stop`. An engine so far into its end that it takes no
+/// command any more is stopping, which is what was asked for (bn-2b6i8): the
+/// caller waits for it as after any other stop.
+///
+/// # Errors
+///
+/// Every other error of `answer`.
+pub fn stop_answer(
+    answer: Result<Envelope, CommandError>,
+    instance: &str,
+) -> Result<Envelope, CommandError> {
+    match answer {
+        Err(error) if error.reason() == reason::ENGINE_STOPPING => Ok(Envelope {
+            key: ProxyStop::SPEC.collection.into(),
+            value: serde_json::json!(ProxyStopped {
+                was_running: true,
+                instance: Some(instance.to_owned()),
+                pid: None,
+                stopped: false,
+            }),
+            advice: Vec::new(),
+            exit: Exit::Success,
+        }),
+        answer => answer,
+    }
 }
 
 /// Complete a stop against the same deadline used for its control RPC.

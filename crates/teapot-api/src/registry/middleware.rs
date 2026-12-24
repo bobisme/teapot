@@ -17,6 +17,10 @@
 //!    audit log records here, so refused attempts are recorded too, whatever
 //!    the order the middleware was added in.
 //!
+//! Before step 2, an audited command is refused when the engine is about to
+//! close the writer of the audit log ([`InFlight`](super::InFlight),
+//! bn-2b6i8); no middleware runs then.
+//!
 //! Before step 1, the registry's one [`Prepare`] hook, if set, may rewrite
 //! the arguments (bn-1nb: the engine resolves `@sel` there, once, when the
 //! command is accepted). Its advice is added to the result.
