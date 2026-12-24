@@ -39,7 +39,7 @@
 use std::future::{Future, poll_fn};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use asupersync::Cx;
@@ -66,6 +66,9 @@ pub enum OpenError {
     /// at start-up).
     #[error("the engine cannot open a listener for the browser yet")]
     NotReady,
+    /// [`BrowserListeners::close_all`] ran.
+    #[error("the engine is stopping")]
+    Stopping,
     /// Binding failed.
     #[error(transparent)]
     Listen(#[from] ListenError),
@@ -216,6 +219,7 @@ impl<R: Resolve + 'static, D: Dial> Starter for Start<R, D> {
 #[derive(Debug)]
 struct Live {
     addr: SocketAddr,
+    stop: Arc<ShutdownController>,
     own: Option<Arc<OwnTraffic>>,
     stats: Arc<ListenerStats>,
 }
@@ -227,6 +231,9 @@ pub struct BrowserListeners {
     starter: OnceLock<Box<dyn Starter>>,
     live: Mutex<Vec<Arc<Live>>>,
     refused_ended: AtomicU64,
+    /// The engine stops: no session opens any more. Set and read under the
+    /// lock of `live`.
+    closed: AtomicBool,
 }
 
 impl std::fmt::Debug for BrowserListeners {
@@ -235,6 +242,7 @@ impl std::fmt::Debug for BrowserListeners {
             .field("ready", &self.starter.get().is_some())
             .field("live", &self.lock().len())
             .field("refused_ended", &self.refused_ended)
+            .field("closed", &self.closed)
             .finish()
     }
 }
@@ -309,15 +317,21 @@ impl BrowserListeners {
         let opened = starter.open(own.clone(), gate.clone())?;
         let live = Arc::new(Live {
             addr: opened.addr,
+            stop: opened.stop,
             own,
             stats: Arc::clone(&opened.stats),
         });
-        self.lock().push(Arc::clone(&live));
+        {
+            let mut all = self.lock();
+            if self.closed.load(Ordering::Acquire) {
+                return Err(OpenError::Stopping);
+            }
+            all.push(Arc::clone(&live));
+        }
         tracing::info!(listener = %opened.addr, refuse_own_traffic, "browser listener open");
         Ok(SessionListener {
             addr: opened.addr,
             serve: Some(opened.serve),
-            stop: opened.stop,
             live,
             registry: Arc::clone(self),
             _joined: opened.joined,
@@ -379,6 +393,19 @@ impl BrowserListeners {
         }
     }
 
+    /// The engine stops (bn-1bpsq): tells every session's listener to close
+    /// and opens none any more. It waits for nothing: the session's own task
+    /// closes the listener and its connections, and ends the browser. Returns
+    /// how many sessions there were.
+    pub fn close_all(&self) -> usize {
+        let all = self.lock();
+        self.closed.store(true, Ordering::Release);
+        for live in all.iter() {
+            live.stop.shutdown();
+        }
+        all.len()
+    }
+
     fn leave(&self, live: &Arc<Live>) {
         let removed = {
             let mut all = self.lock();
@@ -397,7 +424,6 @@ impl BrowserListeners {
 pub struct SessionListener {
     addr: SocketAddr,
     serve: Option<ServeFuture>,
-    stop: Arc<ShutdownController>,
     live: Arc<Live>,
     registry: Arc<BrowserListeners>,
     _joined: Joined,
@@ -452,6 +478,13 @@ impl SessionListener {
             .map_or_else(Vec::new, |o| o.unknown_hosts())
     }
 
+    /// Whether it was told to close: the engine stops, and the session has to
+    /// end ([`BrowserListeners::close_all`]).
+    #[must_use]
+    pub fn stopping(&self) -> bool {
+        self.live.stop.is_shutting_down()
+    }
+
     /// Runs the accept loop until `other` completes, and returns its
     /// output. The accept loop is polled first; once it has ended (it ends
     /// only when closed, or when its listener fails) only `other` is.
@@ -461,7 +494,9 @@ impl SessionListener {
             if let Some(serve) = self.serve.as_mut()
                 && serve.as_mut().poll(task).is_ready()
             {
-                tracing::warn!(listener = %self.addr, "the browser listener stopped early");
+                if !self.stopping() {
+                    tracing::warn!(listener = %self.addr, "the browser listener stopped early");
+                }
                 self.serve = None;
             }
             other.as_mut().poll(task)
@@ -473,7 +508,7 @@ impl SessionListener {
     /// waits for that; then the listener is gone from the set and from
     /// status.
     pub async fn close(mut self) {
-        self.stop.shutdown();
+        self.live.stop.shutdown();
         if let Some(serve) = self.serve.take() {
             serve.await;
         }
@@ -482,7 +517,7 @@ impl SessionListener {
 
 impl Drop for SessionListener {
     fn drop(&mut self) {
-        self.stop.shutdown();
+        self.live.stop.shutdown();
         self.registry.leave(&self.live);
     }
 }

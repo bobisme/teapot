@@ -38,6 +38,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::Poll;
 use std::time::Duration;
 
 use asupersync::Cx;
@@ -653,6 +654,32 @@ impl<'a> Api<'a> {
     /// `oob-credential-refused`), or the answer is malformed. Other
     /// statuses are returned for the caller.
     pub async fn call(
+        &self,
+        cx: &Cx,
+        method: &str,
+        target: &str,
+        body: &[u8],
+        max_success: usize,
+    ) -> Result<(Answer, SocketAddr), Failure> {
+        // bn-1bpsq: a call holds no ticket, so the engine's shutdown ends it
+        // here: dropped, its connection closes.
+        let mut stop = self.ctx.shutdown.receiver();
+        let mut stopping = std::pin::pin!(stop.wait());
+        let mut call = Box::pin(self.call_to_end(cx, method, target, body, max_success));
+        std::future::poll_fn(|task| {
+            if let Poll::Ready(done) = call.as_mut().poll(task) {
+                return Poll::Ready(done);
+            }
+            stopping.as_mut().poll(task).map(|()| {
+                Err(self.unreachable(
+                    "the engine is stopping, so the call was cut; the server may have acted on it",
+                ))
+            })
+        })
+        .await
+    }
+
+    async fn call_to_end(
         &self,
         cx: &Cx,
         method: &str,

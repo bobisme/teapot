@@ -73,8 +73,8 @@
 //! # The engine's shutdown (bn-1n7ys)
 //!
 //! `StopController::stop_for_shutdown` is the cutoff of the teardown. It
-//! withdraws the tickets there are and closes admission, in one step under
-//! the registry lock: work is admitted wholly before it (and withdrawn) or
+//! cuts the tickets there are and closes admission, in one step under the
+//! registry lock: work is admitted wholly before it (and cut) or
 //! refused after it, `engine-stopping`. Nothing opens it again in this
 //! process, and nothing of it is stored. It is no stop of its own in the
 //! history: only the jobs it ends are. What takes no ticket asks
@@ -529,6 +529,9 @@ pub struct Latched {
 /// The stop state for `proxy status` (`health.stop`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StopStatus {
+    /// The engine is ending: it has cut the requests it was sending and
+    /// starts no more (bn-1bpsq).
+    pub ending: bool,
     /// The latched pass stop, if any.
     pub latched: Option<Latched>,
     /// The current generation (0 until the first stop).
@@ -755,6 +758,15 @@ impl JobLife {
 /// The tickets one stop marked, each still to be woken.
 type Marked = Vec<(Arc<Cell>, PendingInterrupt)>;
 
+/// Wakes what a stop marked. Internal work is not reported.
+fn woken(marked: Marked) -> Vec<Cancelled> {
+    marked
+        .into_iter()
+        .map(|(cell, pending)| cell.notify(pending))
+        .filter(|cancelled| !cancelled.work.internal)
+        .collect()
+}
+
 #[derive(Clone, Copy)]
 enum StopScope {
     AnyJob,
@@ -958,6 +970,18 @@ impl StopController {
     /// admitted at once. A pass reason given here is treated the same (the
     /// gate is what latches pass stops).
     pub fn stop(&self, reason: StopReason, message: impl Into<String>) -> StopRecord {
+        self.stop_then(reason, message, || {})
+    }
+
+    /// [`Self::stop`], with `then` run once every ticket is cancelled and
+    /// woken, before the stop is recorded or logged: the log may be on a disk
+    /// that does not answer (bn-1bpsq).
+    pub(crate) fn stop_then(
+        &self,
+        reason: StopReason,
+        message: impl Into<String>,
+        then: impl FnOnce(),
+    ) -> StopRecord {
         let message = message.into();
         let at = stamp(self.now());
         let (generation, pending) = {
@@ -972,7 +996,9 @@ impl StopController {
                 .store(reg.generation, Ordering::Release);
             (reg.generation, pending)
         };
-        self.record_stop(reason, message, at, generation, None, pending)
+        let cancelled = woken(pending);
+        then();
+        self.record_stop(reason, message, at, generation, None, cancelled)
     }
 
     /// A job-scoped stop (`ceiling-reached`): cancels that job's tickets
@@ -1045,22 +1071,29 @@ impl StopController {
     /// [`Self::stop_running_job`] for every job of an engine that shuts
     /// down, as one stop (bn-20hlw): every job's end is set and every request
     /// cancelled before any is woken, so the first job to end gives no turn
-    /// on a host to a request of the next. A job that is already cut gives no
-    /// record, but none of its requests starts any more either.
+    /// on a host to a request of the next. A job that already ended keeps
+    /// its end and gives no record, but a request it still has in flight is
+    /// cut like the rest: its end only kept new ones from starting.
     ///
     /// bn-1n7ys: nor does any other request that has not started, relayed
     /// ([`Self::relayed`]) or originated outside these jobs: the turn a job
-    /// or a connection frees goes to none of them. What is in flight there
-    /// goes on until the teardown reaches it, and is recorded as before.
-    /// From here on nothing new is admitted ([`Self::shutdown_refusal`]).
+    /// or a connection frees goes to none of them. bn-1bpsq: what is in
+    /// flight and originated outside the jobs is cut here too, since a later
+    /// step of the teardown may wait on a file system that does not answer.
+    /// Relayed requests end with their connections, the next step. From here
+    /// on nothing new is admitted ([`Self::shutdown_refusal`]).
+    ///
+    /// `then` runs once all of them are woken, before anything is recorded or
+    /// logged: the log may be on a disk that does not answer.
     pub(crate) fn stop_for_shutdown(
         &self,
         jobs: &[JobId],
         reason: StopReason,
         message: &str,
+        then: impl FnOnce(),
     ) -> Vec<StopRecord> {
         let at = stamp(self.now());
-        let marked: Vec<_> = {
+        let (marked, others): (Vec<_>, Marked) = {
             let reg = locked(&self.inner.registry);
             self.inner.shut.store(true, Ordering::Release);
             self.inner.relayed.end(GroupEnd::TaskOver);
@@ -1072,17 +1105,35 @@ impl StopController {
                 })
                 .collect();
             // After the claims: a withdrawn job counts as cut.
+            let mut others = Vec::new();
             for cell in reg.live.values() {
                 cell.withdraw();
+                if let Some(cut) = cell.mark_interrupted(reason, message, &at) {
+                    others.push((Arc::clone(cell), cut));
+                }
             }
             drop(reg);
-            marked
+            (marked, others)
         };
+        // Nothing was woken so far, so no turn went to any of them.
+        let cut = woken(others).len();
+        #[allow(
+            clippy::needless_collect,
+            reason = "every job is woken before `then` and before the first log line"
+        )]
+        let marked: Vec<_> = marked
+            .into_iter()
+            .map(|(job, generation, pending)| (job, generation, woken(pending)))
+            .collect();
+        then();
+        if cut > 0 {
+            tracing::info!(cut, "work outside the running jobs was cut with the engine");
+        }
         marked
             .into_iter()
-            .map(|(job, generation, pending)| {
+            .map(|(job, generation, cancelled)| {
                 let (message, at) = (message.to_owned(), at.clone());
-                self.record_stop(reason, message, at, generation, Some(job), pending)
+                self.record_stop(reason, message, at, generation, Some(job), cancelled)
             })
             .collect()
     }
@@ -1127,7 +1178,7 @@ impl StopController {
                 at,
                 generation,
                 Some(job),
-                pending,
+                woken(pending),
             );
         }
         Some(stopped)
@@ -1167,7 +1218,8 @@ impl StopController {
             let reg = locked(&self.inner.registry);
             Self::mark_scoped(&reg, job, reason, &message, &at, scope)?
         };
-        Some(self.record_stop(reason, message, at, generation, Some(job), pending))
+        let cancelled = woken(pending);
+        Some(self.record_stop(reason, message, at, generation, Some(job), cancelled))
     }
 
     /// Claims the job's end for a stop and marks its tickets, waking
@@ -1207,20 +1259,8 @@ impl StopController {
         at: String,
         generation: u64,
         job: Option<JobId>,
-        pending: Marked,
+        cancelled: Vec<Cancelled>,
     ) -> StopRecord {
-        // Every ticket is cancelled; internal work is not reported.
-        let cancelled: Vec<Cancelled> = pending
-            .into_iter()
-            .map(|(cell, marked)| cell.notify(marked))
-            .filter(|cancelled| !cancelled.work.internal)
-            .collect();
-        tracing::warn!(
-            reason = reason.as_str(),
-            generation,
-            cancelled = cancelled.len(),
-            "originated traffic stopped: {message}"
-        );
         let record = StopRecord {
             reason,
             message,
@@ -1238,6 +1278,14 @@ impl StopController {
             history.push_back(record.clone());
         }
         self.audit(&record);
+        // Last: the log may be on a disk that does not answer.
+        tracing::warn!(
+            reason = record.reason.as_str(),
+            generation,
+            cancelled = record.cancelled.len(),
+            "originated traffic stopped: {}",
+            record.message
+        );
         record
     }
 
@@ -1318,6 +1366,7 @@ impl StopController {
     pub fn status(&self) -> StopStatus {
         self.sync();
         StopStatus {
+            ending: self.inner.shut.load(Ordering::Acquire),
             latched: self.latched(),
             generation: self.generation(),
             in_flight: locked(&self.inner.registry)
@@ -1837,7 +1886,7 @@ mod together_tests {
         let (stop, steps) = (controller(), Steps::default());
         let _jobs = [job(&stop, 1, &steps), job(&stop, 2, &steps)];
         let ids = [JobId(1), JobId(2), JobId(3)];
-        let records = stop.stop_for_shutdown(&ids, StopReason::EngineStopping, "stopping");
+        let records = stop.stop_for_shutdown(&ids, StopReason::EngineStopping, "stopping", || {});
         assert_eq!(records.len(), 2, "job 3 does not run");
         assert_eq!(
             *steps.lock().expect("steps"),
@@ -1846,7 +1895,7 @@ mod together_tests {
     }
 
     #[test]
-    fn a_stop_of_several_jobs_cuts_one_with_a_soft_end_and_not_one_already_cut() {
+    fn a_stop_of_several_jobs_cuts_what_an_ended_job_has_in_flight_and_keeps_its_end() {
         let (stop, steps) = (controller(), Steps::default());
         let _first = job(&stop, 1, &steps);
         let (_soft_life, soft, _soft_dispatch) = job_with(&stop, 2, &steps, false);
@@ -1854,18 +1903,20 @@ mod together_tests {
         stop.withdraw_job(JobId(3), || {});
         steps.lock().expect("steps").clear();
         let ids = [JobId(1), JobId(2), JobId(3)];
-        let records = stop.stop_for_shutdown(&ids, StopReason::EngineStopping, "stopping");
+        let records = stop.stop_for_shutdown(&ids, StopReason::EngineStopping, "stopping", || {});
         let stopped: Vec<_> = records.iter().filter_map(|record| record.job).collect();
-        assert_eq!(stopped, [JobId(1), JobId(2)], "job 3 was already cut");
-        assert_eq!(
-            soft.interruption().map(|i| i.reason),
-            Some(StopReason::EngineStopping)
-        );
-        assert!(ended.withdrawn() && ended.interruption().is_none());
-        // Job 3's request is withdrawn once more, which changes nothing.
+        assert_eq!(stopped, [JobId(1), JobId(2)], "job 3 had ended");
+        for request in [&soft, &ended] {
+            let cut = request.interruption().expect("cut");
+            assert_eq!(cut.reason, StopReason::EngineStopping);
+        }
+        // Job 3's request is withdrawn once more before it is cut; each is
+        // woken once, after every one is cancelled.
         assert_eq!(
             *steps.lock().expect("steps"),
-            ["cancel", "cancel", "cancel", "wake", "wake"]
+            [
+                "cancel", "cancel", "cancel", "cancel", "wake", "wake", "wake"
+            ]
         );
     }
 

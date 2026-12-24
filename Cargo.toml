@@ -187,6 +187,8 @@ rusqlite = { version = "0.43.0", default-features = false, features = [
   "bundled",
   "backup",
   "cache",
+  # bn-1bpsq: long statements count as steps (`teapot_store::progress`).
+  "hooks",
 ] }
 blake3 = "1.8.7"
 getrandom = "0.4.3"

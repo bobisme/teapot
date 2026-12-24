@@ -1420,17 +1420,28 @@ impl Jobs {
     /// so it also decides, before it wakes anything, that no other request
     /// that has not started is sent any more, whatever carries it: a client's
     /// connection, a script, a command. Whatever asks after it is refused
-    /// (`engine-stopping`). What is in flight outside the jobs is not touched
-    /// here. Call it after the bounded drain
+    /// (`engine-stopping`). Originated requests in flight outside the jobs
+    /// are cut in the same step (bn-1bpsq). Call it after the bounded drain
     /// (`engine::answer_paused`), in which admitted exchanges still finish.
+    #[allow(
+        clippy::must_use_candidate,
+        reason = "the count is for the log; the stop is the effect"
+    )]
     pub fn shutdown(&self, message: &str) -> usize {
+        self.shutdown_then(message, || {})
+    }
+
+    /// [`Self::shutdown`], with `then` run once nothing new starts any more
+    /// and the requests are cut, before any wait for a row or a log line
+    /// (bn-1bpsq).
+    pub(crate) fn shutdown_then(&self, message: &str, then: impl FnOnce()) -> usize {
         let running: Vec<Arc<Shared>> = locked(&self.inner.active).values().cloned().collect();
         // bn-20hlw: one stop for all of them, before any row is written.
         let ids: Vec<JobId> = running.iter().map(|shared| shared.id).collect();
         self.inner
             .parts
             .stop
-            .stop_for_shutdown(&ids, StopReason::EngineStopping, message);
+            .stop_for_shutdown(&ids, StopReason::EngineStopping, message, then);
         for shared in &running {
             self.end_job(shared, json!({}));
         }

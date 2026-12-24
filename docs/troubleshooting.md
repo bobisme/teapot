@@ -94,6 +94,41 @@ what is at the old path; so can one that starts at the very moment of the
 move. If the old path cannot be examined, the engine does not take the project
 for moved. An engine never removes a project directory, in any of these cases.
 
+## The project's file system does not answer
+
+When the project is on a network mount whose server is gone, every read and
+write there can wait for good. An engine told to stop (`teapot proxy stop`,
+a signal) still closes its connections first: it cuts the requests it is
+sending, its jobs and its browser sessions, and starts no more. Then it waits
+for the disk, within two limits:
+
+- After 10 seconds it stops waiting for its disk monitor, logs that the
+  project's file system does not answer, and goes on.
+- After 5 minutes without any progress it exits with status 2. The reason is
+  on standard error and in the engine log, if they can still be written.
+  Every record and every body file (at most 20 MiB) that is written starts the
+  5 minutes anew, and so does every part of a command that still runs (a
+  backup, a check of the project, a long query). A disk that is slow but works
+  keeps its time.
+
+One commit or one checkpoint of the project database is a single step, up to
+a few hundred MiB when many bodies ended at once, and so is one sync of a file:
+a body, or the database copy of a backup. The engine cannot tell one such step
+that takes longer than 5 minutes from a disk that does not answer.
+
+If the engine exits this way, everything it captured since the last commit is
+lost: what was waiting in memory (up to 64 MiB) and the batch being written,
+with all the bodies that ended in it. That batch has no limit in bytes; with
+many large bodies it can be gigabytes. A backup that was still running is not
+complete: delete it. The note of request units that were drawn from a pass and
+not used is lost too. The next engine opens the store as after a crash.
+
+`teapot proxy stop` gives up after 30 seconds (`--timeout`) with exit 2 and
+the reason `engine-stop-timeout`; the engine goes on ending. A second SIGINT
+or SIGTERM ends it at once, with the same loss. If the system does not let go
+of a thread that waits for the mount, the process stays until the mount
+answers or is unmounted (`umount -f` or `umount -l`).
+
 ## The engine log
 
 An engine started with `teapot proxy start --detach` or `teapot demo

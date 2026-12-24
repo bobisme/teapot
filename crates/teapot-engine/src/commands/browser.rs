@@ -606,6 +606,17 @@ impl StreamHandler<EngineCtx> for Browser {
                         "the browser's thread ended without a result",
                     ));
                 }
+                // bn-1bpsq: the engine stops, and may wait long for its disk
+                // before it ends this command: the session ends now, its
+                // connections first.
+                if listener.stopping() {
+                    listener.close().await;
+                    drop(session);
+                    return Err(CommandError::refused(
+                        "engine-stopping",
+                        "the engine stopped, so the browser was closed",
+                    ));
+                }
                 // bn-2bfz: the session's listener is served while waiting.
                 listener.serve_while(sleep(cx.now(), POLL)).await;
             };

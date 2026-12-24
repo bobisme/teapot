@@ -231,8 +231,8 @@ impl InProcess {
             &mut NoItems,
         );
         if let Err(e) = stopped {
-            tracing::warn!("proxy.stop through the control socket failed ({e}); stopping directly");
             self.started.shutdown.request();
+            tracing::warn!("proxy.stop through the control socket failed ({e}); stopping directly");
         }
         self.join()
     }

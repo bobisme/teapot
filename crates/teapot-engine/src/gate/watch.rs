@@ -246,19 +246,27 @@ impl Bound {
                 } else {
                     let diff = compare(start, &newer.pass);
                     if diff.is_empty() {
-                        tracing::info!(%digest, "pass edited; nothing that matters changed");
+                        let said = digest.clone();
+                        self.say(move || {
+                            tracing::info!(digest = %said, "pass edited; nothing that matters changed");
+                        });
                         self.watch
                             .edit(now, Some(digest.clone()), "comment-only", Vec::new());
                     } else {
                         if !diff.narrows.is_empty() {
-                            tracing::info!(%digest, "pass narrowed: {}", diff.narrows.join("; "));
+                            let (said, narrows) = (digest.clone(), diff.narrows.join("; "));
+                            self.say(
+                                move || tracing::info!(digest = %said, "pass narrowed: {narrows}"),
+                            );
                         }
                         if !diff.widens.is_empty() {
-                            tracing::info!(
-                                %digest,
-                                "pass widened; ignored until restart: {}",
-                                diff.widens.join("; ")
-                            );
+                            let (said, widens) = (digest.clone(), diff.widens.join("; "));
+                            self.say(move || {
+                                tracing::info!(
+                                    digest = %said,
+                                    "pass widened; ignored until restart: {widens}"
+                                );
+                            });
                         }
                         let changes = diff.narrows.iter().chain(&diff.widens).cloned().collect();
                         self.watch
@@ -324,7 +332,7 @@ impl Bound {
         let diff = compare(start, &newer.pass);
         self.apply(newer, &diff);
         self.stop = None;
-        tracing::info!("pass stop lifted by resume");
+        self.say(|| tracing::info!("pass stop lifted by resume"));
         Ok(())
     }
 }

@@ -30,6 +30,7 @@ pub mod crawl;
 pub mod demo_containment;
 pub mod discovery;
 pub mod dispatch;
+mod end_watch;
 pub mod enforce;
 pub mod engine;
 pub mod findings;

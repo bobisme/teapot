@@ -125,11 +125,11 @@ fn open_read_with_busy_timeout(
     busy_timeout: Duration,
 ) -> Result<Connection, OpenError> {
     let db = checked_db(dir)?;
-    let conn = Connection::open_with_flags(
+    let mut conn = Connection::open_with_flags(
         &db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    harden(&conn, busy_timeout)?;
+    harden(&mut conn, busy_timeout)?;
     conn.pragma_update(None, "query_only", true)?;
     schema::check(&conn)?;
     Ok(conn)
@@ -159,13 +159,13 @@ pub fn project_id_quietly(dir: &ProjectDir) -> Result<Option<ProjectId>, OpenErr
     {
         return Ok(None);
     }
-    let conn = Connection::open_with_flags(
+    let mut conn = Connection::open_with_flags(
         immutable_uri(&db),
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_URI,
     )?;
-    harden(&conn, BUSY_TIMEOUT)?;
+    harden(&mut conn, BUSY_TIMEOUT)?;
     conn.pragma_update(None, "query_only", true)?;
     schema::check(&conn)?;
     project_id(&conn).map(Some)
@@ -215,11 +215,11 @@ pub fn project_id(conn: &Connection) -> Result<ProjectId, OpenError> {
 /// before migration.
 pub(crate) fn open_write_unchecked(dir: &ProjectDir) -> Result<Connection, OpenError> {
     let db = checked_db(dir)?;
-    let conn = Connection::open_with_flags(
+    let mut conn = Connection::open_with_flags(
         &db,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    harden(&conn, BUSY_TIMEOUT)?;
+    harden(&mut conn, BUSY_TIMEOUT)?;
     let mode: String = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;
     if !mode.eq_ignore_ascii_case("wal") {
         return Err(OpenError::NotWal(mode));
@@ -253,14 +253,25 @@ fn checked_db(dir: &ProjectDir) -> Result<PathBuf, OpenError> {
 }
 
 /// Settings every connection gets.
-fn harden(conn: &Connection, busy_timeout: Duration) -> Result<(), rusqlite::Error> {
+fn harden(conn: &mut Connection, busy_timeout: Duration) -> Result<(), rusqlite::Error> {
     conn.busy_timeout(busy_timeout)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
     conn.pragma_update(None, "trusted_schema", false)?;
     conn.pragma_update(None, "cell_size_check", true)?;
     conn.pragma_update(None, "foreign_keys", true)?;
-    Ok(())
+    count_steps(conn)
+}
+
+/// Long statements on `conn` count as steps ([`crate::progress`]).
+pub(crate) fn count_steps(conn: &mut Connection) -> Result<(), rusqlite::Error> {
+    conn.progress_handler(
+        crate::progress::SQL_OPS,
+        Some(|| {
+            crate::progress::step();
+            false
+        }),
+    )
 }
 
 #[cfg(test)]
@@ -441,5 +452,25 @@ mod tests {
         fs::write(dir.db_path(), vec![0x5a; 8192]).expect("write");
         assert!(open_read(&dir).is_err());
         assert!(dir.acquire("e").is_err());
+    }
+
+    /// bn-1bpsq: a long statement moves the counter while it runs.
+    #[test]
+    fn a_long_statement_counts_steps() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ProjectDir::new(tmp.path());
+        drop(dir.acquire("test").expect("acquire"));
+        let conn = open_read(&dir).expect("open");
+        let before = crate::progress::steps();
+        let n: i64 = conn
+            .query_row(
+                "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 100000) \
+                 SELECT count(*) FROM c",
+                [],
+                |r| r.get(0),
+            )
+            .expect("query");
+        assert_eq!(n, 100_000);
+        assert!(crate::progress::steps() >= before + 100);
     }
 }

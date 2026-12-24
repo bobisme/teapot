@@ -537,8 +537,9 @@ impl<'a> Run<'a> {
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )
         }
-        .and_then(|conn| {
+        .and_then(|mut conn| {
             conn.busy_timeout(BUSY_TIMEOUT)?;
+            crate::open::count_steps(&mut conn)?;
             conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
             conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
             conn.pragma_update(None, "trusted_schema", false)?;
@@ -772,6 +773,7 @@ impl<'a> Run<'a> {
             }
         };
         for entry in entries {
+            crate::progress::step();
             let Ok(entry) = entry else {
                 self.add(
                     ProblemKind::Unreadable,
@@ -838,6 +840,7 @@ impl<'a> Run<'a> {
                 .ok()
         });
         for entry in entries {
+            crate::progress::step();
             let Ok(entry) = entry else {
                 self.add(
                     ProblemKind::Unreadable,

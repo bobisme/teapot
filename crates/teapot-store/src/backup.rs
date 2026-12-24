@@ -79,6 +79,7 @@ use crate::blob::{
 };
 use crate::lock::{EngineLock, LockError};
 use crate::open::{self, OpenError};
+use crate::progress::step;
 use crate::project::{ProjectDir, STORE_DIR};
 use crate::verify::Progress;
 
@@ -417,7 +418,7 @@ fn run(
         total: None,
     });
     let target = out.db_path();
-    let copy = snapshot_database(source, &target)?;
+    let copy = snapshot_database(source, &target, progress)?;
     report.db_bytes = fs::metadata(&target).map_err(io_err(&target))?.len();
 
     copy_blobs(project, &out, &copy, &mut report, progress)?;
@@ -472,9 +473,16 @@ fn run(
     Ok(report)
 }
 
+/// Pages of the database copied in one step (4 MiB of 4 KiB pages).
+const PAGES_PER_STEP: std::ffi::c_int = 1024;
+
 /// Runs SQLite's online backup into a new file at `target` (mode 0600) and
 /// returns the connection to the copy, in rollback-journal mode.
-fn snapshot_database(source: &Connection, target: &Path) -> Result<Connection, BackupError> {
+fn snapshot_database(
+    source: &Connection,
+    target: &Path,
+    progress: &mut dyn FnMut(&Progress),
+) -> Result<Connection, BackupError> {
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -489,15 +497,29 @@ fn snapshot_database(source: &Connection, target: &Path) -> Result<Connection, B
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     dst.busy_timeout(open::BUSY_TIMEOUT)?;
+    crate::open::count_steps(&mut dst)?;
     {
-        let backup = Backup::new(source, &mut dst)?;
-        // All pages in one step: the source's read snapshot is held for the
-        // whole copy, so the engine's commits cannot restart it, and the
-        // result is one point in time. Writers are not blocked (WAL).
+        // One read snapshot of the source is held for the whole copy, so the
+        // engine's commits cannot restart it, and the result is one point in
+        // time. Writers are not blocked (WAL).
+        let snapshot = source.unchecked_transaction()?;
+        snapshot.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))?;
+        let backup = Backup::new(&snapshot, &mut dst)?;
         let mut busy = 0;
         loop {
-            match backup.step(-1)? {
+            match backup.step(PAGES_PER_STEP)? {
                 StepResult::Done => break,
+                StepResult::More => {
+                    busy = 0;
+                    step();
+                    let copied = backup.progress();
+                    let pages = |n| u64::try_from(n).unwrap_or(0);
+                    progress(&Progress {
+                        stage: "database",
+                        done: pages(copied.pagecount - copied.remaining),
+                        total: Some(pages(copied.pagecount)),
+                    });
+                }
                 // The source's own busy timeout has already waited; look
                 // again for a while before giving up.
                 StepResult::Busy | StepResult::Locked => {
@@ -636,6 +658,7 @@ fn copy_stream(
             };
             hasher.update(&buf[..n]);
             file.write_all(&buf[..n]).map_err(io_err(&temp))?;
+            step();
             total += n as u64;
         }
         if let Some(hash) = expect {
@@ -648,6 +671,7 @@ fn copy_stream(
             }
         }
         file.sync_all().map_err(io_err(&temp))?;
+        step();
         fs::rename(&temp, target).map_err(io_err(target))?;
         Ok(total)
     })();

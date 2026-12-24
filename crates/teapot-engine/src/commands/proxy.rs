@@ -66,14 +66,16 @@ use teapot_api::commands::version::{AnsweredBy, BuildFeatures, Version, VersionI
 use teapot_api::registry::{
     Advice, AdviceLevel, AuditRecord, AuditSink as _, Client, ClientKind, CommandError,
     CommandInfo, Confirmation, Destructive, Envelope, ErrorClass, Exit, Handler, Items, NoArgs,
-    Reply, StreamHandler,
+    NoItems, Reply, StreamHandler,
 };
-use teapot_api::socket::client::{Connection, RelayedHello, deadline_after, remaining_until};
+use teapot_api::socket::client::{
+    ClientConfig, Connection, RelayedHello, deadline_after, remaining_until,
+};
 use teapot_api::socket::dir::{ProjectKey, SocketPaths};
 use teapot_api::socket::discovery::{
     Discovered, DiscoveryConfig, LockHolder, answering, discover, discover_relayed, discover_until,
 };
-use teapot_api::socket::protocol::{BUILD_VERSION, DirectoryId, reason};
+use teapot_api::socket::protocol::{BUILD_VERSION, DirectoryId, Hello, reason};
 use teapot_core::dirs::{self, Env};
 use teapot_core::mode::Mode;
 use teapot_store::budget::{CaptureState, CaptureSupervisor, ResumeError, ResumeReport};
@@ -502,8 +504,10 @@ impl Handler<EngineCtx> for ProxyStop {
         ctx: &EngineCtx,
         args: ProxyStopArgs,
     ) -> Result<Reply<ProxyStopped>, CommandError> {
-        tracing::info!("shutdown asked for by proxy stop");
         ctx.shutdown.request_with_forwarding(args.forward_paused);
+        // After it, and bounded: the log may be on a disk that does not
+        // answer (bn-1bpsq).
+        crate::end_watch::say(|| tracing::info!("shutdown asked for by proxy stop"));
         if args.forward_paused {
             let cx = Cx::current().ok_or_else(|| {
                 CommandError::system(
@@ -1049,7 +1053,35 @@ pub fn stop_deadline(timeout: u64) -> std::time::Instant {
     teapot_api::socket::client::deadline_after(Duration::from_secs(timeout))
 }
 
+/// The most of a stop's time kept for asking the engine whether it is ending.
+const ENDING_ASK: Duration = Duration::from_secs(2);
+
+/// Whether the engine itself says, by `deadline`, that it is ending and sends
+/// nothing more (bn-1bpsq). No answer is a no.
+fn says_it_is_ending(found: &FoundEngine, deadline: Instant) -> bool {
+    let hello = Hello::new(ClientKind::Cli, None);
+    let config = ClientConfig::default();
+    Connection::connect_until(&found.socket, &hello, &config, deadline).is_ok_and(|mut engine| {
+        engine.welcome().instance == found.holder.instance
+            && engine
+                .call_until(
+                    "proxy.status",
+                    &serde_json::json!({}),
+                    Confirmation::None,
+                    &mut NoItems,
+                    deadline,
+                )
+                .is_ok_and(|status| {
+                    status.value.pointer("/health/stop/ending") == Some(&Value::Bool(true))
+                })
+    })
+}
+
 /// Complete a stop against the same deadline used for its control RPC.
+///
+/// The last third of the time left, at most [`ENDING_ASK`], is kept for asking
+/// an engine that is still there whether it is ending, so the answer is in the
+/// error and the deadline holds.
 ///
 /// # Errors
 ///
@@ -1062,16 +1094,28 @@ pub fn finish_stop_until(
     timeout: u64,
     mut envelope: Envelope,
 ) -> Result<Envelope, CommandError> {
-    if let Err(why) = wait_gone(
-        dir,
-        &found.holder.instance,
-        teapot_api::socket::client::remaining_until(deadline),
-    ) {
+    let gone = |within| wait_gone(dir, &found.holder.instance, within);
+    let left = remaining_until(deadline);
+    let ask = (left / 3).min(ENDING_ASK);
+    let mut ending = false;
+    let waited = gone(left.saturating_sub(ask)).or_else(|why| {
+        if ask.is_zero() {
+            return Err(why);
+        }
+        ending = says_it_is_ending(found, deadline);
+        gone(remaining_until(deadline))
+    });
+    if let Err(why) = waited {
         return Err(CommandError::system(
             "engine-stop-timeout",
             format!(
-                "the engine (pid {}) accepted the stop but was still running after {timeout} s{}",
+                "the engine (pid {}) accepted the stop but was still running after {timeout} s{}{}",
                 found.holder.pid,
+                if ending {
+                    ". It is ending: it has cut the requests it was sending and starts no more"
+                } else {
+                    ""
+                },
                 if why.is_empty() {
                     String::new()
                 } else {

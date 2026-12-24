@@ -1654,3 +1654,29 @@ fn an_unknown_own_call_is_refused_and_page_traffic_is_relayed() {
     world.engine_gone();
     world.assert_no_leftovers();
 }
+
+/// bn-1bpsq: `proxy stop` ends a `teapot browser` session itself: the command
+/// says why, and the browser is gone.
+#[test]
+fn proxy_stop_ends_an_open_browser_session_and_its_command_says_why() {
+    let world = World::new();
+    world.fake_own_browser();
+    world.config("[proxy]\nport = 0\n");
+    world.start_engine(&[], &[]);
+    let client = world
+        .command(&["browser", "--headless", "https://fake.test/", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("browser");
+    // It waits in its page load from here on.
+    world.ready_run();
+    let stopped = world.run(&["proxy", "stop"]);
+    assert_eq!(code(&stopped), 0, "{}", stderr(&stopped));
+    let out = client.wait_with_output().expect("the browser command ends");
+    let said = format!("{}\n{}", stdout(&out), stderr(&out));
+    assert_eq!(code(&out), 4, "{said}");
+    assert!(said.contains("engine-stopping"), "{said}");
+    world.engine_gone();
+    world.assert_no_leftovers();
+}

@@ -82,9 +82,7 @@ use crate::clock::SharedClock;
 pub use crate::enforce::shutdown::SELF_STOP_LEAD;
 use crate::enforce::shutdown::self_stop_message;
 use crate::engine::EngineShutdown;
-use crate::stop::{
-    Interruption, StopController, StopReason, StopRecord, StopRefused, Ticket, Work,
-};
+use crate::stop::{Interruption, StopController, StopReason, StopRefused, Ticket, Work};
 
 /// The longest the self-stop sleeps before it reads the window end again:
 /// the watch's re-read period, so an earlier `valid_until` is seen within
@@ -441,18 +439,20 @@ impl Window {
 
     /// Issues the `window-ending` stop now (module docs), unless a pass
     /// stop is latched already (it cancelled everything when it latched).
-    fn fire(&self, until: OffsetDateTime) -> Option<StopRecord> {
+    /// Runs `then` once everything is cancelled, before anything is logged.
+    fn fire(&self, until: OffsetDateTime, then: impl FnOnce()) {
         if self.stop.latched().is_some() {
-            return None;
+            return then();
         }
-        Some(self.stop.stop(
+        self.stop.stop_then(
             StopReason::WindowEnding,
             format!(
                 "the pass's window ends at {}; teapot stops originated traffic {} s early",
                 stamp(until),
                 SELF_STOP_LEAD.as_secs()
             ),
-        ))
+            then,
+        );
     }
 
     /// The self-stop (module docs): runs until it fires or `stop`
@@ -470,8 +470,9 @@ impl Window {
             let until = self.gate.window_end()?;
             let left = self_stop_moment(until) - self.clock.now_utc();
             if !left.is_positive() {
-                self.fire(until);
-                return then(until);
+                let mut why = None;
+                self.fire(until, || why = then(until));
+                return why;
             }
             let wait = Duration::try_from(left)
                 .unwrap_or(Duration::ZERO)
@@ -502,16 +503,114 @@ pub fn shut_down_before_playpen(
         return None;
     }
     let message = self_stop_message(until);
-    tracing::warn!("{message}");
-    eprintln!("teapot: {message}");
     shutdown.request();
+    let why = message.clone();
+    crate::end_watch::say(move || {
+        tracing::warn!("{why}");
+        eprintln!("teapot: {why}");
+    });
     Some(message)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, mpsc};
+
     use super::*;
+    use crate::gate::GateSettings;
+    use crate::gate::load::{PassLocation, PassSource};
+    use crate::stop::WorkKind;
     use time::macros::datetime;
+
+    /// Seconds after the start of 2030.
+    #[derive(Debug)]
+    struct Seconds(AtomicU64);
+
+    impl crate::clock::Clock for Seconds {
+        fn now_utc(&self) -> OffsetDateTime {
+            datetime!(2030-01-01 00:00 UTC) + self.monotonic()
+        }
+
+        fn monotonic(&self) -> Duration {
+            Duration::from_secs(self.0.load(Ordering::SeqCst))
+        }
+    }
+
+    /// bn-1bpsq: under playpen the end of the pass's window cuts and asks for
+    /// the engine's end while the log does not answer, also when it finds the
+    /// pass ended already, which the gate logs.
+    #[test]
+    fn the_windows_end_asks_for_the_shutdown_though_the_log_is_stuck() {
+        for at in [59, 61] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("a.pass.toml");
+            let text = "format = 1\nid = \"w\"\nname = \"w\"\n\n[approval]\n\
+                 owner = \"Owner\"\nreference = \"r\"\noperator = \"o\"\n\
+                 valid_from = \"2030-01-01T00:00:00Z\"\nvalid_until = \"2030-01-01T00:01:00Z\"\n\
+                 revoked = false\n\n[[destination]]\nlabel = \"d\"\naddress = \"192.0.2.20\"\n\
+                 protocol = \"tcp\"\nports = [81]\n";
+            std::fs::write(&path, text).expect("pass");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("mode");
+            let seconds = Arc::new(Seconds(AtomicU64::new(1)));
+            let clock: SharedClock = seconds.clone();
+            let location = PassLocation {
+                path,
+                source: PassSource::Flag,
+            };
+            let gate =
+                crate::gate::load::open(Some(&location), GateSettings::default(), clock.clone());
+            let stop = StopController::new(gate.clone(), clock.clone());
+            let ticket = stop
+                .admit(Work::new(WorkKind::Send, "in flight"))
+                .expect("admitted");
+            let window = Window::new(gate.clone(), stop, clock, RequestTime::default());
+            seconds.0.store(at, Ordering::SeqCst);
+
+            // A log that answers nobody until the test is over.
+            let (release, held) = mpsc::channel::<()>();
+            let held = std::sync::Mutex::new(held);
+            let stuck = tracing_subscriber::fmt()
+                .with_writer(move || {
+                    let _ = held.lock().map(|held| held.recv());
+                    std::io::sink()
+                })
+                .finish();
+            let shutdown = EngineShutdown::new();
+            let asked = shutdown.clone();
+            let run = std::thread::spawn(move || {
+                tracing::subscriber::with_default(stuck, || {
+                    asupersync::runtime::RuntimeBuilder::current_thread()
+                        .build()
+                        .expect("runtime")
+                        .block_on(async move {
+                            let cx = Cx::current().expect("context");
+                            let never = asupersync::signal::ShutdownController::new();
+                            let then = |until| shut_down_before_playpen(&asked, until);
+                            window.self_stop(&cx, then, never.subscribe()).await
+                        })
+                })
+            });
+            let clock = crate::clock::SystemClock::shared();
+            let began = clock.monotonic();
+            while !shutdown.is_requested() {
+                let waited = clock.monotonic().saturating_sub(began);
+                assert!(
+                    waited < Duration::from_secs(20),
+                    "{at}: no end was asked for"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(gate.window_end().is_some(), "the gate answers");
+            if at == 59 {
+                let cut = ticket.interruption().expect("cut");
+                assert_eq!(cut.reason, StopReason::WindowEnding);
+            }
+            drop(release);
+            assert!(run.join().expect("self-stop").is_some());
+        }
+    }
 
     #[test]
     fn needed_is_the_total_timeout() {

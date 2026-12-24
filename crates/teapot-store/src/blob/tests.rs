@@ -841,3 +841,32 @@ fn memory_is_bounded_for_huge_bodies() {
         "peak {peak} KiB, base {base} KiB"
     );
 }
+
+/// bn-1bpsq: a commit may sync gigabytes of bodies; each file is a step.
+#[test]
+fn every_file_made_durable_is_a_step() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = ProjectDir::new(tmp.path());
+    let (_acquired, conn, mut store) = start(&dir, small(1 << 20));
+    let start = crate::progress::steps();
+    let steps = move || crate::progress::steps() - start;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    store.set_fault_hook({
+        let seen = Arc::clone(&seen);
+        Arc::new(move |_| {
+            seen.lock().expect("seen").push(steps());
+            false
+        })
+    });
+    let bodies = (1..=5)
+        .map(|seed| capture(&store, &[&pattern(100_000, seed)], BodyEnd::Complete))
+        .collect();
+    let batch = store.make_durable(bodies).expect("durable");
+    // Before the syncs, the renames, the directories, the rows.
+    let seen = seen.lock().expect("seen").clone();
+    assert_eq!(seen[..3], [0, 5, 10]);
+    assert!(seen[3] > 10, "{seen:?}");
+    let before = steps();
+    batch.insert(&conn, 0).expect("rows");
+    assert_eq!(steps(), before + 5);
+}

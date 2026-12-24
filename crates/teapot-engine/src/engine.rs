@@ -50,6 +50,9 @@
 //! `ServerConfig::drain_timeout`; bn-e4pn) and remove its file, stop the
 //! runtime, release the lock.
 //!
+//! An end that makes no progress for five minutes, on a file system that does
+//! not answer, exits the process with status 2 (`crate::end_watch`, bn-1bpsq).
+//!
 //! Owner: bn-1kw. Wiring calls added by bn-32s, bn-1du, bn-2rt, bn-3p1, bn-wzw,
 //! bn-2bfz (the browser sessions' listeners), bn-1wcr (the setup listener:
 //! closed in the teardown, before the proxy connections are cancelled).
@@ -123,7 +126,8 @@ use crate::upstream::dial::TcpDialer;
 use crate::upstream::resolve::{Resolve, ResolveError, Resolved};
 use crate::upstream::system_resolver;
 
-/// Exit status after a second SIGINT or SIGTERM: teapot's "system" code.
+/// Exit status after a second SIGINT or SIGTERM, or after an end that got
+/// stuck (bn-1bpsq): teapot's "system" code.
 pub const FORCED_EXIT_STATUS: i32 = 2;
 
 /// How to run an engine.
@@ -154,6 +158,10 @@ pub struct EngineOptions {
     /// down. For tests of the second-signal path only.
     #[doc(hidden)]
     pub linger_before_teardown: Option<Duration>,
+    /// Measures the disk instead of the system's probes. For tests of a file
+    /// system that does not answer (bn-1bpsq).
+    #[doc(hidden)]
+    pub probes: Option<TestProbes>,
     /// Clock for explicit watchdog samples in integration tests.
     #[cfg(feature = "test-watchdog")]
     #[doc(hidden)]
@@ -203,6 +211,7 @@ impl EngineOptions {
             }),
             log_installer: None,
             linger_before_teardown: None,
+            probes: None,
             #[cfg(feature = "test-watchdog")]
             lua_watchdog_clock: None,
             policy: StartPolicy {
@@ -233,6 +242,24 @@ impl EngineOptions {
     }
 }
 
+/// Disk probes a test gives the engine ([`EngineOptions::probes`]).
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct TestProbes {
+    /// The probes.
+    pub probes: Arc<dyn teapot_store::budget::Probes>,
+    /// Instead of [`teapot_store::budget::MONITOR_STOP`].
+    pub monitor_stop: Duration,
+    /// How long the end may go without progress, instead of five minutes.
+    pub end_stall: Duration,
+}
+
+impl std::fmt::Debug for TestProbes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TestProbes")
+    }
+}
+
 /// Asks a running engine to shut down. Clone it freely.
 #[derive(Debug, Clone)]
 pub struct EngineShutdown(Arc<ShutdownState>);
@@ -245,10 +272,12 @@ struct ShutdownState {
     decision: std::sync::Mutex<()>,
     admission: std::sync::Mutex<Option<crate::intercept::queue::InterceptQueue>>,
     store_gone: std::sync::OnceLock<String>,
+    /// Bounds the end once it is asked for (bn-1bpsq).
+    end: std::sync::OnceLock<crate::end_watch::EndArm>,
 }
 
 impl EngineShutdown {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(Arc::new(ShutdownState {
             controller: ShutdownController::new(),
             forward_paused: std::sync::atomic::AtomicBool::new(false),
@@ -256,6 +285,7 @@ impl EngineShutdown {
             decision: std::sync::Mutex::new(()),
             admission: std::sync::Mutex::new(None),
             store_gone: std::sync::OnceLock::new(),
+            end: std::sync::OnceLock::new(),
         }))
     }
 
@@ -272,6 +302,9 @@ impl EngineShutdown {
 
     /// Request shutdown, optionally forwarding paused requests unchanged.
     pub fn request_with_forwarding(&self, forward: bool) {
+        if let Some(end) = self.0.end.get() {
+            end.arm();
+        }
         let _decision = self
             .0
             .decision
@@ -332,7 +365,7 @@ impl EngineShutdown {
         }
     }
 
-    fn receiver(&self) -> ShutdownReceiver {
+    pub(crate) fn receiver(&self) -> ShutdownReceiver {
         self.0.controller.subscribe()
     }
 }
@@ -1023,6 +1056,7 @@ pub fn run(
         log,
         log_installer,
         linger_before_teardown,
+        probes,
         #[cfg(feature = "test-watchdog")]
         lua_watchdog_clock,
         policy,
@@ -1194,13 +1228,18 @@ pub fn run(
     // 7. Capture: the supervisor owns the store writer. Dropped on any later
     // failure, which stops its threads before the lock goes.
     let gc_gate = GcGate::new();
-    let supervisor = CaptureSupervisor::start(
+    let measured = probes.unwrap_or_else(|| TestProbes {
+        probes: Arc::new(SystemProbes),
+        monitor_stop: teapot_store::budget::MONITOR_STOP,
+        end_stall: crate::end_watch::END_STALL,
+    });
+    let mut supervisor = CaptureSupervisor::start(
         SupervisorParts {
             dir: project.clone(),
             writer,
             blobs: BlobConfig::default(),
             budget,
-            probes: Arc::new(SystemProbes),
+            probes: measured.probes,
             clock: {
                 let clock = clock.clone();
                 Arc::new(move || clock.now_utc())
@@ -1209,6 +1248,7 @@ pub fn run(
         },
         control.lock(),
     )?;
+    supervisor.set_monitor_stop(measured.monitor_stop);
     let capture = supervisor.handle();
     // bn-272e: the live classifier, over the scope in force. The writer
     // classifies with it as it records; the rules and intercept stages answer
@@ -1278,6 +1318,9 @@ pub fn run(
     };
 
     let shutdown = EngineShutdown::new();
+    // bn-1bpsq: dropped at the end of this function, past the last wait.
+    let end = crate::end_watch::EndWatch::new(measured.end_stall, teapot_store::progress::steps);
+    let _ = shutdown.0.end.set(end.starter());
     let stats = Arc::new(ListenerStats::default());
     let counters = Counters::shared();
     // bn-2g9: the connections share the gate loaded at start (clones share
@@ -1930,16 +1973,20 @@ pub fn run(
             move || watch.look(),
             move |loss| {
                 let why = store_gone_message(&project, loss);
-                tracing::error!("{why}");
-                eprintln!("teapot: {why}");
                 let _ = shutdown.0.store_gone.set(why.clone());
-                stop.stop(crate::stop::StopReason::EngineStopping, why);
-                shutdown.request();
+                stop.stop_then(crate::stop::StopReason::EngineStopping, why.clone(), || {
+                    shutdown.request();
+                    crate::end_watch::say(move || {
+                        tracing::error!("{why}");
+                        eprintln!("teapot: {why}");
+                    });
+                });
             },
         );
     }
     let listen_addr = bound.addr;
     bus.publish_engine(EngineEvent::ListenerUp(listen_addr));
+    let watched_end = &end;
     let result = rt.runtime.block_on(async move {
         let Some(cx) = Cx::current() else {
             return Err(EngineError::Serve(ServeError::Region(
@@ -2049,18 +2096,29 @@ pub fn run(
             async move {
                 // bn-1rux: before the connections are cancelled, a paused
                 // request's client gets its `502`.
-                answer_paused(&stop_ctx, answer_within).await;
+                let drained = answer_paused(&stop_ctx, answer_within).await;
                 // M4 (notes/m4-layout.md): teardown steps before the
                 // connections are cancelled, one slot per bone.
                 // bn-1woy: end every running job (`stopped`), close job
                 // listeners, write their rows.
-                let ended = stop_ctx.jobs.shutdown("the engine is stopping");
+                let mut sessions = 0;
+                let ended = stop_ctx
+                    .jobs
+                    .shutdown_then("the engine is stopping", || {
+                        // bn-1bpsq: `teapot browser` runs as a command, which
+                        // the teardown ends only after the capture drain.
+                        sessions = stop_ctx.browser.close_all();
+                    });
+                // Logged only now: the log may be on a disk that does not
+                // answer, and nothing is sent any more.
+                drained.log();
+                if sessions > 0 {
+                    tracing::info!(sessions, "browser sessions were closed with the engine");
+                }
                 if ended > 0 {
                     tracing::info!(jobs = ended, "running jobs were stopped with the engine");
                 }
 
-                // bn-2de1: stop the site-map follower (it resumes from its watermark).
-                stop_ctx.discovery.shutdown();
                 // M6 (notes/m6-layout.md): teardown before listener cancellation.
                 // bn-x7lj: Shared backend choice and native backend.
                 // bn-1peh: Clearance store lifecycle.
@@ -2079,7 +2137,14 @@ pub fn run(
             },
         )
         .await;
+        // The listener may also end by itself.
+        watched_end.starter().arm();
+        watched_end.step();
         bus.publish_engine(EngineEvent::ListenerDown(listen_addr));
+        // bn-2de1: stop the site-map follower (it resumes from its watermark).
+        // bn-1bpsq: after the connections, since it may wait for the disk.
+        lua_ctx.discovery.shutdown();
+        watched_end.step();
         // M3 (notes/m3-layout.md): the Lua states stop here, after the
         // connections and before capture drains, so hook tags and `t.store`
         // writes still reach the store. Steps: `crate::lua::Lua::stop`.
@@ -2090,6 +2155,7 @@ pub fn run(
             let ctx = Arc::clone(&lua_ctx);
             crate::lua::stop_off_worker(&cx, move || ctx.lua.stop()).await;
         }
+        watched_end.step();
         if let Some(linger) = linger {
             asupersync::time::sleep(cx.now(), linger).await;
         }
@@ -2097,9 +2163,11 @@ pub fn run(
         // The engine caller joins the last started command mutation before
         // closing the session registry and the capture writer it may use.
         drop(command_worker);
+        watched_end.step();
         // bn-wef0: the sessions' last changes are written while the writer
         // still runs (`crate::sessions::Sessions::stop`; nothing sends now).
         lua_ctx.sessions.sessions().stop();
+        watched_end.step();
         // Connections are gone: drain the store writer before the socket goes,
         // so a client that asks for status until the end sees capture stop.
         capture_stop.request();
@@ -2107,6 +2175,7 @@ pub fn run(
             let _ = handle.join(&cx).await;
         }
         let capture_error = teardown.shutdown_capture();
+        watched_end.step();
         // bn-32s: the writer has finished, so every held event is out; end
         // the subscriptions so streaming commands finish before the socket.
         bus.close();
@@ -2152,6 +2221,7 @@ pub fn run(
             store_gone: None,
         })
     });
+    end.step();
     let store_gone = store_shutdown.store_gone().map(str::to_owned);
     // The held store may have another database in it by now. Looked at once
     // more: a stop may come before the second look.
@@ -2167,6 +2237,7 @@ pub fn run(
     // The runtime stops before the lock is released: nothing of this engine
     // runs once another may start.
     drop(rt);
+    end.step();
     // bn-3akz: nothing reserves any more; what no request used stays spent
     // in hallpass's ledger (it has no refund), so the project notes it for
     // the next engine (bn-isq4). Still under the engine lock (`control`).
@@ -2187,6 +2258,7 @@ pub fn run(
     drop(policy_marker);
     drop(store);
     drop(control);
+    drop(end);
     result
 }
 
@@ -2195,8 +2267,9 @@ pub fn run(
 /// request gets `502` and a response goes on unchanged; an explicit forwarding
 /// stop passes both unchanged. The wait is bounded by `limit` on the runtime's
 /// timer, so a client that does not read, or an upstream that does not answer,
-/// cannot hold the shutdown.
-async fn answer_paused(ctx: &EngineCtx, limit: Duration) {
+/// cannot hold the shutdown. Nor can the log: the requests are not cut yet, so
+/// what it did is logged later ([`Drained::log`]).
+async fn answer_paused(ctx: &EngineCtx, limit: Duration) -> Drained {
     let forward = ctx
         .shutdown
         .0
@@ -2211,14 +2284,21 @@ async fn answer_paused(ctx: &EngineCtx, limit: Duration) {
             .0
             .drain_result
             .store(2, std::sync::atomic::Ordering::Release);
-        return;
+        return Drained::default();
     };
     let waiting = async {
         let mut last = None;
+        let mut line: Option<std::sync::mpsc::Receiver<()>> = None;
         loop {
             let active = ctx.intercept.queue().active_flows();
-            if last != Some(active) {
-                tracing::info!(active, "shutdown waiting for active flows");
+            // One line at a time: a log that does not answer gets no more.
+            let written = line.as_ref().is_none_or(|line| {
+                line.try_recv() == Err(std::sync::mpsc::TryRecvError::Disconnected)
+            });
+            if last != Some(active) && written {
+                line = crate::end_watch::say_aside(move || {
+                    tracing::info!(active, "shutdown waiting for active flows");
+                });
                 last = Some(active);
             }
             if active == 0 {
@@ -2234,11 +2314,28 @@ async fn answer_paused(ctx: &EngineCtx, limit: Duration) {
         if timed_out { 2 } else { 1 },
         std::sync::atomic::Ordering::Release,
     );
-    if timed_out {
-        tracing::warn!(
-            released,
-            "active flows did not finish before the drain deadline"
-        );
+    Drained {
+        released,
+        timed_out,
+    }
+}
+
+/// What [`answer_paused`] did.
+#[derive(Default)]
+struct Drained {
+    released: usize,
+    timed_out: bool,
+}
+
+impl Drained {
+    fn log(&self) {
+        let released = self.released;
+        if self.timed_out {
+            tracing::warn!(
+                released,
+                "active flows did not finish before the drain deadline"
+            );
+        }
     }
 }
 
@@ -2272,15 +2369,21 @@ async fn watch_signals(
         };
         seen += 1;
         if seen == 1 {
+            // Before the log, which may be on a disk that does not answer; and
+            // that must not keep the second signal from being seen (bn-1bpsq).
+            shutdown.request();
             // Through the log (and, in the foreground, standard error): a
             // detached engine has no standard error to speak of (bn-mnt4).
-            tracing::info!(
-                signal = name,
-                "{name} received, shutting down (send it again to exit at once)"
-            );
-            shutdown.request();
+            crate::end_watch::say(move || {
+                tracing::info!(
+                    signal = name,
+                    "{name} received, shutting down (send it again to exit at once)"
+                );
+            });
         } else {
-            tracing::warn!(signal = name, "second signal, exiting now");
+            crate::end_watch::say(move || {
+                tracing::warn!(signal = name, "second signal, exiting now");
+            });
             std::process::exit(FORCED_EXIT_STATUS);
         }
     }

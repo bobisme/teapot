@@ -203,6 +203,12 @@ const STORE_LOOK: Duration = Duration::from_secs(1);
 /// How many looks in a row must find it lost.
 const STORE_MISSES: u32 = 2;
 
+/// How long a stop waits for the monitor (bn-1bpsq).
+///
+/// One measurement or look on a slow disk is far below it; past it the
+/// project's file system does not answer, and the thread is left behind.
+pub const MONITOR_STOP: Duration = Duration::from_secs(10);
+
 /// The engine's wall clock (its `SharedClock::now_utc`), for `since`.
 pub type WallClock = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
 
@@ -326,6 +332,7 @@ fn tree_bytes(dir: &Path, depth: u32) -> io::Result<u64> {
     let mut total = 0_u64;
     for entry in entries {
         let entry = entry?;
+        crate::progress::step();
         let meta = match entry.path().symlink_metadata() {
             Ok(meta) => meta,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -883,7 +890,12 @@ impl Inner {
         let Some(mut guard) = self.core().store.take() else {
             return;
         };
-        match (guard.look)() {
+        let seen = (guard.look)();
+        if self.core().stop {
+            // Maybe long after the stop gave up on this thread.
+            return;
+        }
+        match seen {
             Ok(None) => guard.misses = 0,
             Ok(Some(loss)) => {
                 guard.misses += 1;
@@ -891,12 +903,20 @@ impl Inner {
                     let mut core = self.core();
                     core.store_lost = Some(loss);
                     // Nothing more is written: another store may be there.
-                    if let Some(writer) = &core.writer {
-                        writer.fail_capture(WriteError::StoreGone(loss));
-                    }
-                    self.fail(&mut core, FailReason::StoreGone(loss));
+                    let stopped = core
+                        .writer
+                        .as_ref()
+                        .map(|writer| writer.fail_capture_unsaid(WriteError::StoreGone(loss)));
+                    let failed = self.fail_unsaid(&mut core, FailReason::StoreGone(loss));
                     drop(core);
-                    return (guard.lost)(loss);
+                    // Before the log, which may be on a disk that does not
+                    // answer (bn-1bpsq).
+                    (guard.lost)(loss);
+                    if let Some(stopped) = stopped {
+                        stopped();
+                    }
+                    failed();
+                    return;
                 }
             }
             Err(error) => {
@@ -929,10 +949,24 @@ impl Inner {
     }
 
     fn apply(core: &mut Core, event: CaptureEvent) -> Result<(), BadTransition> {
+        Self::apply_unsaid(core, event).map(|said| said())
+    }
+
+    /// [`Self::apply`]; the caller logs the change, by calling what this
+    /// gives.
+    fn apply_unsaid(
+        core: &mut Core,
+        event: CaptureEvent,
+    ) -> Result<impl FnOnce() + use<>, BadTransition> {
         let next = core.state.next(event)?;
-        if next != core.state {
+        let changed =
+            (next != core.state).then(|| (std::mem::replace(&mut core.state, next.clone()), next));
+        Ok(move || {
+            let Some((before, next)) = changed else {
+                return;
+            };
             if let CaptureState::CaptureFailed(f) = &next
-                && !matches!(core.state, CaptureState::Resuming(_))
+                && !matches!(before, CaptureState::Resuming(_))
             {
                 tracing::error!(
                     reason = %f.reason,
@@ -940,27 +974,28 @@ impl Inner {
                     "capture failed; the proxy relays without capture until capture is resumed"
                 );
             }
-            tracing::info!(
-                from = core.state.as_str(),
-                to = next.as_str(),
-                "capture state"
-            );
-            core.state = next;
-        }
-        Ok(())
+            tracing::info!(from = before.as_str(), to = next.as_str(), "capture state");
+        })
     }
 
     /// Moves to `capture-failed` with `reason`, now. While already failed
     /// this keeps the first failure.
     fn fail(&self, core: &mut Core, reason: FailReason) {
+        self.fail_unsaid(core, reason)();
+    }
+
+    /// [`Self::fail`]; the caller logs it, by calling what this gives.
+    fn fail_unsaid(&self, core: &mut Core, reason: FailReason) -> impl FnOnce() + use<> {
         let failure = CaptureFailure {
             reason,
             since: (self.clock)(),
         };
-        if let Err(err) = Self::apply(core, CaptureEvent::Failed(failure)) {
+        let applied = Self::apply_unsaid(core, CaptureEvent::Failed(failure));
+        move || match applied {
+            Ok(said) => said(),
             // Only a stopped or resuming supervisor refuses; neither has a
             // writer to have failed.
-            tracing::debug!(error = %err, "capture failure ignored");
+            Err(err) => tracing::debug!(error = %err, "capture failure ignored"),
         }
     }
 
@@ -978,8 +1013,12 @@ impl Inner {
     }
 
     fn probe(&self) -> io::Result<Usage> {
+        let store_bytes = self.probes.store_bytes(&self.dir)?;
+        if self.core().stop {
+            return Err(io::Error::other("the engine is stopping"));
+        }
         Ok(Usage {
-            store_bytes: self.probes.store_bytes(&self.dir)?,
+            store_bytes,
             free_bytes: self.probes.free_bytes(&self.dir)?,
         })
     }
@@ -988,6 +1027,10 @@ impl Inner {
     fn tick(&self) {
         let usage = self.probe();
         let mut core = self.core();
+        if core.stop {
+            // As in `look_at_store`.
+            return;
+        }
         self.observe_writer(&mut core);
         match usage {
             Ok(usage) => {
@@ -1460,7 +1503,9 @@ impl CaptureHandle {
 /// shuts it down.
 pub struct CaptureSupervisor {
     inner: Arc<Inner>,
-    monitor: Option<JoinHandle<()>>,
+    /// The monitor, and a channel that closes when it ends.
+    monitor: Option<(JoinHandle<()>, Mutex<Receiver<()>>)>,
+    monitor_stop: Duration,
 }
 
 impl fmt::Debug for CaptureSupervisor {
@@ -1553,14 +1598,25 @@ impl CaptureSupervisor {
             }
         }
         let monitor_inner = Arc::clone(&inner);
+        let (ended_tx, ended) = std::sync::mpsc::channel();
         let monitor = std::thread::Builder::new()
             .name("teapot-budget".to_owned())
-            .spawn(move || monitor(&monitor_inner))
+            .spawn(move || {
+                let _ended: std::sync::mpsc::Sender<()> = ended_tx;
+                monitor(&monitor_inner);
+            })
             .map_err(SuperviseError::Spawn)?;
         Ok(Self {
             inner,
-            monitor: Some(monitor),
+            monitor: Some((monitor, Mutex::new(ended))),
+            monitor_stop: MONITOR_STOP,
         })
+    }
+
+    /// For tests: another bound than [`MONITOR_STOP`].
+    #[doc(hidden)]
+    pub const fn set_monitor_stop(&mut self, bound: Duration) {
+        self.monitor_stop = bound;
     }
 
     /// Where to put the noise classifier the writer uses (bn-272e). Set it
@@ -1785,8 +1841,8 @@ impl CaptureSupervisor {
         }
     }
 
-    /// Stops the monitor and the writer (drain, final commit, WAL
-    /// truncated).
+    /// Stops the monitor, waiting for it at most [`MONITOR_STOP`], and the
+    /// writer (drain, final commit, WAL truncated).
     ///
     /// # Errors
     ///
@@ -1802,11 +1858,23 @@ impl CaptureSupervisor {
             core.stop = true;
             let _ = Inner::apply(&mut core, CaptureEvent::Stop);
             core.gc_inflight = None;
+            // It holds the project's directory open.
+            core.store = None;
             core.writer.take()
         };
         self.inner.wake.notify_all();
-        if let Some(monitor) = self.monitor.take() {
-            let _ = monitor.join();
+        if let Some((monitor, ended)) = self.monitor.take() {
+            let ended = ended.into_inner().unwrap_or_else(PoisonError::into_inner);
+            if ended.recv_timeout(self.monitor_stop) == Err(RecvTimeoutError::Timeout) {
+                // Left behind (bn-1bpsq): it is in one measurement or look,
+                // which only read, and ends when that returns.
+                tracing::error!(
+                    waited = ?self.monitor_stop,
+                    "the project's file system does not answer; the engine goes on with its end"
+                );
+            } else {
+                let _ = monitor.join();
+            }
         }
         writer.map(Writer::shutdown).transpose()
     }

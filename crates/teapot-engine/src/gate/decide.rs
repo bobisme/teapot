@@ -296,9 +296,51 @@ pub(super) struct Bound {
     pub(super) stop: Option<Stop>,
     /// What the pass watch has done so far (bn-5kc).
     pub(super) watch: Box<super::watch::WatchLog>,
+    /// Log lines, written once the gate's lock is free ([`StateGuard`]).
+    pub(super) unsaid: Vec<Line>,
+}
+
+/// A log call.
+pub(super) type Line = Box<dyn FnOnce() + Send>;
+
+/// The gate's lock. What was decided under it is logged after it is let go,
+/// and without waiting for long: a log on a disk that does not answer must
+/// not keep the gate, which every request and the engine's end ask.
+pub(super) struct StateGuard<'a>(Option<MutexGuard<'a, State>>);
+
+impl std::ops::Deref for StateGuard<'_> {
+    type Target = State;
+
+    fn deref(&self) -> &State {
+        self.0.as_deref().expect("held until the drop")
+    }
+}
+
+impl std::ops::DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        self.0.as_deref_mut().expect("held until the drop")
+    }
+}
+
+impl Drop for StateGuard<'_> {
+    fn drop(&mut self) {
+        let lines = match self.0.as_deref_mut() {
+            Some(State::Bound(bound)) => std::mem::take(&mut bound.unsaid),
+            _ => Vec::new(),
+        };
+        self.0 = None;
+        if !lines.is_empty() {
+            crate::end_watch::say(move || lines.into_iter().for_each(|line| line()));
+        }
+    }
 }
 
 impl Bound {
+    /// Logs `line` once the gate's lock is free.
+    pub(super) fn say(&mut self, line: impl FnOnce() + Send + 'static) {
+        self.unsaid.push(Box::new(line));
+    }
+
     /// The second pass to ask, when it differs from the start pass.
     fn second(&self) -> Option<&Pass> {
         (self.current.digest != self.start.digest).then_some(&self.current.pass)
@@ -315,7 +357,8 @@ impl Bound {
         if self.stop.is_some() {
             return None;
         }
-        tracing::warn!(code = refusal.code(), "pass stop: {}", refusal.message);
+        let (code, message) = (refusal.code(), refusal.message.clone());
+        self.say(move || tracing::warn!(code, "pass stop: {message}"));
         let stop = Stop {
             refusal,
             at: stamp(now),
@@ -500,6 +543,7 @@ impl Gate {
                 waiting: None,
                 stop: None,
                 watch: Box::default(),
+                unsaid: Vec::new(),
             }),
             settings,
             clock,
@@ -541,11 +585,9 @@ impl Gate {
         !matches!(*self.lock(), State::Unbound)
     }
 
-    pub(super) fn lock(&self) -> MutexGuard<'_, State> {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    pub(super) fn lock(&self) -> StateGuard<'_> {
+        let state = self.inner.state.lock();
+        StateGuard(Some(state.unwrap_or_else(PoisonError::into_inner)))
     }
 
     pub(super) fn now(&self) -> OffsetDateTime {

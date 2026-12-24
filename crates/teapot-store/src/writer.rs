@@ -242,6 +242,7 @@ use crate::config::writer::BadWriterConfig;
 pub use crate::config::writer::WriterConfig;
 use crate::lock::EngineLock;
 use crate::open::{self, OpenError};
+use crate::progress::step;
 use crate::project::ProjectDir;
 use crate::project::StoreLoss;
 use crate::queue::{Intake, Queued, Sender, Shared, Wait};
@@ -737,12 +738,21 @@ impl Writer {
     /// and counted, waiting senders released, as for any failure. A batch
     /// being written still commits. No effect on a writer already failed.
     pub(crate) fn fail_capture(&self, err: WriteError) {
-        if matches!(self.shared.intake(), Intake::Failed(_)) {
-            return;
+        self.fail_capture_unsaid(err)();
+    }
+
+    /// [`Self::fail_capture`]; the caller logs it, by calling what this
+    /// gives.
+    pub(crate) fn fail_capture_unsaid(&self, err: WriteError) -> impl FnOnce() + use<> {
+        let failed = (!matches!(self.shared.intake(), Intake::Failed(_))).then(|| {
+            let err = Arc::new(err);
+            (self.shared.fail(Arc::clone(&err)), err)
+        });
+        move || {
+            if let Some((discarded, err)) = failed {
+                tracing::error!(error = %err, discarded, "capture stopped");
+            }
         }
-        let err = Arc::new(err);
-        let discarded = self.shared.fail(Arc::clone(&err));
-        tracing::error!(error = %err, discarded, "capture stopped");
     }
 
     /// Stops the writer and waits for it: drain, final commit, checkpoint
@@ -1144,6 +1154,7 @@ impl<S: BlobSink> Run<S> {
                 Wait::Control => {
                     self.restart_wal_if_due();
                     self.control();
+                    step();
                 }
                 Wait::Stopped => return Ok(()),
                 // `Hurried` is reported only inside a batch.
@@ -1263,6 +1274,7 @@ impl<S: BlobSink> Run<S> {
         match result {
             Ok(0) => {
                 c.wal_restarts.fetch_add(1, Ordering::Relaxed);
+                step();
             }
             Ok(_) => busy(),
             Err(err) => match Fault::from(err) {
@@ -1390,6 +1402,7 @@ impl<S: BlobSink> Run<S> {
         c.last_commit_us.store(micros, Ordering::Relaxed);
         c.max_commit_us.fetch_max(micros, Ordering::Relaxed);
         c.committed_batches.fetch_add(1, Ordering::Relaxed);
+        step();
         self.shared.committed();
         let changes: Vec<_> = std::mem::take(&mut self.changed_flows)
             .into_iter()
@@ -1431,7 +1444,9 @@ impl<S: BlobSink> Run<S> {
     ) -> Result<bool, WriteError> {
         self.exec_cached("SAVEPOINT rec")?;
         let staged = self.sink.staged();
-        match apply(self) {
+        let applied = apply(self);
+        step();
+        match applied {
             Ok(()) => self.exec_cached("RELEASE rec").map(|()| true),
             Err(Fault::Reject(reason)) => {
                 self.sink.unstage(staged);
@@ -1646,6 +1661,7 @@ fn checkpoint_loop(
             match result {
                 Ok(_) => {
                     shared.counters.checkpoints.fetch_add(1, Ordering::Relaxed);
+                    step();
                 }
                 Err(err) => tracing::warn!(error = %err, "passive WAL checkpoint failed"),
             }

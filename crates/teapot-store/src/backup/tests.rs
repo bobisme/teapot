@@ -461,3 +461,45 @@ fn verify_finds_what_a_backup_of_a_project_with_extra_files_does_not_copy() {
     make_backup(&fx, &dest);
     assert!(check(&ProjectDir::new(&dest)).is_clean());
 }
+
+/// bn-1bpsq: the database is copied in parts, each a step, and a commit
+/// between two parts neither restarts the copy nor shows in it. A check of
+/// the project moves the counter too.
+#[test]
+fn the_database_is_copied_in_steps_from_one_point_in_time() {
+    let mut fx = Fixture::new(BlobConfig {
+        inline_max: 1 << 20,
+        capture_limit: 1 << 20,
+    });
+    for seed in 0..12 {
+        fx.commit_flow(&pattern(900_000, seed));
+    }
+    let (dir, dest) = (fx.dir.clone(), fx.tmp.path().join("backup"));
+    let before = crate::progress::steps();
+    let mut parts = Vec::new();
+    let mut late = 100;
+    backup(&dir, &dest, &GcGate::new(), &mut |p| {
+        if p.stage == "database" && p.done > 0 {
+            parts.push(p.done);
+            fx.commit_flow(&pattern(900_000, late));
+            late += 1;
+        }
+    })
+    .expect("backup");
+    assert!(parts.len() >= 2, "{parts:?}");
+    assert!(parts.is_sorted_by(|a, b| a < b), "restarted: {parts:?}");
+    assert!(crate::progress::steps() >= before + parts.len() as u64);
+
+    let copy = ProjectDir::new(&dest);
+    let flows = |dir: &ProjectDir| -> i64 {
+        open_read(dir)
+            .expect("open")
+            .query_row("SELECT count(*) FROM flows", [], |r| r.get(0))
+            .expect("count")
+    };
+    assert_eq!(flows(&copy), 12);
+    assert!(flows(&dir) > 12);
+    let before = crate::progress::steps();
+    assert!(check(&copy).is_clean());
+    assert!(crate::progress::steps() > before);
+}

@@ -79,6 +79,7 @@ use std::sync::Arc;
 use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior};
 use teapot_core::flow::{Body, BodyHash, BodyRef, Completeness, Delivery};
 
+use crate::progress::step;
 use crate::project::ProjectDir;
 
 /// Bodies up to this many bytes are stored inline in the `blobs` row; larger
@@ -462,6 +463,7 @@ impl BlobStore {
         self.stop_at(FaultPoint::BeforeFileSync)?;
         for (_, temp) in files.iter_mut() {
             temp.sync()?;
+            step();
         }
         self.stop_at(FaultPoint::BeforeRename)?;
         let mut dirty = BTreeSet::new();
@@ -478,10 +480,12 @@ impl BlobStore {
                 temp.disarm();
             }
             dirty.insert(fanout_dir);
+            step();
         }
         self.stop_at(FaultPoint::BeforeDirSync)?;
         for dir in &dirty {
             sync_dir(dir)?;
+            step();
         }
         if top_dirty {
             sync_dir(&self.dir)?;
@@ -662,6 +666,7 @@ impl BlobStore {
                 Opened::File(..) => {
                     fs::remove_file(&path).map_err(io_err(&path))?;
                     report.files_removed += 1;
+                    step();
                 }
                 Opened::Missing | Opened::NotRegular => {}
             }
@@ -874,6 +879,7 @@ impl DurableBatch<'_> {
         for blob in &self.blobs {
             let size = i64::try_from(blob.size).unwrap_or(i64::MAX);
             stmt.execute((&blob.hash.0[..], size, blob.inline.as_deref(), created_at))?;
+            step();
         }
         Ok(())
     }
@@ -948,6 +954,7 @@ impl Read for BlobReader {
             ));
         }
         self.remaining -= n as u64;
+        step();
         Ok(n)
     }
 }
@@ -1165,6 +1172,7 @@ pub(crate) fn hash_reader(mut reader: impl Read) -> io::Result<BodyHash> {
             Ok(0) => break,
             Ok(n) => {
                 hasher.update(&buf[..n]);
+                step();
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),

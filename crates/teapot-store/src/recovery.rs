@@ -241,6 +241,7 @@ fn sweep_files(
     let top = store.dir();
     let mut lookup = conn.prepare("SELECT size, inline IS NULL FROM blobs WHERE hash = ?1")?;
     for entry in fs::read_dir(top).map_err(io_err(top))? {
+        crate::progress::step();
         let entry = entry.map_err(io_err(top))?;
         // file_type() is the entry's own type: a symbolic link is a link.
         let kind = entry.file_type().map_err(io_err(&entry.path()))?;
@@ -269,6 +270,7 @@ fn sweep_fanout(
     report: &mut RecoveryReport,
 ) -> Result<(), RecoveryError> {
     for entry in fs::read_dir(dir).map_err(io_err(dir))? {
+        crate::progress::step();
         let entry = entry.map_err(io_err(dir))?;
         let path = entry.path();
         let kind = entry.file_type().map_err(io_err(&path))?;

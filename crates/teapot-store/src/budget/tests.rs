@@ -1204,3 +1204,25 @@ fn a_replacement_store_gets_no_blobs_and_loses_none() {
     assert!(kept.exists(), "the blob of the new store was collected");
     sup.shutdown().expect("shutdown");
 }
+
+/// bn-1bpsq: the drain of a stop shows as progress, so an engine whose disk
+/// is only slow is not taken for a stuck one.
+#[test]
+fn the_drain_of_a_stop_is_progress() {
+    let rig = rig();
+    let supervisor = rig.start_custom(
+        WriterConfig {
+            // Nothing is committed before the stop.
+            batch_window: Duration::from_secs(600),
+            ..writer_config()
+        },
+        budget(),
+    );
+    let handle = supervisor.handle();
+    let sender = handle.sender().expect("capturing");
+    let before = crate::progress::steps();
+    sender.start_flow_blocking(start()).expect("flow");
+    drop(sender);
+    supervisor.shutdown().expect("drained");
+    assert!(crate::progress::steps() > before);
+}

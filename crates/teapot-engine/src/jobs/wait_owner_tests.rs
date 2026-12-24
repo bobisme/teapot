@@ -684,6 +684,37 @@ async fn assert_stop_after_a_soft_end(
     );
 }
 
+/// bn-1bpsq: a job out of its budget that is over keeps its end, but a request
+/// it still has in flight is cut with the engine.
+#[test]
+fn the_shutdown_cuts_what_a_job_that_is_over_has_in_flight() {
+    Lab::new("the shutdown after a job's end").run(0, |cx| async move {
+        let (jobs, records) = jobs();
+        let spec = JobSpec::new("scan", json!({})).max_requests(1);
+        let job = jobs.start(&cx, spec).await.expect("job");
+        let id = job.id();
+        let target = RequestTarget::new("http", "app.example", 80);
+        let mut sending = job.admit(&cx, "in flight", &target).await.expect("request");
+        sending.connected();
+        sending.ticket().sent(23);
+        assert!(job.admit(&cx, "over budget", &target).await.is_err());
+        let _ = job.finish(json!({}));
+        assert!(sending.ticket().interruption().is_none());
+
+        assert_eq!(jobs.shutdown("stopping"), 0, "it does not run any more");
+        let cut = sending.ticket().interruption().expect("cut");
+        assert_eq!(
+            (cut.reason, cut.sent_before_stop),
+            (StopReason::EngineStopping, 23)
+        );
+        let row = records.get(id.0).expect("row").end.expect("end");
+        assert_eq!(
+            (row.state, row.reason.as_deref()),
+            (JobState::Budget, Some("budget-requests"))
+        );
+    });
+}
+
 #[test]
 fn challenge_notice_bound_preserves_a_dropped_switch_and_error_undo() {
     Lab::new("bounded challenge notices").run(0, |cx| async move {

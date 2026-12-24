@@ -33,6 +33,7 @@ pub mod macros;
 pub mod oob;
 pub mod open;
 pub mod param_discoveries;
+pub mod progress;
 pub mod project;
 pub mod query;
 pub mod queue;
