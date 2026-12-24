@@ -69,8 +69,8 @@ use crate::split::SplitMix64;
 pub const ROOT_AGE: Duration = Duration::days(500);
 
 /// How far back the expired variant is minted. The leaf then ended about three
-/// days before "now" (leaf validity is 397 days, starting a day early).
-const EXPIRED_AGE: Duration = Duration::days(399);
+/// days before "now" (leaf validity is 7 days, starting a day early).
+const EXPIRED_AGE: Duration = Duration::days(9);
 
 /// How far ahead the not-yet-valid variant is minted: it starts 29 days after
 /// "now".

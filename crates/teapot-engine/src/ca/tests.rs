@@ -2,6 +2,7 @@
 //! is needed (handshakes run in memory), and the clock is a local fixed clock.
 
 use std::fs;
+use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -170,6 +171,15 @@ fn handshake(
     server: Arc<ServerConfig>,
     name: ServerName<'static>,
 ) -> Result<(), rustls::Error> {
+    connect(client, server, name).map(|_| ())
+}
+
+/// As [`handshake`], and both ends of the connection.
+fn connect(
+    client: Arc<ClientConfig>,
+    server: Arc<ServerConfig>,
+    name: ServerName<'static>,
+) -> Result<(ClientConnection, ServerConnection), rustls::Error> {
     let mut c = ClientConnection::new(client, name)?;
     let mut s = ServerConnection::new(server)?;
     for _ in 0..20 {
@@ -192,7 +202,7 @@ fn handshake(
         }
         c.process_new_packets()?;
         if !c.is_handshaking() && !s.is_handshaking() {
-            return Ok(());
+            return Ok((c, s));
         }
     }
     Err(rustls::Error::General(
@@ -762,7 +772,7 @@ fn a_leaf_is_what_browsers_accept() {
     let not_after = time_of(cert.validity().not_after);
     assert_eq!(not_before, START - LEAF_BACKDATE);
     assert_eq!(not_after - not_before, LEAF_VALIDITY);
-    assert!(LEAF_VALIDITY < Duration::days(398));
+    assert_eq!(LEAF_VALIDITY, Duration::days(7));
     // Chain: leaf then root.
     let chain = &leaf.certified_key().cert;
     assert_eq!(chain.len(), 2);
@@ -852,9 +862,9 @@ fn validity_dates_follow_the_injected_clock() {
 #[test]
 fn a_leaf_never_outlives_its_root() {
     let (minter, clock) = production_minter(8);
-    // A year before the root ends, a full-length leaf would pass its end.
+    // Days before the root ends, a full-length leaf would pass its end.
     let root_end = minter.authority().not_after();
-    clock.set(root_end - Duration::days(100));
+    clock.set(root_end - Duration::days(5));
     let leaf = minter.leaf(&dns("late.test")).expect("leaf");
     assert_eq!(leaf.not_after(), root_end);
     // After the root's end, nothing is minted.
@@ -964,6 +974,87 @@ fn a_leaf_expires_by_the_clock_and_the_cache_mints_a_new_one() {
         server_name("expiry.test"),
     )
     .expect("fresh leaf");
+}
+
+/// bn-1l8l9: a run of 30 days. A name in use is renewed every few days and is
+/// good at every handshake, also for a client up to 3 days ahead; an idle one is
+/// renewed when it is asked for again; a connection from the first day goes on.
+#[test]
+fn a_run_longer_than_a_leaf_renews_it_and_cuts_no_connection() {
+    let (minter, clock) = production_minter(8);
+    let shared: SharedClock = clock.clone();
+    let root = minter.authority().cert_der().clone();
+    let client = client_trusting(&root, &shared);
+    let idle = minter.leaf(&dns("idle.test")).expect("leaf");
+    let (mut c, mut s) = connect(
+        client.clone(),
+        server_for(&minter, None),
+        server_name("busy.test"),
+    )
+    .expect("the long connection");
+
+    for hour in 0..30 * 24 {
+        let now = START + Duration::hours(hour);
+        clock.set(now);
+        let ahead: SharedClock = TestClock::new(now + REFRESH_MARGIN);
+        for client in [client.clone(), client_trusting(&root, &ahead)] {
+            handshake(client, server_for(&minter, None), server_name("busy.test"))
+                .unwrap_or_else(|e| panic!("hour {hour}: {e}"));
+        }
+        // Both ways over the connection whose leaf is long out of date.
+        c.writer().write_all(b"ping").expect("write");
+        s.writer().write_all(b"pong").expect("write");
+        let (mut up, mut down) = (Vec::new(), Vec::new());
+        c.write_tls(&mut up).expect("write");
+        s.write_tls(&mut down).expect("write");
+        s.read_tls(&mut up.as_slice()).expect("read");
+        c.read_tls(&mut down.as_slice()).expect("read");
+        s.process_new_packets().expect("the server goes on");
+        c.process_new_packets().expect("the client goes on");
+        let (mut at_server, mut at_client) = ([0; 4], [0; 4]);
+        s.reader().read_exact(&mut at_server).expect("ping");
+        c.reader().read_exact(&mut at_client).expect("pong");
+        assert_eq!((&at_server, &at_client), (b"ping", b"pong"));
+    }
+    // One at the start and one every 3 days, and the idle name's.
+    assert_eq!(minter.minted(), 10 + 1);
+
+    assert!(idle.not_after() < clock.now_utc());
+    let again = minter.leaf(&dns("idle.test")).expect("leaf");
+    assert!(!Arc::ptr_eq(&idle, &again));
+    handshake(client, server_for(&minter, None), server_name("idle.test")).expect("renewed");
+}
+
+/// bn-1l8l9: how wrong a client's clock may be with a new leaf.
+#[test]
+fn a_client_may_be_a_day_behind_or_six_ahead() {
+    // The root is not the reason: it has been valid for longer.
+    let old = root(
+        &RingKeys::production_root(),
+        &OsRandom,
+        START - Duration::days(60),
+    );
+    let root = old.cert_der().clone();
+    let clock = TestClock::new(START);
+    let leaves = RingKeys::production_leaf();
+    let minter = minter_with(old, clock, leaves, OsRandom::shared(), 8);
+    let minute = Duration::minutes(1);
+    for (offset, accepted) in [
+        (minute - Duration::days(1), true),
+        (-minute - Duration::days(1), false),
+        (-Duration::days(21), false),
+        (Duration::days(6) - minute, true),
+        (Duration::days(6) + minute, false),
+        (Duration::days(21), false),
+    ] {
+        let theirs: SharedClock = TestClock::new(START + offset);
+        let result = handshake(
+            client_trusting(&root, &theirs),
+            server_for(&minter, None),
+            server_name("clock.test"),
+        );
+        assert_eq!(result.is_ok(), accepted, "{offset}: {result:?}");
+    }
 }
 
 #[test]

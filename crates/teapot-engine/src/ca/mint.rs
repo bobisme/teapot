@@ -5,8 +5,7 @@
 //! signature key usage, server-authentication extended usage, an authority key
 //! identifier, a [`SERIAL_LEN`](super::serial::SERIAL_LEN)-byte serial, a
 //! start [`LEAF_BACKDATE`] before "now" for client clock skew, and a validity
-//! period of [`LEAF_VALIDITY`] (under the 398 days browsers allow), cut short
-//! so it never outlives the root.
+//! period of [`LEAF_VALIDITY`], cut short so it never outlives the root.
 //!
 //! Everything that varies is a parameter: the key algorithm (a [`KeySource`];
 //! production [`RingKeys::production_leaf`], lab Ed25519 for fixed-length
@@ -31,9 +30,9 @@
 //! three years, and its public half lies in every trust store.
 //!
 //! A leaf key speaks for one name. It exists only in the engine's memory, and a
-//! new run makes a new one. The certificate itself is valid for
-//! [`LEAF_VALIDITY`], so a leaf key that got out would be good for that name
-//! until then.
+//! new run makes a new one. One that got out is good for that name for less than
+//! a week more ([`LEAF_VALIDITY`], bn-1l8l9), and nobody breaks a P-256 key in
+//! that time.
 //!
 //! The cost of each choice, in µs of CPU time (2026-12-24, Threadripper 9970X; the
 //! handshake is a full TLS 1.3 one with X25519MLKEM768). Each figure is the lowest
@@ -51,8 +50,8 @@
 //! second row's mint is 327 µs, which is why it does not (`root_key.rs`).
 //!
 //! A mint happens once per name and run, but every new connection pays for the
-//! handshake. That is too much for a key that speaks for one name, so leaves stay
-//! P-256.
+//! handshake. That is too much for a key that speaks for one name for a week, so
+//! leaves stay P-256.
 //!
 //! Owner: bn-2t4. Read by bn-1gh.
 
@@ -77,11 +76,15 @@ use super::serial::{RandomError, Randomness, fixed_len_serial};
 
 /// How far before "now" a leaf's validity starts, for clients whose clock is
 /// behind.
+///
+/// A day covers a wrong time zone. A client that is further behind also refuses
+/// a root made today, which starts a day early as well.
 pub const LEAF_BACKDATE: Duration = Duration::days(1);
 
-/// Length of a leaf's validity period (`not_after - not_before`). Browsers
-/// refuse more than 398 days.
-pub const LEAF_VALIDITY: Duration = Duration::days(397);
+/// Length of a leaf's validity period (`not_after - not_before`). It counts from
+/// the backdated start, so a new leaf is good for 6 days from "now". The cache
+/// renews it well before ([`REFRESH_MARGIN`](super::cache::REFRESH_MARGIN)).
+pub const LEAF_VALIDITY: Duration = Duration::days(7);
 
 /// Longest common name written into a leaf (the X.509 upper bound). A longer
 /// name is still in the subject alternative name, which is what clients check.

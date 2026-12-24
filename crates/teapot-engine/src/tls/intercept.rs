@@ -170,10 +170,21 @@ impl HandshakeFailure {
                      `teapot ca regenerate`); install the current CA with `teapot ca install`"
                 )
             }
+            // The cache serves no leaf that is out of date by teapot's clock.
+            FailureKind::CertificateRejected
+                if self.alert == AlertDescription::CertificateExpired.as_str() =>
+            {
+                format!(
+                    "the client rejected teapot's certificate{host}{alert}: it is out of date by \
+                     the client's clock, though not by teapot's; set the date and time on the \
+                     client"
+                )
+            }
             FailureKind::CertificateRejected => format!(
                 "the client rejected teapot's certificate{host}{alert}: it does not trust the \
-                 teapot CA, or it pins the server's own certificate; install the CA with \
-                 `teapot ca install`, or let the host pass through"
+                 teapot CA, its clock is days off, or it pins the server's own certificate; \
+                 install the CA with `teapot ca install`, check the client's date, or let the \
+                 host pass through"
             ),
             FailureKind::NoCertificate => {
                 let why = self.mint_error.as_ref().map_or_else(
@@ -658,6 +669,19 @@ mod tests {
             "{}",
             stale.message()
         );
+    }
+
+    /// bn-1l8l9: leaves last a week, so a client whose clock is days off
+    /// refuses them; its alert tells, and more trust would not help.
+    #[test]
+    fn an_expired_certificate_is_put_down_to_the_clients_clock() {
+        let f = classify_text(&reported(&rustls::Error::AlertReceived(
+            AlertDescription::CertificateExpired,
+        )));
+        assert_eq!(f.kind, FailureKind::CertificateRejected);
+        let text = f.message();
+        assert!(text.contains("set the date and time"), "{text}");
+        assert!(!text.contains("teapot ca install"), "{text}");
     }
 
     #[test]

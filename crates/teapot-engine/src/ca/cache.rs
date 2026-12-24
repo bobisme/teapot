@@ -17,7 +17,8 @@
 //!
 //! A leaf is served only while it is fresh by the engine's clock: from its
 //! `not_before` to [`REFRESH_MARGIN`] before its `not_after`. A stale entry is
-//! replaced by a new mint.
+//! replaced by a new mint. In the root's last [`REFRESH_MARGIN`] no leaf is
+//! fresh, so each handshake mints one.
 //!
 //! Owner: bn-2t4.
 
@@ -36,9 +37,9 @@ pub const DEFAULT_CAPACITY: NonZeroUsize = match NonZeroUsize::new(2_000) {
     None => NonZeroUsize::MIN,
 };
 
-/// A leaf is replaced this long before its `not_after`, so a client never gets
-/// one that expires mid-connection.
-pub const REFRESH_MARGIN: Duration = Duration::hours(1);
+/// A leaf is replaced this long before its `not_after`. So a client whose clock
+/// is ahead by less than this accepts every leaf, however long the engine runs.
+pub const REFRESH_MARGIN: Duration = Duration::days(3);
 
 type Cell = Arc<OnceLock<Result<Arc<MintedLeaf>, MintError>>>;
 

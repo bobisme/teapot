@@ -118,6 +118,11 @@ On every device, compare the fingerprint on the page with `teapot ca show`
 before you trust the certificate. Remove it when the test is over
 (`teapot ca removal` lists how).
 
+The device's date and time must be about right. teapot's certificates for
+sites last a week: a device that is more than a day behind, or more than 3 to 6
+days ahead, refuses them. It then shows a certificate or clock error, and the
+flow in teapot has `client-rejected-certificate`.
+
 ### Under enforcement
 
 Under enforcement, `teapot proxy qr` is refused like `teapot proxy setup`:

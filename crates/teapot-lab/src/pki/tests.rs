@@ -206,9 +206,9 @@ fn validity_follows_the_clock() {
     let (clock, shared) = manual();
     let pki = LabPki::new(5, shared).expect("pki");
     let leaf = pki.valid_leaf("origin.test").expect("leaf");
-    // The leaf lasts 397 days from a day before "now": 396 days ahead.
+    // The leaf lasts 7 days from a day before "now": 6 days ahead.
     assert_eq!(leaf.not_before(), DEFAULT_BASE - time::Duration::days(1));
-    assert_eq!(leaf.not_after(), DEFAULT_BASE + time::Duration::days(396));
+    assert_eq!(leaf.not_after(), DEFAULT_BASE + time::Duration::days(6));
 
     let server = |pki: &LabPki| {
         pki.server_config("origin.test", Variant::Valid)
@@ -241,14 +241,14 @@ fn validity_follows_the_clock() {
         Err(rustls::Error::General("unfinished".into()))
     };
     run(&client, &server).expect("valid now");
-    clock.advance(Duration::from_hours(395 * 24));
-    run(&client, &server).expect("valid on day 395");
+    clock.advance(Duration::from_hours(5 * 24));
+    run(&client, &server).expect("valid on day 5");
     clock.advance(Duration::from_hours(48));
     assert!(matches!(
         cert_error(run(&client, &server)),
         CertificateError::Expired | CertificateError::ExpiredContext { .. }
     ));
-    assert_eq!(shared_now(&pki), DEFAULT_BASE + time::Duration::days(397));
+    assert_eq!(shared_now(&pki), DEFAULT_BASE + time::Duration::days(7));
 }
 
 fn shared_now(pki: &LabPki) -> time::OffsetDateTime {
@@ -556,8 +556,8 @@ fn virtual_time_past_expiry_fails_verification() {
     let run = Lab::new("lab pki expiry").run(11, move |cx| async move {
         let peers = task_net.start(&cx).expect("start");
         let mut outcomes = Vec::new();
-        // Day 0 and day 395 verify; day 397 (virtual) is past the leaf's end.
-        for days in [0_u64, 395, 2] {
+        // Day 0 and day 5 verify; day 7 (virtual) is past the leaf's end.
+        for days in [0_u64, 5, 2] {
             sleep(cx.now(), Duration::from_hours(days * 24)).await;
             let stream = task_net
                 .dial(&cx, origin(), DIAL_TIMEOUT)
