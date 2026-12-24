@@ -3542,3 +3542,17 @@
 1798135533714798	teapot-lead	itc:AQ		item.move	bn-w3dxi	{"reason":"Not needed: the owner decided on 2026-12-24 (bn-1l2l1) to replace wreq by teapot's own TLS in the shape of the user's browser (bn-3vgre).","state":"done"}	blake3:8XjMNvJ19r8BZ6PhuxBfDN7E72KmXyU_3TgmbO4KYFg
 1798135562771673	teapot-lead	itc:AQ		item.move	bn-143a1	{"state":"doing"}	blake3:7SK-spGaI8N8vSJa4ToEF5hYXd-rKkW8xdAOIAQnM4s
 1798135562802492	teapot-lead	itc:AQ		item.assign	bn-143a1	{"action":"assign","agent":"teapot-lead"}	blake3:HjWT530ZNQ4ffqDD1uXqLgqcawUJstSVgmrN8aZaf70
+1798136455334511	teapot-lead	itc:AQ		item.comment	bn-v362f	{"body":"Completed by dispatched worker; reviewed by teapot-lead; security LGTM cr-3p5pi7."}	blake3:Z-nYFWW9RkmFK7c5l6NdnkqEiWwZFH_j0SrfV6u1izU
+1798136455430341	teapot-lead	itc:AQ		item.move	bn-v362f	{"reason":"fix: request units are charged to the ledger in the directory the engine holds, so a project moved, copied or restored while teapot runs keeps its own request budget (bn-v362f)","state":"done"}	blake3:Nk22K8sAB5aWg8BuNBHiih8JlvcdZ5WKlzlKxpgRT6o
+1798136458698397	teapot-lead	itc:AQ		item.update	bn-34hwf	{"field":"parent","value":"bn-1ya1y"}	blake3:o5QOctrDMIRU-s_7hdnvOA_NRshNSrwbmKRDQct4O2A
+1798136459642306	teapot-lead	itc:AQ		item.update	bn-3lacm	{"field":"parent","value":"bn-1ya1y"}	blake3:IEe23s70X_rkX4dVhfX29s88YyeiOZ2OPsO-JXKlnQA
+1798136491260607	teapot-lead	itc:AQ		item.comment	bn-d4zby	{"body":"Review requested: cr-2tbt0z, workspace: bn-d4zby. Rite anchor 01MAMMJTDB0KDE0DGMA3VG2AK7."}	blake3:vslQyoo7WNX0gbfhjlcfZtOIDbaa_iTeJUJhlru9pa0
+1798136502899030	teapot-lead	itc:AQ		item.move	bn-h3rhy	{"state":"doing"}	blake3:mSPkXALZdKCPzJaT4ueIlzS8sLhkBj_zhx_zx0F6Iec
+1798136503239183	teapot-lead	itc:AQ		item.assign	bn-h3rhy	{"action":"assign","agent":"teapot-lead"}	blake3:AnUumbzE2EFJVsjFXcPQWw1y3VE2BPguu0ggCph1QGY
+1798136505849959	teapot-lead	itc:AQ		item.move	bn-376nf	{"state":"doing"}	blake3:kIgENUxiVK9_8_LmmaK08CbhfCnBnyCXT2JYCz57h0Y
+1798136506028553	teapot-lead	itc:AQ		item.assign	bn-376nf	{"action":"assign","agent":"teapot-lead"}	blake3:6pl0G35tXBEm1ilcV0hpDs5MN-Zl6y0stzt_UVGRs7I
+1798137123948959	teapot-lead	itc:AQ		item.comment	bn-d4zby	{"body":"Completed by dispatched worker; reviewed by teapot-lead; security LGTM cr-2tbt0z."}	blake3:qCxQ-6hAzzy2eZ_qNJ145H9_VB6elaIX7BMVPF1ix3A
+1798137124039659	teapot-lead	itc:AQ		item.move	bn-d4zby	{"reason":"fix: HTTP/2 SETTINGS always go out before the connection's WINDOW_UPDATE, so strict peers accept a connection with h2-initial-window-bytes above 65535 (bn-d4zby)","state":"done"}	blake3:WrDA_rGKLz0TSvtkpYXB1lmR8aTHDKhtpDkgOXXf5gY
+1798137126279668	teapot-lead	itc:AQ		item.update	bn-3lacm	{"field":"parent","value":"bn-1ya1y"}	blake3:ob8Euj_Ujdnx7XxB3_ByJ16PIBU1vJBTqMj-SSnye9U
+1798137127914183	teapot-lead	itc:AQ		item.move	bn-orct9	{"state":"doing"}	blake3:rnxEiRWlyC3RC8b-PCXJY3mvW0tDiSXxDu2kJ2hPuZ0
+1798137127926017	teapot-lead	itc:AQ		item.assign	bn-orct9	{"action":"assign","agent":"teapot-lead"}	blake3:QYTS4zrPCoMC-LBHMMg_dpePtQLDNfMQMUAijM6X9EA
