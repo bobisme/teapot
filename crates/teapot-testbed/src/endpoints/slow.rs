@@ -1,7 +1,9 @@
 //! Slow and stalling responses, for timeouts and for a proxy that must keep
 //! watching its client while the origin says nothing.
 
+use std::collections::HashSet;
 use std::io;
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use crate::server::{Conn, Next, Request, Stream};
 
@@ -51,13 +53,23 @@ pub const STALL_HEAD: &[u8] =
 /// - `phase=body`: send [`STALL_HEAD`] (a head promising 100 bytes, and 10 of
 ///   them), then nothing.
 ///
+/// With `first=1` the first request for this target on this host is answered at
+/// once (`answered`), and only later ones stall.
+///
 /// With `ms=0` (the default) the stall lasts until the peer closes or the task is
-/// cancelled; otherwise the connection is closed after `ms` milliseconds (virtual
+/// cancelled (over HTTP/2 it ends at once: give `ms`); otherwise the connection is closed after `ms` milliseconds (virtual
 /// time under the lab runtime). Either way the connection then closes.
 ///
 /// # Errors
 /// Fails when the transport fails.
 pub async fn stall<S: Stream>(conn: &mut Conn<S>, req: &Request) -> io::Result<Next> {
+    if req.param("first") == Some("1") && is_first(req) {
+        conn.send(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\n\r\nanswered",
+        )
+        .await?;
+        return Ok(Next::after(req));
+    }
     if req.param("phase") == Some("body") {
         conn.send(STALL_HEAD).await?;
     }
@@ -68,4 +80,13 @@ pub async fn stall<S: Stream>(conn: &mut Conn<S>, req: &Request) -> io::Result<N
         conn.pause(ms).await;
     }
     Ok(Next::Close)
+}
+
+/// Whether no request for `req`'s host and target came before it.
+fn is_first(req: &Request) -> bool {
+    static SEEN: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+    let host = String::from_utf8_lossy(req.header("host").unwrap_or_default());
+    SEEN.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(format!("{host} {}", req.target))
 }

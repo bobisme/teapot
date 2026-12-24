@@ -14,7 +14,7 @@ use teapot_core::flow::{
     Annotations, Anomaly, Body, BodyHash, BodyRef, CertificateDer, Completeness, ConnectionFacts,
     Delivery, Destination, Flow, FlowHttpVersion, FlowId, FlowState, Headers, HttpVersion, Origin,
     Provenance, Request, RequestLine, Response, Scheme, StatusLine, Timing, TunnelSummary,
-    WireBytes, WsDirection, WsMessage, WsOpcode, WsProvenance,
+    WireBytes, WsCompression, WsDirection, WsMessage, WsOpcode, WsProvenance,
 };
 use time::OffsetDateTime;
 
@@ -656,7 +656,7 @@ pub(super) fn live_pieces(
 pub(super) const WS_MESSAGE_COLUMNS: &str = "seq, direction, opcode, at, payload_hash, payload_captured, payload_observed, \
      payload_completeness, payload_delivery, payload_stream_from, provenance, \
      received_hash, received_captured, received_observed, received_completeness, \
-     received_delivery, received_stream_from";
+     received_delivery, received_stream_from, compression, wire_len";
 
 fn ws_messages(conn: &Connection, id: FlowId, rowid: i64) -> Result<Vec<WsMessage>, QueryError> {
     let mut stmt = conn.prepare_cached(&format!(
@@ -676,7 +676,15 @@ pub(super) fn ws_message(r: &Row<'_>, id: FlowId) -> Result<WsMessage, QueryErro
     let hash: Vec<u8> = r.get(4)?;
     let provenance: String = r.get(10)?;
     let received: Option<Vec<u8>> = r.get(11)?;
+    let compression: Option<String> = r.get(17)?;
     Ok(WsMessage {
+        compression: compression
+            .map(|text| {
+                text.parse::<WsCompression>()
+                    .map_err(|_| bad(id, format!("unknown WebSocket compression {text:?}")))
+            })
+            .transpose()?,
+        wire_len: r.get::<_, Option<i64>>(18)?.map(unsigned),
         seq: unsigned(r.get(0)?),
         direction: direction
             .parse::<WsDirection>()

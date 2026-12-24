@@ -61,6 +61,9 @@ use time::OffsetDateTime;
 
 use crate::lua_stage::{HANG_GUARD, ScriptHost, wait_for_hook};
 
+#[path = "m6_ws_intercept/compressed.rs"]
+mod compressed;
+
 const PROXY: &str = "127.0.0.1:8080";
 const ORIGIN: &str = "192.0.2.10:80";
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -340,6 +343,8 @@ struct Opts {
     sandbox: Option<SandboxGate>,
     /// bn-23vf: the pipeline's stages (a Lua stage).
     stages: Option<Stages>,
+    /// The most captured of one WebSocket message; `None` is 1 MiB.
+    message_cap: Option<u64>,
 }
 
 fn run_lab<T, F, Fut>(seed: u64, net: &VirtualNet, opts: Opts, client: F) -> LabRun<T>
@@ -382,7 +387,7 @@ where
                     capture_give_up: TIMEOUT,
                 },
                 websocket: WsLimits {
-                    message_cap: 1024 * 1024,
+                    message_cap: opts.message_cap.unwrap_or(1024 * 1024),
                     idle: TIMEOUT,
                 },
                 ..ConnContext::new(
@@ -678,6 +683,7 @@ fn fragmented_edit_releases_control_first_and_store_keeps_both_payloads() {
     let opts = Opts {
         sandbox: None,
         stages: None,
+        message_cap: None,
         capture: Some(store.handle()),
         intercept: intercept.clone(),
         gate: None,
@@ -897,6 +903,7 @@ fn server_to_client_edit_uses_the_right_direction_and_is_never_masked() {
     let opts = Opts {
         sandbox: None,
         stages: None,
+        message_cap: None,
         capture: None,
         intercept: intercept.clone(),
         gate: None,
@@ -926,6 +933,7 @@ fn saturation_fails_open_without_blocking_the_existing_pause() {
     let opts = Opts {
         sandbox: None,
         stages: None,
+        message_cap: None,
         capture: None,
         intercept: intercept.clone(),
         gate: None,
@@ -973,6 +981,7 @@ fn one_read_keeps_later_messages_and_controls_behind_the_first_pause() {
         Opts {
             sandbox: None,
             stages: None,
+            message_cap: None,
             capture: None,
             intercept: intercept.clone(),
             gate: None,
@@ -1078,6 +1087,7 @@ fn enabling_rules_after_upgrade_registers_the_existing_connection_safely() {
         Opts {
             sandbox: None,
             stages: None,
+            message_cap: None,
             capture: None,
             intercept: intercept.clone(),
             gate: None,
@@ -1132,6 +1142,7 @@ fn aggregate_byte_saturation_fails_open_and_releases_accounting() {
         Opts {
             sandbox: None,
             stages: None,
+            message_cap: None,
             capture: Some(store.handle()),
             intercept: intercept.clone(),
             gate: None,
@@ -1186,6 +1197,7 @@ fn a_client_pause_does_not_block_a_server_push() {
         Opts {
             sandbox: None,
             stages: None,
+            message_cap: None,
             capture: None,
             intercept: intercept.clone(),
             gate: None,
@@ -1233,6 +1245,7 @@ fn stop_after_edit_admission_prevents_the_queued_replacement() {
         Opts {
             sandbox: None,
             stages: None,
+            message_cap: None,
             capture: Some(store.handle()),
             intercept: intercept.clone(),
             gate: None,
@@ -1295,6 +1308,7 @@ fn partial_operator_edit_write_failure_records_only_the_interrupted_sent_prefix(
         Opts {
             sandbox: None,
             stages: None,
+            message_cap: None,
             capture: Some(store.handle()),
             intercept: intercept.clone(),
             gate: None,
@@ -1360,6 +1374,7 @@ fn listener_cancellation_settles_a_partial_edit_as_interrupted() {
         Opts {
             sandbox: None,
             stages: None,
+            message_cap: None,
             capture: Some(store.handle()),
             intercept: intercept.clone(),
             gate: None,
@@ -1434,6 +1449,7 @@ fn lease_revocation_settles_a_partial_edit_as_interrupted() {
         Opts {
             sandbox: None,
             stages: None,
+            message_cap: None,
             capture: Some(store.handle()),
             intercept: intercept.clone(),
             gate: Some(gate),
@@ -1506,6 +1522,7 @@ fn latched_stop_refuses_edit_and_keeps_the_message_held() {
         Opts {
             sandbox: None,
             stages: None,
+            message_cap: None,
             capture: None,
             intercept: intercept.clone(),
             gate: None,
@@ -1560,6 +1577,7 @@ fn scope_refusal_keeps_the_original_held_until_explicit_forward() {
         Opts {
             sandbox: None,
             stages: None,
+            message_cap: None,
             capture: None,
             intercept: intercept.clone(),
             gate: None,
@@ -1609,6 +1627,7 @@ fn shutdown_release_forwards_held_and_future_messages_unchanged() {
         Opts {
             sandbox: None,
             stages: None,
+            message_cap: None,
             capture: None,
             intercept: intercept.clone(),
             gate: None,
@@ -1661,6 +1680,7 @@ fn lua_edits_before_the_operator_rule_matches() {
         Opts {
             sandbox: None,
             stages: None,
+            message_cap: None,
             capture: None,
             intercept: intercept.clone(),
             gate: None,
@@ -1710,6 +1730,7 @@ fn timeout_compression_disconnect_and_revocation_leave_no_orphaned_holds() {
         Opts {
             sandbox: None,
             stages: None,
+            message_cap: None,
             capture: Some(timeout_store.handle()),
             intercept: timed.clone(),
             gate: None,
@@ -1743,6 +1764,7 @@ fn timeout_compression_disconnect_and_revocation_leave_no_orphaned_holds() {
         Opts {
             sandbox: None,
             stages: None,
+            message_cap: None,
             capture: None,
             intercept: compressed.clone(),
             gate: None,
@@ -1774,6 +1796,7 @@ fn timeout_compression_disconnect_and_revocation_leave_no_orphaned_holds() {
         Opts {
             sandbox: None,
             stages: None,
+            message_cap: None,
             capture: None,
             intercept: disconnected.clone(),
             gate: None,
@@ -1813,6 +1836,7 @@ fn timeout_compression_disconnect_and_revocation_leave_no_orphaned_holds() {
         Opts {
             sandbox: None,
             stages: None,
+            message_cap: None,
             capture: None,
             intercept: revoked.clone(),
             gate: Some(gate),
@@ -1910,6 +1934,7 @@ fn edit_withdrawal_before_first_write(withdrawal: EditWithdrawal) {
         Opts {
             sandbox: None,
             stages: None,
+            message_cap: None,
             capture: None,
             intercept: intercept.clone(),
             gate: Some(gate),
@@ -2041,6 +2066,7 @@ fn a_close_during_a_websocket_hook_ends_the_relay_as_the_gate_s_cut() {
     let opts = Opts {
         sandbox: Some(gate.clone()),
         stages: None,
+        message_cap: None,
         capture: Some(store.handle()),
         intercept: intercept(&Section::default()),
         gate: None,
@@ -2094,6 +2120,7 @@ fn upgrade_request_len(seed: u64) -> u64 {
     let opts = Opts {
         sandbox: None,
         stages: None,
+        message_cap: None,
         capture: None,
         intercept: intercept(&Section::default()),
         gate: None,
@@ -2135,6 +2162,7 @@ fn a_close_before_a_forwarded_message_is_written_stores_it_as_not_sent() {
     let opts = Opts {
         sandbox: Some(gate.clone()),
         stages: None,
+        message_cap: None,
         capture: Some(store.handle()),
         intercept: intercept.clone(),
         gate: None,
@@ -2177,6 +2205,7 @@ fn a_saturated_capture_still_records_a_websocket_s_cut() {
     let opts = Opts {
         sandbox: Some(gate.clone()),
         stages: None,
+        message_cap: None,
         capture: Some(store.handle()),
         intercept: intercept(&Section::default()),
         gate: None,
@@ -2217,6 +2246,7 @@ fn a_close_during_operator_pauses_both_ways_ends_the_relay_as_the_gate_s_cut() {
     let opts = Opts {
         sandbox: Some(gate.clone()),
         stages: None,
+        message_cap: None,
         capture: Some(store.handle()),
         intercept: intercept.clone(),
         gate: None,
@@ -2266,6 +2296,7 @@ fn a_close_during_a_long_http_lua_hook_ends_the_flow_as_the_gate_s_cut() {
         intercept: intercept(&Section::default()),
         gate: None,
         lua: LuaEvents::off(),
+        message_cap: None,
     };
     let took = run(211, &net, opts, move |cx, net| async move {
         let mut stream = client(&net);
@@ -2303,6 +2334,7 @@ fn a_websocket_whose_end_alone_waits_as_the_gate_closes_ends_as_the_cut() {
     let opts = Opts {
         sandbox: Some(gate.clone()),
         stages: None,
+        message_cap: None,
         capture: Some(store.handle()),
         intercept: intercept(&Section::default()),
         gate: None,

@@ -24,6 +24,7 @@ const SHOW_COLUMNS: &[&str] = &[
     "opcode",
     "bytes",
     "provenance",
+    "compression",
     "payload",
     "payload_base64",
     "received_payload",
@@ -56,6 +57,14 @@ pub struct WsMessageRow {
     pub captured: u64,
     pub completeness: String,
     pub provenance: String,
+    /// `none`; `inflated` (it travelled compressed, the payload is the
+    /// readable one); `compressed` (it could not be read: the payload is the
+    /// compressed bytes). Absent when not known: an older capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<String>,
+    /// Payload bytes on the wire as received, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_bytes: Option<u64>,
     pub at: String,
     /// At most 64 captured bytes, decoded as text or base64.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,6 +101,14 @@ pub struct WsMessageDetail {
     pub captured: u64,
     pub completeness: String,
     pub provenance: String,
+    /// `none`; `inflated` (it travelled compressed, the payload is the
+    /// readable one); `compressed` (it could not be read: the payload is the
+    /// compressed bytes). Absent when not known: an older capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<String>,
+    /// Payload bytes on the wire as received, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_bytes: Option<u64>,
     pub at: String,
     pub payload: Option<String>,
     pub payload_base64: Option<String>,

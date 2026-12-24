@@ -1008,21 +1008,32 @@ fn the_real_probe_leaves_nothing_on_disk() {
     // fake records nothing without FAKE_BROWSER_LOG.
     let env = Env::new().with("HOME", fx.tmp.path().join("home"));
     fs::create_dir(fx.tmp.path().join("home")).expect("home");
-    let limits = ProbeLimits {
-        timeout: Duration::from_secs(4),
-        ..ProbeLimits::default()
+    // The gate waits for a renderer for half of the limit, at most 10 s. So
+    // the limit is short; a long one is tried only where the machine was too
+    // slow for the probe to get there. Every try must leave nothing.
+    let mut secs = 4;
+    let error = loop {
+        let limits = ProbeLimits {
+            timeout: Duration::from_secs(secs),
+            ..ProbeLimits::default()
+        };
+        let report = probe_sandbox(&exe, &env, &limits);
+        // Nothing made under HOME is left (no .cache/teapot/browser-profiles).
+        let left: Vec<_> = fs::read_dir(fx.tmp.path().join("home"))
+            .expect("home")
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(left, Vec::<PathBuf>::new(), "{secs} s: {report:?}");
+        // The fake has no renderers: the gate fails closed (bn-3a3c).
+        let error = report.expect_err("no renderer: not verified");
+        if secs == 120 || !error.contains("did not finish") {
+            break error;
+        }
+        eprintln!("set-up not reached: {secs} s were too short for the probe");
+        secs = 120;
     };
-    let report = probe_sandbox(&exe, &env, &limits);
-    // The fake has no renderers: the gate fails closed (bn-3a3c).
-    let error = report.expect_err("no renderer: not verified");
     assert!(error.contains("no renderer was seen"), "{error}");
-    // Nothing made under HOME is left (no .cache/teapot/browser-profiles).
-    let left: Vec<_> = fs::read_dir(fx.tmp.path().join("home"))
-        .expect("home")
-        .flatten()
-        .map(|e| e.path())
-        .collect();
-    assert_eq!(left, Vec::<PathBuf>::new());
 }
 
 // ---- a hung probe (bn-9lrq) -------------------------------------------------

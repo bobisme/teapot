@@ -87,6 +87,9 @@
 //! node's requests selected, so an imported field is seen by the field a
 //! request selected and not by its operation's name. A node stored before
 //! it keeps NULL.
+//! Version 26 is `sql/v26_ws_compression.sql` (bn-3s5la):
+//! `ws_messages.compression` and `wire_len`, how a message was compressed on
+//! the wire. A message stored before it keeps NULL: not known.
 //!
 //! Migrations run only under the engine lock (plan 5.1): see
 //! [`crate::project::ProjectDir::acquire`]. Every connection checks the result
@@ -350,6 +353,13 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 25,
         sql: &[include_str!("../sql/v25_graphql_fields.sql")],
+        rebuild: None,
+    },
+    // bn-3s5la: ws_messages.compression and wire_len, how a WebSocket
+    // message was compressed as received (tests/schema_v26.rs).
+    Migration {
+        version: 26,
+        sql: &[include_str!("../sql/v26_ws_compression.sql")],
         rebuild: None,
     },
 ];

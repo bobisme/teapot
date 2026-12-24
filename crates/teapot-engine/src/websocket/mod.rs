@@ -3,8 +3,9 @@
 //! M1 records WebSocket messages and relays them; intercept, edit and inject
 //! are M6 (bn-qap leaves the seam in [`relay`]).
 //!
-//! - [`handshake`]: the extension offer is stripped from the upgrade request
-//!   so messages are uncompressed; after the `101` the handshake is checked
+//! - [`handshake`]: a `permessage-deflate` offer goes upstream as the client
+//!   sent it, any other extension offer is removed (bn-3s5la, [`deflate`]);
+//!   after the `101` the handshake is checked
 //!   (key and accept). A `101` that is not a valid WebSocket handshake is
 //!   relayed as a raw tunnel and the flow tagged, never parsed as frames.
 //! - [`frames`]: the sans-I/O observer, one per direction, which turns the
@@ -29,6 +30,7 @@
 
 use std::time::Duration;
 
+pub mod deflate;
 pub mod frames;
 pub mod handshake;
 pub mod relay;

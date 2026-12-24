@@ -677,16 +677,35 @@ impl LuaEvents {
 }
 
 impl WsHooks {
+    /// The upgrade flow with `message` in hand.
+    fn snapshot(&self, message: &WsMessage) -> FlowSnapshot {
+        let mut flow = self.base.clone();
+        flow.websocket = Some(vec![message.clone()]);
+        crate::replay::script_snapshot(flow, BodyState::None, BodyState::None, self.in_scope)
+    }
+
+    /// bn-3s5la: whether a hook would be called for `message`, whose payload
+    /// could not be read (it has none here).
+    #[must_use]
+    pub fn applies(&self, message: &WsMessage) -> bool {
+        let set = self.events.scripts.current();
+        set.table
+            .plan_or_back(HookEvent::WebsocketMessage, self.snapshot(message))
+            .is_ok_and(|mut plan| {
+                self.events.health.withhold(&set, &mut plan.hooks);
+                !plan.hooks.is_empty()
+            })
+    }
+
     /// Runs the hooks for one whole text or binary `message`; at most the
     /// hook deadline.
     pub async fn message(&self, cx: &Cx, message: &WsMessage) -> WsVerdict {
         let events = &self.events;
         let set = events.scripts.current();
-        let mut flow = self.base.clone();
-        flow.websocket = Some(vec![message.clone()]);
-        let snap =
-            crate::replay::script_snapshot(flow, BodyState::None, BodyState::None, self.in_scope);
-        let Ok(mut plan) = set.table.plan_or_back(HookEvent::WebsocketMessage, snap) else {
+        let Ok(mut plan) = set
+            .table
+            .plan_or_back(HookEvent::WebsocketMessage, self.snapshot(message))
+        else {
             return WsVerdict::forward(Vec::new());
         };
         // A disabled script is sent nothing: frames pass byte for byte.

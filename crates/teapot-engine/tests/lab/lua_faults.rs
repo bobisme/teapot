@@ -2358,7 +2358,6 @@ end)
     /// What one conversation did: the client's frames, the bytes the origin
     /// got after its head, what came back to the client, and the flow's tags.
     struct Conversation {
-        sent: Vec<u8>,
         at_origin: Vec<u8>,
         back: Vec<u8>,
         tags: Vec<String>,
@@ -2380,7 +2379,6 @@ end)
         );
         let mut store = Store::start();
         let sent: Vec<u8> = frames.concat();
-        let to_send = sent.clone();
         let got = run(
             seed,
             &net,
@@ -2389,7 +2387,7 @@ end)
                 let mut c = client(&net);
                 c.write_all(&upgrade()).await.expect("write");
                 let (_head, mut rest) = read_head(&mut c).await.expect("101");
-                c.write_all(&to_send).await.expect("frames");
+                c.write_all(&sent).await.expect("frames");
                 let more = read_exact(&mut c, back.saturating_sub(rest.len())).await;
                 rest.extend(more);
                 let _ = c.shutdown().await;
@@ -2407,7 +2405,6 @@ end)
             .expect("head")
             + 4;
         Conversation {
-            sent,
             at_origin: received[at..].to_vec(),
             back: got,
             tags: store.column("SELECT tag FROM flow_tags ORDER BY tag"),
@@ -2425,31 +2422,33 @@ end)
         out
     }
 
-    /// bn-2nel: the server names an extension although the relay stripped
-    /// the offer. The relay cannot read such frames, so the hook is not
-    /// called: the frames pass byte for byte, and the flow says the hook
-    /// was skipped.
+    /// bn-3s5la: a message sent without compression on a connection that
+    /// negotiated it is read and edited like any other, and the edit is
+    /// written without compression too.
     #[test]
-    fn an_extension_the_server_named_unoffered_skips_the_hook_tags_the_flow_and_passes_bytes() {
+    fn a_plain_message_on_a_compressed_connection_reaches_the_hook() {
         let host = ScriptHost::load(&[("upper", UPPER)]);
         let frames = [
             masked(true, 1, b"hello"),
-            masked(true, 2, &[0, 1, 2]),
             masked(true, 8, &1000_u16.to_be_bytes()),
         ];
         let echo = [
-            encode_frame(true, 1, b"hello"),
-            encode_frame(true, 2, &[0, 1, 2]),
+            encode_frame(true, 1, b"HELLO"),
             encode_frame(true, 8, &1000_u16.to_be_bytes()),
         ]
         .concat();
         let seen = converse(41, &host, (true, WsLimits::default()), &frames, echo.len());
-        assert_eq!(seen.at_origin, seen.sent, "byte for byte");
+        assert_eq!(
+            frames_of(&seen.at_origin),
+            [
+                (true, 1, b"HELLO".to_vec()),
+                (true, 8, 1000_u16.to_be_bytes().to_vec())
+            ]
+        );
         assert_eq!(seen.back, echo);
-        assert_eq!(host.lua.event_stats().websocket_message.calls, 0);
         assert!(
-            seen.tags.iter().any(|t| t == WS_SKIPPED_TAG),
-            "the flow says the hook was skipped: {:?}",
+            !seen.tags.iter().any(|t| t == WS_SKIPPED_TAG),
+            "{:?}",
             seen.tags
         );
     }

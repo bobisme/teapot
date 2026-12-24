@@ -699,8 +699,10 @@ impl<S: BlobSink> Run<S> {
                 "INSERT INTO ws_messages (flow_id, seq, direction, opcode, at, payload_hash, \
                  payload_captured, payload_observed, payload_completeness, payload_delivery, \
                  payload_stream_from, provenance, received_hash, received_captured, \
-                 received_observed, received_completeness, received_delivery, received_stream_from) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                 received_observed, received_completeness, received_delivery, received_stream_from, \
+                 compression, wire_len) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
+                 ?17, ?18, ?19, ?20)",
             )?
             .execute(rusqlite::params![
                 flow,
@@ -721,6 +723,8 @@ impl<S: BlobSink> Run<S> {
                 received.map(|p| p.completeness),
                 received.map(|p| p.delivery),
                 received.and_then(|p| p.stream_from),
+                ws.compression.map(teapot_core::flow::WsCompression::as_str),
+                opt_int(ws.wire_len)?,
             ])?;
         self.conn
             .prepare_cached("UPDATE flows SET websocket = 1 WHERE id = ?1 AND websocket = 0")?

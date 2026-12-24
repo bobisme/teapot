@@ -974,14 +974,16 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ("teapot-engine/src/capture/flow.rs", "cut", SLICE),
     ("teapot-engine/src/prefixed.rs", "poll_read", SLICE),
     ("teapot-engine/src/websocket/frames.rs", "push", SLICE),
-    ("teapot-engine/src/websocket/frames.rs", "feed", SLICE),
+    ("teapot-engine/src/websocket/frames.rs", "feed_step", SLICE),
+    ("teapot-engine/src/websocket/deflate.rs", "step", SLICE),
+    ("teapot-engine/src/websocket/deflate.rs", "message", SLICE),
     (
         "teapot-engine/src/websocket/frames.rs",
         "push_unmasked",
         SLICE,
     ),
     ("teapot-engine/src/websocket/relay.rs", "interrupted", SLICE),
-    ("teapot-engine/src/websocket/relay.rs", "poll", SLICE),
+    ("teapot-engine/src/websocket/relay.rs", "take_read", SLICE),
     (
         "teapot-engine/src/websocket/relay.rs",
         "record_failed_injection",

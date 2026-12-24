@@ -436,6 +436,8 @@ fn the_engine_classifies_a_project_from_before_noise_classes_once_at_start() {
              DROP TABLE header_links; DROP TABLE header_lines; DROP TABLE header_text; \
              DROP INDEX body_index_state; \
              DROP TABLE clearances; DROP INDEX ws_messages_received_hash; \
+             ALTER TABLE ws_messages DROP COLUMN wire_len; \
+             ALTER TABLE ws_messages DROP COLUMN compression; \
              ALTER TABLE ws_messages DROP COLUMN received_stream_from; \
              ALTER TABLE ws_messages DROP COLUMN received_delivery; \
              ALTER TABLE ws_messages DROP COLUMN received_completeness; \

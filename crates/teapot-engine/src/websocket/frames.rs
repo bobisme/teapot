@@ -23,18 +23,20 @@
 //! - **Split-invariant.** Any split of the byte stream into `feed` calls
 //!   yields the same messages (property-tested below).
 //!
-//! `permessage-deflate`: the relay strips the offer from the handshake (plan
-//! 6.3), so compression is not negotiated. A server that answers with an
-//! extension anyway gets an observer with `compressed_ok`: a data message
-//! whose first frame has RSV1 set is captured as the compressed bytes on the
-//! wire and flagged [`Captured::compressed`] (the flow is tagged). It is not
-//! inflated: with context takeover (the default) each message depends on all
-//! the ones before it, and teapot's decoders (`teapot_core::decode`) are
-//! one-shot.
+//! `permessage-deflate` (bn-3s5la, [`super::deflate`]): with it negotiated a
+//! data message whose first frame has RSV1 set is inflated as it passes, and
+//! the payload captured is the readable one. That costs more than copying,
+//! so [`Observer::feed_step`] does a bounded amount and says how far it got.
+//! A message that cannot be read is reported when that is known
+//! ([`Observed::Unreadable`]), and so is every later one the same stream
+//! state makes unreadable, as its first frame arrives: what is captured is
+//! then the bytes on the wire.
 //!
 //! Owner: bn-qap.
 
 use teapot_core::flow::{Completeness, WsDirection, WsOpcode};
+
+use super::deflate::{self, Inflater, Unreadable};
 
 /// Longest frame header: 2 bytes, 8 of extended length, 4 of mask key.
 const MAX_HEADER: usize = 14;
@@ -72,7 +74,7 @@ pub enum Violation {
     /// A text or binary frame while a fragmented message is still open.
     #[error("a new message started inside a fragmented one")]
     InterleavedMessage,
-    /// A frame after this direction's close frame.
+    /// Anything after this direction's close frame, from its first byte.
     #[error("a frame after the close frame")]
     FrameAfterClose,
     /// A 64-bit length with the most significant bit set.
@@ -104,16 +106,24 @@ impl Violation {
 pub struct Captured {
     /// Its opcode (the first frame's, for a fragmented message).
     pub opcode: WsOpcode,
-    /// The payload, unmasked, at most the capture cap.
+    /// The payload, unmasked and inflated, at most the capture cap. The
+    /// bytes on the wire when `unreadable`, or what was read before it
+    /// became that.
     pub payload: Vec<u8>,
-    /// Payload bytes seen, across every fragment.
+    /// Payload bytes seen, across every fragment, inflated like `payload`.
     pub observed_len: u64,
+    /// Payload bytes on the wire.
+    pub wire_len: u64,
     /// `Complete`; `Truncated` past the cap; `Interrupted` when the stream
     /// ended inside the message.
     pub completeness: Completeness,
-    /// The first frame had RSV1 set with an extension negotiated: the
-    /// payload is the compressed bytes as they went.
+    /// The first frame had RSV1 set with an extension negotiated.
     pub compressed: bool,
+    /// Why the message could not be read, when it could not.
+    pub unreadable: Option<Unreadable>,
+    /// `payload` is inflated (whole, or the part read before the message
+    /// became unreadable).
+    pub inflated: bool,
 }
 
 impl Captured {
@@ -155,8 +165,30 @@ pub struct FrameSpan {
 pub enum Observed {
     /// A whole (or truncated, or interrupted) message.
     Message(Captured),
+    /// A data message that has begun cannot be read (from its first frame,
+    /// or from here on). Its [`Observed::Message`] follows when it ends.
+    Unreadable(WsOpcode, Unreadable),
     /// Capture stopped for this direction; nothing more comes from it.
     Stopped(Violation),
+}
+
+/// How a direction's data messages are read.
+#[derive(Debug, Clone, Copy)]
+pub enum Reading {
+    /// No extension: RSV1 is a violation.
+    Plain,
+    /// `permessage-deflate`, compressed as given.
+    Deflate(deflate::Direction),
+    /// An extension teapot cannot follow: every data message is unreadable.
+    Unreadable(Unreadable),
+}
+
+/// [`Reading`], with its state.
+#[derive(Debug)]
+enum Reader {
+    Plain,
+    Deflate(Box<Inflater>),
+    Unreadable(Unreadable),
 }
 
 /// A message being put together.
@@ -165,18 +197,30 @@ struct Assembly {
     opcode: WsOpcode,
     payload: Vec<u8>,
     observed: u64,
+    wire: u64,
     compressed: bool,
+    unreadable: Option<Unreadable>,
+    /// What `payload` holds came out of the inflater.
+    inflated: bool,
 }
 
 impl Assembly {
-    fn new(opcode: WsOpcode, compressed: bool, declared: u64, cap: u64) -> Self {
+    fn new(opcode: WsOpcode, declared: u64, cap: u64) -> Self {
         let reserve = usize::try_from(declared.min(cap).min(RESERVE)).unwrap_or(0);
         Self {
             opcode,
             payload: Vec::with_capacity(reserve),
             observed: 0,
-            compressed,
+            wire: 0,
+            compressed: false,
+            unreadable: None,
+            inflated: false,
         }
+    }
+
+    /// Still being inflated.
+    const fn inflating(&self) -> bool {
+        self.inflated && self.unreadable.is_none()
     }
 
     /// Appends unmasked bytes, keeping at most `cap`.
@@ -191,7 +235,9 @@ impl Assembly {
     fn finish(self, ended_early: bool) -> Captured {
         let completeness = if ended_early {
             Completeness::Interrupted
-        } else if self.observed > self.payload.len() as u64 {
+        } else if self.observed > self.payload.len() as u64
+            || (self.inflated && self.unreadable.is_some())
+        {
             Completeness::Truncated
         } else {
             Completeness::Complete
@@ -200,8 +246,11 @@ impl Assembly {
             opcode: self.opcode,
             payload: self.payload,
             observed_len: self.observed,
+            wire_len: self.wire,
             completeness,
             compressed: self.compressed,
+            unreadable: self.unreadable,
+            inflated: self.inflated,
         }
     }
 }
@@ -220,6 +269,9 @@ enum State {
         control: bool,
         fin: bool,
     },
+    /// bn-3s5la: the last frame of a message being inflated is in; `at`
+    /// bytes of [`deflate::TAIL`] are done.
+    Tail { at: usize },
     /// A violation was found: nothing more is parsed.
     Stopped,
 }
@@ -247,7 +299,9 @@ struct FrameHead {
 pub struct Observer {
     direction: WsDirection,
     cap: u64,
-    compressed_ok: bool,
+    reader: Reader,
+    /// Unmasked bytes on their way into the inflater.
+    scratch: Vec<u8>,
     state: State,
     data: Option<Assembly>,
     control: Option<Assembly>,
@@ -262,14 +316,18 @@ pub struct Observer {
 
 impl Observer {
     /// An observer for `direction`, keeping at most `cap` payload bytes per
-    /// message. `compressed_ok`: an extension was negotiated, so RSV1 on a
-    /// message's first frame is allowed (and marks it compressed).
+    /// message.
     #[must_use]
-    pub const fn new(direction: WsDirection, cap: u64, compressed_ok: bool) -> Self {
+    pub fn new(direction: WsDirection, cap: u64, reading: Reading) -> Self {
         Self {
             direction,
             cap,
-            compressed_ok,
+            reader: match reading {
+                Reading::Plain => Reader::Plain,
+                Reading::Deflate(how) => Reader::Deflate(Box::new(Inflater::new(how))),
+                Reading::Unreadable(why) => Reader::Unreadable(why),
+            },
+            scratch: Vec::new(),
             state: fresh_header(),
             data: None,
             control: None,
@@ -315,11 +373,23 @@ impl Observer {
             && !self.closed
     }
 
+    /// bn-3s5la: a compressed data message is open.
+    pub(crate) fn compressed_open(&self) -> bool {
+        self.data.as_ref().is_some_and(|data| data.compressed)
+    }
+
     /// Bytes already observed. A hold that starts at a protocol boundary
     /// uses this as its first retained stream offset.
     #[must_use]
     pub(crate) const fn position(&self) -> u64 {
         self.pos
+    }
+
+    /// Where the frame being read began; once stopped, the frame that broke
+    /// the protocol.
+    #[must_use]
+    pub(crate) const fn frame_start(&self) -> u64 {
+        self.frame_start
     }
 
     /// True once a violation stopped capture.
@@ -329,13 +399,37 @@ impl Observer {
     }
 
     /// Feeds the next relayed bytes; what they complete is pushed to `out`.
+    /// However much they inflate to: the relay uses [`Self::feed_step`].
     pub fn feed(&mut self, mut bytes: &[u8], out: &mut Vec<Observed>) {
-        while !bytes.is_empty() {
+        while !bytes.is_empty() || self.unfinished() {
+            bytes = &bytes[self.feed_step(bytes, out)..];
+        }
+    }
+
+    /// True while the bytes fed so far have more to give without another
+    /// one: call [`Self::feed_step`] again, with no bytes if need be.
+    #[must_use]
+    pub const fn unfinished(&self) -> bool {
+        matches!(self.state, State::Tail { .. })
+    }
+
+    /// Feeds from `bytes` until they are used up, or until about
+    /// [`deflate::STEP`] bytes were inflated. Returns how many were used.
+    pub fn feed_step(&mut self, mut bytes: &[u8], out: &mut Vec<Observed>) -> usize {
+        let all = bytes.len();
+        let mut inflated = 0;
+        while (!bytes.is_empty() || self.unfinished()) && inflated < deflate::STEP {
             match &mut self.state {
-                State::Stopped => return,
+                State::Stopped => return all,
                 State::Header { buf, have } => {
                     if *have == 0 {
                         self.frame_start = self.pos;
+                        // th-1tf78a: whatever it is. Waiting for the whole
+                        // header would let its first bytes go on undecided.
+                        if self.closed {
+                            self.stop(Violation::FrameAfterClose, out);
+                            continue;
+                        }
                     }
                     let need = header_len(&buf[..*have]);
                     let take = (need - *have).min(bytes.len());
@@ -356,27 +450,61 @@ impl Observer {
                     control,
                     ..
                 } => {
-                    let take = usize::try_from(*remaining)
+                    let mut take = usize::try_from(*remaining)
                         .unwrap_or(usize::MAX)
                         .min(bytes.len());
+                    let (mask, offset) = (*mask, *at);
                     let target = if *control {
                         self.control.as_mut()
                     } else {
                         self.data.as_mut()
                     };
                     if let Some(target) = target {
-                        push_unmasked(target, &bytes[..take], *mask, *at, self.cap);
+                        if target.inflating()
+                            && let Reader::Deflate(inflater) = &mut self.reader
+                        {
+                            take = take.min(deflate::STEP);
+                            unmask(&mut self.scratch, &bytes[..take], mask, offset);
+                            let (used, made) =
+                                inflate(inflater, target, &self.scratch, self.cap, out);
+                            take = used;
+                            inflated += made;
+                        } else {
+                            push_unmasked(target, &bytes[..take], mask, offset, self.cap);
+                        }
+                        target.wire = target.wire.saturating_add(take as u64);
                     }
-                    *remaining -= take as u64;
-                    *at += take as u64;
-                    bytes = &bytes[take..];
-                    self.pos += take as u64;
-                    if *remaining == 0 {
-                        self.end_frame(out);
+                    if let State::Payload { remaining, at, .. } = &mut self.state {
+                        *remaining -= take as u64;
+                        *at += take as u64;
+                        bytes = &bytes[take..];
+                        self.pos += take as u64;
+                        if *remaining == 0 {
+                            self.end_frame(out);
+                        }
+                    }
+                }
+                State::Tail { at } => {
+                    let done = if let (Some(data), Reader::Deflate(inflater)) =
+                        (&mut self.data, &mut self.reader)
+                        && data.inflating()
+                    {
+                        let input = &deflate::TAIL[*at..];
+                        let (used, made) = inflate(inflater, data, input, self.cap, out);
+                        *at += used;
+                        inflated += made;
+                        *at == deflate::TAIL.len() && made < deflate::STEP
+                    } else {
+                        true
+                    };
+                    if done {
+                        self.state = fresh_header();
+                        self.end_message(out);
                     }
                 }
             }
         }
+        all - bytes.len()
     }
 
     /// The stream ended (closed or failed): a message left open is pushed as
@@ -415,14 +543,27 @@ impl Observer {
                 9 => WsOpcode::Ping,
                 _ => WsOpcode::Pong,
             };
-            self.control = Some(Assembly::new(opcode, false, head.len, self.cap));
+            self.control = Some(Assembly::new(opcode, head.len, self.cap));
         } else if head.opcode != 0 {
             let opcode = if head.opcode == 1 {
                 WsOpcode::Text
             } else {
                 WsOpcode::Binary
             };
-            self.data = Some(Assembly::new(opcode, head.rsv1, head.len, self.cap));
+            let mut data = Assembly::new(opcode, head.len, self.cap);
+            data.compressed = head.rsv1;
+            match &mut self.reader {
+                Reader::Unreadable(why) if head.rsv1 || *why == Unreadable::InvalidAnswer => {
+                    data.unreadable = Some(*why);
+                    out.push(Observed::Unreadable(opcode, *why));
+                }
+                Reader::Deflate(inflater) if head.rsv1 => {
+                    inflater.begin();
+                    data.inflated = true;
+                }
+                _ => {}
+            }
+            self.data = Some(data);
         }
         self.state = State::Payload {
             remaining: head.len,
@@ -437,9 +578,6 @@ impl Observer {
     }
 
     const fn check(&self, head: &FrameHead) -> Result<(), Violation> {
-        if self.closed {
-            return Err(Violation::FrameAfterClose);
-        }
         match (self.direction, head.mask.is_some()) {
             (WsDirection::ClientToServer, false) => return Err(Violation::UnmaskedClientFrame),
             (WsDirection::ServerToClient, true) => return Err(Violation::MaskedServerFrame),
@@ -449,7 +587,7 @@ impl Observer {
             return Err(Violation::BadLength);
         }
         let starts_data = matches!(head.opcode, 1 | 2);
-        if head.rsv23 || (head.rsv1 && !(self.compressed_ok && starts_data)) {
+        if head.rsv23 || (head.rsv1 && (!starts_data || matches!(self.reader, Reader::Plain))) {
             return Err(Violation::ReservedBits);
         }
         match head.opcode {
@@ -483,9 +621,27 @@ impl Observer {
                 }
                 out.push(Observed::Message(message.finish(false)));
             }
-        } else if fin && let Some(message) = self.data.take() {
-            out.push(Observed::Message(message.finish(false)));
+        } else if fin {
+            if self.data.as_ref().is_some_and(Assembly::inflating) {
+                self.state = State::Tail { at: 0 };
+            } else {
+                self.end_message(out);
+            }
         }
+    }
+
+    /// The open data message is whole.
+    fn end_message(&mut self, out: &mut Vec<Observed>) {
+        let Some(message) = self.data.take() else {
+            return;
+        };
+        // The window has moved on in a way teapot did not follow.
+        if let (Some(why), Reader::Deflate(inflater)) = (message.unreadable, &self.reader)
+            && inflater.takeover()
+        {
+            self.reader = Reader::Unreadable(why);
+        }
+        out.push(Observed::Message(message.finish(false)));
     }
 }
 
@@ -527,22 +683,58 @@ fn parse_head(buf: &[u8]) -> FrameHead {
     }
 }
 
+/// One step of `message`'s inflating: the input used and the bytes made.
+/// When it fails, all of the input counts as used: the rest of the message
+/// is only counted.
+fn inflate(
+    inflater: &mut Inflater,
+    message: &mut Assembly,
+    input: &[u8],
+    cap: u64,
+    out: &mut Vec<Observed>,
+) -> (usize, usize) {
+    match inflater.step(input) {
+        Ok((used, made)) => {
+            message.push(made, cap);
+            (used, made.len())
+        }
+        Err(why) => {
+            message.unreadable = Some(why);
+            out.push(Observed::Unreadable(message.opcode, why));
+            (input.len(), 0)
+        }
+    }
+}
+
+/// `bytes` (payload offset `at` in their frame), unmasked, in `into`.
+fn unmask(into: &mut Vec<u8>, bytes: &[u8], mask: Option<[u8; 4]>, at: u64) {
+    into.clear();
+    append_unmasked(into, bytes, mask, at);
+}
+
+fn append_unmasked(into: &mut Vec<u8>, bytes: &[u8], mask: Option<[u8; 4]>, at: u64) {
+    let start = into.len();
+    into.extend_from_slice(bytes);
+    if let Some(key) = mask {
+        // The phase of the mask at `at`: only its low two bits matter.
+        let phase = usize::from(u8::try_from(at % 4).unwrap_or(0));
+        for (i, byte) in into[start..].iter_mut().enumerate() {
+            *byte ^= key[(phase + i) % 4];
+        }
+    }
+}
+
 /// Unmasks `bytes` (payload offset `at` in its frame) into `target`, within
-/// the cap. Only the kept bytes are copied.
+/// the cap. Only the kept bytes are copied. An inflated message that became
+/// unreadable takes no more: its payload stays the readable start.
 fn push_unmasked(target: &mut Assembly, bytes: &[u8], mask: Option<[u8; 4]>, at: u64, cap: u64) {
-    let Some(key) = mask else {
-        return target.push(bytes, cap);
-    };
+    if target.inflated {
+        return;
+    }
     let room =
         usize::try_from(cap.saturating_sub(target.payload.len() as u64)).unwrap_or(usize::MAX);
     let kept = bytes.len().min(room);
-    // The phase of the mask at `at`: only its low two bits matter.
-    let phase = usize::from(u8::try_from(at % 4).unwrap_or(0));
-    let start = target.payload.len();
-    target.payload.extend_from_slice(&bytes[..kept]);
-    for (i, byte) in target.payload[start..].iter_mut().enumerate() {
-        *byte ^= key[(phase + i) % 4];
-    }
+    append_unmasked(&mut target.payload, &bytes[..kept], mask, at);
     target.observed = target.observed.saturating_add(bytes.len() as u64);
 }
 

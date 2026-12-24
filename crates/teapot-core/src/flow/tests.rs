@@ -82,6 +82,8 @@ fn m6_flow_metadata_uses_stable_names_and_reads_old_records() {
     flow.connection.upstream_backend = Some(UpstreamBackend::Native);
     flow.connection.upstream_response_representation = ResponseRepresentation::PhysicalUpstream;
     flow.websocket = Some(vec![WsMessage {
+        compression: None,
+        wire_len: None,
         seq: 0,
         direction: WsDirection::ClientToServer,
         opcode: WsOpcode::Text,

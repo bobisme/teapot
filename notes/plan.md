@@ -465,7 +465,7 @@ Upstream:
 - Client certificates per host.
 - Upstream proxy support (HTTP `CONNECT`; SOCKS5 upstream after the first release).
 
-WebSocket: after a 101 the stream goes to a frame relay built on asupersync's frame codec. The `Sec-WebSocket-Extensions` offer is stripped from the handshake so messages are uncompressed and readable.
+WebSocket: after a 101 the stream goes to a frame relay built on asupersync's frame codec. A `permessage-deflate` offer goes on as the client sent it and messages are inflated for capture, hooks and intercept (bn-3s5la, `websocket/deflate.rs`); any other `Sec-WebSocket-Extensions` offer is stripped from the handshake.
 
 ### 6.4 Filter language
 

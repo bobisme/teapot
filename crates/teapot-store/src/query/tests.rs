@@ -524,6 +524,8 @@ fn random_flow(rng: &mut Rng) -> Flow {
             return Vec::new();
         }
         vec![WsMessage {
+            compression: None,
+            wire_len: None,
             provenance: WsProvenance::Relayed,
             received_payload: None,
             seq: 0,
@@ -1747,6 +1749,8 @@ fn lineage_reads_one_row_and_never_the_websocket_transcript_or_the_response() {
     flow.websocket = Some(
         (0..MESSAGES)
             .map(|seq| WsMessage {
+                compression: None,
+                wire_len: None,
                 seq,
                 direction: WsDirection::ServerToClient,
                 opcode: WsOpcode::Text,
@@ -1827,6 +1831,8 @@ fn websocket_history_is_paged_and_high_sequences_are_looked_up_directly() {
 
     fn message(seq: u64) -> WsMessage {
         WsMessage {
+            compression: None,
+            wire_len: None,
             seq,
             direction: if seq.is_multiple_of(2) {
                 WsDirection::ClientToServer

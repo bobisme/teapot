@@ -1404,6 +1404,8 @@ fn websocket_batch_fallback_keeps_order_and_gives_up_at_the_full_record() {
         Recorded::Captured
     );
     let read = [0, 1, 2].into_iter().map(|seq| WsMessage {
+        compression: None,
+        wire_len: None,
         seq,
         direction: WsDirection::ClientToServer,
         opcode: WsOpcode::Text,

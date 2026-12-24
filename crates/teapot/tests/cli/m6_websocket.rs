@@ -990,3 +990,52 @@ fn websocket_guide_read_only_steps_run_in_order() {
         }
     }
 }
+
+/// bn-3s5la: a message stored before its compression was recorded shows that
+/// as not known, never as `none`, in the JSON and the text of both commands.
+#[test]
+fn a_message_from_before_compression_was_recorded_is_not_shown_as_uncompressed() {
+    let world = World::new();
+    let proxy = world.start();
+    let (origin, _received) = echo_origin();
+    let mut client = connect(&proxy, origin);
+    send_text(&mut client, "hello");
+    wait_history(&world, "@last", 2);
+    client
+        .write_all(&frame(8, &[], Some([1, 2, 3, 4])))
+        .expect("close");
+    wait_history(&world, "@last", 4);
+    drop(client);
+    world.json(&["proxy", "stop", "--timeout", "10"], 0);
+    let project = teapot_store::project::ProjectDir::new(world.project());
+    let db = teapot_store::annotate::Connection::open(project.db_path()).expect("open");
+    // What the migration leaves in an older row.
+    db.execute_batch("UPDATE ws_messages SET compression = NULL, wire_len = NULL WHERE seq = 0")
+        .expect("an older row");
+    drop(db);
+
+    let rows = world.json(&["flows", "ws", "list", "@last"], 0);
+    let old = world.json(&["flows", "ws", "show", "@last", "0"], 0);
+    let new = world.json(&["flows", "ws", "show", "@last", "1"], 0);
+    for (what, known, value) in [
+        ("list 0", false, &rows["messages"][0]),
+        ("list 1", true, &rows["messages"][1]),
+        ("show 0", false, &old["message"]),
+        ("show 1", true, &new["message"]),
+    ] {
+        assert_eq!(value["bytes"], 5, "{what}: {value}");
+        let expected = if known { "none".into() } else { Value::Null };
+        assert_eq!(value["compression"], expected, "{what}: {value}");
+        let expected = if known { 5.into() } else { Value::Null };
+        assert_eq!(value["wire_bytes"], expected, "{what}: {value}");
+    }
+    // The text leaves the line out for a value that is not known.
+    for (seq, shown) in [("0", None), ("1", Some("none"))] {
+        let text = world.text(&["flows", "ws", "show", "@last", seq], 0);
+        let line = text
+            .lines()
+            .find_map(|line| line.strip_prefix("compression"))
+            .map(str::trim);
+        assert_eq!(line, shown, "{text}");
+    }
+}

@@ -67,7 +67,8 @@ use std::fmt;
 use teapot_core::flow::{
     Anomaly, Body, BodyHash, BodyRef, Completeness, ConnectionFacts, Delivery, Destination, Flow,
     FlowHttpVersion, FlowId, FlowState, Headers, Origin, Provenance, Request, RequestLine,
-    Response, StatusLine, TunnelSummary, WsDirection, WsMessage, WsOpcode, WsProvenance,
+    Response, StatusLine, TunnelSummary, WsCompression, WsDirection, WsMessage, WsOpcode,
+    WsProvenance,
 };
 use time::OffsetDateTime;
 
@@ -510,6 +511,10 @@ pub struct WsRecord {
     pub provenance: WsProvenance,
     /// The separately captured original payload for an edited message.
     pub received_payload: Option<WsPayload>,
+    /// How it was compressed as received, when known.
+    pub compression: Option<WsCompression>,
+    /// Payload bytes on the wire as received, when known.
+    pub wire_len: Option<u64>,
 }
 
 /// Body bytes and capture facts of a received WebSocket payload.
@@ -586,6 +591,8 @@ impl WsRecord {
             delivery: payload.delivery,
             provenance: message.provenance,
             received_payload,
+            compression: message.compression,
+            wire_len: message.wire_len,
         })
     }
 }

@@ -460,7 +460,7 @@ pub const REFERENCE: &[ApiEntry] = &[
         name: "hook:websocket_message",
         availability: Availability::Both,
         signature: "t.on(\"websocket_message\", [{filter = \"...\"},] function(flow) ... end)",
-        summary: "Runs in the WebSocket relay for each whole text or binary message, before it is forwarded; `flow` is the upgrade flow and `flow.message` the message. It may set the payload (`flow.message.payload = ...`, sent only while the flow is in scope), drop it (`flow:drop()`), tag and note. Frame order is kept; edits and drops are tagged on the flow (script-ws-edited, script-ws-dropped); a message over the capture cap is not held and its hooks do not run (script-ws-skipped).",
+        summary: "Runs in the WebSocket relay for each whole text or binary message, before it is forwarded; `flow` is the upgrade flow and `flow.message` the message. It may set the payload (`flow.message.payload = ...`, sent only while the flow is in scope), drop it (`flow:drop()`), tag and note. Frame order is kept; edits and drops are tagged on the flow (script-ws-edited, script-ws-dropped); a message over the capture cap is not held and its hooks do not run (script-ws-skipped). A compressed message is seen inflated; one that cannot be read, or bytes that break the protocol, close the connection when a hook covers them (websocket-closed-unread).",
     },
     ApiEntry {
         name: "hook:flow_error",

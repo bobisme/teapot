@@ -83,8 +83,8 @@ fn close_payload(code: u16, reason: &str) -> Vec<u8> {
     p
 }
 
-/// The upgrade request in proxy form, with an extension offer the proxy must
-/// strip.
+/// The upgrade request in proxy form, with the extension offer of a
+/// browser.
 fn upgrade(origin_form: bool) -> Vec<u8> {
     let target = if origin_form {
         "/ws"
@@ -97,11 +97,11 @@ fn upgrade(origin_form: bool) -> Vec<u8> {
     .into_bytes()
 }
 
-/// The upgrade request as the origin must receive it: origin form, no
-/// extension offer, everything else unchanged.
+/// The upgrade request as the origin must receive it: origin form,
+/// everything else unchanged.
 fn upgrade_sent() -> Vec<u8> {
     format!(
-        "GET /ws HTTP/1.1\r\nhost: 192.0.2.10\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: {KEY}\r\nsec-websocket-version: 13\r\n\r\n"
+        "GET /ws HTTP/1.1\r\nhost: 192.0.2.10\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: {KEY}\r\nsec-websocket-version: 13\r\nsec-websocket-extensions: permessage-deflate; client_max_window_bits\r\n\r\n"
     )
     .into_bytes()
 }
@@ -582,7 +582,7 @@ fn conversation_rows() -> Vec<Row> {
     ]
 }
 
-/// The bytes the origin must have received for `wire`: the stripped
+/// The bytes the origin must have received for `wire`: the forwarded
 /// handshake, then every client frame exactly as the client sent it.
 fn origin_must_receive(wire: &Wire, origin_form: bool) -> Vec<u8> {
     let mut want = upgrade_sent();
@@ -622,7 +622,7 @@ fn an_echo_is_relayed_byte_exact_and_its_messages_are_stored_in_order() {
     assert_eq!(store.flow_text("state"), "complete");
     // Only the gate's tag (no pass bound in these tests).
     assert_eq!(store.tags(), ["unbound"]);
-    // The flow API reads them back, and the request as sent has no offer.
+    // The flow API reads them back, and the offer went on as it came.
     let reader = FlowReader::open(&store.dir).expect("reader");
     let flow = reader.get(FlowId(1)).expect("read").expect("flow 1");
     let messages = flow.websocket.expect("a WebSocket flow");
@@ -634,7 +634,7 @@ fn an_echo_is_relayed_byte_exact_and_its_messages_are_stored_in_order() {
     let received = flow.request;
     assert!(received.headers.contains(b"sec-websocket-extensions"));
     let sent = flow.request_sent.expect("request as sent");
-    assert!(!sent.headers.contains(b"sec-websocket-extensions"));
+    assert!(sent.headers.contains(b"sec-websocket-extensions"));
 }
 
 #[test]

@@ -40,6 +40,61 @@ messages can be inspected as base64, forwarded unchanged or dropped.
 On a live connection, `I` opens the text injection editor. Sending to the
 server requires confirmation.
 
+## Compressed WebSocket messages
+
+A browser offers `permessage-deflate` on every WebSocket. Teapot sends that
+offer on as it came, and an untouched message passes byte for byte. Captures,
+hooks, intercept rules and the scope see the inflated message. `teapot flows ws
+list` and `show` give `compression` and `wire_bytes`; both are absent for a
+message captured before teapot recorded them.
+
+- **An edited or dropped message.** Later messages may refer back to it, so
+  teapot compresses the rest of that direction again itself. A message you edit
+  by hand or inject goes uncompressed, which is always valid. A message over
+  the capture cap cannot be sent on after an edit: the connection closes, with
+  the tag `websocket-closed-rewrite:DIRECTION:REASON`.
+- **A message that cannot be read.** It inflates to more than 64 MiB, its data
+  is damaged, or the server chose something the client did not offer. The flow
+  gets the tag `websocket-unread:DIRECTION:REASON`. The message passes, unless a
+  `websocket_message` hook or an intercept rule covers it. Then teapot closes
+  the connection, with the tag `websocket-closed-unread:DIRECTION:REASON`,
+  because the message could not be checked. Unless the peers agreed on
+  `no_context_takeover`, every later compressed message in that direction is
+  unreadable too. A rule with `payload_contains` covers every unreadable text
+  message and no binary one, since it only ever matches text.
+
+- **Bytes that break the protocol.** A reserved bit or opcode, a wrong mask, a
+  continuation of nothing and the like count as a message that cannot be read,
+  and so does everything after them. The flow gets the tag
+  `websocket-capture-stopped:DIRECTION:REASON`. The bytes pass, unless a hook or
+  rule covers text or binary messages in that direction, also one that starts to
+  apply later. Then the connection closes, with the tag
+  `websocket-closed-unread:DIRECTION:REASON`. Bytes after a Close frame do not
+  close it: where a hook or rule covers them teapot drops them from the first one
+  on, as a receiver does, and the connection ends normally.
+
+- **A message its sender never finishes.** The sender ends its stream inside a
+  frame, or before the last frame of a message. What came of it passes, unless a
+  hook or rule covers it. Then teapot drops it, because it could not be checked,
+  and the connection ends normally. The message is kept as received and not sent
+  (`dropped`), and the flow gets the tag `websocket-unread:DIRECTION:cut-short`.
+
+Known limits:
+
+- **A message over the capture cap.** One that inflates past the cap but to at
+  most 64 MiB passes hooks and intercept rules unseen, with the tag
+  `script-ws-skipped`, as an uncompressed message of that size does.
+- **A hook loaded later.** If no script had a `websocket_message` hook when the
+  connection opened, one loaded after that does not apply to the connection.
+  Reconnect to have it apply. Intercept rules apply from the next message.
+- **A rule added while a message is on its way.** If teapot was not holding
+  messages when the message began, its first bytes may have gone to the
+  receiver before the connection closes.
+
+A host on the impersonate backend does not take WebSockets yet.
+
+## SOCKS5
+
 The SOCKS5 example uses `socks5h` for name resolution at the listener. For
 the curl child, the guide clears HTTP and HTTPS proxy variables so curl
 selects the SOCKS proxy.

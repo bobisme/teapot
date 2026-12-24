@@ -214,6 +214,27 @@ impl WebSocketIntercept {
         Some(relay_cap.min(u64::try_from(payload).unwrap_or(u64::MAX)))
     }
 
+    /// bn-3s5la: whether a rule covers `message`, whose payload could not be
+    /// read. A rule's `payload_contains` counts as met for a text message,
+    /// since it cannot be ruled out. For a binary one it can: it only ever
+    /// matches text ([`CompiledRule::selects_message`]), so such a rule would not
+    /// have paused the message had it been readable, and must not close the
+    /// connection over it.
+    pub(crate) fn applies(&self, message: &WsMessage) -> bool {
+        let set = self.intercept.current();
+        let mut scope = None;
+        set.websocket.iter().any(|rule| {
+            direction_matches(rule.direction, message.direction)
+                && opcode_matches(rule.opcode, message.opcode)
+                && (rule.payload_contains.is_none() || message.opcode == WsOpcode::Text)
+                && rule.matches_flow(
+                    &self.flow,
+                    message,
+                    scope.get_or_insert_with(|| self.intercept.scope().current()),
+                )
+        })
+    }
+
     /// Checks complete, untouched data messages from one read before its
     /// wire bytes are released. A config change during this check leaves the
     /// batch to the ordinary per-message path.
@@ -224,7 +245,7 @@ impl WebSocketIntercept {
                 return false;
             };
             captured.completeness == Completeness::Complete
-                && !captured.compressed
+                && captured.unreadable.is_none()
                 && matches!(captured.opcode, WsOpcode::Text | WsOpcode::Binary)
                 && !set
                     .websocket
@@ -599,6 +620,8 @@ mod tests {
         let mut body = Body::complete_bytes(payload.to_vec());
         body.delivery = Delivery::Streamed { from: 0 };
         WsMessage {
+            compression: None,
+            wire_len: None,
             seq: 2,
             direction,
             opcode,
@@ -755,7 +778,9 @@ mod tests {
                     &mut client,
                     &mut server,
                     Early::default(),
-                    Switch::WebSocket { extensions: false },
+                    Switch::WebSocket {
+                        extensions: crate::websocket::deflate::Answer::None,
+                    },
                     WsLimits::default(),
                     WsCapture {
                         recorder: &mut recorder,

@@ -50,6 +50,8 @@ fn row(message: &teapot_core::flow::WsMessage) -> WsMessageRow {
         captured: message.payload.captured_len,
         completeness: message.payload.completeness.to_string(),
         provenance: message.provenance.to_string(),
+        compression: message.compression.map(|c| c.to_string()),
+        wire_bytes: message.wire_len,
         at: timestamp(message.at),
         preview: None,
     }
@@ -186,6 +188,8 @@ fn show(
         captured: message.payload.captured_len,
         completeness: message.payload.completeness.to_string(),
         provenance: message.provenance.to_string(),
+        compression: message.compression.map(|c| c.to_string()),
+        wire_bytes: message.wire_len,
         at: timestamp(message.at),
         payload: text,
         payload_base64: base64,

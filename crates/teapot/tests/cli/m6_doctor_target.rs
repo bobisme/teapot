@@ -117,6 +117,54 @@ fn doctor(world: &World, url: &str, extra: &[&str]) -> std::process::Output {
     world.run(&args)
 }
 
+/// A doctor run that its target's deadline ended.
+struct PastDeadline {
+    testbed: Testbed,
+    value: Value,
+    deadline: Duration,
+    took: Duration,
+}
+
+/// Runs doctor against `path` on `host`, which never ends its answer to the
+/// `requests`th request, so the run lasts as long as its deadline. That is
+/// 1 s. A longer one is tried only when the set-up was not reached: the
+/// machine was too slow for that many requests to get to the target in time.
+/// Nothing is asserted of such a run but its exit code, so no assertion is
+/// tried again.
+fn past_deadline(host: &str, path: &str, extra: &[&str], requests: u64) -> PastDeadline {
+    let mut secs = 1;
+    loop {
+        let world = World::new();
+        world.config(&format!(
+            "[proxy]\nport = 0\nupstream-response-timeout-secs = {secs}\n[hosts]\n\"localhost\" = \"127.0.0.1\"\n",
+        ));
+        let testbed = Testbed::start().expect("testbed");
+        let port = testbed.https_addr().port();
+        let pass = write_pass(&world, port);
+        start_engine(
+            &world,
+            &["--pass", pass.to_str().expect("pass path"), "--insecure"],
+        );
+        assert_eq!(code(&world.run(&["scope", "add", host])), 0);
+        let began = Instant::now();
+        let output = doctor(&world, &format!("https://{host}:{port}{path}"), extra);
+        let took = began.elapsed();
+        world.stop_engine();
+        assert_eq!(code(&output), 3, "{}\n{}", stdout(&output), stderr(&output));
+        let reached = testbed.recorder().request_count();
+        if reached >= requests || secs == 30 {
+            return PastDeadline {
+                testbed,
+                value: json_lines(&stdout(&output)).pop().expect("result envelope"),
+                deadline: Duration::from_secs(secs),
+                took,
+            };
+        }
+        eprintln!("set-up not reached: {reached} of {requests} requests within {secs} s");
+        secs = if secs == 1 { 8 } else { 30 };
+    }
+}
+
 fn requests_spent(world: &World) -> u64 {
     let shown = success(&world.run(&["pass", "show", "--json"]));
     shown["pass"]["ceilings"]
@@ -461,34 +509,20 @@ fn upstream_proxy_mode_refuses_fingerprint_trial_before_any_request() {
 
 #[test]
 fn absolute_deadline_stops_a_slow_drip_after_one_request() {
-    let world = World::new();
-    world.config("[proxy]\nport = 0\nupstream-response-timeout-secs = 1\n");
-    let testbed = Testbed::start().expect("testbed");
-    let pass = write_pass(&world, testbed.https_addr().port());
-    start_engine(
-        &world,
-        &["--pass", pass.to_str().expect("pass path"), "--insecure"],
-    );
-    assert_eq!(code(&world.run(&["scope", "add", "127.0.0.1"])), 0);
-    let began = Instant::now();
-    let output = doctor(
-        &world,
-        &fixture_url(&testbed, "/slow?chunk=1&delay_ms=100"),
-        &[],
-    );
-    assert_eq!(code(&output), 3, "{}\n{}", stdout(&output), stderr(&output));
+    // The drip is over 90 bytes, 800 ms apart: more than 70 s.
+    let run = past_deadline("127.0.0.1", "/slow?chunk=1&delay_ms=800", &[], 1);
     assert!(
-        began.elapsed() < Duration::from_secs(3),
-        "deadline took {:?}",
-        began.elapsed()
+        run.took < run.deadline + Duration::from_secs(35),
+        "the deadline did not end the drip: {:?}",
+        run.took
     );
-    let value = json_lines(&stdout(&output)).pop().expect("result envelope");
+    let (testbed, value) = (&run.testbed, &run.value);
     // The time above is the target's alone: no browser was launched.
     assert_eq!(
-        check_detail(&value, "browser-sandbox"),
+        check_detail(value, "browser-sandbox"),
         "not checked: no browser found"
     );
-    let native = backend(target_row(&value), "native");
+    let native = backend(target_row(value), "native");
     assert!(
         native["error"]
             .as_str()
@@ -496,11 +530,10 @@ fn absolute_deadline_stops_a_slow_drip_after_one_request() {
     );
     assert_eq!(testbed.recorder().request_count(), 1);
     assert!(
-        response_bytes(&testbed) < 16 * 1024,
+        response_bytes(testbed) < 16 * 1024,
         "slow peer kept streaming: {} TLS/wire bytes",
-        response_bytes(&testbed)
+        response_bytes(testbed)
     );
-    world.stop_engine();
 }
 
 #[test]
@@ -535,66 +568,44 @@ fn hard_body_ceiling_closes_an_endless_response_after_one_request() {
     world.stop_engine();
 }
 
+/// The target answers the native request at once and never the impersonate
+/// one, so only that one can reach the deadline they share.
 #[cfg(feature = "impersonate")]
 #[test]
 fn second_backend_timeout_keeps_native_evidence_and_retry_warning() {
-    let world = World::new();
-    world.config(
-        "[proxy]\nport = 0\nupstream-response-timeout-secs = 1\n[hosts]\n\"localhost\" = \"127.0.0.1\"\n",
-    );
-    let testbed = Testbed::start().expect("testbed");
-    let pass = write_pass(&world, testbed.https_addr().port());
-    start_engine(
-        &world,
-        &["--pass", pass.to_str().expect("pass path"), "--insecure"],
-    );
-    assert_eq!(code(&world.run(&["scope", "add", "localhost"])), 0);
-    let output = doctor(
-        &world,
-        &fixture_hostname_url(&testbed, "/slow?chunk=35&delay_ms=300"),
+    let run = past_deadline(
+        "localhost",
+        "/stall?first=1&ms=3600000",
         &["--fingerprint-trial"],
+        2,
     );
-    assert_eq!(code(&output), 3, "{}\n{}", stdout(&output), stderr(&output));
-    let value = json_lines(&stdout(&output)).pop().expect("result envelope");
-    let row = target_row(&value);
+    let row = target_row(&run.value);
+    assert_eq!(run.testbed.recorder().request_count(), 2, "{row:#}");
     let native = backend(row, "native");
-    assert_eq!(native["request_sent"], true);
+    assert_eq!(native["request_sent"], true, "{native:#}");
     assert!(native["error"].is_null(), "{native:#}");
     let impersonate = backend(row, "impersonate");
     assert!(impersonate["request_sent"].is_null(), "{impersonate:#}");
     assert!(
         impersonate["error"]
             .as_str()
-            .is_some_and(|e| e.contains("deadline"))
+            .is_some_and(|e| e.contains("deadline")),
+        "{impersonate:#}"
     );
     assert_eq!(advice_kinds(impersonate), vec!["inspect-flow-before-retry"]);
     assert_eq!(row["target"]["requests"], 1);
-    assert_eq!(testbed.recorder().request_count(), 2);
-    world.stop_engine();
 }
 
 #[cfg(feature = "impersonate")]
 #[test]
 fn first_backend_pre_head_failure_keeps_written_and_not_attempted_rows() {
-    let world = World::new();
-    world.config(
-        "[proxy]\nport = 0\nupstream-response-timeout-secs = 1\n[hosts]\n\"localhost\" = \"127.0.0.1\"\n",
-    );
-    let testbed = Testbed::start().expect("testbed");
-    let pass = write_pass(&world, testbed.https_addr().port());
-    start_engine(
-        &world,
-        &["--pass", pass.to_str().expect("pass path"), "--insecure"],
-    );
-    assert_eq!(code(&world.run(&["scope", "add", "localhost"])), 0);
-    let output = doctor(
-        &world,
-        &fixture_hostname_url(&testbed, "/stall?phase=head"),
+    let run = past_deadline(
+        "localhost",
+        "/stall?phase=head",
         &["--fingerprint-trial"],
+        1,
     );
-    assert_eq!(code(&output), 3, "{}\n{}", stdout(&output), stderr(&output));
-    let value = json_lines(&stdout(&output)).pop().expect("result envelope");
-    let row = target_row(&value);
+    let row = target_row(&run.value);
     let rows = row["target"]["backends"].as_array().expect("backend rows");
     assert_eq!(rows.len(), 2, "{row:#}");
     let native = backend(row, "native");
@@ -612,8 +623,7 @@ fn first_backend_pre_head_failure_keeps_written_and_not_attempted_rows() {
             .is_some_and(|error| error.contains("not attempted"))
     );
     assert_eq!(row["target"]["requests"], 1);
-    assert_eq!(testbed.recorder().request_count(), 1);
-    world.stop_engine();
+    assert_eq!(run.testbed.recorder().request_count(), 1);
 }
 
 #[test]

@@ -165,6 +165,8 @@ mod tests {
 
     fn message(opcode: WsOpcode, payload: &[u8]) -> WsMessage {
         WsMessage {
+            compression: None,
+            wire_len: None,
             provenance: WsProvenance::Relayed,
             received_payload: None,
             seq: 3,

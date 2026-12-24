@@ -391,6 +391,12 @@ fn v23_project(fillers: usize) -> Fixture {
     // Version 25 came after: the fixture is a version 23 database.
     tx.execute_batch("ALTER TABLE sitemap_nodes DROP COLUMN graphql_fields;")
         .expect("v23 sitemap_nodes");
+    // And version 26.
+    tx.execute_batch(
+        "ALTER TABLE ws_messages DROP COLUMN wire_len; \
+         ALTER TABLE ws_messages DROP COLUMN compression;",
+    )
+    .expect("v23 ws_messages");
     // Each body row's text, by a flow that links to it.
     let rows: Vec<(i64, i64, String, String, i64)> = tx
         .prepare(

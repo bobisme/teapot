@@ -110,7 +110,9 @@ impl Oob {
         let mut limits = Limits::default();
         limits.http.read_timeout = std::time::Duration::from_secs(1);
         limits.http.idle_timeout = std::time::Duration::from_secs(1);
-        limits.handshake_timeout = std::time::Duration::from_secs(1);
+        // A guard only: with no HTTPS listener it is not part of the storage
+        // delay, and a loaded machine needs more than 1 s for a handshake.
+        limits.handshake_timeout = std::time::Duration::from_secs(60);
         let config = Config {
             data,
             http: "127.0.0.1:0".parse().expect("addr"),

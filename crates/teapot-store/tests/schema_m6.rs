@@ -218,6 +218,8 @@ fn protocol_and_both_websocket_payloads_round_trip_through_the_store() {
     let sent = b"after";
     let received = b"before";
     let message = WsMessage {
+        compression: None,
+        wire_len: None,
         seq: 0,
         direction: WsDirection::ClientToServer,
         opcode: WsOpcode::Text,

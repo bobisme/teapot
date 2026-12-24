@@ -3941,9 +3941,11 @@ fn ended_for_upgrade(end: WsEnd) -> Ended {
     match end {
         // bn-2iq: a revoked lease closes on purpose; the flow carries the
         // reason tag. bn-23vf: so does the browser's sandbox gate (tagged).
-        WsEnd::Closed | WsEnd::Revoked(_) | WsEnd::OriginatedStopped(_) | WsEnd::SandboxGate => {
-            Ended::Clean
-        }
+        WsEnd::Closed
+        | WsEnd::Revoked(_)
+        | WsEnd::OriginatedStopped(_)
+        | WsEnd::SandboxGate
+        | WsEnd::Unreadable => Ended::Clean,
         WsEnd::ClientFailed(_) => Ended::ClientGone,
         WsEnd::ServerFailed(kind) => Ended::Failed(Failure::Upstream(format!(
             "the upgraded connection to the server failed: {kind}"

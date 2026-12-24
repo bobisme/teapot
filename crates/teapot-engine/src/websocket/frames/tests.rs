@@ -54,8 +54,20 @@ fn server(opcode: u8, fin: bool, payload: &[u8]) -> F {
     }
 }
 
+const fn unreadable() -> Reading {
+    Reading::Unreadable(Unreadable::InvalidAnswer)
+}
+
+const fn reading(extension: bool) -> Reading {
+    if extension {
+        unreadable()
+    } else {
+        Reading::Plain
+    }
+}
+
 fn run(direction: WsDirection, cap: u64, chunks: &[&[u8]]) -> Vec<Observed> {
-    let mut o = Observer::new(direction, cap, false);
+    let mut o = Observer::new(direction, cap, Reading::Plain);
     let mut out = Vec::new();
     for chunk in chunks {
         o.feed(chunk, &mut out);
@@ -68,8 +80,11 @@ fn message(opcode: WsOpcode, payload: &[u8]) -> Observed {
         opcode,
         payload: payload.to_vec(),
         observed_len: payload.len() as u64,
+        wire_len: payload.len() as u64,
         completeness: Completeness::Complete,
         compressed: false,
+        unreadable: None,
+        inflated: false,
     })
 }
 
@@ -115,6 +130,20 @@ fn close_code_and_reason_are_read_and_a_frame_after_close_stops_capture() {
     assert_eq!(out.len(), 2);
 }
 
+/// th-1tf78a: the first byte after a Close is enough, whatever it is.
+#[test]
+fn one_byte_after_a_close_stops_capture_there() {
+    let close = encode(&server(8, true, &1000_u16.to_be_bytes()));
+    let mut o = Observer::new(WsDirection::ServerToClient, 100, Reading::Plain);
+    let mut out = Vec::new();
+    o.feed(&close, &mut out);
+    assert!(!o.is_stopped());
+    o.feed(&[0x81], &mut out);
+    assert!(o.is_stopped());
+    assert_eq!(out[1..], [Observed::Stopped(Violation::FrameAfterClose)]);
+    assert_eq!(o.frame_start(), close.len() as u64);
+}
+
 #[test]
 fn a_message_over_the_cap_is_truncated_with_its_full_length() {
     let payload = vec![7_u8; 300];
@@ -127,8 +156,11 @@ fn a_message_over_the_cap_is_truncated_with_its_full_length() {
             opcode: WsOpcode::Binary,
             payload: vec![7; 64],
             observed_len: 300,
+            wire_len: 300,
             completeness: Completeness::Truncated,
             compressed: false,
+            unreadable: None,
+            inflated: false,
         })]
     );
 }
@@ -139,7 +171,7 @@ fn a_huge_declared_length_allocates_nothing_up_front() {
     let mut bytes = vec![0x82, 127];
     bytes.extend_from_slice(&(1_u64 << 62).to_be_bytes());
     bytes.extend_from_slice(b"abc");
-    let mut o = Observer::new(WsDirection::ServerToClient, 1 << 20, false);
+    let mut o = Observer::new(WsDirection::ServerToClient, 1 << 20, Reading::Plain);
     let mut out = Vec::new();
     o.feed(&bytes, &mut out);
     assert_eq!(out, []);
@@ -239,13 +271,17 @@ fn rsv1_marks_a_compressed_message_only_when_an_extension_was_negotiated() {
         rsv: 4,
         ..server(1, true, b"\xf2\x48")
     });
-    let mut o = Observer::new(WsDirection::ServerToClient, 100, true);
+    let mut o = Observer::new(WsDirection::ServerToClient, 100, unreadable());
     let mut out = Vec::new();
     o.feed(&bytes, &mut out);
-    let [Observed::Message(m)] = out.as_slice() else {
+    let [
+        Observed::Unreadable(WsOpcode::Text, Unreadable::InvalidAnswer),
+        Observed::Message(m),
+    ] = out.as_slice()
+    else {
         panic!("{out:?}");
     };
-    assert!(m.compressed);
+    assert!(m.compressed && !m.inflated);
     assert_eq!(m.payload, b"\xf2\x48");
     // RSV1 on a control frame is still a violation.
     let ping = encode(&F {
@@ -255,6 +291,114 @@ fn rsv1_marks_a_compressed_message_only_when_an_extension_was_negotiated() {
     out.clear();
     o.feed(&ping, &mut out);
     assert_eq!(out, [Observed::Stopped(Violation::ReservedBits)]);
+}
+
+/// RFC 7692 section 7.2.3.2: "Hello" twice, the second referring back.
+const HELLO: &[u8] = &[0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00];
+const HELLO_AGAIN: &[u8] = &[0xf2, 0x00, 0x11, 0x00, 0x00];
+
+const fn deflate(takeover: bool) -> Reading {
+    Reading::Deflate(deflate::Direction {
+        takeover,
+        window_bits: 15,
+    })
+}
+
+fn compressed(frame: F) -> F {
+    F { rsv: 4, ..frame }
+}
+
+/// Every message's payload and whether it was readable, however `bytes` is
+/// split.
+fn read(reading: fn() -> Reading, frames: &[F]) -> Vec<(Vec<u8>, bool)> {
+    let bytes: Vec<u8> = frames.iter().flat_map(encode).collect();
+    let mut all = Vec::new();
+    for size in [1, 3, bytes.len()] {
+        let mut o = Observer::new(WsDirection::ClientToServer, 1 << 20, reading());
+        let mut out = Vec::new();
+        for chunk in bytes.chunks(size) {
+            o.feed(chunk, &mut out);
+        }
+        assert!(o.at_message_boundary());
+        let messages: Vec<_> = out
+            .into_iter()
+            .filter_map(|o| match o {
+                Observed::Message(m) => Some((m.payload, m.unreadable.is_none())),
+                _ => None,
+            })
+            .collect();
+        all.push(messages);
+    }
+    assert_eq!(all[0], all[1]);
+    assert_eq!(all[1], all[2]);
+    all.pop().expect("three runs")
+}
+
+#[test]
+fn compressed_messages_are_read_across_fragments_and_controls() {
+    let frames = [
+        compressed(client(1, false, &HELLO[..3])),
+        client(9, true, b"ping"),
+        client(0, false, b""),
+        client(0, true, &HELLO[3..]),
+        client(1, true, b"plain"),
+        compressed(client(1, true, HELLO_AGAIN)),
+    ];
+    let expected: Vec<(Vec<u8>, bool)> = [&b"ping"[..], b"Hello", b"plain", b"Hello"]
+        .map(|p| (p.to_vec(), true))
+        .to_vec();
+    assert_eq!(read(|| deflate(true), &frames), expected);
+}
+
+#[test]
+fn an_unreadable_message_ends_reading_only_with_context_takeover() {
+    let frames = [
+        compressed(client(1, true, &[0xff; 9])),
+        client(1, true, b"plain"),
+        compressed(client(1, true, HELLO)),
+    ];
+    assert_eq!(
+        read(|| deflate(true), &frames),
+        [
+            (Vec::new(), false),
+            (b"plain".to_vec(), true),
+            (HELLO.to_vec(), false)
+        ]
+    );
+    assert_eq!(
+        read(|| deflate(false), &frames)[2],
+        (b"Hello".to_vec(), true)
+    );
+}
+
+/// A bomb is worked through in steps, keeps no more than the cap, and stops
+/// at the bound.
+#[test]
+fn a_bomb_takes_bounded_steps_and_memory() {
+    // One stored-free block of zeros at about 1000:1.
+    let zeros = vec![0_u8; 80 << 20];
+    let mut z = flate2::Compress::new(flate2::Compression::best(), false);
+    let mut wire = Vec::with_capacity(1 << 20);
+    z.compress_vec(&zeros, &mut wire, flate2::FlushCompress::Sync)
+        .expect("compressed");
+    let bytes = encode(&compressed(client(2, true, &wire)));
+    let mut o = Observer::new(WsDirection::ClientToServer, 1 << 20, deflate(true));
+    let (mut out, mut rest, mut steps) = (Vec::new(), &bytes[..], 0);
+    while !rest.is_empty() || o.unfinished() {
+        rest = &rest[o.feed_step(rest, &mut out)..];
+        steps += 1;
+    }
+    assert!(steps >= 1024, "{steps} steps");
+    let [
+        Observed::Unreadable(_, Unreadable::TooLarge),
+        Observed::Message(m),
+    ] = &out[..]
+    else {
+        panic!("{} found", out.len());
+    };
+    assert_eq!(m.payload.len(), 1 << 20);
+    assert_eq!(m.wire_len, wire.len() as u64);
+    assert_eq!(m.completeness, Completeness::Truncated);
 }
 
 // ---- properties -------------------------------------------------------------
@@ -361,11 +505,11 @@ proptest! {
     ) {
         let direction = if client_side { WsDirection::ClientToServer } else { WsDirection::ServerToClient };
         let mut whole = Vec::new();
-        let mut a = Observer::new(direction, cap, compressed_ok);
+        let mut a = Observer::new(direction, cap, reading(compressed_ok));
         a.feed(&bytes, &mut whole);
         a.finish(&mut whole);
         let mut parts = Vec::new();
-        let mut b = Observer::new(direction, cap, compressed_ok);
+        let mut b = Observer::new(direction, cap, reading(compressed_ok));
         for piece in split(&bytes, &cuts) {
             b.feed(&piece, &mut parts);
             for o in &parts {

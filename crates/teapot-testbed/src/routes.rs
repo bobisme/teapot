@@ -235,7 +235,7 @@ pub const ROUTES: &[Route] = &[
         "/stall",
         Kind::Stall,
         "reads the request, then sends nothing (head) or a partial body (body)",
-        "phase=head|body ms=0",
+        "phase=head|body ms=0 first=0",
     ),
     route(
         "/sse",

@@ -250,6 +250,13 @@ expression: pretty(schema)
           "completeness": {
             "type": "string"
           },
+          "compression": {
+            "description": "`none`; `inflated` (it travelled compressed, the payload is the\nreadable one); `compressed` (it could not be read: the payload is the\ncompressed bytes). Absent when not known: an older capture.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "direction": {
             "type": "string"
           },
@@ -270,6 +277,15 @@ expression: pretty(schema)
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "wire_bytes": {
+            "description": "Payload bytes on the wire as received, when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [

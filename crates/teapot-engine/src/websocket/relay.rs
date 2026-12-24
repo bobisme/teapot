@@ -23,8 +23,7 @@
 //!
 //! # `websocket_message` hooks (bn-2nel)
 //!
-//! When a script has a `websocket_message` hook as the relay starts (and
-//! the switch is a WebSocket without a negotiated extension), each
+//! When a script has a `websocket_message` hook as the relay starts, each
 //! direction holds what it read instead of writing it on at once: bytes
 //! are released in stream order up to the end of the last whole frame that
 //! is not inside a data message, and a data message is held until its last
@@ -36,14 +35,51 @@
 //! key toward the server), or the control frames alone (a drop). So frame
 //! order is kept, and a message nobody changed goes on byte for byte. A
 //! data message longer than the capture cap (plus [`HOLD_SLACK`]) is not
-//! held whole: its bytes are released as they come, its hooks do not run,
-//! and the flow is tagged `script-ws-skipped`; so is a direction whose
-//! parsing stopped at a protocol violation (it is relayed raw from there),
-//! and a connection whose server named an extension (no hook runs on it).
+//! held whole, in one frame or in fragments: its bytes are released as they
+//! come, its hooks do not run, no rule pauses it,
+//! and the flow is tagged `script-ws-skipped`.
 //! The store keeps each message as it was received; edits and drops are
 //! tagged on the flow.
 //!
-//! Owner: bn-qap; the hook hold: bn-2nel.
+//! # Compressed messages (bn-3s5la)
+//!
+//! With `permessage-deflate` negotiated the bytes are still relayed as they
+//! came, and hooks, rules and the store see the inflated message
+//! ([`super::deflate`]). Two things need more than a copy:
+//!
+//! - **A message that cannot be read** (over the inflate bound, corrupt, or
+//!   after an answer to the offer that teapot cannot follow). With no hook
+//!   and no intercept rule covering it, it passes and the flow is tagged
+//!   ([`UNREAD_TAG_PREFIX`]). When one covers it, the connection is closed
+//!   and tagged ([`CLOSED_UNREAD_TAG_PREFIX`]): it must not be a way past
+//!   them. That is decided at each message, so a rule that starts to apply
+//!   later counts from the next message on.
+//!   Bytes that break the protocol are the same (th-1tf78a): nothing after
+//!   them can be parsed, so a peer that reads them its own way would get a
+//!   message no hook or rule saw. The direction is relayed raw while nothing
+//!   covers text or binary messages on it, and asked again before each later
+//!   write. RFC 6455 has an endpoint fail the connection there anyway. The
+//!   one exception is what follows a Close frame, which a receiver discards:
+//!   where it is covered teapot discards it too, and the closing handshake
+//!   goes on.
+//!   So is what a sender leaves unfinished when it ends its stream: a frame
+//!   shorter than it declared, or a message without its last frame. No hook
+//!   or rule could judge it, so where one covers it teapot drops it, tagged
+//!   [`UNREAD_TAG_PREFIX`] with [`CUT_SHORT`], and the direction ends as it
+//!   would have. Any other end of the relay writes nothing more at all.
+//! - **A message that does not go on as it came** (edited or dropped). With
+//!   context takeover the ones after it may refer to it, and the receiver
+//!   never saw it. From there on the direction is *rewritten*: every later
+//!   compressed message is held whole and sent as teapot's own frame. One
+//!   that cannot be (over the capture cap, unreadable, or a protocol
+//!   violation) ends the connection ([`CLOSED_REWRITE_TAG_PREFIX`]), since
+//!   its bytes would mean something else to the receiver.
+//!
+//! An operator's edit and an injected message go uncompressed, which is
+//! always valid and leaves the window alone; for an edit it also keeps the
+//! evidence of a partial write exact.
+//!
+//! Owner: bn-qap; the hook hold: bn-2nel; compression: bn-3s5la.
 
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
@@ -55,12 +91,13 @@ use std::time::Duration;
 use asupersync::Cx;
 use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
 use teapot_core::flow::{
-    Body, BodyRef, Completeness, Delivery, TunnelSummary, WireBytes, WsDirection, WsMessage,
-    WsOpcode, WsProvenance,
+    Body, BodyRef, Completeness, Delivery, TunnelSummary, WireBytes, WsCompression, WsDirection,
+    WsMessage, WsOpcode, WsProvenance,
 };
 
 use super::WsLimits;
-use super::frames::{Captured, FrameSpan, Observed, Observer};
+use super::deflate::{self, Answer, Deflater};
+use super::frames::{Captured, FrameSpan, Observed, Observer, Reading, Violation};
 use super::handshake::{COMPRESSED_TAG, HANDSHAKE_TAG_PREFIX, RAW_UPGRADE_TAG, Switch};
 use super::intercept::WebSocketIntercept;
 use crate::capture::flow::{FlowCapture, Marks};
@@ -79,6 +116,18 @@ pub const HOLD_SLACK: u64 = 64 * 1024;
 /// Prefix of the tag naming why capture stopped for one direction
 /// (`websocket-capture-stopped:<direction>:<code>`).
 pub const STOPPED_TAG_PREFIX: &str = "websocket-capture-stopped:";
+/// bn-3s5la: prefix of the tag for a direction with a compressed message
+/// that could not be read (`websocket-unread:<direction>:<reason>`).
+pub const UNREAD_TAG_PREFIX: &str = "websocket-unread:";
+/// th-1tf78a: the [`UNREAD_TAG_PREFIX`] reason of a message its sender never
+/// finished, dropped because a hook or an intercept rule covers it.
+pub const CUT_SHORT: &str = "cut-short";
+/// bn-3s5la: prefix of the tag for a connection closed because a hook or an
+/// intercept rule covers a message that could not be read.
+pub const CLOSED_UNREAD_TAG_PREFIX: &str = "websocket-closed-unread:";
+/// bn-3s5la: prefix of the tag for a connection closed because a message
+/// could not be sent on after an edit or a drop before it.
+pub const CLOSED_REWRITE_TAG_PREFIX: &str = "websocket-closed-rewrite:";
 
 /// Bytes each side sent past the `101` exchange that the HTTP readers had
 /// already read: they are relayed (and observed) first.
@@ -134,6 +183,9 @@ pub enum WsEnd {
     /// An engine/job stop cut a partially written injected frame; the
     /// connection closes because continuing would leave invalid framing.
     OriginatedStopped(crate::stop::StopReason),
+    /// bn-3s5la: teapot closed it: a message could not be read or rewritten
+    /// where it had to be (tagged with the reason).
+    Unreadable,
 }
 
 /// What a relay moved and recorded.
@@ -167,7 +219,7 @@ struct Hold {
     controls: Vec<FrameSpan>,
     /// The open message is too long to hold: it goes through as it comes.
     passing: bool,
-    /// The most an open message may hold before it passes.
+    /// The most held before the message passes, a partial frame included.
     limit: u64,
 }
 
@@ -305,6 +357,8 @@ enum ReadCapture {
     #[default]
     Ordinary,
     BeforeWrite,
+    /// th-1tf78a: the buffer holds bytes nobody could parse, not written yet.
+    Stopped,
 }
 
 impl Hold {
@@ -343,9 +397,32 @@ impl Hold {
 }
 
 /// One direction: read from one side, observe, write to the other.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts of one direction, each set and read on its own"
+)]
 struct Pump {
     direction: WsDirection,
     buf: Vec<u8>,
+    /// bn-3s5la: bytes in `buf` the observer is still working through, how
+    /// far it got, and what it found so far. They are not written, and
+    /// nothing is drained, before it is done with them.
+    read: usize,
+    fed: usize,
+    finding: Vec<Observed>,
+    /// bn-3s5la: how the direction is compressed, when it is; what teapot
+    /// compresses its own messages with; and whether later messages must be
+    /// rewritten (module docs).
+    how: Option<deflate::Direction>,
+    deflater: Option<Deflater>,
+    rewriting: bool,
+    /// A message could not be rewritten: the connection must end.
+    unsendable: bool,
+    /// th-1tf78a: what stopped the observer, once it has. Every read after
+    /// that is judged before it is written.
+    stopped: Option<Violation>,
+    /// The stream offset of the first byte of `buf`.
+    read_base: u64,
     filled: usize,
     written: usize,
     flush: bool,
@@ -400,6 +477,7 @@ impl Pump {
         direction: WsDirection,
         early: Vec<u8>,
         observer: Option<Observer>,
+        how: Option<deflate::Direction>,
         hold: Option<u64>,
     ) -> Self {
         // bn-2nel: a hold needs the frames' places.
@@ -414,8 +492,17 @@ impl Pump {
         let observer = observer.map(|o| if hold.is_some() { o.track() } else { o });
         let mut pump = Self {
             direction,
-            filled: early.len(),
-            flush: !early.is_empty(),
+            read: early.len(),
+            fed: 0,
+            finding: Vec::new(),
+            how,
+            deflater: None,
+            rewriting: false,
+            unsendable: false,
+            stopped: None,
+            read_base: 0,
+            filled: 0,
+            flush: false,
             buf: early,
             written: 0,
             eof: false,
@@ -446,19 +533,123 @@ impl Pump {
             miss_spans: Vec::new(),
             miss_base: 0,
         };
-        if let Some(observer) = &mut pump.observer {
-            observer.feed(&pump.buf, &mut pump.found);
-            pump.spans = observer.take_spans();
-        }
-        if let Some(hold) = &mut pump.hold {
-            hold.held.extend_from_slice(&pump.buf);
-            pump.filled = 0;
-            pump.flush = false;
-        }
         if pump.buf.len() < CHUNK {
             pump.buf.resize(CHUNK, 0);
         }
         pump
+    }
+
+    /// bn-3s5la: the observer has not seen all that was read.
+    fn feeding(&self) -> bool {
+        self.read > 0 || self.observer.as_ref().is_some_and(Observer::unfinished)
+    }
+
+    /// Shows the observer more of what was read: a bounded amount of work.
+    /// Once it has seen it all, the bytes go on to be written or held. True
+    /// when a message must be captured before its write.
+    fn feed(&mut self, miss_check: Option<&WebSocketIntercept>) -> bool {
+        if let Some(observer) = &mut self.observer {
+            if self.fed == 0 {
+                self.read_base = observer.position();
+            }
+            self.fed += observer.feed_step(&self.buf[self.fed..self.read], &mut self.finding);
+            if self.fed < self.read || observer.unfinished() {
+                return false;
+            }
+        }
+        self.found.append(&mut self.finding);
+        self.filled = std::mem::take(&mut self.read);
+        self.fed = 0;
+        self.written = 0;
+        self.flush = self.filled > 0;
+        // Capture must precede a write that can cancel the relay. The raw
+        // bytes stay here until the drain.
+        if self.prepare_rule_misses(miss_check) {
+            return true;
+        }
+        self.take_read();
+        // th-1tf78a: with no hold these would be written next.
+        if self.filled > 0 && self.observer.as_ref().is_some_and(Observer::is_stopped) {
+            self.read_capture = ReadCapture::Stopped;
+            return true;
+        }
+        false
+    }
+
+    /// th-1tf78a: drops what is held, but for the control frames that wait
+    /// inside the open message, and holds nothing more.
+    fn discard_held(&mut self) {
+        if let Some(hold) = self.hold.take() {
+            for control in &hold.controls {
+                self.out.extend_from_slice(hold.bytes(control));
+            }
+        }
+    }
+
+    /// th-1tf78a: drops what came after the Close frame and keeps what came
+    /// before it, with a Close that waits inside an open message.
+    fn discard_after_close(&mut self) {
+        self.discard_held();
+        let keep = self.observer.as_ref().map_or(0, |observer| {
+            observer.frame_start().saturating_sub(self.read_base)
+        });
+        self.filled = self.filled.min(usize::try_from(keep).unwrap_or(usize::MAX));
+        self.flush |= self.filled > 0;
+    }
+
+    /// What was read, once observed, goes to the hold when there is one.
+    fn take_read(&mut self) {
+        if let Some(observer) = &mut self.observer {
+            self.spans.extend(observer.take_spans());
+        }
+        if let Some(hold) = &mut self.hold {
+            hold.held.extend_from_slice(&self.buf[..self.filled]);
+            self.filled = 0;
+            self.flush = false;
+        }
+    }
+
+    /// bn-3s5la: from now on every compressed message is rewritten. It must
+    /// be held whole for that, up to `cap`.
+    fn begin_rewriting(&mut self, cap: u64) {
+        self.rewriting = true;
+        if let Some(hold) = &mut self.hold {
+            hold.limit = hold.limit.max(cap.saturating_add(HOLD_SLACK));
+        }
+    }
+
+    /// The frame that carries `payload` in `message`'s place, compressed
+    /// when `message` was, unless `plain`; and how many payload bytes it has
+    /// on the wire. `None` when it cannot be built.
+    async fn frame(
+        &mut self,
+        message: &WsMessage,
+        payload: &[u8],
+        plain: bool,
+    ) -> Option<(Vec<u8>, usize)> {
+        if !plain
+            && !payload.is_empty()
+            && message.compression == Some(WsCompression::Inflated)
+            && let Some(how) = self.how
+        {
+            if self.deflater.is_none() {
+                self.deflater = Deflater::new(how);
+            }
+            if let Some(deflater) = &mut self.deflater {
+                let Some(small) = deflater.message(payload).await else {
+                    // Its state is unknown: uncompressed from here on.
+                    self.deflater = None;
+                    self.how = None;
+                    let bytes = frame_bytes(message.direction, message.opcode, payload)?;
+                    return Some((bytes, payload.len()));
+                };
+                let mut bytes = frame_bytes(message.direction, message.opcode, &small)?;
+                bytes[0] |= 0x40;
+                return Some((bytes, small.len()));
+            }
+        }
+        let bytes = frame_bytes(message.direction, message.opcode, payload)?;
+        Some((bytes, payload.len()))
     }
 
     /// bn-2nel: true when the recorder must look at this direction before it
@@ -480,13 +671,15 @@ impl Pump {
         if self.pending.is_some() {
             return false;
         }
-        if !self.found.is_empty() {
+        if matches!(self.read_capture, ReadCapture::Stopped) {
+            return true;
+        }
+        if !self.found.is_empty() || self.unsendable {
             return true;
         }
         self.hold.as_ref().is_some_and(|h| {
             !self.spans.is_empty()
-                || (!h.held.is_empty()
-                    && (self.eof || h.passing || (h.open && h.held.len() as u64 > h.limit)))
+                || (!h.held.is_empty() && (self.eof || h.passing || h.held.len() as u64 > h.limit))
         })
     }
 
@@ -591,6 +784,7 @@ impl Pump {
         self.injection.is_none()
             && self.out_at == self.out.len()
             && self.written == self.filled
+            && !self.feeding()
             && !self.flush
             && !self.eof
             && !self.done
@@ -636,6 +830,13 @@ impl Pump {
     /// The stream ended or failed: an open message is captured as
     /// interrupted, and the observer is done.
     fn finish_observer(&mut self) {
+        if self.feeding() {
+            // Read and not looked at to the end: none of it was written.
+            self.found.append(&mut self.finding);
+            self.filled = std::mem::take(&mut self.read);
+            self.written = 0;
+            self.take_read();
+        }
         if let Some(mut observer) = self.observer.take() {
             observer.finish(&mut self.found);
         }
@@ -649,7 +850,8 @@ impl Pump {
         else {
             return false;
         };
-        if hold.open
+        if self.rewriting
+            || hold.open
             || hold.passing
             || !hold.held.is_empty()
             || self.found.is_empty()
@@ -877,6 +1079,18 @@ impl Pump {
             if self.pending.is_some() || self.decided.is_some() {
                 return Poll::Pending;
             }
+            if self.feeding() {
+                *progressed = true;
+                if self.feed(policy.miss_check) {
+                    return Poll::Pending;
+                }
+                if self.feeding() {
+                    // More to inflate: let the runtime's other tasks run.
+                    task.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                continue;
+            }
             if self.needs_drain() {
                 // The caller records them before anything more is read; it
                 // returns `Ready` itself, so no wake-up is needed here.
@@ -923,25 +1137,9 @@ impl Pump {
                         self.eof = true;
                         self.finish_observer();
                     } else {
-                        self.filled = n;
-                        self.flush = true;
+                        self.read = n;
+                        self.fed = 0;
                         *progressed = true;
-                        if let Some(observer) = &mut self.observer {
-                            observer.feed(&self.buf[..n], &mut self.found);
-                        }
-                        // Capture must precede a write that can cancel the
-                        // relay. The raw bytes stay here until the drain.
-                        if self.prepare_rule_misses(policy.miss_check) {
-                            return Poll::Pending;
-                        }
-                        if let Some(observer) = &mut self.observer {
-                            self.spans = observer.take_spans();
-                        }
-                        if let Some(hold) = &mut self.hold {
-                            hold.held.extend_from_slice(&self.buf[..n]);
-                            self.filled = 0;
-                            self.flush = false;
-                        }
                     }
                 }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err((Side::From, e))),
@@ -984,6 +1182,9 @@ where
         hooks,
         intercept,
         tagged: std::collections::BTreeSet::new(),
+        message_cap: limits.message_cap,
+        cut: false,
+        ending: false,
         gate_cut: false,
         finalize: None,
     };
@@ -996,17 +1197,32 @@ where
                 ..FlowChange::default()
             })))
             .await;
-            if extensions {
-                rec.tag(COMPRESSED_TAG.to_owned()).await;
-                // bn-a8jf: the frames cannot be read, so the hooks of this
-                // relay never run (no hold, `pumps`): say so on the flow.
-                if rec.hooks.is_some() {
-                    rec.tag_once(WS_SKIPPED_TAG.to_owned()).await;
+            let (reading, how): ([Reading; 2], _) = match extensions {
+                Answer::None => ([Reading::Plain, Reading::Plain], None),
+                Answer::Deflate(params) => (
+                    [
+                        Reading::Deflate(params.client),
+                        Reading::Deflate(params.server),
+                    ],
+                    Some(params),
+                ),
+                Answer::Invalid => {
+                    rec.tag(COMPRESSED_TAG.to_owned()).await;
+                    let why = deflate::Unreadable::InvalidAnswer;
+                    ([Reading::Unreadable(why), Reading::Unreadable(why)], None)
                 }
-            }
+            };
+            let [up, down] = reading;
+            let cap = limits.message_cap;
             Some((
-                Observer::new(WsDirection::ClientToServer, limits.message_cap, extensions),
-                Observer::new(WsDirection::ServerToClient, limits.message_cap, extensions),
+                (
+                    Observer::new(WsDirection::ClientToServer, cap, up),
+                    how.map(|params| params.client),
+                ),
+                (
+                    Observer::new(WsDirection::ServerToClient, cap, down),
+                    how.map(|params| params.server),
+                ),
             ))
         }
         Switch::OtherProtocol => {
@@ -1021,8 +1237,7 @@ where
             None
         }
     };
-    let plain = matches!(switch, Switch::WebSocket { extensions: false });
-    let initial_hold = rec.hold_policy(plain, &limits).limit;
+    let initial_hold = rec.hold_policy(&limits).limit;
     let (mut up, mut down) = pumps(observers, early, initial_hold);
     let idle = limits.idle;
     let mut timer = pin!(asupersync::time::sleep(cx.now(), idle));
@@ -1035,6 +1250,9 @@ where
         rec.drain(&mut down).await;
         if rec.gate_cut {
             break WsEnd::SandboxGate;
+        }
+        if rec.cut {
+            break WsEnd::Unreadable;
         }
         if let Some(reason) = up.injection_end.or(down.injection_end) {
             break WsEnd::OriginatedStopped(reason);
@@ -1068,7 +1286,7 @@ where
             } else {
                 false
             };
-            let policy = rec.hold_policy(plain, &limits);
+            let policy = rec.hold_policy(&limits);
             let up_state = up.poll(cx, task, client, server, &mut progressed, policy);
             if let Poll::Ready(Err((side, e))) = up_state {
                 return Poll::Ready(Some(failed(side, &e, true)));
@@ -1153,6 +1371,7 @@ where
     let queued = injection
         .as_ref()
         .map_or_else(Vec::new, |lane| lane.close(end == WsEnd::SandboxGate));
+    rec.ending = true;
     // Whatever was open when the relay ended is captured as interrupted.
     up.finish_observer();
     down.finish_observer();
@@ -1191,6 +1410,16 @@ where
     }
 }
 
+/// What becomes of bytes that broke the protocol ([`Recorder::unparsed`]).
+enum Unparsed {
+    /// They go on as they came.
+    Pass,
+    /// They came after a Close frame, and are dropped.
+    Discard,
+    /// The connection ends before they go on.
+    Closed,
+}
+
 /// Records found messages in order, numbering them.
 struct Recorder<'a, S> {
     cx: &'a Cx,
@@ -1204,21 +1433,20 @@ struct Recorder<'a, S> {
     /// bn-23vf: the browser's sandbox gate closed during a hook: the relay
     /// ends, and no hook runs again.
     gate_cut: bool,
+    /// The most kept of one message.
+    message_cap: u64,
+    /// bn-3s5la: the connection must end (tagged with the reason).
+    cut: bool,
+    /// The relay has ended: nothing more is decided.
+    ending: bool,
     /// bn-23vf: after the gate's cut, the one budget of the cut's records.
     finalize: Option<crate::relay::streaming::Finalize>,
 }
 
 impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
-    /// Whole-message retention is only safe for an uncompressed WebSocket.
     /// Lua has the historical capture cap; operator-only connections use the
     /// stricter live per-message byte budget.
-    fn hold_policy(&self, plain: bool, limits: &WsLimits) -> HoldPolicy<'_> {
-        if !plain {
-            return HoldPolicy {
-                limit: None,
-                miss_check: None,
-            };
-        }
+    fn hold_policy(&self, limits: &WsLimits) -> HoldPolicy<'_> {
         if self.hooks.is_some() {
             return HoldPolicy {
                 limit: Some(limits.message_cap.saturating_add(HOLD_SLACK)),
@@ -1320,6 +1548,121 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
         }
     }
 
+    /// bn-3s5la: ends the connection, with the tag that says why. No hook
+    /// and no rule sees anything more.
+    async fn cut(&mut self, prefix: &str, direction: WsDirection, reason: &str) {
+        self.cut = true;
+        self.hooks = None;
+        self.intercept = None;
+        self.tag_once(format!("{prefix}{}:{reason}", direction.as_str()))
+            .await;
+    }
+
+    /// Whether a hook or an intercept rule covers a message of which only
+    /// `direction` and `opcode` are known.
+    fn covered(&self, direction: WsDirection, opcode: WsOpcode) -> bool {
+        let unread = Captured {
+            opcode,
+            payload: Vec::new(),
+            observed_len: 0,
+            wire_len: 0,
+            completeness: Completeness::Truncated,
+            compressed: true,
+            unreadable: Some(deflate::Unreadable::Corrupt),
+            inflated: false,
+        };
+        let message = Self::message(direction, unread, self.seq, self.capture.clock.now_utc());
+        self.hooks.as_ref().is_some_and(|h| h.applies(&message))
+            || self.intercept.as_ref().is_some_and(|i| i.applies(&message))
+    }
+
+    /// bn-3s5la: a data message that cannot be read has begun, or became
+    /// that. True when the connection ends over it.
+    async fn unread(&mut self, pump: &Pump, opcode: WsOpcode, why: deflate::Unreadable) -> bool {
+        if self.ending {
+            return false;
+        }
+        let direction = pump.direction;
+        self.tag_once(format!(
+            "{UNREAD_TAG_PREFIX}{}:{}",
+            direction.as_str(),
+            why.code()
+        ))
+        .await;
+        let prefix = if self.covered(direction, opcode) {
+            CLOSED_UNREAD_TAG_PREFIX
+        } else if pump.rewriting {
+            CLOSED_REWRITE_TAG_PREFIX
+        } else {
+            return false;
+        };
+        self.cut(prefix, direction, why.code()).await;
+        true
+    }
+
+    /// th-1tf78a: what becomes of a direction's bytes that broke the protocol
+    /// with `violation`, or came after such bytes. Their opcode is unknown,
+    /// so a hook or rule for either kind of data message counts.
+    async fn unparsed(&mut self, pump: &Pump, violation: Violation) -> Unparsed {
+        if self.ending {
+            return Unparsed::Pass;
+        }
+        if self.cut {
+            return Unparsed::Closed;
+        }
+        let direction = pump.direction;
+        let covered = [WsOpcode::Text, WsOpcode::Binary]
+            .into_iter()
+            .any(|opcode| self.covered(direction, opcode));
+        let prefix = if covered && violation == Violation::FrameAfterClose {
+            return Unparsed::Discard;
+        } else if covered {
+            CLOSED_UNREAD_TAG_PREFIX
+        } else if pump.rewriting {
+            CLOSED_REWRITE_TAG_PREFIX
+        } else {
+            return Unparsed::Pass;
+        };
+        self.cut(prefix, direction, violation.code()).await;
+        Unparsed::Closed
+    }
+
+    /// th-1tf78a: the sender ended its stream inside a frame or a message, and
+    /// what is held of it must not go on: a hook or rule covers it, or it is
+    /// compressed for a receiver whose window is no longer the sender's. Tags
+    /// the flow when a data message is lost with it.
+    async fn cut_short(&mut self, pump: &Pump) -> bool {
+        let held = pump
+            .hold
+            .as_ref()
+            .is_some_and(|hold| !hold.passing && !hold.held.is_empty());
+        if !pump.eof || !held || self.ending || self.cut {
+            return false;
+        }
+        let direction = pump.direction;
+        // The message left open comes last. Without one the bytes are a
+        // control frame or a header, whose kind may not even be known.
+        let open = pump.found.last().and_then(|observed| match observed {
+            Observed::Message(m) if matches!(m.opcode, WsOpcode::Text | WsOpcode::Binary) => {
+                Some((m.opcode, m.compressed))
+            }
+            _ => None,
+        });
+        let Some((opcode, compressed)) = open else {
+            return self.covered(direction, WsOpcode::Text)
+                || self.covered(direction, WsOpcode::Binary);
+        };
+        let drop = self.covered(direction, opcode) || (pump.rewriting && compressed);
+        if drop {
+            self.tag_once(format!(
+                "{UNREAD_TAG_PREFIX}{}:{CUT_SHORT}",
+                direction.as_str()
+            ))
+            .await;
+        }
+        drop
+    }
+
     async fn abort_pending(&mut self, pump: &mut Pump) {
         let Some(pending) = pump.pending.take() else {
             return;
@@ -1393,7 +1736,8 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
                     .await;
             }
             let before = pump.out_appended();
-            let message = Self::apply_decision(pump, decided.held, decided.decision);
+            let message =
+                Self::apply_decision(pump, decided.held, decided.decision, self.message_cap).await;
             if let Some(delivery) = decided.delivery
                 && (!pump.out.is_empty() || pump.flush)
             {
@@ -1407,18 +1751,24 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
         if pump.pending.is_some() {
             return;
         }
-        if matches!(
-            std::mem::take(&mut pump.read_capture),
-            ReadCapture::BeforeWrite
-        ) {
+        let read_capture = std::mem::take(&mut pump.read_capture);
+        if matches!(read_capture, ReadCapture::BeforeWrite) {
             self.capture_misses(pump);
             return;
         }
         let direction = pump.direction;
+        let cut_short = self.cut_short(pump).await;
         let mut spans = std::mem::take(&mut pump.spans).into_iter();
         let mut found = std::mem::take(&mut pump.found).into_iter();
         while let Some(observed) = found.next() {
             match observed {
+                Observed::Unreadable(opcode, why) => {
+                    if self.unread(pump, opcode, why).await {
+                        pump.found.extend(found);
+                        pump.spans.extend(spans);
+                        return;
+                    }
+                }
                 Observed::Message(captured) => {
                     // The frames up to the one that completed this message.
                     let completing = loop {
@@ -1428,14 +1778,31 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
                         }
                     };
                     let holdable = captured.completeness == Completeness::Complete
-                        && !captured.compressed
+                        && captured.unreadable.is_none()
                         && matches!(captured.opcode, WsOpcode::Text | WsOpcode::Binary);
+                    let unreadable = captured.unreadable.is_some();
+                    if pump.rewriting
+                        && captured.compressed
+                        && !holdable
+                        && !self.ending
+                        && !cut_short
+                    {
+                        self.cut(CLOSED_REWRITE_TAG_PREFIX, direction, "too-large")
+                            .await;
+                    }
                     let message =
                         Self::message(direction, captured, self.seq, self.capture.clock.now_utc());
                     self.seq += 1;
                     let before = pump.out_appended();
                     let final_message = if let Some(span) = completing {
-                        self.place(pump, span, message, holdable).await
+                        self.place(pump, span, message, (holdable, unreadable))
+                            .await
+                    } else if cut_short
+                        || ((self.cut || self.ending)
+                            && pump.hold.as_ref().is_some_and(|h| !h.passing))
+                    {
+                        // Open when its stream or the relay ended: held.
+                        Some(unsent_message(message))
                     } else {
                         Some(message)
                     };
@@ -1452,10 +1819,16 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
                         violation.code()
                     ))
                     .await;
-                    // bn-2nel: nothing more is parsed: relay raw from here.
-                    if let Some(mut hold) = pump.hold.take() {
-                        hold.release_all(&mut pump.out);
-                        self.tag_once(WS_SKIPPED_TAG.to_owned()).await;
+                    pump.stopped = Some(violation);
+                    match self.unparsed(pump, violation).await {
+                        Unparsed::Closed => return,
+                        Unparsed::Discard => pump.discard_after_close(),
+                        // bn-2nel: nothing more is parsed: relay raw from here.
+                        Unparsed::Pass => {
+                            if let Some(mut hold) = pump.hold.take() {
+                                hold.release_all(&mut pump.out);
+                            }
+                        }
                     }
                 }
             }
@@ -1472,11 +1845,45 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
         for span in spans {
             fragment(pump, span);
         }
+        // th-1tf78a: what covers the direction may have changed since.
+        if matches!(read_capture, ReadCapture::Stopped)
+            && let Some(violation) = pump.stopped
+        {
+            match self.unparsed(pump, violation).await {
+                Unparsed::Closed => return,
+                Unparsed::Discard => pump.discard_after_close(),
+                Unparsed::Pass => {}
+            }
+        }
+        if cut_short {
+            pump.discard_held();
+        }
         // bn-2nel: a message too long to hold, and the end of the stream,
         // let the held bytes go as they are.
         let mut skipped = false;
+        if !self.ending && !self.cut {
+            let stuck = pump.rewriting
+                && pump
+                    .observer
+                    .as_ref()
+                    .is_some_and(Observer::compressed_open)
+                && pump
+                    .hold
+                    .as_ref()
+                    .is_some_and(|h| h.held.len() as u64 > h.limit);
+            if stuck || pump.unsendable {
+                self.cut(CLOSED_REWRITE_TAG_PREFIX, direction, "too-large")
+                    .await;
+            }
+        }
+        if self.cut && !self.ending {
+            return;
+        }
         if let Some(hold) = &mut pump.hold {
-            if hold.open && !hold.passing && hold.held.len() as u64 > hold.limit {
+            // What is held now is one data message, begun or whole: control
+            // frames are short, and whole messages have been decided.
+            let over = hold.held.len() as u64 > hold.limit;
+            if over && !hold.passing && !self.ending && !self.gate_cut {
                 hold.passing = true;
                 hold.controls.clear();
                 skipped = true;
@@ -1503,7 +1910,7 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
         pump: &mut Pump,
         span: FrameSpan,
         message: WsMessage,
-        holdable: bool,
+        (holdable, unreadable): (bool, bool),
     ) -> Option<WsMessage> {
         let Some(buffer) = pump.hold.as_mut() else {
             return Some(message);
@@ -1543,7 +1950,8 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
             }
             _ => None,
         };
-        if !holdable && !passing {
+        // An unreadable one has its own tag.
+        if !holdable && !passing && !unreadable {
             self.tag_once(WS_SKIPPED_TAG.to_owned()).await;
         }
         let (action, tags) =
@@ -1576,11 +1984,19 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
                     pump,
                     held,
                     crate::intercept::queue::WebSocketDecision::Drop,
-                );
+                    self.message_cap,
+                )
+                .await;
             }
         };
         let candidate = sent_message(&message, &post_hook.payload, post_hook.edited);
-        let held_wire_bytes = pump.hold.as_ref().map_or(0, |hold| hold.held.len());
+        // The start of a passing message has gone, so it cannot be paused:
+        // over every byte budget.
+        let held_wire_bytes = if passing {
+            usize::MAX
+        } else {
+            pump.hold.as_ref().map_or(0, |hold| hold.held.len())
+        };
         let held = HeldMessage {
             original: message,
             post_hook,
@@ -1615,7 +2031,9 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
                     pump,
                     held,
                     crate::intercept::queue::WebSocketDecision::Forward,
+                    self.message_cap,
                 )
+                .await
             }
             Some(Err(
                 crate::intercept::queue::WebSocketHoldError::MessageBytes
@@ -1628,7 +2046,9 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
                     pump,
                     held,
                     crate::intercept::queue::WebSocketDecision::Forward,
+                    self.message_cap,
                 )
+                .await
             }
             Some(Err(crate::intercept::queue::WebSocketHoldError::Stopping)) => {
                 self.tag_once(super::intercept::STOPPING_TAG.to_owned())
@@ -1637,22 +2057,33 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
                     pump,
                     held,
                     crate::intercept::queue::WebSocketDecision::Forward,
+                    self.message_cap,
                 )
+                .await
             }
-            None => Self::apply_decision(
-                pump,
-                held,
-                crate::intercept::queue::WebSocketDecision::Forward,
-            ),
+            None => {
+                Self::apply_decision(
+                    pump,
+                    held,
+                    crate::intercept::queue::WebSocketDecision::Forward,
+                    self.message_cap,
+                )
+                .await
+            }
         }
     }
 
     /// Writes the decided message into the held stream position and returns
     /// the exact evidence row to capture.
-    fn apply_decision(
+    #[allow(
+        clippy::too_many_lines,
+        reason = "each decision's bytes and evidence, side by side"
+    )]
+    async fn apply_decision(
         pump: &mut Pump,
         held_message: HeldMessage,
         decision: crate::intercept::queue::WebSocketDecision,
+        message_cap: u64,
     ) -> Option<WsMessage> {
         let HeldMessage {
             original,
@@ -1662,13 +2093,46 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
             controls_released,
             intercepted,
         } = held_message;
+        if pump.hold.is_none() {
+            return Some(original);
+        }
+        let compressed = original.compression == Some(WsCompression::Inflated);
+        let forward = matches!(
+            decision,
+            crate::intercept::queue::WebSocketDecision::Forward
+        );
+        let rewritten = compressed && pump.rewriting;
+        let as_it_came = forward && !post_hook.edited && !controls_released && !rewritten;
+        // bn-3s5la: the receiver never sees these compressed bytes, so its
+        // window will miss them.
+        if !as_it_came && compressed && pump.how.is_some_and(|how| how.takeover) {
+            pump.begin_rewriting(message_cap);
+        }
+        // Built first: it waits, and the hold must not be borrowed then.
+        let bytes = match &decision {
+            crate::intercept::queue::WebSocketDecision::Forward if !as_it_came => {
+                pump.frame(&original, &post_hook.payload, false).await
+            }
+            crate::intercept::queue::WebSocketDecision::Edit(payload, _) => {
+                pump.frame(&original, payload, true).await
+            }
+            _ => None,
+        };
+        let rewriting = pump.rewriting && compressed;
         let Some(hold) = pump.hold.as_mut() else {
             return Some(original);
         };
+        if rewriting
+            && bytes.is_none()
+            && !matches!(decision, crate::intercept::queue::WebSocketDecision::Drop)
+        {
+            // Its own bytes would mean something else to the receiver.
+            pump.unsendable = true;
+            hold.discard_to(span.end);
+            return Some(dropped_message(original));
+        }
         match decision {
-            crate::intercept::queue::WebSocketDecision::Forward
-                if !post_hook.edited && !controls_released =>
-            {
+            crate::intercept::queue::WebSocketDecision::Forward if as_it_came => {
                 hold.release_to(span.end, &mut pump.out);
                 Some(original)
             }
@@ -1678,16 +2142,7 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
                 } else {
                     &controls
                 };
-                if replace_held(
-                    hold,
-                    &mut pump.out,
-                    retained,
-                    span,
-                    &original,
-                    &post_hook.payload,
-                )
-                .is_some()
-                {
+                if replace_held(hold, &mut pump.out, retained, span, bytes).is_some() {
                     if intercepted && post_hook.edited {
                         Some(sent_message(&original, &post_hook.payload, true))
                     } else {
@@ -1703,9 +2158,7 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
                 } else {
                     &controls
                 };
-                if let Some(range) =
-                    replace_held(hold, &mut pump.out, retained, span, &original, &payload)
-                {
+                if let Some(range) = replace_held(hold, &mut pump.out, retained, span, bytes) {
                     debug_assert!(pump.active_edit.is_none());
                     pump.active_edit = Some(ActiveEdit::new(
                         sent_message(&original, &payload, true),
@@ -1742,13 +2195,21 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
         WsMessage {
             provenance: WsProvenance::Relayed,
             received_payload: None,
+            compression: Some(match (captured.compressed, captured.inflated) {
+                (false, _) => WsCompression::None,
+                (true, true) => WsCompression::Inflated,
+                (true, false) => WsCompression::Compressed,
+            }),
+            wire_len: Some(captured.wire_len),
             seq,
             direction,
             opcode: captured.opcode,
             payload: Body {
                 captured_len: captured.payload.len() as u64,
                 content: BodyRef::Bytes(WireBytes(captured.payload)),
-                observed_len: Some(captured.observed_len),
+                // How long the rest of an unreadable message is, is unknown.
+                observed_len: (!captured.inflated || captured.unreadable.is_none())
+                    .then_some(captured.observed_len),
                 completeness: captured.completeness,
                 delivery: Delivery::Streamed { from: 0 },
             },
@@ -1906,6 +2367,8 @@ const fn injected_message(
     WsMessage {
         provenance: WsProvenance::Injected,
         received_payload: None,
+        compression: Some(WsCompression::None),
+        wire_len: Some(payload.len() as u64),
         seq,
         direction,
         opcode,
@@ -1966,17 +2429,17 @@ fn dropped_message(mut original: WsMessage) -> WsMessage {
 }
 
 /// Replaces all data fragments with one FIN frame, retaining control frames
-/// that arrived between fragments. `false` means mask-key generation failed;
+/// that arrived between fragments. No `bytes` means that no frame could be
+/// built (no mask key);
 /// the original is released byte-for-byte instead.
 fn replace_held(
     hold: &mut Hold,
     out: &mut Vec<u8>,
     controls: &[FrameSpan],
     span: FrameSpan,
-    message: &WsMessage,
-    payload: &[u8],
+    bytes: Option<(Vec<u8>, usize)>,
 ) -> Option<ReplacementRange> {
-    let Some(bytes) = frame(message, payload) else {
+    let Some((bytes, payload)) = bytes else {
         hold.release_to(span.end, out);
         return None;
     };
@@ -1984,12 +2447,12 @@ fn replace_held(
         out.extend_from_slice(hold.bytes(control));
     }
     let frame_start = out.len();
-    let payload_start = frame_start + bytes.len().saturating_sub(payload.len());
+    let payload_start = frame_start + bytes.len().saturating_sub(payload);
     out.extend_from_slice(&bytes);
     hold.discard_to(span.end);
     Some(ReplacementRange {
         payload_start,
-        payload_end: payload_start + payload.len(),
+        payload_end: payload_start + payload,
     })
 }
 
@@ -2012,21 +2475,32 @@ fn failed(side: Side, error: &io::Error, upward: bool) -> WsEnd {
     }
 }
 
-/// The two directions' pumps; bn-2nel: holding for hooks only on a plain
-/// (uncompressed) WebSocket with hooks.
-fn pumps(observers: Option<(Observer, Observer)>, early: Early, hold: Option<u64>) -> (Pump, Pump) {
-    let (up_observer, down_observer) = observers.map_or((None, None), |(a, b)| (Some(a), Some(b)));
+/// How one direction is read, and how it is compressed.
+type Observing = (Observer, Option<deflate::Direction>);
+
+/// The two directions' pumps; bn-2nel: holding for hooks when there are any.
+fn pumps(
+    observers: Option<(Observing, Observing)>,
+    early: Early,
+    hold: Option<u64>,
+) -> (Pump, Pump) {
+    let ((up_observer, up_how), (down_observer, down_how)) = observers
+        .map_or(((None, None), (None, None)), |(up, down)| {
+            ((Some(up.0), up.1), (Some(down.0), down.1))
+        });
     (
         Pump::new(
             WsDirection::ClientToServer,
             early.to_server,
             up_observer,
+            up_how,
             hold,
         ),
         Pump::new(
             WsDirection::ServerToClient,
             early.to_client,
             down_observer,
+            down_how,
             hold,
         ),
     )
@@ -2040,14 +2514,6 @@ const fn fragment(pump: &mut Pump, span: FrameSpan) {
     {
         hold.open = true;
     }
-}
-
-/// bn-2nel: one whole frame carrying `payload` in `message`'s place: its
-/// opcode, FIN, and toward the server masked with a fresh key (RFC 6455
-/// section 5.3). `None` when no key could be drawn (the message then goes
-/// on as it came).
-fn frame(message: &WsMessage, payload: &[u8]) -> Option<Vec<u8>> {
-    frame_bytes(message.direction, message.opcode, payload)
 }
 
 /// One whole data frame for an edit or injection. Server-bound frames use a
@@ -2095,24 +2561,6 @@ pub(crate) fn frame_bytes(
 mod hold_tests {
     use super::*;
 
-    fn message(direction: WsDirection, opcode: WsOpcode) -> WsMessage {
-        WsMessage {
-            provenance: WsProvenance::Relayed,
-            received_payload: None,
-            seq: 0,
-            direction,
-            opcode,
-            payload: Body {
-                captured_len: 0,
-                content: BodyRef::Bytes(WireBytes(Vec::new())),
-                observed_len: Some(0),
-                completeness: Completeness::Complete,
-                delivery: Delivery::Streamed { from: 0 },
-            },
-            at: time::OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("a time"),
-        }
-    }
-
     /// The frame the relay writes for an edit parses back to the payload,
     /// masked toward the server and plain toward the client, at each
     /// length form.
@@ -2123,8 +2571,8 @@ mod hold_tests {
                 .map(|i| u8::try_from(i % 251).expect("small"))
                 .collect();
             for direction in [WsDirection::ClientToServer, WsDirection::ServerToClient] {
-                let bytes = frame(&message(direction, WsOpcode::Binary), &payload).expect("frame");
-                let mut observer = Observer::new(direction, u64::MAX, false).track();
+                let bytes = frame_bytes(direction, WsOpcode::Binary, &payload).expect("frame");
+                let mut observer = Observer::new(direction, u64::MAX, Reading::Plain).track();
                 let mut found = Vec::new();
                 observer.feed(&bytes, &mut found);
                 let spans = observer.take_spans();
@@ -2139,7 +2587,7 @@ mod hold_tests {
                 }
             }
         }
-        assert!(frame(&message(WsDirection::ClientToServer, WsOpcode::Ping), b"x").is_none());
+        assert!(frame_bytes(WsDirection::ClientToServer, WsOpcode::Ping, b"x").is_none());
     }
 
     #[test]

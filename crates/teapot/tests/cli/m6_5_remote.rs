@@ -1300,19 +1300,20 @@ fn short_calls_reuse_kept_sessions_and_no_ssh_is_left_after_quit() {
     world.start();
     let mut tui = Tui::open(&world, &sshd);
     tui.wait_for("fixture:my proj");
-    let status = || -> usize { sshd.requests("proxy.status").iter().map(|r| r.1).sum() };
-    wait_for("six status polls", || status() >= 6);
-    let sessions = sshd.sessions();
-    let counted = sshd.requests("proxy.status");
+    // Which kept session a poll gets is the pool's business, so this waits
+    // for a session with two of them, not for a number of polls. The sessions
+    // are counted before the requests: one opened in between can only add
+    // requests.
+    let (mut sessions, mut counted) = (0, Vec::new());
+    wait_for("six status polls, two of them on one session", || {
+        sessions = sshd.sessions();
+        counted = sshd.requests("proxy.status");
+        counted.iter().map(|r| r.1).sum::<usize>() >= 6 && counted.iter().any(|r| r.1 >= 2)
+    });
     let requests: usize = counted.iter().map(|r| r.0).sum();
-    let busiest = counted.iter().map(|r| r.1).max().unwrap_or(0);
     assert!(
         sessions < requests,
         "{sessions} sessions for {requests} requests: {counted:?}"
-    );
-    assert!(
-        busiest >= 2,
-        "no session carried two status polls: {counted:?}"
     );
     let running = teapot_test_support::procs::mentioning(world.tui_tmp.path());
     assert!(

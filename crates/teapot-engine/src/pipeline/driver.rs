@@ -1790,7 +1790,7 @@ impl Exchange {
             return self.fail_closed("connected without a request");
         };
         // bn-qap: forwarding normalisation, not an edit (plan 6.3).
-        crate::websocket::handshake::strip_extension_offer(&mut working.headers);
+        crate::websocket::handshake::forward_extension_offer(&mut working.headers);
         if self.h2_stream.is_some()
             && let Some(line) = &mut working.line
         {

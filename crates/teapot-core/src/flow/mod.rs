@@ -121,7 +121,7 @@ pub use headers::{Header, HeaderBlobError, Headers};
 pub use id::{ConnectionId, FlowId};
 pub use message::{HttpVersion, Request, RequestLine, Response, StatusLine, Timing};
 pub use state::{FlowState, Origin, Provenance};
-pub use websocket::{WsDirection, WsMessage, WsOpcode, WsProvenance};
+pub use websocket::{WsCompression, WsDirection, WsMessage, WsOpcode, WsProvenance};
 
 /// A name that is not one of an enum's values (a state, origin, anomaly kind).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

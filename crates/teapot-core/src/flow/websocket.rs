@@ -1,7 +1,8 @@
 //! WebSocket message list: direction, opcode, payload reference, in order.
 //!
-//! Messages, not frames: fragments are joined by the relay. Payloads are
-//! uncompressed, because the relay strips the extension offer (plan 6.3).
+//! Messages, not frames: fragments are joined by the relay. A payload is the
+//! readable one also when the message travelled compressed (bn-3s5la);
+//! [`WsCompression`] says so, and names the exception.
 //!
 //! Owner: bn-2at. Filled at run time by bn-qap.
 
@@ -64,6 +65,21 @@ impl WsProvenance {
     }
 }
 
+name_enum! {
+    /// How a message was compressed on the wire (`permessage-deflate`), and
+    /// what its payload holds.
+    #[non_exhaustive]
+    pub enum WsCompression {
+        /// Not compressed.
+        None = "none",
+        /// Compressed; the payload is inflated.
+        Inflated = "inflated",
+        /// Compressed, and it could not be read: the payload is the
+        /// compressed bytes.
+        Compressed = "compressed",
+    }
+}
+
 /// One WebSocket message on a flow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WsMessage {
@@ -83,6 +99,13 @@ pub struct WsMessage {
     /// A relayed or dropped message already keeps its original in `payload`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub received_payload: Option<Body>,
+    /// How it was compressed as received. Absent when it is not known: a
+    /// capture from before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<WsCompression>,
+    /// Its payload bytes on the wire as received. Absent when not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_len: Option<u64>,
     /// When the relay finished reading it. JSON: RFC 3339.
     #[serde(with = "time::serde::rfc3339")]
     #[schemars(with = "String", extend("format" = "date-time"))]

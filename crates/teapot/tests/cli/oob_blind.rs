@@ -29,7 +29,7 @@
 //! result says the target shares teapot's egress, and that a callback after
 //! `--oob-window` is no finding.
 //!
-//! The server runs with 1 s read, idle and handshake timeouts, so its
+//! The server runs with 1 s read and idle timeouts, so its
 //! storage delay (`teapot_engine::oob_blind`, "Deciding") is 3 s and a
 //! point with a 5 s window is decided about 8 s after its first send: long
 //! after a scan here ends, so its points are pending at its end.
@@ -109,7 +109,9 @@ impl Oob {
         let mut limits = Limits::default();
         limits.http.read_timeout = std::time::Duration::from_secs(1);
         limits.http.idle_timeout = std::time::Duration::from_secs(1);
-        limits.handshake_timeout = std::time::Duration::from_secs(1);
+        // A guard only: with no HTTPS listener it is not part of the storage
+        // delay, and a loaded machine needs more than 1 s for a handshake.
+        limits.handshake_timeout = std::time::Duration::from_secs(60);
         let config = Config {
             data,
             http: "127.0.0.1:0".parse().expect("addr"),
@@ -699,7 +701,11 @@ fn gates(value: &Value) -> Vec<String> {
 
 fn oob_of(scan: &Value) -> (u64, u64, u64) {
     let oob = &scan["oob"];
-    assert_eq!(oob["state"], "ready", "{scan:#}");
+    assert_eq!(
+        oob["state"], "ready",
+        "the out-of-band server was not usable: {}\n{scan:#}",
+        oob["reason"]
+    );
     assert_eq!(oob["polled"], true, "{scan:#}");
     (
         oob["labels"].as_u64().expect("labels"),
