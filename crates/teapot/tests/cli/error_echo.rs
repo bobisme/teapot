@@ -123,6 +123,7 @@ fn stored_clean(world: &World, marks: &Marks, more: &[&str]) {
     let jobs = job_table(world);
     let leaked = found(marks, more, &jobs);
     assert!(leaked.is_empty(), "the job rows hold {leaked:?}: {jobs}");
+    crate::engine_log::settled(|| world.json(&["proxy", "status"]).1);
     for path in files_under(&world.root().join("state/teapot/logs")) {
         let text = String::from_utf8_lossy(&std::fs::read(&path).expect("read")).into_owned();
         let leaked = found(marks, more, &text);

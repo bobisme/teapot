@@ -670,6 +670,7 @@ impl Lab {
     fn sweep(&self) {
         let root = self.w.root().to_path_buf();
         let db = self.w.project().join(".teapot");
+        crate::engine_log::settled(|| self.json(&["proxy", "status"]).1);
         let mut logs = 0;
         let mut created = Vec::new();
         for path in walk(&root) {

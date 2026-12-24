@@ -663,6 +663,7 @@ fn a_scan_targets_credentials_never_reach_its_derived_commands_rows_or_logs() {
             teapot_store::audit::recent(&world.store(), 1000).expect("rows")
         ),
     );
+    crate::engine_log::settled(|| world.json(&["proxy", "status"]).1);
     let logs = files_under(&world.root().join("state/teapot/logs"));
     assert!(!logs.is_empty(), "no engine log");
     for path in logs {
@@ -2355,6 +2356,7 @@ fn a_crawls_refused_links_hold_no_credential_wherever_the_cut_falls() {
             teapot_store::audit::recent(&world.store(), 1000).expect("rows")
         ),
     );
+    crate::engine_log::settled(|| world.json(&["proxy", "status"]).1);
     let logs = files_under(&world.root().join("state/teapot/logs"));
     assert!(!logs.is_empty(), "no engine log");
     for path in logs {

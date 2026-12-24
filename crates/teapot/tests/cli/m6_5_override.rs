@@ -203,6 +203,7 @@ mod live {
     }
 
     fn engine_logs(w: &World) -> String {
+        crate::engine_log::settled(|| w.json(&["proxy", "status"]).1);
         let mut out = String::new();
         for entry in fs::read_dir(w.root().join("state/teapot/logs"))
             .into_iter()

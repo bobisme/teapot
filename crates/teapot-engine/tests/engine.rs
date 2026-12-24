@@ -463,6 +463,8 @@ fn a_second_signal_exits_at_once() {
         Some(engine::FORCED_EXIT_STATUS),
         "{status:?}"
     );
+    let log = scratch.log();
+    assert!(log.contains("second signal, exiting now"), "{log}");
     // The process is gone, so the kernel released the lock.
     assert!(scratch.lock_is_free());
 }

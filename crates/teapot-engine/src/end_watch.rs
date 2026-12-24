@@ -173,14 +173,23 @@ impl Drop for EndWatch {
 /// Runs `write`, which logs or prints, on a thread of its own and waits at
 /// most two seconds for it.
 ///
-/// The log and standard error are written by the thread that logs, so on a
-/// file system that does not answer a plain log call never returns. What asks
-/// for the end, or must still act during it, says things through this, and
-/// only after it has acted.
+/// The thread that logs or prints writes standard error itself, so where that
+/// does not answer a plain call never returns (the log file has a writer of its
+/// own, bn-2t1km). What asks for the end, or must still act during it, says
+/// things through this, and only after it has acted.
 pub fn say(write: impl FnOnce() + Send + 'static) {
     if let Some(done) = say_aside(write) {
         let _ = done.recv_timeout(REASON_BOUND);
     }
+}
+
+/// [`say`] right before the process exits: waits, within the same bound, until
+/// the line is in the log file too.
+pub fn say_last(write: impl FnOnce() + Send + 'static) {
+    say(move || {
+        write();
+        let _ = crate::obs::log::flush_current(REASON_BOUND);
+    });
 }
 
 /// [`say`] without any wait. What it gives ends once the line is written.
@@ -199,14 +208,16 @@ pub fn say_aside(write: impl FnOnce() + Send + 'static) -> Option<mpsc::Receiver
 
 /// Exits the process, saying why if that can still be written.
 fn exit_stuck(limit: Duration) {
-    say(move || {
+    say_last(move || {
         let why = format!(
             "the engine could not end: nothing moved for {limit:?}, so the project's file system \
              probably does not answer. It exits now with status {FORCED_EXIT_STATUS}; captured \
              data that was not in the store yet is lost"
         );
-        eprintln!("teapot: {why}");
+        // The log first: its file has a writer of its own, while standard
+        // error may hold this thread.
         tracing::error!("{why}");
+        eprintln!("teapot: {why}");
     });
     std::process::exit(FORCED_EXIT_STATUS);
 }

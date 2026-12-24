@@ -596,6 +596,7 @@ fn checked(world: &World, label: &str, args: &[&str], exits: &[i32]) -> Output {
 fn assert_files_clean_and_private(world: &World) {
     let root = world.root();
     let store = world.project().join(".teapot");
+    crate::engine_log::settled(|| world.json(&["proxy", "status"]).1);
     let mut logs = 0;
     let mut checked_modes = 0;
     for path in crate::kill::walk(root) {

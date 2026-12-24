@@ -134,8 +134,8 @@ answers or is unmounted (`umount -f` or `umount -l`).
 An engine started with `teapot proxy start --detach` or `teapot demo
 --detach` has no terminal, so it writes a log file. `teapot proxy status`
 shows the path as `health.log.file.path` (in `--json`, and in the text
-summary), and the number of lines it could not write as
-`health.log.file.dropped_lines`.
+summary), whether it can be written as `health.log.file.state`, and the
+number of lines it could not write as `health.log.file.dropped_lines`.
 
 ```sh
 teapot proxy status
@@ -181,7 +181,25 @@ The log is bounded. One file holds at most `[log] max-file-kib` (10 MiB by
 default). When it is full, it becomes `.1`, `.1` becomes `.2`, and so on, up
 to `[log] keep-files` rotated files (3 by default), and the oldest is
 removed. If a line cannot be written (disk full, no permission), the line is
-dropped and counted in `dropped_lines`; the engine goes on. Next to the log
+dropped and counted in `dropped_lines`; the engine goes on. In place of a line
+longer than 1 MiB, or than one file, the log has a `WARN` line with its length
+(`line_bytes`) and how it began (`start`, at most 8 KiB).
+
+The log never holds up the engine. Lines wait in memory for one thread that
+writes them, at most 8192 lines and 4 MiB; `health.log.file.queued_lines` is
+how many wait now. If the file system does not answer (a dead network mount),
+lines past that bound are dropped and counted too. `health.log.file.state` is:
+
+- `ok`: the last write worked;
+- `failing`: the last write failed;
+- `stuck`: a write has not come back for 5 seconds or more. `stuck_secs` (in
+  `--json`) says for how long.
+
+Once the log can be written again, a `WARN` line in the place of the missing
+lines says how many there were (`lost_lines`) and when (`first_lost`,
+`last_lost`). An engine that ends waits at most 2 seconds for its last lines.
+
+Next to the log
 is `engine-<pid>-<nonce>.lock`, which the engine holds locked for as long as
 it lives. A set of files whose lock is not held belongs to a dead engine.
 The sets of the 5 newest dead engines are kept; a detached start (also one

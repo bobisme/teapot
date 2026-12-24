@@ -815,6 +815,7 @@ impl Lab {
     fn sweep_with(&self, log_clean: bool) {
         let root = self.w.root().to_path_buf();
         let db = self.w.project().join(".teapot");
+        crate::engine_log::settled(|| self.json(&["proxy", "status"]).1);
         let mut logs = 0;
         let mut created = Vec::new();
         for path in walk(&root) {
@@ -1316,6 +1317,7 @@ impl Lab {
 
     /// The files of the engine's log, whole.
     fn log_text(&self) -> String {
+        crate::engine_log::settled(|| self.json(&["proxy", "status"]).1);
         walk(&self.w.root().join("state/teapot/logs"))
             .into_iter()
             .filter(|p| p.is_file())

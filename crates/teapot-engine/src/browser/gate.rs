@@ -1299,7 +1299,7 @@ pub(crate) fn engine_log_lines(f: impl FnOnce()) -> Vec<serde_json::Value> {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("engine.log");
     let clock = crate::clock::SystemClock::shared();
-    let (subscriber, _handle) = build(
+    let (subscriber, handle) = build(
         path.clone(),
         &teapot_store::config::log::LogConfig::default(),
         LogOptions::default(),
@@ -1307,6 +1307,7 @@ pub(crate) fn engine_log_lines(f: impl FnOnce()) -> Vec<serde_json::Value> {
     )
     .expect("the engine log");
     tracing::subscriber::with_default(subscriber, f);
+    assert!(handle.flush(std::time::Duration::from_secs(60)));
     std::fs::read_to_string(&path)
         .unwrap_or_default()
         .lines()

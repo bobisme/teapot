@@ -792,9 +792,13 @@ fn a_detached_demo_writes_its_log_where_proxy_status_says() {
     let _guard = guard.expect("guard");
     let project = started["demo"]["project"].as_str().expect("project");
 
-    let status = run(home, &["proxy", "status", "--json", "--project", project]);
-    assert_eq!(code(&status), 0, "{}", stderr(&status));
-    let status: Value = serde_json::from_str(stdout(&status).trim()).expect("status");
+    let status = || -> Value {
+        let status = run(home, &["proxy", "status", "--json", "--project", project]);
+        assert_eq!(code(&status), 0, "{}", stderr(&status));
+        serde_json::from_str(stdout(&status).trim()).expect("status")
+    };
+    crate::engine_log::settled(status);
+    let status = status();
     let path = std::path::PathBuf::from(
         status["proxy"]["health"]["log"]["file"]["path"]
             .as_str()

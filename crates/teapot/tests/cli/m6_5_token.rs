@@ -551,6 +551,7 @@ pub fn assert_not_stored(world: &crate::macros_run::World, marks: &[&str]) {
         "{:?}",
         teapot_store::audit::recent(&world.store(), 1000).expect("rows")
     );
+    crate::engine_log::settled(|| world.json(&["proxy", "status"]).1);
     let logs: Vec<PathBuf> = files_under(&world.root().join("state/teapot/logs"));
     assert!(!logs.is_empty(), "the engine wrote no log");
     let mut logged = String::new();

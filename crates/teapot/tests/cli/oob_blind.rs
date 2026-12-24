@@ -2548,6 +2548,7 @@ fn a_switch_to_another_principal_and_back_between_sends_makes_the_finding_doubtf
         (format!("{args:?}"), text)
     })
     .collect();
+    crate::engine_log::settled(|| w.json(&["proxy", "status"]).1);
     let logs = w.root().join("state/teapot/logs");
     let mut read_logs = 0;
     for entry in fs::read_dir(&logs).into_iter().flatten().flatten() {

@@ -353,9 +353,12 @@ fn a_detached_engine_writes_its_log_where_proxy_status_says() {
     let engine = world.start_detached(&[]);
     let logs = world.root().join("state/teapot/logs");
 
+    crate::engine_log::settled(|| world.json(&["proxy", "status"]).1);
     let (exit, value) = world.json(&["proxy", "status"]);
     assert_eq!(exit, 0, "{value:#}");
     let file = &value["proxy"]["health"]["log"]["file"];
+    assert_eq!(file["state"], "ok", "{file:#}");
+    assert_eq!(file["stuck_secs"], Value::Null, "{file:#}");
     let path = PathBuf::from(file["path"].as_str().expect("log path in status"));
     assert_eq!(path.parent(), Some(logs.as_path()), "{file:#}");
     let name = path
@@ -379,6 +382,7 @@ fn a_detached_engine_writes_its_log_where_proxy_status_says() {
         "{text}"
     );
     assert!(text.contains("health.log.file.dropped_lines"), "{text}");
+    assert!(text.contains("health.log.file.state"), "{text}");
 
     // The log and the engine's lock, and no startup capture.
     let lock = name.replace(".log", ".lock");

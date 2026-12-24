@@ -909,6 +909,7 @@ fn real_chromium_boundary_hits_hold_no_credential_wherever_the_cut_falls() {
         "{:?}",
         teapot_store::audit::recent(&conn, 1000).expect("audit rows")
     );
+    crate::engine_log::settled(|| w.json(&["proxy", "status"]).1);
     for (what, text) in [
         ("the output", shown.as_str()),
         ("the job row", row.as_str()),
@@ -1016,6 +1017,7 @@ fn real_chromium_page_text_holds_no_credential_wherever_the_cut_falls() {
         "{:?}",
         teapot_store::audit::recent(&conn, 1000).expect("audit rows")
     );
+    crate::engine_log::settled(|| w.json(&["proxy", "status"]).1);
     for (what, text) in [
         ("the output", shown.as_str()),
         ("the job row", row.as_str()),

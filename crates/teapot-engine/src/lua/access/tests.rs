@@ -260,7 +260,7 @@ fn log_lines_are_escaped_and_carry_the_script() {
         level: Level::Debug,
         ..LogConfig::default()
     };
-    let (subscriber, _handle) =
+    let (subscriber, handle) =
         crate::obs::log::build(path.clone(), &config, LogOptions::default(), &clock).expect("log");
     let log = LogAccess::default();
     tracing::subscriber::with_default(subscriber, || {
@@ -271,6 +271,7 @@ fn log_lines_are_escaped_and_carry_the_script() {
         );
         log.log("s", LogLevel::Debug, &[b'x'; 2000]);
     });
+    assert!(handle.flush(std::time::Duration::from_secs(60)));
     let text = std::fs::read_to_string(&path).expect("read");
     assert!(!text.contains('\u{1b}'), "{text}");
     let lines: Vec<serde_json::Value> = text

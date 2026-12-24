@@ -36,14 +36,20 @@
 //! reports the timer-fallback reactor, which `runtime::build` already refuses
 //! with a typed error, and the feature would add per-poll trace points.
 //!
+//! The file has a thread of its own that writes it (bn-2t1km), so who logs never
+//! waits for it; who needs the lines in the file asks for a flush
+//! ([`LogHandle::flush`], [`flush_current`]), which has a bound.
+//!
 //! [`install`] sets the process-wide subscriber, once per process; the engine
 //! calls it at start-up when [`crate::engine::EngineOptions::log`] is set.
 //! [`build`] makes the same subscriber without installing it, for tests.
 //!
 //! Owner: bn-1du.
 
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::Serialize;
 use teapot_core::dirs::{self, DirsError, Env};
@@ -56,7 +62,10 @@ use tracing_subscriber::fmt::time::FormatTime;
 use tracing_subscriber::layer::SubscriberExt as _;
 
 use super::engine_logs;
-use super::log_file::{FileSink, LogFile, LogFileConfig, LogFileError, LogFileStats, StderrSink};
+use super::log_file::{
+    FLUSH_BOUND, FileSink, LogFile, LogFileConfig, LogFileError, LogFileStats, StderrLine,
+    StderrSink,
+};
 use crate::clock::SharedClock;
 
 // The environment variable that names a detached engine's own log (defined in
@@ -298,10 +307,56 @@ impl LogHandle {
         }
     }
 
+    /// Waits at most `bound` until everything logged so far is in the file.
+    /// False when the time ran out.
+    #[must_use]
+    pub fn flush(&self, bound: Duration) -> bool {
+        self.file.flush(bound)
+    }
+
     /// The log file's settings.
     #[must_use]
     pub fn file(&self) -> &LogFileConfig {
         self.file.config()
+    }
+}
+
+/// Finds the log file behind a subscriber; it logs nothing itself.
+struct Flusher(Arc<LogFile>);
+
+impl<S: Subscriber> tracing_subscriber::Layer<S> for Flusher {}
+
+/// [`LogHandle::flush`] for the log this thread logs to. True without one.
+#[must_use]
+pub fn flush_current(bound: Duration) -> bool {
+    tracing::dispatcher::get_default(|log| {
+        log.downcast_ref::<Flusher>()
+            .is_none_or(|flusher| flusher.0.flush(bound))
+    })
+}
+
+/// The log at the engine's end: its last lines get [`FLUSH_BOUND`], once.
+pub(crate) struct LogEnd {
+    log: Option<LogHandle>,
+    answers: bool,
+}
+
+impl LogEnd {
+    pub(crate) const fn new(log: Option<LogHandle>) -> Self {
+        Self { log, answers: true }
+    }
+
+    /// Whether what was logged is in the file. After the first time that it
+    /// was not in time, this waits no more.
+    pub(crate) fn flush(&mut self) -> bool {
+        self.answers = self.answers && self.log.as_ref().is_none_or(|log| log.flush(FLUSH_BOUND));
+        self.answers
+    }
+}
+
+impl Drop for LogEnd {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -317,11 +372,14 @@ pub fn build(
     clock: &SharedClock,
 ) -> Result<(impl Subscriber + Send + Sync + 'static, LogHandle), LogError> {
     let level = options.level.unwrap_or(config.level);
-    let file = LogFile::open(LogFileConfig {
-        path,
-        max_bytes: config.max_file_bytes,
-        keep: config.keep_files,
-    })?;
+    let file = LogFile::open(
+        LogFileConfig {
+            path,
+            max_bytes: config.max_file_bytes,
+            keep: config.keep_files,
+        },
+        clock.clone(),
+    )?;
     let file_layer = tracing_subscriber::fmt::layer()
         .json()
         .flatten_event(true)
@@ -341,7 +399,8 @@ pub fn build(
     let subscriber = tracing_subscriber::registry()
         .with(targets(level))
         .with(file_layer)
-        .with(stderr_layer);
+        .with(stderr_layer)
+        .with(Flusher(Arc::clone(&file)));
     Ok((
         subscriber,
         LogHandle {
@@ -404,19 +463,31 @@ pub fn install_with(
 }
 
 /// A panic of a detached engine goes to its log, through the same masking as
-/// every line, and not raw to standard error (the same file).
+/// every line, and not raw to standard error (the same file). The process may
+/// end right after it, so this waits a moment for the file; when that does not
+/// answer, standard error gets the panic, masked.
 fn route_panics_to_log() {
     std::panic::set_hook(Box::new(|info| {
-        tracing::error!(target: "teapot_engine::panic", "{info}");
+        if !log_panic(info) {
+            let _ = StderrLine.write(format!("teapot: {info}\n").as_bytes());
+        }
     }));
+}
+
+/// True once the panic is in the log's file.
+fn log_panic(info: &impl std::fmt::Display) -> bool {
+    tracing::error!(target: "teapot_engine::panic", "{info}");
+    flush_current(FLUSH_BOUND)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::clock::Clock;
-    use std::time::Duration;
     use time::OffsetDateTime;
+
+    /// Hang guard only.
+    const GUARD: Duration = Duration::from_secs(60);
 
     #[derive(Debug)]
     struct Fixed;
@@ -460,7 +531,7 @@ regex = true
             level: LogLevel::Trace,
             ..LogConfig::default()
         };
-        let (subscriber, _) =
+        let (subscriber, handle) =
             build(path.clone(), &config, LogOptions::default(), &clock).expect("build");
         let approvals = ApprovalStore::new(dir.path().to_path_buf());
         let ctx = LoadContext {
@@ -472,6 +543,7 @@ regex = true
         tracing::subscriber::with_default(subscriber, || {
             assert!(Rules::load(&rules, &ctx).current().is_empty());
         });
+        assert!(handle.flush(GUARD));
         let log = std::fs::read_to_string(path).expect("trace log");
         assert!(
             log.contains(name) && log.contains("invalid regex syntax"),
@@ -497,6 +569,7 @@ regex = true
             tracing::warn!(target: "rustls::x", "a dependency warning");
             tracing::info!(target: "rustls::x", "a dependency at info");
         });
+        assert!(handle.flush(GUARD));
         let text = std::fs::read_to_string(&path).expect("read");
         let lines: Vec<serde_json::Value> = text
             .lines()
@@ -525,6 +598,12 @@ regex = true
             build(path.clone(), &LogConfig::default(), options, &clock).expect("build");
         tracing::subscriber::with_default(subscriber, || {
             tracing::trace!(target: "teapot_engine::x", "at trace");
+            assert!(flush_current(GUARD));
+            // A panic is in the file before the process may end.
+            if log_panic(&"a panic") {
+                let text = std::fs::read_to_string(&path).expect("read");
+                assert!(text.contains("a panic"), "{text}");
+            }
         });
         assert_eq!(handle.status().level, "trace");
         assert!(
@@ -574,7 +653,7 @@ regex = true
         let clock: SharedClock = Arc::new(Fixed);
         let secret = "mnt4-registered-secret-0123456789abcdef";
         teapot_core::redact::literal::register(secret.as_bytes()).expect("register");
-        let (subscriber, _) = build(
+        let (subscriber, handle) = build(
             path.clone(),
             &LogConfig::default(),
             LogOptions::default(),
@@ -584,6 +663,7 @@ regex = true
         tracing::subscriber::with_default(subscriber, || {
             tracing::warn!(target: "teapot_engine::x", header = secret, "saw {secret} in a message");
         });
+        assert!(handle.flush(GUARD));
         let text = std::fs::read_to_string(&path).expect("read");
         assert!(text.contains("saw "), "{text}");
         assert!(!text.contains(secret), "{text}");

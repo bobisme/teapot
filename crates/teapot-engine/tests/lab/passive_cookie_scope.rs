@@ -48,14 +48,16 @@ impl Running {
         Self::start_with(root, "")
     }
 
-    /// `extra`: more keys for `config.toml`, after `[proxy]`.
-    fn start_with(root: &Path, extra: &str) -> (Self, PathBuf) {
+    /// `checks`: more keys for `[checks]` in `config.toml`. These tests are
+    /// about what a check says, so its time budget is the largest there is: on
+    /// a loaded machine a large body takes longer than the default.
+    fn start_with(root: &Path, checks: &str) -> (Self, PathBuf) {
         let project = root.join("p");
         std::fs::create_dir_all(project.join(".teapot")).expect("project dir");
         std::fs::create_dir_all(root.join("run")).expect("run dir");
         std::fs::write(
             project.join(".teapot/config.toml"),
-            format!("[proxy]\nport = 0\nworkers = 2\n{extra}"),
+            format!("[proxy]\nport = 0\nworkers = 2\n[checks]\npassive-time-ms = 60000\n{checks}"),
         )
         .expect("config");
         let env = Env::new()
@@ -146,14 +148,14 @@ fn csrf_findings_with(
     csrf_judged_with(cookie_page, form_page, cookie, pause_ms).0
 }
 
-/// The csrf findings' endpoints, and the check's `cookie-unproven` coverage
-/// count, as [`csrf_findings_with`].
+/// The csrf findings' endpoints, and what the runner counted for the check, as
+/// [`csrf_findings_with`].
 fn csrf_judged_with(
     cookie_page: &str,
     form_page: &str,
     cookie: &str,
     pause_ms: u64,
-) -> (Vec<String>, u64) {
+) -> (Vec<String>, Value) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let testbed = Testbed::start().expect("testbed");
     let origin = testbed.http_addr().to_string();
@@ -175,9 +177,7 @@ fn csrf_judged_with(
     );
     engine.settle(2);
     let status = serde_json::to_value(engine.started.engine.passive.status()).expect("status");
-    let unproven = status["checks"]["csrf.form-no-token"]["coverage"]["cookie-unproven"]
-        .as_u64()
-        .unwrap_or(0);
+    let counters = status["checks"]["csrf.form-no-token"].clone();
     let conn = open_read(&ProjectDir::new(&project)).expect("reader");
     let found = findings::list(&conn, &FindingQuery::default())
         .expect("findings")
@@ -186,19 +186,20 @@ fn csrf_judged_with(
         .map(|f| f.endpoint.template)
         .collect();
     engine.stop();
-    (found, unproven)
+    (found, counters)
 }
 
 /// No pass and no finding: the form is `cookie-unproven` coverage.
-fn assert_unproven(judged: &(Vec<String>, u64), what: &str) {
+fn assert_unproven(judged: &(Vec<String>, Value), what: &str) {
     assert!(
         judged.0.is_empty(),
         "{what}: never a finding: {:?}",
         judged.0
     );
     assert!(
-        judged.1 >= 1,
-        "{what}: never a pass, so coverage: {judged:?}"
+        judged.1["coverage"]["cookie-unproven"].as_u64() >= Some(1),
+        "{what}: never a pass, so coverage: {}",
+        judged.1
     );
 }
 
@@ -272,13 +273,14 @@ fn a_secure_cookie_from_an_http_response_never_covers_an_https_form() {
     }
 }
 
-/// The coverage the passive runner counted for `check` on `page`, and the
-/// findings of the whole project (a bound is never a finding).
-fn coverage_of(check: &str, page: &str, extra: &str) -> (Value, Vec<String>, Value) {
+/// What the passive runner counted for `check` on `page` (its `coverage`, and
+/// the rest to show why there is none), and the findings of the whole project
+/// (a bound is never a finding).
+fn counters_of(check: &str, page: &str, checks: &str) -> (Value, Vec<String>, Value) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let testbed = Testbed::start().expect("testbed");
     let origin = testbed.http_addr().to_string();
-    let (engine, project) = Running::start_with(tmp.path(), extra);
+    let (engine, project) = Running::start_with(tmp.path(), checks);
     engine.call("scope.add", &json!({"target": "127.0.0.1"}));
     assert_eq!(get(engine.started.listener, &origin, page, ""), 200);
     engine.settle(1);
@@ -291,7 +293,7 @@ fn coverage_of(check: &str, page: &str, extra: &str) -> (Value, Vec<String>, Val
         .map(|f| f.check_id)
         .collect();
     engine.stop();
-    (status["checks"][check]["coverage"].clone(), ids, listed)
+    (status["checks"][check].clone(), ids, listed)
 }
 
 #[test]
@@ -299,13 +301,13 @@ fn a_body_the_engine_cut_is_coverage_never_a_finding_for_csrf() {
     // `checks.passive-body` at 512 KiB: the check is given exactly that many
     // bytes, which is not more than its own read limit, so only the engine's
     // `body_complete = false` says the form past the cut was never seen.
-    let (cov, ids, listed) = coverage_of(
+    let (counters, ids, listed) = counters_of(
         "csrf.form-no-token",
         "/app/cookie-scope/huge-form",
-        "[checks]\npassive-body = 524288\n",
+        "passive-body = 524288\n",
     );
     assert!(!ids.iter().any(|i| i == "csrf.form-no-token"), "{ids:?}");
-    assert_eq!(cov["body-cut-by-engine"], 1, "{cov}");
+    assert_eq!(counters["coverage"]["body-cut-by-engine"], 1, "{counters}");
     // The aggregate reaches the checks list (JSON) as health coverage.
     let row = listed
         .as_array()
@@ -318,10 +320,13 @@ fn a_body_the_engine_cut_is_coverage_never_a_finding_for_csrf() {
 #[test]
 fn a_body_the_engine_cut_is_coverage_never_a_finding_for_internal_addresses() {
     // The default 1 MiB: the address sits after the cut.
-    let (cov, ids, _) = coverage_of("disclosure.internal-ip", "/app/cookie-scope/huge-ip", "");
+    let (counters, ids, _) = counters_of("disclosure.internal-ip", "/app/cookie-scope/huge-ip", "");
     assert!(
         !ids.iter().any(|i| i == "disclosure.internal-ip"),
         "{ids:?}"
     );
-    assert!(cov["body-cut-by-engine"].as_u64() >= Some(1), "{cov}");
+    assert!(
+        counters["coverage"]["body-cut-by-engine"].as_u64() >= Some(1),
+        "{counters}"
+    );
 }

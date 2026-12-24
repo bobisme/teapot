@@ -669,6 +669,112 @@ fn process_numbers_follow_parked_connections() {
     in_child("child_process_numbers", tmp.path());
 }
 
+/// Two lines of the log that stand for themselves, or for missing ones.
+fn flood_or_lost(text: &str) -> (u64, u64) {
+    let (mut flood, mut lost) = (0, 0);
+    for line in text.lines() {
+        let line: serde_json::Value = serde_json::from_str(line).expect("one object a line");
+        lost += line["lost_lines"].as_u64().unwrap_or(0);
+        if let Some(number) = line["flood"].as_u64() {
+            assert!(number >= flood, "out of order: {line}");
+            flood = number + 1;
+        }
+    }
+    (flood, lost)
+}
+
+/// bn-2t1km: the log is a pipe nobody reads, so a write to it does not come
+/// back, as on a mount whose server is gone.
+#[test]
+#[ignore = "run in a child process by an_engine_whose_log_does_not_answer_works_and_ends_as_usual"]
+fn child_blocked_log() {
+    const FLOOD: u64 = 20_000;
+    let Some(dir) = child_dir() else { return }; // skip-guard: a role: runs only when its test sets its variable
+    let scratch = Scratch::at(&dir, "[proxy]\nport = 0\nworkers = 2\n");
+    let project = ProjectDir::new(dir.join("p"));
+    let id = project.acquire("first").expect("a store").id;
+    let logs = scratch.log_dir();
+    std::fs::create_dir_all(&logs).expect("log dir");
+    let path = logs.join(format!("{id}.log"));
+    let made = std::process::Command::new("mkfifo").arg(&path).status();
+    assert!(made.expect("mkfifo").success());
+    // Both ends, so that the engine's open does not wait for a reader.
+    let mut pipe = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .expect("pipe");
+
+    let running = Running::start(scratch.options(Some(LogOptions::default())));
+    let engine = Arc::clone(&running.started.engine);
+    let proxy = running.started.listener;
+    for flood in 0..FLOOD {
+        tracing::info!(target: "teapot_engine::test", flood, "a line of the flood");
+    }
+    let file = || engine.health().log.expect("logging").file;
+    assert!(file().dropped_lines > 0, "{:?}", file());
+    wait_for("the writer to count as stuck", || {
+        file().state == teapot_engine::obs::log_file::LogFileState::Stuck
+    });
+
+    // It relays, and says how its log is.
+    let up = upstream();
+    let ask = format!("GET http://{up}/ HTTP/1.1\r\nhost: {up}\r\nconnection: close\r\n\r\n");
+    let reply = exchange(proxy, ask.as_bytes());
+    assert!(reply.starts_with(b"HTTP/1.1 200 OK"), "{reply:?}");
+    let status = control(&running.started)
+        .call(
+            "proxy.status",
+            &serde_json::json!({}),
+            Confirmation::None,
+            &mut NoItems,
+        )
+        .expect("proxy status")
+        .value
+        .to_string();
+    assert!(status.contains(r#""state":"stuck""#), "{status}");
+
+    // An end cuts a request whose server never answers, and has its bound.
+    let silent = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let at = silent.local_addr().expect("addr");
+    let mut client = bounded(TcpStream::connect(proxy).expect("connect"));
+    write!(client, "GET http://{at}/ HTTP/1.1\r\nhost: {at}\r\n\r\n").expect("write");
+    let (_server, _) = silent.accept().expect("the request reaches its server");
+    let began = Instant::now();
+    let stopped = running.stop();
+    let took = began.elapsed();
+    let _ = client.read_to_end(&mut Vec::new());
+    assert!(stopped.proxy.quiescent, "{stopped:?}");
+    // Far under the 5 minutes after which a stuck end is cut off.
+    assert!(took < Duration::from_secs(60), "{took:?}");
+    assert!(scratch.lock_is_free(), "lock left held");
+
+    // It answers again: every line is there, or told as missing.
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let mut buffer = vec![0; 1 << 16];
+        while !(text.ends_with(b"\n") && text.windows(7).any(|w| w == b"the end")) {
+            let n = pipe.read(&mut buffer).expect("read");
+            text.extend_from_slice(&buffer[..n]);
+        }
+        let _ = tx.send(String::from_utf8(text).expect("UTF-8"));
+    });
+    wait_for("the queue to be written", || file().queued_lines == 0);
+    tracing::info!(target: "teapot_engine::test", flood = FLOOD, "the end");
+    let text = rx.recv_timeout(Duration::from_secs(60)).expect("the log");
+    let (flood, lost) = flood_or_lost(&text);
+    assert_eq!(flood, FLOOD + 1);
+    assert_eq!(lost, file().dropped_lines, "told and counted");
+    println!("CHILD DONE");
+}
+
+#[test]
+fn an_engine_whose_log_does_not_answer_works_and_ends_as_usual() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    in_child("child_blocked_log", tmp.path());
+}
+
 /// The hostile session: planted credentials in every place a request can
 /// carry them, control bytes and bidirectional overrides in the host and the
 /// path, a flood that rotates the log.

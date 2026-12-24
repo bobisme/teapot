@@ -2023,6 +2023,7 @@ fn assert_no_canary(w: &Release, d: &Driven) {
         let found = leaks(&format!("{row:?}"), &canaries, &pem);
         assert!(found.is_empty(), "audit row {row:?} holds {found:?}");
     }
+    crate::engine_log::settled(|| w.json(&["proxy", "status"]).1);
     let logs = world_files(&w.root().join("state/teapot/logs"));
     assert!(!logs.is_empty(), "the engine wrote no log");
     let mut swept = 0;

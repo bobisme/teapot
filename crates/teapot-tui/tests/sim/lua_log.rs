@@ -17,7 +17,7 @@ fn a_t_log_line_with_control_characters_is_drawn_escaped_and_cut_in_the_log_view
     let path = dir.path().join("logs/p.log");
     let clock: teapot_engine::clock::SharedClock =
         Arc::new(teapot_engine::clock::SystemClock::new());
-    let (engine_log, _handle) = teapot_engine::obs::log::build(
+    let (engine_log, handle) = teapot_engine::obs::log::build(
         path.clone(),
         &teapot_store::config::log::LogConfig::default(),
         teapot_engine::obs::log::LogOptions {
@@ -58,6 +58,7 @@ fn a_t_log_line_with_control_characters_is_drawn_escaped_and_cut_in_the_log_view
         "cut: {} bytes",
         drawn.len()
     );
+    assert!(handle.flush(std::time::Duration::from_secs(60)));
     let file = std::fs::read_to_string(&path).expect("log file");
     assert!(file.contains("start "), "{file}");
     assert!(

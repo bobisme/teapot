@@ -1198,6 +1198,8 @@ pub fn run(
             )
         })
         .transpose()?;
+    // bn-2t1km: a start that fails from here on also waits for its last lines.
+    let mut log_end = crate::obs::log::LogEnd::new(log.clone());
     tracing::info!(engine = %instance, project = %project_id, "engine starting");
 
     // 6. Recovery, before any writer.
@@ -2232,8 +2234,12 @@ pub fn run(
     });
     tracing::info!("engine stopped");
     // bn-mnt4: a detached engine that stops cleanly counts its own files
-    // among the dead engines' and removes the older ones past the bound.
-    crate::obs::log::prune_after_stop(&env);
+    // among the dead engines' and removes the older ones past the bound. Not
+    // where the log does not answer: its directory would not either.
+    if log_end.flush() {
+        crate::obs::log::prune_after_stop(&env);
+    }
+    end.step();
     // The runtime stops before the lock is released: nothing of this engine
     // runs once another may start.
     drop(rt);
@@ -2257,6 +2263,8 @@ pub fn run(
     }
     drop(policy_marker);
     drop(store);
+    // Before the lock goes: the next engine may write the same file.
+    drop(log_end);
     drop(control);
     drop(end);
     result
@@ -2381,7 +2389,7 @@ async fn watch_signals(
                 );
             });
         } else {
-            crate::end_watch::say(move || {
+            crate::end_watch::say_last(move || {
                 tracing::warn!(signal = name, "second signal, exiting now");
             });
             std::process::exit(FORCED_EXIT_STATUS);

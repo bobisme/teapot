@@ -1406,9 +1406,9 @@ fn a_raw_query_is_read_pair_by_pair_and_only_when_there_is_no_structured_one() {
         text.push_str("  - *r\n");
     }
     assert!(text.len() < 1_100_000);
-    let started = std::time::Instant::now();
+    let started = cpu_time();
     let doc = read(&text);
-    let took = started.elapsed();
+    let took = cpu_since(started);
     assert_eq!(
         doc.operations.len(),
         1,
@@ -1427,9 +1427,9 @@ fn a_raw_query_is_read_pair_by_pair_and_only_when_there_is_no_structured_one() {
     raw.push_str(&"x&".repeat(500_000));
     let text =
         format!(r#"{{"info": {{"name": "c"}}, "item": [{{"request": {{"url": "{raw}"}}}}]}}"#);
-    let started = std::time::Instant::now();
+    let started = cpu_time();
     assert_eq!(refused(&text), DocError::TooManyParameters { limit: 512 });
-    let took = started.elapsed();
+    let took = cpu_since(started);
     assert!(
         took < std::time::Duration::from_millis(300),
         "took {took:?} (debug build)"

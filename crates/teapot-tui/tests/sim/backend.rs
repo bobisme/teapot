@@ -385,7 +385,7 @@ fn pty_child_logs_while_running() {
     let path = dir.path().join("logs/p.log");
     let clock: teapot_engine::clock::SharedClock =
         Arc::new(teapot_engine::clock::SystemClock::new());
-    let (engine_log, _handle) = teapot_engine::obs::log::build(
+    let (engine_log, handle) = teapot_engine::obs::log::build(
         path.clone(),
         &teapot_store::config::log::LogConfig::default(),
         teapot_engine::obs::log::LogOptions {
@@ -409,6 +409,7 @@ fn pty_child_logs_while_running() {
         .filter(|l| l.text.contains(MARKER))
         .count();
     assert_eq!(in_buffer, LINES + 1, "every line reaches the in-app buffer");
+    assert!(handle.flush(std::time::Duration::from_secs(60)));
     let file = std::fs::read_to_string(&path).expect("log file");
     assert_eq!(file.matches(MARKER).count(), LINES + 1, "and the log file");
 }
