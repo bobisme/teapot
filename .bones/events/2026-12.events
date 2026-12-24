@@ -3486,3 +3486,5 @@
 1798104524243410	teapot-lead	itc:AQ		item.assign	bn-1l2l1	{"action":"assign","agent":"teapot-lead"}	blake3:aQh4wZEmF4aCzU09cF773JGruvwJEhZBR-qhcqAWBqo
 1798104717351424	teapot-lead	itc:AQ		item.comment	bn-1it7i	{"body":"Completed by dispatched worker; reviewed by teapot-lead; security LGTM cr-3lpplh."}	blake3:oAmOEik1S996s8cO2X_45AzhuumsakSGOfgVGmtNJ9o
 1798104717404035	teapot-lead	itc:AQ		item.move	bn-1it7i	{"reason":"feat: new teapot root CAs use ECDSA P-384; an existing root is kept until ca regenerate, and doctor and ca show name its key type and say how to change it (bn-1it7i)","state":"done"}	blake3:b_QrN97cUTBvf7Aa2U2w503ns4FkZhKndraTeYq68i4
+1798105600697917	teapot-lead	itc:AQ		item.move	bn-1l8l9	{"state":"doing"}	blake3:4MfbrMI0I2Tbzkns7BMRRe4GTDsO72U-oRVxgboDExA
+1798105600734477	teapot-lead	itc:AQ		item.assign	bn-1l8l9	{"action":"assign","agent":"teapot-lead"}	blake3:YJMR34jUI5k0IM1FKOEJwrZLqeIDSjFSUGZ7dw5IS0U
