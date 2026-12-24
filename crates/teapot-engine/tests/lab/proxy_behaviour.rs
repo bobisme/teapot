@@ -3091,6 +3091,35 @@ fn a_client_that_trusts_a_stale_ca_is_told_to_install_the_current_one() {
     seeds_sequential(|seed| ciphertext(client_rejects_leaf(seed, true)));
 }
 
+/// bn-376nf: a client whose clock is a month ahead of teapot's sends
+/// `certificate_expired`; the flow names the end of the certificate it got and
+/// blames neither clock.
+#[test]
+fn a_client_with_another_date_is_told_that_the_clocks_disagree() {
+    let pki = Pki::new(110);
+    let net = VirtualNet::new();
+    tls_origin(&net, &pki, Variant::Valid);
+    let mut config = pki.teapot.client_config().expect("client config");
+    let theirs = LabClock::default().shared().now_utc() + time::Duration::days(30);
+    config.time_provider =
+        teapot_engine::clock::ClockTimeProvider::new(LabClock::new(theirs).shared())
+            .into_provider();
+    let ran = go(
+        111,
+        &net,
+        tls_opts(&pki),
+        true,
+        move |_cx, net| async move { connect_tls(&net, config, false).await.1.is_err() },
+    )
+    .output;
+    assert!(ran.out, "the handshake failed");
+    let flow = ran.flow();
+    let error = flow.error();
+    assert!(error.contains("alert CertificateExpired"), "{error}");
+    assert!(error.contains("the certificate ends at 20"), "{error}");
+    assert!(error.contains("check the date and time on both"), "{error}");
+}
+
 /// The origin's certificate fails verification: the client's request gets
 /// a `502` inside its tunnel, nothing of the request reaches the origin in
 /// clear, and the flow is an `error` naming the certificate problem.

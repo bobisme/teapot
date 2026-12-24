@@ -874,7 +874,8 @@ fn judge(
                 "its client rejected teapot's certificate {in_a_row} times in a row, and no \
                  client has completed a handshake with teapot's certificate in this run, so \
                  the client most likely does not trust the teapot CA: install it with \
-                 `{INSTALL_CA}` (or from http://teapot.invalid/ through the proxy); only if \
+                 `{INSTALL_CA}` (or from http://teapot.invalid/ through the proxy); if it does \
+                 trust it, check the date on the client and on this machine; only if \
                  the client pins the server's certificate, pass {shown} through: `{ignore}` \
                  (read at the next engine start)"
             ),
@@ -887,7 +888,7 @@ fn judge(
             SUGGESTED_TAG,
             format!(
                 "its client rejected teapot's certificate {in_a_row} times in a row (it may \
-                 pin the server's certificate); {shown} is in scope, so teapot keeps \
+                 pin the server's certificate, or its clock or this machine's is days off); {shown} is in scope, so teapot keeps \
                  intercepting it and does not pass it through by itself; to pass it through \
                  (its traffic is then not captured, checked or intercepted): `{ignore}` \
                  (read at the next engine start)"
@@ -901,7 +902,7 @@ fn judge(
             SUGGESTED_TAG,
             format!(
                 "its client rejected teapot's certificate {in_a_row} times in a row (it may \
-                 pin the server's certificate); {shown} is on a pass destination that lists \
+                 pin the server's certificate, or its clock or this machine's is days off); {shown} is on a pass destination that lists \
                  names, so teapot does not pass it through by itself, because pass-through \
                  ends the name checks; to pass it through: `{ignore}` (read at the next \
                  engine start)"
@@ -915,7 +916,7 @@ fn judge(
             SUGGESTED_TAG,
             format!(
                 "its client rejected teapot's certificate {in_a_row} times in a row (it may \
-                 pin the server's certificate); teapot keeps intercepting {shown}, because \
+                 pin the server's certificate, or its clock or this machine's is days off); teapot keeps intercepting {shown}, because \
                  {AUTO_PASSTHROUGH_KEY} is off; to pass it through: `{ignore}` (read at the \
                  next engine start). `{AUTO_PASSTHROUGH_ON}` passes such hosts through by \
                  themselves, but the encrypted Host inside the tunnel is then not seen, so a \
@@ -930,7 +931,7 @@ fn judge(
             SWITCHED_TAG,
             format!(
                 "its client rejected teapot's certificate {in_a_row} times in a row (it may \
-                 pin the server's certificate), so teapot passes {shown} through without \
+                 pin the server's certificate, or its clock or this machine's is days off), so teapot passes {shown} through without \
                  interception until the engine stops ({SWITCH_LIMIT}); to keep it so: \
                  `{ignore}`"
             ),
@@ -1209,6 +1210,7 @@ mod tests {
             .after_failure(&h, FailureKind::CertificateRejected, rejected(3), OPEN, NOW)
             .expect("switched");
         assert_eq!(notice.tag, SWITCHED_TAG);
+        assert!(notice.message.contains("clock"), "{}", notice.message);
         assert!(
             notice.message.contains("proxy.auto-passthrough is on")
                 && notice.message.contains("in-scope name"),

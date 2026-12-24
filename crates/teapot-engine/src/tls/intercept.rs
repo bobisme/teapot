@@ -49,12 +49,14 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::{AlertDescription, ServerConfig};
 use teapot_core::flow::TlsFacts;
+use time::OffsetDateTime;
 
 use super::client_failures::ClientFailures;
 use crate::ca::mint::{LeafName, MintError};
 use crate::ca::resolver::{ConnectionResolver, Minter};
 use crate::passthrough::Passthrough;
 use crate::stream::ConnStream;
+use crate::text::stamp;
 
 /// The one ALPN protocol teapot offers to clients in M1.
 pub const HTTP_1_1: &[u8] = b"http/1.1";
@@ -136,7 +138,19 @@ pub struct HandshakeFailure {
     /// The alert the client sent, when it is one of the known names.
     pub alert: Option<&'static str>,
     /// Why no certificate was served, for [`FailureKind::NoCertificate`].
-    pub mint_error: Option<MintError>,
+    /// Boxed, as is the next: the error stays small.
+    pub mint_error: Option<Box<MintError>>,
+    /// When the certificate that was served ends.
+    pub ends: Option<Box<CertificateEnd>>,
+}
+
+/// The end of a certificate teapot served.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CertificateEnd {
+    /// Its `not_after`.
+    pub at: OffsetDateTime,
+    /// Whether the teapot CA ends then too.
+    pub with_ca: bool,
 }
 
 impl HandshakeFailure {
@@ -146,6 +160,7 @@ impl HandshakeFailure {
             name: None,
             alert: None,
             mint_error: None,
+            ends: None,
         }
     }
 
@@ -170,21 +185,35 @@ impl HandshakeFailure {
                      `teapot ca regenerate`); install the current CA with `teapot ca install`"
                 )
             }
-            // The cache serves no leaf that is out of date by teapot's clock.
+            // The cache serves only a leaf that is valid by teapot's clock, so
+            // the two clocks disagree; the alert does not say which is wrong.
             FailureKind::CertificateRejected
                 if self.alert == AlertDescription::CertificateExpired.as_str() =>
             {
+                let ends = self.ends.as_ref().map_or_else(String::new, |end| {
+                    let what = if end.with_ca {
+                        "the certificate and the teapot CA end"
+                    } else {
+                        "the certificate ends"
+                    };
+                    format!(" ({what} at {})", stamp(end.at))
+                });
+                let renew = if self.ends.as_ref().is_some_and(|end| end.with_ca) {
+                    "; if the CA is at its end, make a new one with `teapot ca regenerate`"
+                } else {
+                    ""
+                };
                 format!(
-                    "the client rejected teapot's certificate{host}{alert}: it is out of date by \
-                     the client's clock, though not by teapot's; set the date and time on the \
-                     client"
+                    "the client rejected teapot's certificate{host}{alert}: it is not valid now \
+                     by the client's clock, but it is by this machine's{ends}, so the two clocks \
+                     disagree; check the date and time on both{renew}"
                 )
             }
             FailureKind::CertificateRejected => format!(
                 "the client rejected teapot's certificate{host}{alert}: it does not trust the \
-                 teapot CA, its clock is days off, or it pins the server's own certificate; \
-                 install the CA with `teapot ca install`, check the client's date, or let the \
-                 host pass through"
+                 teapot CA, its clock or this machine's is days off, or it pins the server's \
+                 own certificate; install the CA with `teapot ca install`, check the date on \
+                 both, or let the host pass through"
             ),
             FailureKind::NoCertificate => {
                 let why = self.mint_error.as_ref().map_or_else(
@@ -296,6 +325,7 @@ struct Hello {
     asked: bool,
     name: Option<LeafName>,
     mint_error: Option<MintError>,
+    ends: Option<CertificateEnd>,
     offered_alpn: Vec<Vec<u8>>,
 }
 
@@ -327,14 +357,18 @@ impl ResolvesServerCert for RecordingResolver {
         let outcome = self
             .names
             .name_for(hello.server_name())
-            .and_then(|name| self.minter.certified_key(&name).map(|key| (name, key)));
+            .and_then(|name| self.minter.leaf(&name).map(|leaf| (name, leaf)));
         let mut seen = lock(&self.hello);
         seen.asked = true;
         seen.offered_alpn = offered;
         match outcome {
-            Ok((name, key)) => {
+            Ok((name, leaf)) => {
                 seen.name = Some(name);
-                Some(key)
+                seen.ends = Some(CertificateEnd {
+                    at: leaf.not_after(),
+                    with_ca: leaf.not_after() >= self.minter.authority().not_after(),
+                });
+                Some(leaf.certified_key())
             }
             Err(error) => {
                 // The name is hostile: only the reason is logged.
@@ -510,8 +544,9 @@ impl Interception {
             }
             Err(mut failure) => {
                 failure.name.clone_from(&name);
+                failure.ends = seen.ends.map(Box::new);
                 if failure.kind == FailureKind::NoCertificate {
-                    failure.mint_error = seen.mint_error;
+                    failure.mint_error = seen.mint_error.map(Box::new);
                 }
                 if let Some(name) = &name
                     && failure.kind != FailureKind::Cancelled
@@ -671,17 +706,40 @@ mod tests {
         );
     }
 
-    /// bn-1l8l9: leaves last a week, so a client whose clock is days off
-    /// refuses them; its alert tells, and more trust would not help.
+    /// bn-1l8l9, bn-376nf: leaves last a week, so clocks that are days apart
+    /// make a client refuse them. The alert does not say which one is wrong,
+    /// and more trust would not help.
     #[test]
-    fn an_expired_certificate_is_put_down_to_the_clients_clock() {
-        let f = classify_text(&reported(&rustls::Error::AlertReceived(
+    fn an_expired_certificate_is_put_down_to_two_clocks_that_disagree() {
+        let mut f = classify_text(&reported(&rustls::Error::AlertReceived(
             AlertDescription::CertificateExpired,
         )));
         assert_eq!(f.kind, FailureKind::CertificateRejected);
-        let text = f.message();
-        assert!(text.contains("set the date and time"), "{text}");
-        assert!(!text.contains("teapot ca install"), "{text}");
+        for (ends, named, renew) in [
+            (None, "", false),
+            (
+                Some(false),
+                "(the certificate ends at 2030-03-10T05:06:07Z)",
+                false,
+            ),
+            (
+                Some(true),
+                "(the certificate and the teapot CA end at 2030-03-10T05:06:07Z)",
+                true,
+            ),
+        ] {
+            f.ends = ends.map(|with_ca| {
+                Box::new(CertificateEnd {
+                    at: time::macros::datetime!(2030-03-10 05:06:07 UTC),
+                    with_ca,
+                })
+            });
+            let text = f.message();
+            assert!(text.contains("check the date and time on both"), "{text}");
+            assert!(text.contains(named), "{text}");
+            assert_eq!(text.contains("teapot ca regenerate"), renew, "{text}");
+            assert!(!text.contains("teapot ca install"), "{text}");
+        }
     }
 
     #[test]
