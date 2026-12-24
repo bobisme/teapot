@@ -66,6 +66,16 @@ const NO_SANDBOX_BROWSER: &str = "#!/bin/sh\necho '[1:1:FATAL:zygote_host_impl_l
 /// kill and reap it rather than detaching after a timeout.
 const STUBBORN_BROWSER: &str = "#!/bin/sh\ntrap '' TERM\nwhile :; do sleep 1; done\n";
 
+/// How long a test waits for something a running session is to do, before it
+/// calls the session hung. A deadline, not a count of rounds: the fake browser
+/// forks several programs for each command, so on a loaded machine it is slow
+/// but still moves forward. It must be clearly longer than the session's own
+/// timeout of one `DevTools` step (30 s, `Fixture::spec`), so a step that
+/// hangs is reported by the session (`Done`, with its reason) and this ends
+/// only a session that stays open without doing what the test waits for. It is
+/// shorter than nextest's five minutes, so the test still says what it saw.
+const BACKSTOP: Duration = Duration::from_secs(120);
+
 struct Fixture {
     tmp: tempfile::TempDir,
 }
@@ -113,7 +123,9 @@ impl Fixture {
     fn wait_for_cdp(&self, session: &mut Session, file: &str, observed: impl Fn(&str) -> bool) {
         let mut pid = None;
         let mut log = String::new();
-        for _ in 0..200 {
+        let clock = SystemClock::shared();
+        let deadline = clock.monotonic() + BACKSTOP;
+        while clock.monotonic() < deadline {
             match session.try_next() {
                 Some(SessionEvent::Launched(launched)) => pid = Some(launched.pid),
                 Some(SessionEvent::Done(result)) => {
@@ -485,9 +497,12 @@ fn headed_waits_for_the_browser_and_removes_the_profile() {
 
 // ---- bn-3a3c: the sandbox gate before any navigation -----------------------------------
 
-/// Waits (bounded) for the session's first event that is not `Launched`.
+/// Waits until `ready`; panics when the session ends first, or at
+/// [`BACKSTOP`].
 fn wait_until(session: &mut Session, mut ready: impl FnMut() -> bool) {
-    for _ in 0..1000 {
+    let clock = SystemClock::shared();
+    let deadline = clock.monotonic() + BACKSTOP;
+    while clock.monotonic() < deadline {
         if ready() {
             return;
         }

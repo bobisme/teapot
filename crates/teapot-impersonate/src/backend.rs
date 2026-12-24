@@ -2566,7 +2566,7 @@ impl Worker {
             #[cfg(feature = "test-hooks")]
             wire_pause: self.pauses.before_connect.clone(),
         };
-        let builder = wreq::Client::builder().emulation(wreq_profile(scope.profile)?);
+        let builder = wreq::Client::builder().emulation(emulation(scope.profile, http2)?);
         // wreq 6.0.0-rc.31 cannot decouple HTTP/2 :authority from the URI
         // authority used for TLS SNI. HTTP/2 (the profile's ALPN, SETTINGS,
         // window and pseudo-header order) is offered only when that authority
@@ -3015,6 +3015,20 @@ fn validate_dns_labels(name: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// What wreq presents for `profile`, on a hello that offers `h2` or not.
+///
+/// ALPS carries HTTP/2 settings. Chrome sends it only where it offers `h2`:
+/// its hello for a new `wss://` connection, which offers `http/1.1` alone, has
+/// none (captured from Chrome 147, 159 and 160). wreq adds the profile's ALPS
+/// whatever the ALPN list is, so it is taken out here (bn-3ezv6).
+fn emulation(profile: BrowserProfile, http2: bool) -> Result<wreq::Emulation, String> {
+    let mut emulation = wreq::IntoEmulation::into_emulation(wreq_profile(profile)?);
+    if !http2 && let Some(tls) = &mut emulation.tls_options {
+        tls.alps_protocols = None;
+    }
+    Ok(emulation)
 }
 
 fn wreq_profile(profile: BrowserProfile) -> Result<wreq_util::Profile, String> {

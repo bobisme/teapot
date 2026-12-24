@@ -380,48 +380,45 @@ fn cipher_suites(client_hello: &[u8]) -> Vec<u16> {
         .collect()
 }
 
-fn alpn_protocols(client_hello: &[u8]) -> Vec<Vec<u8>> {
-    let mut offset = 5 + 4 + 2 + 32;
-    offset += 1 + usize::from(client_hello[offset]);
-    let suites_len = usize::from(u16::from_be_bytes([
-        client_hello[offset],
-        client_hello[offset + 1],
-    ]));
-    offset += 2 + suites_len;
-    offset += 1 + usize::from(client_hello[offset]);
-    let extensions_len = usize::from(u16::from_be_bytes([
-        client_hello[offset],
-        client_hello[offset + 1],
-    ]));
-    offset += 2;
-    let extensions_end = offset + extensions_len;
-    while offset < extensions_end {
-        let kind = u16::from_be_bytes([client_hello[offset], client_hello[offset + 1]]);
-        let len = usize::from(u16::from_be_bytes([
-            client_hello[offset + 2],
-            client_hello[offset + 3],
-        ]));
-        offset += 4;
-        if kind == 16 {
-            let protocols_end = offset
-                + 2
-                + usize::from(u16::from_be_bytes([
-                    client_hello[offset],
-                    client_hello[offset + 1],
-                ]));
-            offset += 2;
-            let mut protocols = Vec::new();
-            while offset < protocols_end {
-                let protocol_len = usize::from(client_hello[offset]);
-                offset += 1;
-                protocols.push(client_hello[offset..offset + protocol_len].to_vec());
-                offset += protocol_len;
-            }
-            return protocols;
-        }
-        offset += len;
+/// The extensions of a `ClientHello` record, in the order sent.
+fn extensions(client_hello: &[u8]) -> Vec<(u16, &[u8])> {
+    let u16_at =
+        |at: usize| usize::from(u16::from_be_bytes([client_hello[at], client_hello[at + 1]]));
+    // Record header, handshake header, version and random.
+    let mut at = 5 + 4 + 2 + 32;
+    at += 1 + usize::from(client_hello[at]); // session id
+    at += 2 + u16_at(at); // cipher suites
+    at += 1 + usize::from(client_hello[at]); // compression methods
+    let end = at + 2 + u16_at(at);
+    at += 2;
+    let mut found = Vec::new();
+    while at < end {
+        let kind = u16::from_be_bytes([client_hello[at], client_hello[at + 1]]);
+        let len = u16_at(at + 2);
+        found.push((kind, &client_hello[at + 4..at + 4 + len]));
+        at += 4 + len;
     }
-    Vec::new()
+    found
+}
+
+/// The names in extension `kind` (ALPN and ALPS share the form), or `None`
+/// when the hello has no such extension.
+fn protocol_names(client_hello: &[u8], kind: u16) -> Option<Vec<Vec<u8>>> {
+    let (_, body) = extensions(client_hello)
+        .into_iter()
+        .find(|(k, _)| *k == kind)?;
+    let mut rest = &body[2..];
+    let mut names = Vec::new();
+    while let Some((&len, after)) = rest.split_first() {
+        let (name, next) = after.split_at(usize::from(len));
+        names.push(name.to_vec());
+        rest = next;
+    }
+    Some(names)
+}
+
+fn alpn_protocols(client_hello: &[u8]) -> Vec<Vec<u8>> {
+    protocol_names(client_hello, 16).expect("the hello has an ALPN extension")
 }
 
 #[test]
@@ -543,8 +540,9 @@ fn user_agent_of(profile: BrowserProfile) -> String {
 }
 
 /// The hello `profile` sends to a `sni.test` whose Host field is its TLS
-/// name and port, so `h2` is offered as in the doctor's trial.
-fn profile_hello(profile: BrowserProfile) -> Vec<u8> {
+/// name and port, so that under [`AlpnPolicy::Profile`] `h2` is offered as in
+/// the doctor's trial.
+fn profile_hello(profile: BrowserProfile, alpn: AlpnPolicy) -> Vec<u8> {
     let user_agent = user_agent_of(profile);
     assert_eq!(
         teapot_impersonate::profile_for_user_agent(&user_agent),
@@ -572,7 +570,7 @@ fn profile_hello(profile: BrowserProfile) -> Vec<u8> {
                 .expect("authorize checked request"),
             scope,
             body: Vec::new(),
-            alpn: AlpnPolicy::Profile,
+            alpn,
             body_idle: Duration::from_secs(30),
             limits: LIMITS,
         };
@@ -582,6 +580,92 @@ fn profile_hello(profile: BrowserProfile) -> Vec<u8> {
             .send(request)
             .expect_err("capture peer closes during the TLS handshake");
     })
+}
+
+/// Every profile the backend accepts: it refuses a fallback that is not
+/// compiled in.
+fn every_profile() -> Vec<BrowserProfile> {
+    let families: [fn(u16) -> BrowserProfile; 4] = [
+        BrowserProfile::Chrome,
+        BrowserProfile::Firefox,
+        BrowserProfile::Safari,
+        BrowserProfile::SafariIos,
+    ];
+    let profiles: Vec<BrowserProfile> = families
+        .iter()
+        .flat_map(|family| (0..=400).map(family))
+        .filter(|&p| teapot_impersonate::profile_for_user_agent_or("curl/8", p).is_ok())
+        .collect();
+    assert!(
+        profiles.len() >= 60,
+        "the profile walk found the compiled profiles: {profiles:?}"
+    );
+    profiles
+}
+
+/// The extensions `profile` sends where it offers `h2`, sorted, without
+/// GREASE and padding (21), which comes and goes with the hello's size.
+///
+/// Chrome 147's list is the one the browser itself sends (captured from
+/// Chrome for Testing 147 with its field trials off). The others record what
+/// wreq sends.
+fn offered_extensions(profile: BrowserProfile) -> Vec<u16> {
+    // server_name, status_request, supported_groups, ec_point_formats,
+    // signature_algorithms, ALPN, extended_master_secret, supported_versions,
+    // key_share, renegotiation_info.
+    let mut kinds = vec![0, 5, 10, 11, 13, 16, 23, 43, 51, 65281];
+    // SCT 18, certificate compression 27, record size limit 28, delegated
+    // credentials 34, session ticket 35, PSK modes 45, ALPS 17513 then 17613,
+    // ECH 65037.
+    kinds.extend_from_slice(match profile {
+        BrowserProfile::Chrome(105 | 116..=131) => &[18, 27, 35, 45, 17513, 65037][..],
+        BrowserProfile::Chrome(..=114) => &[18, 27, 35, 45, 17513],
+        BrowserProfile::Chrome(_) => &[18, 27, 35, 45, 17613, 65037],
+        BrowserProfile::Firefox(..=117) => &[28, 34, 35, 45],
+        BrowserProfile::Firefox(..=128) => &[28, 34, 65037],
+        BrowserProfile::Firefox(..=133) => &[27, 28, 34, 35, 45, 65037],
+        BrowserProfile::Firefox(_) => &[18, 27, 28, 34, 35, 45, 65037],
+        BrowserProfile::Safari(_) | BrowserProfile::SafariIos(_) => &[18, 27, 45],
+    });
+    kinds.sort_unstable();
+    kinds
+}
+
+/// bn-3ezv6: the hello of every profile, as captured on the wire, for each
+/// ALPN offer. A wreq upgrade that changes what a profile sends fails here.
+/// ALPS (17513, or 17613 since Chrome 132) goes with `h2` alone, as in Chrome.
+#[test]
+fn every_profile_sends_its_extensions_and_alps_only_where_it_offers_h2() {
+    const ALPS: [u16; 2] = [17513, 17613];
+    let h2 = || b"h2".to_vec();
+    let http1 = || b"http/1.1".to_vec();
+    for profile in every_profile() {
+        let with_h2 = offered_extensions(profile);
+        let without: Vec<u16> = with_h2
+            .iter()
+            .copied()
+            .filter(|kind| !ALPS.contains(kind))
+            .collect();
+        for (policy, alpn, expected) in [
+            (AlpnPolicy::Profile, vec![h2(), http1()], &with_h2),
+            (AlpnPolicy::Http1Only, vec![http1()], &without),
+        ] {
+            let hello = profile_hello(profile, policy);
+            let mut kinds: Vec<u16> = extensions(&hello)
+                .into_iter()
+                .map(|(kind, _)| kind)
+                .filter(|kind| kind & 0x0f0f != 0x0a0a && *kind != 21)
+                .collect();
+            kinds.sort_unstable();
+            assert_eq!(&kinds, expected, "{profile:?} {policy:?}");
+            assert_eq!(alpn_protocols(&hello), alpn, "{profile:?} {policy:?}");
+            for kind in ALPS {
+                if let Some(names) = protocol_names(&hello, kind) {
+                    assert_eq!(names, [h2()], "{profile:?}: ALPS is for h2");
+                }
+            }
+        }
+    }
 }
 
 /// bn-2jf84: the testbed's fingerprint fixture challenges every browser
@@ -602,27 +686,10 @@ fn every_browser_profile_is_challenged_by_the_testbed_fingerprint_fixture() {
     use teapot_testbed::endpoints::app::challenge::{BROWSER_SHAPE, fingerprint_admits};
     use teapot_testbed::server::ClientHelloFacts;
 
-    let families: [fn(u16) -> BrowserProfile; 4] = [
-        BrowserProfile::Chrome,
-        BrowserProfile::Firefox,
-        BrowserProfile::Safari,
-        BrowserProfile::SafariIos,
-    ];
-    // Every profile the backend accepts: it refuses a fallback that is not
-    // compiled in.
-    let profiles: Vec<BrowserProfile> = families
-        .iter()
-        .flat_map(|family| (0..=400).map(family))
-        .filter(|&p| teapot_impersonate::profile_for_user_agent_or("curl/8", p).is_ok())
-        .collect();
-    assert!(
-        profiles.len() >= 60,
-        "the profile walk found the compiled profiles: {profiles:?}"
-    );
-    for profile in profiles {
+    for profile in every_profile() {
         let mut always_outside: Option<Vec<u16>> = None;
         for _ in 0..4 {
-            let facts = ClientHelloFacts::from_wire(&profile_hello(profile));
+            let facts = ClientHelloFacts::from_wire(&profile_hello(profile, AlpnPolicy::Profile));
             assert!(
                 !fingerprint_admits(Some(&facts)),
                 "{profile:?} passed the fingerprint fixture: {facts:?}"
