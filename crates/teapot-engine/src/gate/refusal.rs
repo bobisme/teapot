@@ -226,7 +226,7 @@ impl Refusal {
     }
 }
 
-fn safe(text: &str) -> String {
+pub(super) fn safe(text: &str) -> String {
     crate::text::display_safe(text).into_owned()
 }
 

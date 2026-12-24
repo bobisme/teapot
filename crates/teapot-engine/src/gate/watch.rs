@@ -52,7 +52,7 @@ use teapot_store::project::StoreWatch;
 
 use super::decide::{Bound, Gate, State, Waiting, window_stop};
 use super::diff::{PassDiff, compare};
-use super::load::{HeldPass, PassSnapshot, load_refusal};
+use super::load::{HeldPass, NotAttached, PassPlace, PassSnapshot, load_refusal};
 use super::refusal::{Refusal, RefusalCode};
 use crate::upstream::pool::Pool;
 
@@ -186,13 +186,34 @@ impl Gate {
     /// From now on, reads a pass inside `project` through the directory
     /// `store` holds, so a move of the project does not change which file is
     /// read (bn-1922t). A pass outside it, or a broker's, stays as it is.
-    pub(crate) fn read_through(&self, project: &Path, store: &StoreWatch) {
+    ///
+    /// # Errors
+    ///
+    /// The project moved since the start took it, or whether the pass is
+    /// inside it cannot be told: the start ends here (bn-v362f).
+    pub(crate) fn read_through(
+        &self,
+        project: &Path,
+        store: &StoreWatch,
+    ) -> Result<(), NotAttached> {
+        self.read_through_looking(project, store, &mut || {})
+    }
+
+    /// [`Self::read_through`], calling `look` before each look at the file
+    /// system ([`HeldPass::attach`]).
+    pub(crate) fn read_through_looking(
+        &self,
+        project: &Path,
+        store: &StoreWatch,
+        look: &mut dyn FnMut(),
+    ) -> Result<(), NotAttached> {
         if self.inner.broker.is_none()
             && let Some(path) = self.pass_path()
-            && let Some(held) = HeldPass::of(&path, project, store)
+            && let Some(held) = HeldPass::attach(&path, project, store, look)?
         {
             let _ = self.inner.held.set(held);
         }
+        Ok(())
     }
 
     /// Reads the pass again; `None` when the gate is bound to none.
@@ -202,6 +223,17 @@ impl Gate {
             || super::load::read(&path, self.inner.broker.as_ref()).map_err(|e| load_refusal(&e)),
             |held| held.read(&path),
         ))
+    }
+
+    /// Where the pass is now, for a charge (bn-v362f).
+    pub(crate) fn pass_place(&self) -> Result<PassPlace, Refusal> {
+        let path = self
+            .pass_path()
+            .ok_or_else(|| Refusal::new(RefusalCode::PassUnreadable, "the engine has no pass"))?;
+        match self.inner.held.get() {
+            Some(held) => held.place(&path),
+            None => Ok(PassPlace::by_path(path)),
+        }
     }
 
     fn pass_path(&self) -> Option<PathBuf> {

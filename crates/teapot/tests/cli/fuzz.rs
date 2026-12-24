@@ -167,6 +167,8 @@ const GUARD: Duration = Duration::from_secs(60);
 struct World {
     tmp: tempfile::TempDir,
     testbed: Testbed,
+    /// The pass, under the world's root.
+    pass: &'static str,
 }
 
 impl World {
@@ -177,6 +179,10 @@ impl World {
     }
 
     fn with_ceiling(ceiling: u64) -> Self {
+        Self::with_pass("engagement.pass.toml", ceiling)
+    }
+
+    fn with_pass(pass: &'static str, ceiling: u64) -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         for dir in ["bin", "run"] {
             fs::create_dir_all(tmp.path().join(dir)).expect("dir");
@@ -184,7 +190,7 @@ impl World {
         fs::set_permissions(tmp.path().join("run"), fs::Permissions::from_mode(0o700))
             .expect("chmod");
         let testbed = Testbed::start().expect("testbed");
-        let w = Self { tmp, testbed };
+        let w = Self { tmp, testbed, pass };
         let out = w.run(&["projects", "init"]);
         assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
         let (exit, value) = w.json(&["config", "set", "jobs.rate", "1000"]);
@@ -222,7 +228,7 @@ impl World {
     }
 
     fn pass_path(&self) -> PathBuf {
-        self.root().join("engagement.pass.toml")
+        self.root().join(self.pass)
     }
 
     fn write_pass(&self, ceiling: u64) {
@@ -906,6 +912,60 @@ fn fuzz_stop_ends_one_run_and_keeps_its_rows() {
     let (exit, none) = w.fuzz(&["stop", "9999"]);
     assert_eq!(exit, 1, "{none:#}");
     assert_eq!(none["error"]["reason"], "no-such-job");
+}
+
+/// bn-v362f: a run that goes on after its project moved is charged to the
+/// pass in the project, whether a copy is at the old path or nothing.
+#[test]
+fn a_run_of_a_moved_project_is_charged_where_the_project_is() {
+    for copy in [true, false] {
+        let w = World::with_pass("p/own.pass.toml", 5000);
+        let id = w
+            .record("GET", "/slow?chunk=64&delay_ms=10&x=0", &[])
+            .to_string();
+        let (exit, started) = w.fuzz(&[
+            "start",
+            &id,
+            "--at",
+            "query:x",
+            "--payloads",
+            "range:1-4000",
+            "--baseline",
+            "0",
+        ]);
+        assert_eq!(exit, 0, "{started:#}");
+        w.until_under_way(started["fuzz"]["job"].as_u64().expect("a job"));
+
+        let (old, moved) = (w.project(), w.root().join("moved"));
+        fs::rename(&old, &moved).expect("move the project");
+        let ledger = |dir: &Path| fs::read(dir.join("own.pass.toml.ledger")).ok();
+        let at_move = ledger(&moved).expect("the project's ledger");
+        if copy {
+            fs::create_dir(&old).expect("the copy");
+            for name in ["own.pass.toml", "own.pass.toml.ledger"] {
+                fs::copy(moved.join(name), old.join(name)).expect("copy");
+            }
+        }
+        let copied = ledger(&old);
+        assert_eq!(copied.is_some(), copy);
+        // The units in hand at the move, then two more blocks.
+        let seen = w.seen("GET /slow").len();
+        for _ in 0..(GUARD.as_millis() / 50) {
+            if w.seen("GET /slow").len() > seen + 300 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let sent = w.seen("GET /slow").len() - seen;
+        let stop = teapot_command(w.root(), &moved, &["proxy", "stop"])
+            .output()
+            .expect("teapot runs");
+        assert_eq!(code(&stop), 0, "{}", stderr(&stop));
+        assert!(sent > 300, "copy {copy}: only {sent} requests went out");
+        let now = ledger(&moved).expect("the project's ledger");
+        assert!(now.len() > at_move.len(), "copy {copy}: not charged");
+        assert!(ledger(&old) == copied, "copy {copy}: the copy was charged");
+    }
 }
 
 /// bn-3mhv: a project that never ran a fuzz run has nothing to stop.

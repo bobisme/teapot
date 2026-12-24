@@ -240,6 +240,7 @@ impl ProjectDir {
         make_private_dir(&self.store)?;
         let lock = EngineLock::acquire(&self.lock_path(), instance)?;
         let root_dir = open_directory_following(&self.root)?;
+        let place = Place::of(&root_dir).map_err(|e| io_error(&self.root, e))?;
         let store_dir = open_directory(&self.store)?;
         if !lock.matches_path(&self.lock_path())?
             || !lock.matches_path(&fd_path(&store_dir).join("lock"))?
@@ -261,6 +262,7 @@ impl ProjectDir {
             created,
             migrated,
             root_dir,
+            place,
             store_dir,
         })
     }
@@ -278,6 +280,7 @@ impl ProjectDir {
     /// opening an existing project normally.
     pub fn inspect_existing(&self) -> Result<InspectedProject, ProjectError> {
         let root_dir = open_directory(&self.root)?;
+        let place = Place::of(&root_dir).map_err(|e| io_error(&self.root, e))?;
         let root = fd_path(&root_dir);
         let store_dir = open_directory(&root.join(STORE_DIR))?;
         let anchored = Self {
@@ -291,6 +294,7 @@ impl ProjectDir {
         Ok(InspectedProject {
             id,
             root_dir,
+            place,
             store_dir,
         })
     }
@@ -341,6 +345,7 @@ impl ProjectDir {
             created,
             migrated,
             root_dir,
+            place: inspected.place,
             store_dir: inspected.store_dir,
         };
         self.validate_acquired(&acquired)?;
@@ -408,6 +413,7 @@ impl ProjectDir {
         let Acquired {
             lock,
             root_dir,
+            place,
             store_dir,
             ..
         } = acquired;
@@ -437,6 +443,7 @@ impl ProjectDir {
             created,
             migrated,
             root_dir,
+            place,
             store_dir,
         };
         self.validate_acquired(&reset)?;
@@ -554,6 +561,8 @@ pub struct Acquired {
     pub migrated: Migrated,
     /// The project-root inode paired with `store_dir`.
     root_dir: Arc<File>,
+    /// Where the project root was when it was opened.
+    place: Place,
     /// The store inode held across destructive maintenance.
     store_dir: File,
 }
@@ -566,11 +575,35 @@ pub struct Acquired {
 pub struct StoreWatch {
     root: Arc<File>,
     store: Arc<File>,
+    place: Place,
     /// Each entry's path under the root, and what it was when opened.
     opened: [(&'static str, FileId); 2],
 }
 
 type FileId = (rustix::fs::Dev, u64);
+
+/// Where a project directory was when it was opened.
+///
+/// It is read right after the open, before the store is touched: a migration
+/// takes long enough for the project to be moved meanwhile. After a move
+/// between the open and this look it is the wrong place, so an engine's start
+/// ends when it is not true any more ([`StoreWatch::still_in_place`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Place {
+    /// The directory it was in.
+    parent: FileId,
+    /// The kernel's name of it.
+    path: PathBuf,
+}
+
+impl Place {
+    fn of(root: &File) -> io::Result<Self> {
+        Ok(Self {
+            parent: file_id(root, "..")?,
+            path: std::fs::read_link(fd_path(root))?,
+        })
+    }
+}
 
 /// How a store was lost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -589,11 +622,12 @@ impl std::fmt::Display for StoreLoss {
 }
 
 impl StoreWatch {
-    fn new(root: &Arc<File>, store: &File) -> io::Result<Self> {
+    fn new(root: &Arc<File>, place: &Place, store: &File) -> io::Result<Self> {
         let id = |entry| file_id(root, entry).map(|id| (entry, id));
         Ok(Self {
             root: Arc::clone(root),
             store: Arc::new(store.try_clone()?),
+            place: place.clone(),
             opened: [id(STORE_DIR)?, id(".teapot/project.db")?],
         })
     }
@@ -608,6 +642,41 @@ impl StoreWatch {
             root: fd_path(&self.root),
             store: fd_path(&self.store),
         }
+    }
+
+    /// Where the project directory was when it was opened, without links.
+    #[must_use]
+    pub fn opened_at(&self) -> &Path {
+        &self.place.path
+    }
+
+    /// Whether `path`, whose parent has no links, is the place the project
+    /// directory was opened at: the same name in the same directory, whatever
+    /// is there now and whatever mount shows that directory.
+    ///
+    /// # Errors
+    ///
+    /// The parent of `path` cannot be examined.
+    pub fn is_place(&self, path: &Path) -> io::Result<bool> {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            return Ok(false);
+        };
+        if self.place.path.file_name() != Some(name) {
+            return Ok(false);
+        }
+        let dir = rustix::fs::stat(dir)?;
+        Ok((dir.st_dev, dir.st_ino) == self.place.parent)
+    }
+
+    /// Whether the project directory is where it was when it was opened: under
+    /// the same name for the kernel, in the same directory. It blocks as long
+    /// as the file system does.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be told.
+    pub fn still_in_place(&self) -> io::Result<bool> {
+        Ok(Place::of(&self.root)? == self.place)
     }
 
     /// Whether `path` names the project directory this holds. It blocks as
@@ -689,7 +758,7 @@ impl Acquired {
     ///
     /// When it cannot be examined.
     pub fn store_watch(&self) -> Result<StoreWatch, ProjectError> {
-        StoreWatch::new(&self.root_dir, &self.store_dir)
+        StoreWatch::new(&self.root_dir, &self.place, &self.store_dir)
             .map_err(|e| io_error(Path::new(STORE_DIR), e))
     }
 
@@ -710,6 +779,7 @@ pub struct InspectedProject {
     /// The project ID read through `store_dir`.
     pub id: ProjectId,
     root_dir: File,
+    place: Place,
     store_dir: File,
 }
 

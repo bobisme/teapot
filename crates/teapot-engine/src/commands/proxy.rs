@@ -1413,6 +1413,16 @@ pub fn engine_error(error: EngineError) -> CommandError {
             };
             error.with_fix(e.fix())
         }
+        EngineError::Pass(crate::gate::load::NotAttached::Moved { now, .. }) => {
+            let error = CommandError::system(super::moved::PROJECT_MOVED, message);
+            match now.as_deref().and_then(std::path::Path::to_str) {
+                Some(now) => error.with_fix(CommandLine::with_classed(
+                    "teapot proxy start --project {}",
+                    &[(ArgClass::Filter, &now)],
+                )),
+                None => error,
+            }
+        }
         EngineError::Listen(_) => CommandError::system("listen-failed", message)
             .with_fix("teapot proxy start --listen 127.0.0.1:0"),
         EngineError::Enforce(_) => {

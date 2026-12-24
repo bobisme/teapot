@@ -128,6 +128,8 @@ pub mod book;
 mod broker;
 pub mod dedicated;
 pub(crate) mod evidence;
+#[cfg(test)]
+mod moved_tests;
 pub mod spender;
 pub mod stranded;
 pub mod thread;
@@ -150,6 +152,7 @@ pub use thread::SpendThread;
 
 use crate::clock::SharedClock;
 use crate::gate::Gate;
+use crate::gate::load::PassPlace;
 use crate::gate::watch::{self, Recheck};
 use crate::stop::{JobId, JobStopScope, StopController, StopReason, StopRefused};
 
@@ -305,6 +308,16 @@ impl AllocError {
     /// [`AllocError::Spend`].
     #[must_use]
     pub fn from_hallpass(error: &hallpass::Error, pass: &Path) -> Self {
+        Self::worded(error, error.to_string(), pass)
+    }
+
+    /// The same for a pass read at `place.path`, named as the operator can
+    /// reach it (bn-v362f).
+    fn at(error: &hallpass::Error, place: &PassPlace) -> Self {
+        Self::worded(error, place.name_in(&error.to_string()), &place.shown)
+    }
+
+    fn worded(error: &hallpass::Error, message: String, pass: &Path) -> Self {
         let pass_path = pass.to_string_lossy();
         let fix = match error {
             hallpass::Error::LedgerUnwitnessed { .. }
@@ -321,12 +334,9 @@ impl AllocError {
                 "hallpass doctor --pass {}",
                 &[(ArgClass::Filter, &pass_path)],
             ),
-            _ => return Self::Spend(error.to_string()),
+            _ => return Self::Spend(message),
         };
-        Self::LedgerRecovery {
-            message: error.to_string(),
-            fix,
-        }
+        Self::LedgerRecovery { message, fix }
     }
 }
 
@@ -592,21 +602,17 @@ impl Meter {
                 self.gate.current_pass().map(|p| p.digest),
             );
             let outcome = match self.gate.broker().map_or_else(
-                || {
-                    self.spender
-                        .spend(&self.pass, &request, self.clock.now_utc())
-                        .map(Into::into)
-                },
-                |broker| broker::block(broker, &request),
+                || self.charge(|pass, now| self.spender.spend(pass, &request, now)),
+                |broker| broker::block(broker, &request).map_err(|e| self.failed(&e)),
             ) {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     tracing::warn!(error = %error, "request block spend failed");
                     self.judge_pass()?;
-                    return Err(AllocError::from_hallpass(&error, &self.pass));
+                    return Err(error);
                 }
             };
-            for warning in &outcome.warnings {
+            for warning in self.named(outcome.warnings) {
                 tracing::warn!("hallpass: {warning}");
             }
             let Some(refusal) = outcome.refusal else {
@@ -703,21 +709,17 @@ impl Meter {
                 self.gate.current_pass().map(|p| p.digest),
             );
             let outcome = match self.gate.broker().map_or_else(
-                || {
-                    self.spender
-                        .spend_charges(&self.pass, &request, self.clock.now_utc())
-                        .map(Into::into)
-                },
-                |broker| broker::referenced(broker, &request),
+                || self.charge(|pass, now| self.spender.spend_charges(pass, &request, now)),
+                |broker| broker::referenced(broker, &request).map_err(|e| self.failed(&e)),
             ) {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     tracing::warn!(error = %error, "a referenced send's debit failed");
                     self.judge_pass()?;
-                    return Err(AllocError::from_hallpass(&error, &self.pass));
+                    return Err(error);
                 }
             };
-            for warning in &outcome.warnings {
+            for warning in self.named(outcome.warnings) {
                 tracing::warn!("hallpass: {warning}");
             }
             if let Some(charge) = outcome.balance {
@@ -812,21 +814,17 @@ impl Meter {
                 })
                 .collect();
             let outcome = match self.gate.broker().map_or_else(
-                || {
-                    self.spender
-                        .spend_charges_batch(&self.pass, &units, self.clock.now_utc())
-                        .map(Into::into)
-                },
-                |broker| broker::batch(broker, &units),
+                || self.charge(|pass, now| self.spender.spend_charges_batch(pass, &units, now)),
+                |broker| broker::batch(broker, &units).map_err(|e| self.failed(&e)),
             ) {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     tracing::warn!(error = %error, "a referenced job's atomic debit batch failed");
                     self.judge_pass()?;
-                    return Err(AllocError::from_hallpass(&error, &self.pass));
+                    return Err(error);
                 }
             };
-            for warning in &outcome.warnings {
+            for warning in self.named(outcome.warnings) {
                 tracing::warn!("hallpass: {warning}");
             }
             if let Some(balance) = outcome.balance {
@@ -898,6 +896,38 @@ impl Meter {
         Err(AllocError::Spend(
             "the pass kept changing during the atomic debit batch".to_owned(),
         ))
+    }
+
+    /// One charge beside the pass where it is now (bn-v362f). When that place
+    /// cannot be told, nothing is charged.
+    fn charge<T, U: From<T>>(
+        &self,
+        spend: impl FnOnce(&Path, time::OffsetDateTime) -> Result<T, hallpass::Error>,
+    ) -> Result<U, AllocError> {
+        let place = self
+            .gate
+            .pass_place()
+            .map_err(|refusal| AllocError::Spend(refusal.message))?;
+        spend(&place.path, self.clock.now_utc())
+            .map(Into::into)
+            .map_err(|error| AllocError::at(&error, &place))
+    }
+
+    /// hallpass's warnings with the pass's place as an operator names it.
+    fn named(&self, mut warnings: Vec<String>) -> Vec<String> {
+        if !warnings.is_empty()
+            && let Ok(place) = self.gate.pass_place()
+        {
+            for warning in &mut warnings {
+                *warning = place.name_in(warning);
+            }
+        }
+        warnings
+    }
+
+    /// An error of the broker, which knows the pass by the path of the start.
+    fn failed(&self, error: &hallpass::Error) -> AllocError {
+        AllocError::from_hallpass(error, &self.pass)
     }
 
     /// bn-6e58: the target a dedicated debit records for `destination`: an
@@ -1010,7 +1040,11 @@ impl Allocator {
             return Self::off_with(spender);
         };
         let spent = gate.broker().map_or_else(
-            || crate::gate::load::local_tally(&start).map(|tally| tally.spent(COUNTER)),
+            || {
+                let place = gate.pass_place().ok()?;
+                crate::gate::load::tally_at(&place.path, start.digest)
+                    .map(|tally| tally.spent(COUNTER))
+            },
             |broker| broker.counter_spent(&start, COUNTER).ok().flatten(),
         );
         let meter = Arc::new(Meter {

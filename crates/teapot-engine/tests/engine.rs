@@ -201,6 +201,122 @@ fn a_taken_port_refuses_start_up_and_leaves_nothing_behind() {
     );
 }
 
+const PASS: &str = r#"
+format = 1
+id = "moved"
+name = "moved"
+[approval]
+owner = "Owner"
+reference = "lab"
+operator = "tester"
+valid_from = "2030-01-01T00:00:00Z"
+valid_until = "2030-01-02T00:00:00Z"
+revoked = false
+[[destination]]
+label = "app"
+address = "192.0.2.36"
+protocol = "tcp"
+ports = 443
+[ceilings]
+requests = 100
+"#;
+
+/// bn-v362f (review cr-3p5pi7, th-3a0tgo): a project that moves while its
+/// engine starts ends that start, which leaves no lock, socket or marker, and
+/// the next start, where the project is now, works.
+///
+/// The move falls between the read of the pass and its binding to the
+/// project: a store without its project row gets one at the start, and this
+/// test holds the write lock that needs. By then the start has read the pass,
+/// locked the project and opened the store's files.
+#[test]
+fn a_project_that_moves_during_the_start_leaves_nothing_that_stops_the_next() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    for copy in [true, false] {
+        let mut scratch = Scratch::new("[proxy]\nport = 0\n");
+        let old = scratch.project.clone();
+        // As the kernel names it: the temp directory may be behind a link,
+        // and stays so here, where the real path is too long for a socket.
+        let real = old.canonicalize().expect("path");
+        let moved = old.with_file_name("moved");
+        let write_pass = |project: &Path| {
+            std::fs::create_dir_all(project).expect("directory");
+            let pass = project.join("own.pass.toml");
+            std::fs::write(&pass, PASS).expect("pass");
+            std::fs::set_permissions(&pass, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+            pass
+        };
+        // The store is there and up to date before the start under test.
+        drop(ProjectDir::new(&old).acquire("first").expect("a store"));
+        let mut options = scratch.options();
+        options.policy.pass = Some(write_pass(&old));
+
+        let database = ProjectDir::new(&old).db_path();
+        let log = PathBuf::from(format!(
+            "{}-wal",
+            ProjectDir::new(&real).db_path().display()
+        ));
+        let opened = || {
+            let files = std::fs::read_dir("/proc/self/fd").expect("descriptors");
+            files
+                .filter_map(|file| std::fs::read_link(file.ok()?.path()).ok())
+                .filter(|file| *file == log)
+                .count()
+        };
+        let database = rusqlite::Connection::open(database).expect("open");
+        database
+            .execute_batch("DELETE FROM project; BEGIN IMMEDIATE;")
+            .expect("hold the write lock");
+        let own = opened();
+        assert!(own > 0, "no write-ahead log");
+        let start = std::thread::spawn(move || engine::run(options, |_| panic!("must not start")));
+        let bound = Instant::now() + Duration::from_secs(30);
+        while opened() == own {
+            assert!(!start.is_finished(), "ended early: {:?}", start.join());
+            assert!(Instant::now() < bound, "the start never opened the store");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(ProjectDir::new(&old).root_held().expect("probe"));
+        std::fs::rename(&old, &moved).expect("move");
+        if copy {
+            write_pass(&old);
+        }
+        drop(database);
+
+        let err = start.join().expect("start thread").expect_err("refused");
+        assert!(matches!(err, EngineError::Pass(_)), "{err:?}");
+        let message = err.to_string();
+        assert!(
+            message.contains("moved while the engine started"),
+            "{message}"
+        );
+        assert!(
+            message.contains(real.with_file_name("moved").to_str().expect("UTF-8")),
+            "{message}"
+        );
+
+        scratch.project = moved;
+        let now = ProjectDir::new(&scratch.project);
+        assert!(scratch.lock_is_free(), "lock left held");
+        assert!(!now.root_held().expect("probe"), "project left held");
+        assert_eq!(scratch.runtime_files(), Vec::<PathBuf>::new());
+
+        let mut options = scratch.options();
+        options.policy.pass = Some(scratch.project.join("own.pass.toml"));
+        let running = Running::start(options);
+        assert_eq!(running.started.project_root, scratch.project);
+        let mut client = bounded(TcpStream::connect(running.started.listener).expect("connect"));
+        assert!(exchange(&mut client).starts_with(b"HTTP/1.1 403"));
+        drop(client);
+        running.stop();
+        assert!(scratch.lock_is_free(), "lock left held");
+        // What was put at the old path is as it was.
+        let left = std::fs::read_dir(&old).map_or(0, Iterator::count);
+        assert_eq!(left, usize::from(copy));
+    }
+}
+
 #[test]
 fn an_out_of_range_setting_refuses_start_up_with_the_range() {
     let scratch = Scratch::new("[budget]\nwarn-percent = 5\n");

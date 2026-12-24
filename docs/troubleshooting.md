@@ -84,8 +84,12 @@ in the directory it holds, so revoke or edit that one. A copy of it at the old
 path changes nothing in that check. Links inside the project are followed at
 each check. An absolute link to the project's old path would lead to the copy,
 so such a pass counts as unreadable once the project moved, and originated
-traffic stops. A pass outside the project, or one given with a `..` after the
-project directory, is read by its path, and an enforced engine gets its pass
+traffic stops. Request units are charged the same way: to the ledger beside
+the pass in the directory the engine holds, never to a copy's, and also when
+nothing is at the old path. If that ledger cannot be written, the request is
+refused and nothing is sent. A pass counts as inside when its path leads into
+the project: as written, through a link, or with a `..`. A pass outside the
+project is read and charged by its path, and an enforced engine gets its pass
 from its launcher, as before.
 
 The check is made when a command starts. A command, job or script that was

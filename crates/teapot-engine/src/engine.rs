@@ -897,6 +897,10 @@ pub enum EngineError {
     /// unsafe or broken).
     #[error(transparent)]
     Project(#[from] ProjectError),
+    /// The project moved while the engine started, or that cannot be told
+    /// (bn-v362f).
+    #[error(transparent)]
+    Pass(#[from] crate::gate::load::NotAttached),
     /// Start-up recovery failed.
     #[error(transparent)]
     Recovery(#[from] RecoveryError),
@@ -1173,7 +1177,8 @@ pub fn run(
     // keeps the handles open and so is dropped after all that uses them.
     let store = acquired.store_watch()?;
     let own = store.held();
-    gate.read_through(project.root(), &store);
+    // Nothing is bound yet; the engine lock goes with `acquired`.
+    gate.read_through(project.root(), &store)?;
     // bn-6vy: the lock, and later the supervisor and indexer, live here so
     // `proxy capture resume` can reach them; dropped last.
     let control = Arc::new(crate::commands::proxy::EngineControl::new(
@@ -1366,7 +1371,7 @@ pub fn run(
     if let Some(start) = &start_pass {
         let _ = allocator.take_over_noted(&project, &start.path, &start.pass.id);
     }
-    let stopping_allocator = allocator.clone();
+    let (stopping_allocator, stopping_gate) = (allocator.clone(), gate.clone());
     // bn-33l: the window self-stop (`gate::window`).
     let window = crate::gate::window::Window::new(
         gate.clone(),
@@ -2255,9 +2260,11 @@ pub fn run(
                 "request units drawn from the pass and never used are noted for the next engine of this project (hallpass has no refund)"
             );
         }
-        if let Err(error) =
-            crate::allocator::stranded::write(&own, &start.path, &start.pass.id, unused)
-        {
+        // Where the pass is now: the next engine looks for it there (bn-v362f).
+        let pass = stopping_gate
+            .pass_place()
+            .map_or_else(|_| start.path.clone(), |place| place.shown);
+        if let Err(error) = crate::allocator::stranded::write(&own, &pass, &start.pass.id, unused) {
             tracing::warn!(%error, "the unused request units were not noted; they are lost, and `pass show` counts them as spent");
         }
     }
