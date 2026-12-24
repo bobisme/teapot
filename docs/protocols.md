@@ -87,9 +87,13 @@ Known limits:
 - **A hook loaded later.** If no script had a `websocket_message` hook when the
   connection opened, one loaded after that does not apply to the connection.
   Reconnect to have it apply. Intercept rules apply from the next message.
-- **A rule added while a message is on its way.** If teapot was not holding
-  messages when the message began, its first bytes may have gone to the
-  receiver before the connection closes.
+- **A rule added while a message is on its way.** An intercept rule applies to
+  every message that begins after you add it. The message under way passes whole
+  and unpaused, because its first bytes may have gone already. If that message
+  then breaks the protocol or cannot be read, the connection closes after those
+  first bytes. If teapot was holding messages already, for a script's
+  `websocket_message` hook or another rule, the new rule applies to the message
+  under way too.
 
 A host on the impersonate backend does not take WebSockets yet.
 

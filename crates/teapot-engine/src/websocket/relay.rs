@@ -17,6 +17,14 @@
 //! byte moves, the flow is tagged with the reason, and the caller drops both
 //! streams.
 //!
+//! An intercept rule may come while the connection is open. It applies to
+//! every message that begins after it, wherever the reads end: with nothing
+//! held yet, a read ends at its first message boundary, what is before it goes
+//! on, and the hold starts there (bn-3flm1). A message already under way then
+//! goes on whole, since its first bytes may have gone.
+//! Where a hold was there already, for a hook or another rule, the new rule
+//! judges that message too.
+//!
 //! Operator interception runs after Lua and before the write. A pause stops
 //! only that direction, has its own configured deadline, and leaves the
 //! opposite direction live. Shutdown forwards held post-Lua bytes unchanged.
@@ -84,6 +92,7 @@
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::io;
+use std::ops::Range;
 use std::pin::{Pin, pin};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -423,6 +432,10 @@ struct Pump {
     stopped: Option<Violation>,
     /// The stream offset of the first byte of `buf`.
     read_base: u64,
+    /// bn-3flm1: the part of `buf` behind the message boundary where a hold
+    /// must start. The observer has not seen it. What is before it is written
+    /// and recorded first; then the hold starts, and this is the next read.
+    rest: Range<usize>,
     filled: usize,
     written: usize,
     flush: bool,
@@ -501,6 +514,7 @@ impl Pump {
             unsendable: false,
             stopped: None,
             read_base: 0,
+            rest: 0..0,
             filled: 0,
             flush: false,
             buf: early,
@@ -547,13 +561,43 @@ impl Pump {
     /// Shows the observer more of what was read: a bounded amount of work.
     /// Once it has seen it all, the bytes go on to be written or held. True
     /// when a message must be captured before its write.
-    fn feed(&mut self, miss_check: Option<&WebSocketIntercept>) -> bool {
+    ///
+    /// bn-3flm1: where something may cover a message and nothing is held yet,
+    /// the read ends at its first message boundary ([`Self::rest`]). `policy`
+    /// is asked for with the bytes already here (th-2v69kp): a rule that was
+    /// in place before they came must count.
+    fn feed(&mut self, policy: HoldPolicy<'_>) -> bool {
+        // Rules are live. A connection upgraded while interception was
+        // inactive may enter whole-message holding later, but only at a
+        // boundary where no prefix has already gone on unheld.
+        if self.hold.is_none()
+            && self.fed == 0
+            && let Some(limit) = policy.limit
+            && let Some(observer) = &mut self.observer
+            && observer.at_message_boundary()
+        {
+            let from = observer.position();
+            observer.start_tracking();
+            self.hold = Some(Hold {
+                held: Vec::new(),
+                from,
+                open: false,
+                controls: Vec::new(),
+                passing: false,
+                limit,
+            });
+        }
+        let split = self.hold.is_none() && policy.limit.is_some();
         if let Some(observer) = &mut self.observer {
             if self.fed == 0 {
                 self.read_base = observer.position();
             }
-            self.fed += observer.feed_step(&self.buf[self.fed..self.read], &mut self.finding);
-            if self.fed < self.read || observer.unfinished() {
+            self.fed +=
+                observer.feed_step(&self.buf[self.fed..self.read], split, &mut self.finding);
+            if split && self.fed < self.read && observer.at_message_boundary() {
+                self.rest = self.fed..self.read;
+                self.read = self.fed;
+            } else if self.fed < self.read || observer.unfinished() {
                 return false;
             }
         }
@@ -564,7 +608,7 @@ impl Pump {
         self.flush = self.filled > 0;
         // Capture must precede a write that can cancel the relay. The raw
         // bytes stay here until the drain.
-        if self.prepare_rule_misses(miss_check) {
+        if self.prepare_rule_misses(policy.miss_check) {
             return true;
         }
         self.take_read();
@@ -785,6 +829,7 @@ impl Pump {
             && self.out_at == self.out.len()
             && self.written == self.filled
             && !self.feeding()
+            && self.rest.is_empty()
             && !self.flush
             && !self.eof
             && !self.done
@@ -830,6 +875,11 @@ impl Pump {
     /// The stream ended or failed: an open message is captured as
     /// interrupted, and the observer is done.
     fn finish_observer(&mut self) {
+        // bn-3flm1: between messages, and [`Recorder::record_rest`] has the
+        // observer look at what is left.
+        if !self.rest.is_empty() {
+            return;
+        }
         if self.feeding() {
             // Read and not looked at to the end: none of it was written.
             self.found.append(&mut self.finding);
@@ -922,14 +972,14 @@ impl Pump {
         clippy::too_many_lines,
         reason = "the ordered write, pause, drain, shutdown and read state machine is one atomic poll transition"
     )]
-    fn poll<R, W>(
+    fn poll<'p, R, W>(
         &mut self,
         cx: &Cx,
         task: &mut Context<'_>,
         from: &mut R,
         to: &mut W,
         progressed: &mut bool,
-        policy: HoldPolicy<'_>,
+        policy: &dyn Fn() -> HoldPolicy<'p>,
     ) -> Poll<Result<(), (Side, io::Error)>>
     where
         R: AsyncRead + Unpin,
@@ -1081,7 +1131,7 @@ impl Pump {
             }
             if self.feeding() {
                 *progressed = true;
-                if self.feed(policy.miss_check) {
+                if self.feed(policy()) {
                     return Poll::Pending;
                 }
                 if self.feeding() {
@@ -1108,27 +1158,16 @@ impl Pump {
                     Poll::Pending => Poll::Pending,
                 };
             }
-            // Rules are live. A connection upgraded while interception was
-            // inactive may enter whole-message holding later, but only at a
-            // boundary where no prefix has already gone on unheld.
-            if self.hold.is_none()
-                && let Some(limit) = policy.limit
-                && let Some(observer) = &mut self.observer
-                && observer.at_message_boundary()
-            {
-                let from = observer.position();
-                observer.start_tracking();
-                self.hold = Some(Hold {
-                    held: Vec::new(),
-                    from,
-                    open: false,
-                    controls: Vec::new(),
-                    passing: false,
-                    limit,
-                });
-            }
             self.filled = 0;
             self.written = 0;
+            if !self.rest.is_empty() {
+                let rest = std::mem::take(&mut self.rest);
+                self.read = rest.len();
+                self.fed = 0;
+                self.buf.copy_within(rest, 0);
+                *progressed = true;
+                continue;
+            }
             let mut rb = ReadBuf::new(&mut self.buf);
             match Pin::new(&mut *from).poll_read(task, &mut rb) {
                 Poll::Ready(Ok(())) => {
@@ -1286,12 +1325,13 @@ where
             } else {
                 false
             };
-            let policy = rec.hold_policy(&limits);
-            let up_state = up.poll(cx, task, client, server, &mut progressed, policy);
+            // Asked by the pumps once they have the bytes, never before.
+            let policy = || rec.hold_policy(&limits);
+            let up_state = up.poll(cx, task, client, server, &mut progressed, &policy);
             if let Poll::Ready(Err((side, e))) = up_state {
                 return Poll::Ready(Some(failed(side, &e, true)));
             }
-            let down_state = down.poll(cx, task, server, client, &mut progressed, policy);
+            let down_state = down.poll(cx, task, server, client, &mut progressed, &policy);
             if let Poll::Ready(Err((side, e))) = down_state {
                 return Poll::Ready(Some(failed(side, &e, false)));
             }
@@ -1397,6 +1437,10 @@ where
     // as its bytes went.
     rec.settle_unsent(&mut up).await;
     rec.settle_unsent(&mut down).await;
+    if end != WsEnd::Cancelled {
+        rec.record_rest(&mut up).await;
+        rec.record_rest(&mut down).await;
+    }
     if let WsEnd::Revoked(reason) = end {
         rec.tag(reason.tag().to_owned()).await;
     }
@@ -1537,8 +1581,58 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
         }
     }
 
+    /// bn-3flm1: the relay ended while part of a read waited for the part
+    /// before it to be written. Its messages were received and not sent.
+    async fn record_rest(&mut self, pump: &mut Pump) {
+        let mut rest = std::mem::take(&mut pump.rest);
+        if rest.is_empty() {
+            return;
+        }
+        let Some(mut observer) = pump.observer.take() else {
+            return;
+        };
+        let mut found = Vec::new();
+        while !rest.is_empty() || observer.unfinished() {
+            rest.start += observer.feed_step(&pump.buf[rest.clone()], false, &mut found);
+            asupersync::runtime::yield_now().await;
+        }
+        observer.finish(&mut found);
+        let direction = pump.direction;
+        for observed in found {
+            match observed {
+                Observed::Message(captured) => {
+                    let at = self.capture.clock.now_utc();
+                    let message = Self::message(direction, captured, self.seq, at);
+                    self.seq += 1;
+                    self.record(CaptureEvent::WebSocket(Box::new(unsent_message(message))))
+                        .await;
+                }
+                Observed::Unreadable(_, why) => self.tag_unread(direction, why).await,
+                Observed::Stopped(violation) => self.tag_stopped(direction, violation).await,
+            }
+        }
+    }
+
     async fn tag(&mut self, tag: String) {
         self.record(CaptureEvent::Tag(tag)).await;
+    }
+
+    async fn tag_unread(&mut self, direction: WsDirection, why: deflate::Unreadable) {
+        self.tag_once(format!(
+            "{UNREAD_TAG_PREFIX}{}:{}",
+            direction.as_str(),
+            why.code()
+        ))
+        .await;
+    }
+
+    async fn tag_stopped(&mut self, direction: WsDirection, violation: Violation) {
+        self.tag(format!(
+            "{STOPPED_TAG_PREFIX}{}:{}",
+            direction.as_str(),
+            violation.code()
+        ))
+        .await;
     }
 
     /// bn-2nel: a tag a hook asked for, once per flow.
@@ -1583,12 +1677,7 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
             return false;
         }
         let direction = pump.direction;
-        self.tag_once(format!(
-            "{UNREAD_TAG_PREFIX}{}:{}",
-            direction.as_str(),
-            why.code()
-        ))
-        .await;
+        self.tag_unread(direction, why).await;
         let prefix = if self.covered(direction, opcode) {
             CLOSED_UNREAD_TAG_PREFIX
         } else if pump.rewriting {
@@ -1813,12 +1902,7 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
                 }
                 Observed::Stopped(violation) => {
                     tracing::debug!(?direction, %violation, "WebSocket capture stopped for one direction");
-                    self.tag(format!(
-                        "{STOPPED_TAG_PREFIX}{}:{}",
-                        direction.as_str(),
-                        violation.code()
-                    ))
-                    .await;
+                    self.tag_stopped(direction, violation).await;
                     pump.stopped = Some(violation);
                     match self.unparsed(pump, violation).await {
                         Unparsed::Closed => return,
@@ -2588,6 +2672,55 @@ mod hold_tests {
             }
         }
         assert!(frame_bytes(WsDirection::ClientToServer, WsOpcode::Ping, b"x").is_none());
+    }
+
+    /// bn-3flm1: a rule that comes while a read is still being inflated holds
+    /// from the next message in that read. No injection may go in between.
+    #[test]
+    fn a_rule_that_comes_while_a_read_is_inflated_holds_from_the_next_message() {
+        let mut zip = flate2::Compress::new(flate2::Compression::best(), false);
+        let mut zeros = Vec::with_capacity(1 << 16);
+        let long = vec![b' '; 4 * deflate::STEP];
+        zip.compress_vec(&long, &mut zeros, flate2::FlushCompress::Sync)
+            .expect("compress");
+        zeros.truncate(zeros.len() - 4);
+        let mut first =
+            frame_bytes(WsDirection::ServerToClient, WsOpcode::Text, &zeros).expect("frame");
+        first[0] |= 0x40;
+        let next =
+            frame_bytes(WsDirection::ServerToClient, WsOpcode::Text, b"next").expect("frame");
+        let how = deflate::Direction {
+            takeover: true,
+            window_bits: 15,
+        };
+        let observer = Observer::new(WsDirection::ServerToClient, 1 << 20, Reading::Deflate(how));
+        let read = [&first[..], &next, &next].concat();
+        let mut pump = Pump::new(
+            WsDirection::ServerToClient,
+            read.clone(),
+            Some(observer),
+            Some(how),
+            None,
+        );
+        let policy = |limit| HoldPolicy {
+            limit,
+            miss_check: None,
+        };
+        assert!(!pump.feed(policy(None)));
+        assert!(pump.feeding(), "it takes more than one step");
+        while pump.feeding() {
+            assert!(!pump.feed(policy(Some(1 << 20))));
+        }
+        assert_eq!(pump.filled, first.len());
+        assert_eq!(pump.rest, first.len()..read.len());
+        assert_eq!(pump.found.len(), 1, "only the message under way");
+        // As it is once that one is written and recorded.
+        pump.found.clear();
+        pump.written = pump.filled;
+        pump.flush = false;
+        assert!(!pump.injection_boundary());
+        pump.rest = 0..0;
+        assert!(pump.injection_boundary());
     }
 
     #[test]

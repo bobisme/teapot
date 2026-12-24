@@ -385,7 +385,7 @@ fn a_bomb_takes_bounded_steps_and_memory() {
     let mut o = Observer::new(WsDirection::ClientToServer, 1 << 20, deflate(true));
     let (mut out, mut rest, mut steps) = (Vec::new(), &bytes[..], 0);
     while !rest.is_empty() || o.unfinished() {
-        rest = &rest[o.feed_step(rest, &mut out)..];
+        rest = &rest[o.feed_step(rest, false, &mut out)..];
         steps += 1;
     }
     assert!(steps >= 1024, "{steps} steps");

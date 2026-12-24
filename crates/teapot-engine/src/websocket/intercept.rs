@@ -810,6 +810,169 @@ mod tests {
                 assert_eq!(record.completeness, Completeness::Interrupted);
             });
         }
+
+        /// th-2v69kp: a peer whose read puts a rule in place just before it
+        /// returns the read's bytes.
+        struct RuleInRead<'a> {
+            reads: std::collections::VecDeque<Vec<u8>>,
+            rule: Option<(&'a Intercept, Section)>,
+            written: Vec<u8>,
+        }
+
+        impl AsyncRead for RuleInRead<'_> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                out: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                let Some(read) = self.reads.pop_front() else {
+                    return Poll::Ready(Ok(()));
+                };
+                if self.reads.is_empty()
+                    && let Some((intercept, rule)) = self.rule.take()
+                {
+                    intercept.replace(&rule).expect("rule");
+                }
+                out.put_slice(&read);
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncWrite for RuleInRead<'_> {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                data: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.written.extend_from_slice(data);
+                Poll::Ready(Ok(data.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        /// A rule in place before the bytes were read judges every message
+        /// that begins in them: whole reads, and one that also ends the
+        /// message under way.
+        #[test]
+        fn a_rule_that_comes_during_a_read_judges_the_messages_that_begin_in_it() {
+            for direction in [WsDirection::ClientToServer, WsDirection::ServerToClient] {
+                for compressed in [false, true] {
+                    for tail in [false, true] {
+                        check_rule_in_read(direction, compressed, tail);
+                    }
+                }
+            }
+        }
+
+        fn check_rule_in_read(direction: WsDirection, compressed: bool, tail: bool) {
+            let case = format!("{direction:?} compressed={compressed} tail={tail}");
+            let how = crate::websocket::deflate::Direction {
+                takeover: true,
+                window_bits: 15,
+            };
+            let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+            runtime.block_on(async {
+                let cx = Cx::current().expect("task context");
+                let (intercept, websocket, _) = setup(&Section::default());
+                let mut rule = section(4);
+                rule.websocket_rules[0].direction = match direction {
+                    WsDirection::ClientToServer => WebSocketDirection::ClientToServer,
+                    WsDirection::ServerToClient => WebSocketDirection::ServerToClient,
+                };
+                let first = frame_bytes(direction, WsOpcode::Text, b"under way").expect("frame");
+                let covered: &[u8] = b"command=list";
+                let next = if compressed {
+                    let mut zip = crate::websocket::deflate::Deflater::new(how).expect("deflater");
+                    let small = zip.message(covered).await.expect("deflated");
+                    let mut frame = frame_bytes(direction, WsOpcode::Text, &small).expect("frame");
+                    frame[0] |= 0x40;
+                    frame
+                } else {
+                    frame_bytes(direction, WsOpcode::Text, covered).expect("frame")
+                };
+                let (reads, expected) = if tail {
+                    let (start, end) = first.split_at(4);
+                    (vec![start.to_vec(), [end, &next[..]].concat()], first)
+                } else {
+                    (vec![next], Vec::new())
+                };
+                let peer = |rule: Option<(_, _)>, reads: Vec<Vec<u8>>| RuleInRead {
+                    reads: reads.into(),
+                    rule,
+                    written: Vec::new(),
+                };
+                let source = peer(Some((&intercept, rule)), reads);
+                let sink = peer(None, Vec::new());
+                let (mut client, mut server) = match direction {
+                    WsDirection::ClientToServer => (source, sink),
+                    WsDirection::ServerToClient => (sink, source),
+                };
+                let records = Sink {
+                    records: Arc::default(),
+                    accept_batch: true,
+                };
+                let bus = EventBus::new(BusConfig::default(), Arc::new(Counters::default()));
+                let mut recorder = FlowCapture::new(Some(records), Arc::default(), &bus);
+                recorder
+                    .record(
+                        CaptureEvent::Start(Box::new(FlowStart::from_flow(&websocket.flow))),
+                        std::future::pending(),
+                    )
+                    .await;
+                let extensions = if compressed {
+                    crate::websocket::deflate::Answer::Deflate(crate::websocket::deflate::Params {
+                        client: how,
+                        server: how,
+                    })
+                } else {
+                    crate::websocket::deflate::Answer::None
+                };
+                let lease = Lease::never();
+                let mut relay = Box::pin(relay(
+                    &cx,
+                    &mut client,
+                    &mut server,
+                    Early::default(),
+                    Switch::WebSocket { extensions },
+                    WsLimits::default(),
+                    WsCapture {
+                        recorder: &mut recorder,
+                        clock: clock(),
+                        give_up: Duration::from_secs(1),
+                        hooks: None,
+                        intercept: Some(websocket),
+                        injection: None,
+                    },
+                    &lease,
+                ));
+                // The operator drops what is paused.
+                let mut paused = 0;
+                let report = std::future::poll_fn(|task| {
+                    let polled = relay.as_mut().poll(task);
+                    for held in intercept.queue().websocket_list() {
+                        intercept.websocket_drop(held.id).expect("paused");
+                        paused += 1;
+                    }
+                    polled
+                })
+                .await;
+                drop(relay);
+                assert_eq!(report.end, WsEnd::Closed, "{case}");
+                let received = match direction {
+                    WsDirection::ClientToServer => server.written,
+                    WsDirection::ServerToClient => client.written,
+                };
+                assert_eq!(received, expected, "{case}");
+                assert_eq!(paused, 1, "{case}");
+            });
+        }
     }
 
     #[test]

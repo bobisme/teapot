@@ -402,7 +402,7 @@ impl Observer {
     /// However much they inflate to: the relay uses [`Self::feed_step`].
     pub fn feed(&mut self, mut bytes: &[u8], out: &mut Vec<Observed>) {
         while !bytes.is_empty() || self.unfinished() {
-            bytes = &bytes[self.feed_step(bytes, out)..];
+            bytes = &bytes[self.feed_step(bytes, false, out)..];
         }
     }
 
@@ -415,10 +415,21 @@ impl Observer {
 
     /// Feeds from `bytes` until they are used up, or until about
     /// [`deflate::STEP`] bytes were inflated. Returns how many were used.
-    pub fn feed_step(&mut self, mut bytes: &[u8], out: &mut Vec<Observed>) -> usize {
+    ///
+    /// bn-3flm1: with `to_boundary` it also stops at the first message
+    /// boundary, before any byte when it is at one already.
+    pub fn feed_step(
+        &mut self,
+        mut bytes: &[u8],
+        to_boundary: bool,
+        out: &mut Vec<Observed>,
+    ) -> usize {
         let all = bytes.len();
         let mut inflated = 0;
-        while (!bytes.is_empty() || self.unfinished()) && inflated < deflate::STEP {
+        while (!bytes.is_empty() || self.unfinished())
+            && inflated < deflate::STEP
+            && !(to_boundary && self.at_message_boundary())
+        {
             match &mut self.state {
                 State::Stopped => return all,
                 State::Header { buf, have } => {

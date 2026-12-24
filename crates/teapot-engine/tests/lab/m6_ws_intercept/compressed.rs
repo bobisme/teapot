@@ -858,18 +858,35 @@ fn with_a_rule_added(
     pieces: Vec<Vec<u8>>,
     add: Option<usize>,
 ) -> Vec<u8> {
+    let mut rule = section(direction, 8, 10);
+    rule.websocket_rules[0].payload_contains = None;
+    let rule = add.map(|at| (at, rule));
+    with_rule_at(seed, store, LuaEvents::off(), direction, pieces, rule)
+}
+
+/// Sends `pieces` in `direction`, each a write of its own, and puts the rule
+/// in place before the piece it names. Returns what came out on the other
+/// side.
+fn with_rule_at(
+    seed: u64,
+    store: &Store,
+    lua: LuaEvents,
+    direction: WebSocketDirection,
+    pieces: Vec<Vec<u8>>,
+    rule: Option<(usize, Section)>,
+) -> Vec<u8> {
     let net = VirtualNet::new();
     let rules = no_rules();
     let live = rules.clone();
-    let options = opts(store, &rules, LuaEvents::off());
+    let options = opts(store, &rules, lua);
     let feed = move |cx: Cx, mut stream: NetStream| {
-        let (live, pieces) = (live.clone(), pieces.clone());
+        let (live, pieces, rule) = (live.clone(), pieces.clone(), rule.clone());
         async move {
             for (n, piece) in pieces.iter().enumerate() {
-                if Some(n) == add {
-                    let mut section = section(direction, 8, 10);
-                    section.websocket_rules[0].payload_contains = None;
-                    live.replace(&section).expect("rule");
+                if let Some((at, section)) = &rule
+                    && *at == n
+                {
+                    live.replace(section).expect("rule");
                 }
                 stream.write_all(piece).await.expect("piece");
                 sleep(cx.now(), Duration::from_millis(20)).await;
@@ -1303,6 +1320,400 @@ fn an_unfinished_frame_over_the_limit_closes_a_rewriting_direction() {
         assert!(tags.contains(&closed), "{way}: {tags:?}");
         let cut = format!("{UNREAD_TAG_PREFIX}{way}:{CUT_SHORT}");
         assert!(!tags.contains(&cut), "{way}: {tags:?}");
+    }
+}
+
+/// bn-3flm1: a rule that drops the text messages with `secret` in them. It
+/// drops, since a pause that times out would send a held message on after all.
+fn drop_secrets(direction: WebSocketDirection) -> Section {
+    let mut section = section(direction, 8, 10);
+    section.on_timeout = OnTimeout::Drop;
+    section.websocket_rules[0].payload_contains = Some("secret".to_owned());
+    section
+}
+
+/// What a receiver of `direction` reads: each message's opcode and payload,
+/// inflated in one stream. Panics when it is not whole frames that keep the
+/// protocol.
+fn read_by_receiver(direction: WebSocketDirection, wire: &[u8]) -> Vec<(WsOpcode, Vec<u8>)> {
+    use teapot_core::flow::Completeness;
+    use teapot_engine::websocket::deflate::Direction;
+    use teapot_engine::websocket::frames::{Observed, Observer, Reading};
+    let way = if direction == WebSocketDirection::ClientToServer {
+        WsDirection::ClientToServer
+    } else {
+        WsDirection::ServerToClient
+    };
+    let reading = Reading::Deflate(Direction {
+        takeover: true,
+        window_bits: 15,
+    });
+    let mut observer = Observer::new(way, 1 << 20, reading).track();
+    let mut seen = Vec::new();
+    observer.feed(wire, &mut seen);
+    let whole = observer.take_spans().last().map_or(0, |span| span.end);
+    assert_eq!(whole, wire.len() as u64, "a frame is cut: {wire:02x?}");
+    observer.finish(&mut seen);
+    seen.into_iter()
+        .map(|observed| match observed {
+            Observed::Message(m)
+                if m.unreadable.is_none() && m.completeness == Completeness::Complete =>
+            {
+                (m.opcode, m.payload)
+            }
+            other => panic!("{other:?} in {wire:02x?}"),
+        })
+        .collect()
+}
+
+/// bn-3flm1: a rule added to an open connection holds every message that
+/// begins after it, wherever the reads end. Each read here ends `short` bytes
+/// before the end of a message. Before, only `short` 0 held anything. With a
+/// hook teapot holds from the start, so the rule judges the message under way
+/// too.
+#[test]
+fn a_rule_added_later_holds_the_next_message_wherever_reads_end() {
+    let hooks = ScriptHost::load(&[("rewrite", REWRITE)]);
+    let mut seed = 9000;
+    for (direction, way) in BOTH_WAYS {
+        for compressed in [false, true] {
+            let mut zip = Zip::new(TAKEOVER);
+            let texts: Vec<String> = (0..8)
+                .map(|n| {
+                    if n % 3 == 2 {
+                        format!("open {n}")
+                    } else {
+                        format!("secret {n}")
+                    }
+                })
+                .collect();
+            let frames: Vec<Vec<u8>> = texts
+                .iter()
+                .map(|text| {
+                    if compressed {
+                        frame_of(direction, 0xc1, &zip.message(text.as_bytes()))
+                    } else {
+                        frame_of(direction, 0x81, text.as_bytes())
+                    }
+                })
+                .collect();
+            let all = frames.concat();
+            let shortest = frames.iter().map(Vec::len).min().expect("frames");
+            for short in 0..shortest {
+                for hook in [false, true] {
+                    if hook && short > 1 {
+                        continue;
+                    }
+                    let (mut pieces, mut from, mut end) = (Vec::new(), 0, 0);
+                    for frame in &frames {
+                        end += frame.len();
+                        pieces.push(all[from..end - short].to_vec());
+                        from = end - short;
+                    }
+                    pieces.push(all[from..].to_vec());
+                    pieces.retain(|piece| !piece.is_empty());
+                    seed += 1;
+                    let case = format!("{way} compressed={compressed} short={short} hook={hook}");
+                    let mut store = Store::start();
+                    let lua = if hook {
+                        lua_events(&hooks)
+                    } else {
+                        LuaEvents::off()
+                    };
+                    let rule = Some((1, drop_secrets(direction)));
+                    let got = with_rule_at(seed, &store, lua, direction, pieces, rule);
+                    // The first one was under way, or whole, as the rule came.
+                    let held = hook && short > 0;
+                    let passes = |n: usize| (n == 0 && !held) || n % 3 == 2;
+                    let expected: Vec<_> = texts
+                        .iter()
+                        .enumerate()
+                        .filter(|(n, _)| passes(*n))
+                        .map(|(_, text)| (WsOpcode::Text, text.clone().into_bytes()))
+                        .collect();
+                    assert_eq!(read_by_receiver(direction, &got), expected, "{case}");
+                    // Each is stored once, in order, with its own payload.
+                    let stored: Vec<_> = store
+                        .websocket()
+                        .into_iter()
+                        .map(|m| {
+                            let text = String::from_utf8(m.sent).expect("text");
+                            (text, m.completeness, m.provenance)
+                        })
+                        .collect();
+                    let expected: Vec<_> = texts
+                        .iter()
+                        .enumerate()
+                        .map(|(n, text)| {
+                            let how = if passes(n) { "relayed" } else { "dropped" };
+                            (text.clone(), "complete".to_owned(), how.to_owned())
+                        })
+                        .collect();
+                    assert_eq!(stored, expected, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// bn-3flm1: one read with the end of the message under way and more behind
+/// it: control frames, several messages, a Close and what follows it.
+#[test]
+fn a_read_that_ends_the_message_under_way_is_judged_from_there() {
+    let mut seed = 9500;
+    for (direction, way) in BOTH_WAYS {
+        let text = |payload: &str| frame_of(direction, 0x81, payload.as_bytes());
+        let ping = frame_of(direction, 0x89, b"p");
+        let close = frame_of(direction, 0x88, &[3, 232]);
+        let first = text("secret under way");
+        let begun = frame_of(direction, 0x01, b"secret ");
+        let ended = frame_of(direction, 0x80, b"begun");
+        let (a, b, open) = (text("secret a"), text("secret b"), text("open"));
+        // What was read before the rule, the read after it, and what of that
+        // goes on.
+        let cut = first.len() - 3;
+        for (what, before, after, kept) in [
+            (
+                "a ping between",
+                first[..cut].to_vec(),
+                [&first[cut..], &ping, &a, &ping, &open].concat(),
+                [&first[cut..], &ping, &ping, &open].concat(),
+            ),
+            (
+                "several messages",
+                first[..cut].to_vec(),
+                [&first[cut..], &a, &b, &open, &a].concat(),
+                [&first[cut..], &open[..]].concat(),
+            ),
+            (
+                "fragments under way, a ping inside",
+                begun,
+                [&ping[..], &ended, &a, &open].concat(),
+                [&ping[..], &ended, &open].concat(),
+            ),
+            (
+                "a ping under way",
+                ping[..1].to_vec(),
+                [&ping[1..], &a, &open].concat(),
+                [&ping[1..], &open].concat(),
+            ),
+            (
+                "a Close and more",
+                first[..cut].to_vec(),
+                [&first[cut..], &a, &close, &open].concat(),
+                [&first[cut..], &close[..]].concat(),
+            ),
+            (
+                "a Close right behind it",
+                first[..cut].to_vec(),
+                [&first[cut..], &close, &open].concat(),
+                [&first[cut..], &close[..]].concat(),
+            ),
+        ] {
+            seed += 1;
+            let store = Store::start();
+            let rule = Some((1, drop_secrets(direction)));
+            let pieces = vec![before.clone(), after];
+            let got = with_rule_at(seed, &store, LuaEvents::off(), direction, pieces, rule);
+            assert_eq!(got, [before, kept].concat(), "{way}: {what}");
+        }
+    }
+}
+
+/// The connection ends while the end of the client's message under way waits
+/// to be written. `behind` came in the same read. Returns the stored messages'
+/// payloads with what became of them, and the flow's tags.
+fn ended_with_a_rest(seed: u64, behind: &[u8]) -> (Vec<(String, String)>, Vec<String>) {
+    let way = BOTH_WAYS[0].0;
+    let first = frame_of(way, 0x81, b"under way");
+    let cut = first.len() - 3;
+    let head = {
+        let net = VirtualNet::new();
+        quiet_origin(&net, TAKEOVER, Vec::new());
+        let store = Store::start();
+        let options = opts(&store, &no_rules(), LuaEvents::off());
+        send(seed, &net, options, Vec::new());
+        at_origin(&net).0.len()
+    };
+    let net = VirtualNet::new();
+    quiet_origin(&net, TAKEOVER, Vec::new());
+    let taken = u64::try_from(head + cut).expect("small");
+    net.fault_dialer(
+        addr(ORIGIN),
+        FaultPlan::new().write(DirPlan::new().stall_at(taken, Duration::from_secs(60))),
+    );
+    let mut store = Store::start();
+    let rules = no_rules();
+    let live = rules.clone();
+    let gate = SandboxGate::new();
+    gate.open();
+    let mut options = opts(&store, &rules, LuaEvents::off());
+    options.sandbox = Some(gate.clone());
+    let start = first[..cut].to_vec();
+    let read = [&first[cut..], behind].concat();
+    run(seed, &net, options, move |cx, net| async move {
+        let mut stream = upgraded(&net).await;
+        stream.write_all(&start).await.expect("start");
+        sleep(cx.now(), Duration::from_millis(20)).await;
+        live.replace(&drop_secrets(way)).expect("rule");
+        stream.write_all(&read).await.expect("the rest");
+        sleep(cx.now(), Duration::from_millis(100)).await;
+        gate.close();
+        let _ = stream.read_to_end(&mut Vec::new()).await;
+    });
+    assert_eq!(at_origin(&net).1, first[..cut]);
+    let stored = store
+        .websocket()
+        .into_iter()
+        .map(|m| (String::from_utf8_lossy(&m.sent).into_owned(), m.provenance))
+        .collect();
+    (stored, tags(&mut store))
+}
+
+/// bn-3flm1: the messages behind the one under way were received and never
+/// sent, and are stored so. th-142i4d: what could not be read or parsed there
+/// is tagged as it is anywhere else.
+#[test]
+fn what_waits_behind_the_message_under_way_is_stored_when_the_relay_ends_first() {
+    let way = BOTH_WAYS[0].0;
+    let secret = frame_of(way, 0x81, b"secret");
+    let broken = frame_of(way, 0x83, b"no such opcode");
+    let corrupt = frame_of(way, 0xc1, &[0xff; 12]);
+    for (seed, behind, tag) in [
+        (9600, secret.clone(), None),
+        (
+            9601,
+            [&secret[..], &broken].concat(),
+            Some(format!(
+                "{STOPPED_TAG_PREFIX}client_to_server:unknown-opcode"
+            )),
+        ),
+        (
+            9602,
+            [&secret[..], &corrupt].concat(),
+            Some(format!("{UNREAD_TAG_PREFIX}client_to_server:corrupt")),
+        ),
+    ] {
+        let (stored, tags) = ended_with_a_rest(seed, &behind);
+        assert_eq!(stored[0].0, "under way", "{tag:?}");
+        assert_eq!(stored[1], ("secret".to_owned(), "dropped".to_owned()));
+        assert!(stored[2..].iter().all(|(_, how)| how == "dropped"));
+        let of_the_rest: Vec<_> = tags
+            .into_iter()
+            .filter(|t| t.starts_with("websocket-"))
+            .collect();
+        assert_eq!(of_the_rest, Vec::from_iter(tag));
+    }
+}
+
+/// One message of the property below.
+#[derive(Debug, Clone)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts of a generated message"
+)]
+struct Sent {
+    text: bool,
+    secret: bool,
+    compressed: bool,
+    fragments: usize,
+    ping: bool,
+}
+
+fn sent_message() -> impl proptest::strategy::Strategy<Value = Sent> {
+    use proptest::prelude::{Strategy, any};
+    (
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        1_usize..4,
+        any::<bool>(),
+    )
+        .prop_map(|(text, secret, compressed, fragments, ping)| Sent {
+            text,
+            secret,
+            compressed,
+            fragments,
+            ping,
+        })
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig {
+        failure_persistence: None,
+        ..proptest::prelude::ProptestConfig::with_cases(64)
+    })]
+
+    /// bn-3flm1: whatever is sent, however it is split and whenever the rule
+    /// comes, the rule judges every message that begins after it, and the
+    /// receiver reads all the others whole, in order, with every ping.
+    #[test]
+    fn a_rule_added_at_any_moment_judges_every_message_that_begins_after_it(
+        messages in proptest::collection::vec(sent_message(), 2..9),
+        sizes in proptest::collection::vec(1_usize..70, 1..6),
+        moment in 0_usize..24,
+        client in proptest::prelude::any::<bool>(),
+        seed in 0_u64..1000,
+    ) {
+        let direction = BOTH_WAYS[usize::from(!client)].0;
+        let mut zip = Zip::new(TAKEOVER);
+        let mut wire = Vec::new();
+        // Where each message begins, what it says, and whether the rule is
+        // about it. A ping comes before the last fragment, or before the
+        // message when it has only one.
+        let mut sent = Vec::new();
+        for (n, m) in messages.iter().enumerate() {
+            let payload = format!("{} {n} and some more", if m.secret { "secret" } else { "open" });
+            let body = if m.compressed {
+                zip.message(payload.as_bytes())
+            } else {
+                payload.clone().into_bytes()
+            };
+            let ping = frame_of(direction, 0x89, b"ping");
+            if m.ping && m.fragments == 1 {
+                sent.push((wire.len(), WsOpcode::Ping, b"ping".to_vec(), false));
+                wire.extend(&ping);
+            }
+            let begins = wire.len();
+            let parts: Vec<&[u8]> = body.chunks(body.len().div_ceil(m.fragments)).collect();
+            for (k, part) in parts.iter().enumerate() {
+                let last = k + 1 == parts.len();
+                if m.ping && m.fragments > 1 && last {
+                    sent.push((wire.len(), WsOpcode::Ping, b"ping".to_vec(), false));
+                    wire.extend(&ping);
+                }
+                let opcode = match (k, m.text) {
+                    (0, true) => 1,
+                    (0, false) => 2,
+                    _ => 0,
+                };
+                let rsv = if k == 0 && m.compressed { 0x40 } else { 0 };
+                let fin = if last { 0x80 } else { 0 };
+                wire.extend(frame_of(direction, fin | rsv | opcode, part));
+            }
+            let opcode = if m.text { WsOpcode::Text } else { WsOpcode::Binary };
+            sent.push((begins, opcode, payload.into_bytes(), m.text && m.secret));
+        }
+        let (mut pieces, mut at) = (Vec::new(), 0);
+        for size in sizes.iter().cycle() {
+            if at == wire.len() {
+                break;
+            }
+            let end = (at + size).min(wire.len());
+            pieces.push(wire[at..end].to_vec());
+            at = end;
+        }
+        let moment = moment % pieces.len();
+        let before: usize = pieces[..moment].iter().map(Vec::len).sum();
+        let expected: Vec<_> = sent
+            .into_iter()
+            .filter(|(begins, _, _, covered)| !covered || *begins < before)
+            .map(|(_, opcode, payload, _)| (opcode, payload))
+            .collect();
+        let store = Store::start();
+        let rule = Some((moment, drop_secrets(direction)));
+        let got = with_rule_at(seed, &store, LuaEvents::off(), direction, pieces, rule);
+        proptest::prop_assert_eq!(read_by_receiver(direction, &got), expected);
     }
 }
 
