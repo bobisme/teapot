@@ -1058,6 +1058,225 @@ fn continuation_window_and_overhead_limits_refuse_their_floods() {
     );
 }
 
+/// The complete frames in `wire`, as (type, flags, stream id, payload).
+fn wire_frames(mut wire: &[u8]) -> Vec<(u8, u8, u32, Vec<u8>)> {
+    let mut frames = Vec::new();
+    while !wire.is_empty() {
+        let len = usize::from(wire[0]) << 16 | usize::from(wire[1]) << 8 | usize::from(wire[2]);
+        let stream_id = u32::from_be_bytes([wire[5], wire[6], wire[7], wire[8]]);
+        frames.push((wire[3], wire[4], stream_id, wire[9..9 + len].to_vec()));
+        wire = &wire[9 + len..];
+    }
+    frames
+}
+
+/// The most a peer sends in [`receive_with_window`].
+const MOST_SENT: usize = 80 * 1024;
+
+/// bn-d4zby: drives `role` with a receive window of `window` against a peer
+/// that sends as much of it on stream 1 as [`MOST_SENT`] allows, without
+/// waiting for more credit, and returns what the driver wrote and how
+/// much DATA it took.
+async fn receive_with_window(role: Role, window: u32) -> Result<(Vec<u8>, usize), BoxError> {
+    let head = match role {
+        Role::Server => hpack(&headers("/large-window")),
+        Role::Client => hpack(&response_headers()),
+    };
+    let mut frames = vec![Frame::Headers(HeadersFrame::new(1, head, false, true))];
+    let body = vec![0; (window as usize).min(MOST_SENT)];
+    let mut chunks = body.chunks(16 * 1024).peekable();
+    while let Some(chunk) = chunks.next() {
+        let data = Bytes::copy_from_slice(chunk);
+        frames.push(Frame::Data(DataFrame::new(
+            1,
+            data,
+            chunks.peek().is_none(),
+        )));
+    }
+    let limits = Limits {
+        initial_window_bytes: window,
+        ..Limits::default()
+    };
+    let clock = LabClock::default().shared();
+    let recorder = TraceRecorder::default();
+    let mut driver = match role {
+        Role::Server => {
+            let stream = FixedDuplex::new(server_input(frames), false);
+            Driver::server(stream, limits, clock, recorder, AllowAll)
+        }
+        Role::Client => {
+            let stream = FixedDuplex::new(client_input(frames), false);
+            let mut driver = Driver::client(stream, limits, clock, recorder, AllowAll);
+            driver.open_stream(headers("/large-window"), true).await?;
+            driver
+        }
+    };
+    let mut taken = 0;
+    while let Some(event) = driver.next_event().await? {
+        if let Event::BodyChunk { bytes, .. } = event {
+            taken += bytes.len();
+        }
+    }
+    Ok((driver.into_parts().0.output, taken))
+}
+
+/// Sends DATA on stream 1 while the peer's credit lasts, up to
+/// [`MOST_SENT`] bytes in all.
+async fn send_while_credit_lasts(
+    peer: &mut Driver<FixedDuplex, TraceRecorder, AllowAll>,
+    sent: &mut usize,
+) -> Result<(), BoxError> {
+    loop {
+        let size = peer.available_send_capacity(1).min(MOST_SENT - *sent);
+        if size == 0 {
+            return Ok(());
+        }
+        peer.send_data(1, Bytes::from(vec![0; size]), false).await?;
+        *sent += size;
+    }
+}
+
+/// The DATA bytes, up to [`MOST_SENT`], that a peer can send on stream 1 when
+/// it has read `wire` from a driver of `role` and gets no more credit.
+async fn peer_sends(role: Role, wire: Vec<u8>) -> Result<usize, BoxError> {
+    let stream = FixedDuplex::new(wire, false);
+    let clock = LabClock::default().shared();
+    let recorder = TraceRecorder::default();
+    let limits = Limits::default();
+    let mut sent = 0;
+    let mut peer = match role {
+        Role::Server => Driver::client(stream, limits, clock, recorder, AllowAll),
+        Role::Client => Driver::server(stream, limits, clock, recorder, AllowAll),
+    };
+    peer.enable_bounded_streaming();
+    if role == Role::Server {
+        peer.open_stream(headers("/large-window"), false).await?;
+        send_while_credit_lasts(&mut peer, &mut sent).await?;
+    }
+    while let Some(event) = peer.next_event().await? {
+        match event {
+            Event::ConnectionEnd(_) => break,
+            Event::Head { .. } => peer.send_headers(1, response_headers(), false).await?,
+            _ => {}
+        }
+        send_while_credit_lasts(&mut peer, &mut sent).await?;
+    }
+    Ok(sent)
+}
+
+fn assert_settings_then_window(role: Role) {
+    for window in [65_535, 65_536, 0x7fff_ffff] {
+        let name = format!("{role:?} with {window}");
+        let allowed = (window as usize).min(MOST_SENT);
+        let mut config = LabConfig::new(0xd42b).worker_count(1).max_steps(100_000);
+        config.auto_advance_time = true;
+        let (run, report) =
+            run_async_under_lab_with_config(config.clone(), move |_cx| async move {
+                receive_with_window(role, window).await
+            });
+        assert!(report.quiescent, "{name}: {report:?}");
+        let (wire, taken) = run.unwrap_or_else(|error| panic!("{name}: {error}"));
+        let (preface, wire) = wire.split_at(match role {
+            Role::Server => 0,
+            Role::Client => CLIENT_PREFACE.len(),
+        });
+        let frames = wire_frames(wire);
+        let (kind, flags, stream_id, settings) = &frames[0];
+        assert_eq!(
+            (*kind, *flags, *stream_id),
+            (0x4, 0, 0),
+            "{name}: SETTINGS first"
+        );
+        let mut opening = preface.len() + 9 + settings.len();
+        if window > 65_535 {
+            let update = (0x8, 0, 0, (window - 65_535).to_be_bytes().to_vec());
+            assert_eq!(frames[1], update, "{name}: the window update second");
+            opening += 9 + 4;
+        } else {
+            assert_ne!(frames[1].0, 0x8, "{name}: nothing to raise");
+        }
+        assert_eq!(taken, allowed, "{name}: the driver took all DATA");
+
+        // The peer reads the opening frames only: a later update adds credit.
+        let mut read = [preface, wire].concat();
+        read.truncate(opening);
+        read.extend(encoded(&Frame::Settings(SettingsFrame::ack())));
+        if role == Role::Client {
+            let head = hpack(&headers("/large-window"));
+            read.extend(encoded(&Frame::Headers(HeadersFrame::new(
+                1, head, true, true,
+            ))));
+        }
+        let (run, report) = run_async_under_lab_with_config(config, move |_cx| async move {
+            peer_sends(role, read).await
+        });
+        assert!(report.quiescent, "{name}: {report:?}");
+        let sent = run.unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(sent, allowed, "{name}: what the peer can send at once");
+    }
+}
+
+#[test]
+fn a_server_sends_settings_first_and_the_window_update_next() {
+    assert_settings_then_window(Role::Server);
+}
+
+#[test]
+fn a_client_sends_settings_first_and_the_window_update_next() {
+    assert_settings_then_window(Role::Client);
+}
+
+#[test]
+fn a_window_that_cannot_be_raised_ends_the_connection() {
+    for role in [Role::Server, Role::Client] {
+        let (run, report) =
+            run_async_under_lab_with_config(LabConfig::new(0xd42c), move |_cx| async move {
+                let limits = Limits {
+                    initial_window_bytes: 0x8000_0000,
+                    ..Limits::default()
+                };
+                let clock = LabClock::default().shared();
+                let recorder = TraceRecorder::default();
+                let mut driver = match role {
+                    Role::Server => {
+                        let stream = FixedDuplex::new(server_input([]), false);
+                        Driver::server(stream, limits, clock, recorder, AllowAll)
+                    }
+                    Role::Client => {
+                        let stream = FixedDuplex::new(client_input([]), false);
+                        Driver::client(stream, limits, clock, recorder, AllowAll)
+                    }
+                };
+                let error = driver.handshake().await.expect_err("window above 31 bits");
+                let (stream, recorder, _) = driver.into_parts();
+                Ok::<_, BoxError>((error, stream.output, recorder))
+            });
+        assert!(report.quiescent, "{role:?}: {report:?}");
+        let (error, output, recorder) = run.expect("run");
+        assert!(
+            matches!(
+                error,
+                DriverError::LocalProtocol {
+                    code: ErrorCode::FlowControlError,
+                    ..
+                }
+            ),
+            "{role:?}: {error}"
+        );
+        assert!(
+            matches!(&recorder.end, Some(ConnectionEnd::Interrupted { reason })
+                if reason.contains("receive window")),
+            "{role:?}: {:?}",
+            recorder.end
+        );
+        let preface: &[u8] = match role {
+            Role::Server => b"",
+            Role::Client => CLIENT_PREFACE,
+        };
+        assert_eq!(output, preface, "{role:?}: no frame was sent");
+    }
+}
+
 #[test]
 fn continuation_silence_uses_the_cx_timer_and_records_the_reason() {
     let limits = Limits {

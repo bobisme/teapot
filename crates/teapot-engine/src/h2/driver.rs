@@ -623,8 +623,6 @@ where
             rst_window_ms: 1_000,
         });
         connection.set_malformed_header_isolation(true);
-        let connection_window = limits.initial_window_bytes.max(65_535);
-        let _ = connection.set_initial_connection_recv_window(connection_window);
         let reader = raw::FrameReader::new(settings.max_frame_size);
         Self {
             stream,
@@ -1509,7 +1507,23 @@ where
         }
         self.connection.queue_initial_settings();
         self.started = true;
+        self.raise_connection_window()?;
         self.flush_with(deadline, None).await
+    }
+
+    /// Raises the connection's receive window to the configured size.
+    ///
+    /// This queues a `WINDOW_UPDATE`, so it comes after the initial SETTINGS,
+    /// which must be the first frame (RFC 9113 section 3.4, bn-d4zby).
+    fn raise_connection_window(&mut self) -> Result<(), DriverError> {
+        let window = self.limits.initial_window_bytes.max(65_535);
+        if let Err(error) = self.connection.set_initial_connection_recv_window(window) {
+            self.terminate(&ConnectionEnd::Interrupted {
+                reason: format!("raising the connection receive window: {}", error.message),
+            })?;
+            return Err(local_protocol(error));
+        }
+        Ok(())
     }
 
     async fn write_client_preface(
