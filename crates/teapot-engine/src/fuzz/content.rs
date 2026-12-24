@@ -33,6 +33,7 @@
 
 use std::collections::BTreeSet;
 
+use teapot_core::codec::head::TargetForm;
 use teapot_core::flow::{
     Destination, FlowId, Headers, HttpVersion, Request, RequestLine, Scheme, Timing, WireBytes,
 };
@@ -189,9 +190,10 @@ pub fn directory_of_url(url: &Url) -> Result<String, BuildError> {
 /// [`BuildError::Directory`]: a target that is not a path (`*`, an
 /// authority) or holds bytes a request line cannot.
 pub fn directory_of_target(target: &str) -> Result<String, BuildError> {
-    let rest = target.split_once("://").map_or(target, |(_, after)| {
-        after.find('/').map_or("", |at| &after[at..])
-    });
+    // Only an absolute form has an authority to drop: a URL in the query of
+    // `/a/r?u=https://x/y` is no part of the directory (bn-32x2b).
+    let rest = TargetForm::after_authority(target.as_bytes())
+        .map_or(target, |rest| &target[target.len() - rest.len()..]);
     let path = rest.split(['?', '#']).next().unwrap_or("");
     let end = path
         .rfind('/')

@@ -42,6 +42,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use teapot_core::codec::head::TargetForm;
 use teapot_core::correlate::{self, Exchange};
 use teapot_core::macros::{Body, Macro, Step};
 use teapot_core::shape::{Input, Location, params};
@@ -144,12 +145,11 @@ fn produced_by_file(step: &Step, location: Location, name: &str) -> bool {
 
 /// The path of a `Location` value: no scheme, authority, query or fragment.
 fn path_of(location: &[u8]) -> String {
-    let text = String::from_utf8_lossy(location);
-    let rest = text.split_once("://").map_or_else(
-        || text.as_ref(),
-        |(_, after)| after.find('/').map_or("", |i| &after[i..]),
-    );
-    rest.split(['?', '#']).next().unwrap_or_default().to_owned()
+    // Only an absolute URL has an authority to drop, not one that carries a
+    // URL in its query (`/login?next=https://x/y`, bn-32x2b).
+    let rest = TargetForm::after_authority(location).unwrap_or(location);
+    let text = String::from_utf8_lossy(rest);
+    text.split(['?', '#']).next().unwrap_or_default().to_owned()
 }
 
 fn redirect_path(l: &Loaded) -> Option<String> {
@@ -416,6 +416,9 @@ mod tests {
         assert_eq!(path_of(b"https://shop.test:8443/done?t=1"), "/done");
         assert_eq!(path_of(b"https://shop.test"), "");
         assert_eq!(path_of(b"/a/b"), "/a/b");
+        assert_eq!(path_of(b"/login?next=https://shop.test/pay"), "/login");
+        assert_eq!(path_of(b"login?next=https://shop.test/pay"), "login");
+        assert_eq!(path_of(b"https://shop.test?next=/pay"), "");
     }
 
     #[test]

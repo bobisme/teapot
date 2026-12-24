@@ -570,6 +570,29 @@ proptest! {
 /// bn-wgw2: only an absolute-form target has an authority, and the form is
 /// decided before anything is searched for `://`.
 #[test]
+fn only_an_absolute_form_target_has_something_after_its_authority() {
+    for (target, after) in [
+        (
+            "https://shop.test:8443/x?u=http://y/z",
+            Some("/x?u=http://y/z"),
+        ),
+        ("http://shop.test?u=http://y/z", Some("?u=http://y/z")),
+        ("http://shop.test", Some("")),
+        ("/r?u=http://y/z", None),
+        ("/go/http://y/z", None),
+        ("*", None),
+        ("shop.test:443", None),
+        ("urn:x", None),
+    ] {
+        assert_eq!(
+            TargetForm::after_authority(target.as_bytes()),
+            after.map(str::as_bytes),
+            "{target}"
+        );
+    }
+}
+
+#[test]
 fn only_an_absolute_form_target_has_an_authority() {
     let parts = |t: &str| {
         TargetForm::absolute_parts(t.as_bytes()).map(|(s, a)| {

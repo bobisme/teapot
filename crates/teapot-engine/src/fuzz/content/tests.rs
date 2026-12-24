@@ -89,6 +89,8 @@ fn a_directory_is_read_from_a_url_and_from_a_recorded_target() {
     assert_eq!(target("/app/vuln/").as_deref(), Ok("/app/vuln/"));
     assert_eq!(target("/index.html").as_deref(), Ok("/"));
     assert_eq!(target("http://h:8080/a/b/c?q=/z#f").as_deref(), Ok("/a/b/"));
+    assert_eq!(target("/a/r?u=https://x/y").as_deref(), Ok("/a/"));
+    assert_eq!(target("http://h/a/r?u=https://x/y").as_deref(), Ok("/a/"));
     assert!(target("http://h").is_err(), "an authority is no path");
     assert!(target("*").is_err());
     assert!(target("host:443").is_err());

@@ -125,6 +125,16 @@ impl TargetForm {
         Some((&target[..scheme], &rest[..end]))
     }
 
+    /// What follows the authority of an absolute-form target (its path,
+    /// query and fragment, maybe empty), or `None` when
+    /// [`absolute_parts`](Self::absolute_parts) names no authority: a URL
+    /// inside the path or query of another form is not one (bn-32x2b).
+    #[must_use]
+    pub fn after_authority(target: &[u8]) -> Option<&[u8]> {
+        let (scheme, authority) = Self::absolute_parts(target)?;
+        Some(&target[scheme.len() + "://".len() + authority.len()..])
+    }
+
     /// The target an origin is sent for an absolute-form target, given what
     /// follows its authority: `*` for an OPTIONS with nothing there (RFC
     /// 9112 3.2.4, a server-wide request), else the origin form, with the

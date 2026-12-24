@@ -3,7 +3,8 @@
 //!
 //! [`apply`] sets the request's destination and makes the request say so:
 //! the `Host` header becomes the new authority (the default port left out),
-//! and an absolute-form target gets the new scheme and authority. Leaving the
+//! and an absolute-form target gets the new scheme and authority (any other
+//! target stays as it is, a URL in its path or query too). Leaving the
 //! old `Host` would put a name on the wire that is not the destination's,
 //! which the gate refuses (`destination-disagrees`) and a server may route
 //! by.
@@ -21,6 +22,7 @@
 //!
 //! Owner: bn-g4f.
 
+use teapot_core::codec::head::TargetForm;
 use teapot_core::flow::{Destination, Scheme, WireBytes};
 
 use crate::pipeline::stage::RequestEdit;
@@ -48,18 +50,12 @@ pub fn authority(destination: &Destination) -> String {
 /// Sends the request to `to` (module docs).
 pub fn apply(edit: &mut RequestEdit<'_>, to: &Destination) {
     let authority = authority(to);
-    if let Some(line) = edit.line_mut() {
-        let target = line.target.as_bytes();
-        if let Some(at) = target.windows(3).position(|w| w == b"://") {
-            let rest = &target[at + 3..];
-            let path_at = rest
-                .iter()
-                .position(|b| matches!(b, b'/' | b'?' | b'#'))
-                .unwrap_or(rest.len());
-            let mut new = format!("{}://{authority}", to.scheme).into_bytes();
-            new.extend_from_slice(&rest[path_at..]);
-            line.target = WireBytes(new);
-        }
+    if let Some(line) = edit.line_mut()
+        && let Some(rest) = TargetForm::after_authority(line.target.as_bytes())
+    {
+        let mut new = format!("{}://{authority}", to.scheme).into_bytes();
+        new.extend_from_slice(rest);
+        line.target = WireBytes(new);
     }
     edit.headers_mut().set(b"Host", authority.into_bytes());
     edit.set_destination(to.clone());

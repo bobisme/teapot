@@ -891,6 +891,60 @@ to = "http://staging.example.test"
     }
 }
 
+/// bn-32x2b: only the authority of an absolute-form target is the
+/// destination's; a URL in the path or query stays as the client sent it.
+#[test]
+fn map_remote_keeps_a_url_inside_the_path_or_query() {
+    const CASES: [(&str, &str); 5] = [
+        ("GET /r?u=https://x/y", "GET /r?u=https://x/y"),
+        ("GET /go/http://x/y", "GET /go/http://x/y"),
+        (
+            "GET http://app.example.test/r?u=https://x/y",
+            "GET /r?u=https://x/y",
+        ),
+        (
+            "GET http://app.example.test?u=https://x/y",
+            "GET /?u=https://x/y",
+        ),
+        ("OPTIONS *", "OPTIONS *"),
+    ];
+    let rules = r#"
+[[rules]]
+name = "staging"
+kind = "map-remote"
+filter = "host:app.example.test"
+to = "http://staging.example.test"
+"#;
+    let (ran, net) = run(
+        8,
+        &Setup::bound(scope(&[APP, STAGING]), RelayPolicy::Block, rules),
+        |_cx, ctl| async move {
+            let mut out = Vec::new();
+            for (line, _) in CASES {
+                let wire = format!("{line} HTTP/1.1\r\nHost: {APP}\r\n\r\n");
+                out.push(send(ctl.client(), wire.as_bytes()).await);
+            }
+            out
+        },
+    );
+    for reply in ran.out {
+        assert_eq!(reply.expect("reply").body, "staged");
+    }
+    net.assert_untouched(sock(APP_IP, 80));
+    let seen = net.handle(sock(STAGING_IP, 80)).requests();
+    let lines: Vec<String> = seen
+        .iter()
+        .map(|seen| {
+            let head = String::from_utf8_lossy(&seen.head);
+            head.split(" HTTP/1.1")
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(lines, CASES.map(|(_, sent)| sent));
+}
+
 #[test]
 fn content_only_draws_nothing_and_a_host_change_draws_one() {
     // Decided for bn-g4f (notes/m2-rules.md): a header rule that changes
