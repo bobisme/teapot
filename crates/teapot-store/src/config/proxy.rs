@@ -24,7 +24,7 @@
 //! h2-max-continuation-frames = 64       # after the initial HEADERS frame
 //! h2-initial-window-bytes = 65535       # per-stream receive window
 //! h2-continuation-timeout-ms = 5000     # unfinished header-block silence
-//! h2-max-overhead-frames = 1024         # unsolicited control/empty frames
+//! h2-max-overhead-frames = 1024         # control/empty frames beyond the requests' own
 //! mode = "regular"           # or "reverse:https://host", "upstream:http://host:3128", "socks5"
 //! socks = true               # accept SOCKS5 greetings on the regular listener
 //! auto-passthrough = false   # pass a pinned client's out-of-scope host through by itself
@@ -141,7 +141,7 @@ pub const DEFAULT_H2_MAX_CONTINUATION_FRAMES: u32 = 64;
 pub const DEFAULT_H2_INITIAL_WINDOW_BYTES: u32 = 65_535;
 /// Default silence allowed while a CONTINUATION sequence is unfinished.
 pub const DEFAULT_H2_CONTINUATION_TIMEOUT: Duration = Duration::from_secs(5);
-/// Default unsolicited-control/empty-frame budget for one connection.
+/// Default of unpaid control and empty frames for one connection.
 pub const DEFAULT_H2_MAX_OVERHEAD_FRAMES: u32 = 1024;
 /// RFC 7540's largest legal flow-control window.
 pub const MAX_H2_WINDOW_BYTES: u32 = 0x7fff_ffff;
@@ -207,7 +207,8 @@ pub struct Proxy {
     pub h2_initial_window_bytes: Option<u32>,
     /// Milliseconds an incomplete header block may remain idle.
     pub h2_continuation_timeout_ms: Option<u64>,
-    /// Unsolicited SETTINGS/PING/PRIORITY/unknown and empty DATA budget.
+    /// Unsolicited SETTINGS, PING, PRIORITY, `WINDOW_UPDATE`, unknown and empty
+    /// DATA frames accepted beyond what requests, DATA and time pay for.
     pub h2_max_overhead_frames: Option<u32>,
     /// The listener mode: `regular` (the default), `reverse:<url>` or
     /// `upstream:<url>` (bn-ouw4). Kept as written; [`Proxy::settings`]
@@ -398,7 +399,7 @@ impl Section for Proxy {
             "integer",
             Some("1024"),
             AtStart,
-            "Unsolicited HTTP/2 control and empty-frame budget per connection",
+            "HTTP/2 control and empty frames accepted beyond what requests, data and time allow",
         )
         .range(1, 1_000_000),
         KeyInfo::new(
@@ -484,7 +485,7 @@ pub struct ProxySettings {
     pub h2_initial_window_bytes: u32,
     /// Silence allowed while a CONTINUATION sequence is unfinished.
     pub h2_continuation_timeout: Duration,
-    /// Unsolicited control/empty-frame budget for one connection.
+    /// Unpaid control and empty frames accepted on one connection.
     pub h2_max_overhead_frames: u32,
     /// The listener mode (bn-ouw4), [`Mode::Regular`] when unset.
     pub mode: Mode,

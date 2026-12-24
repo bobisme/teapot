@@ -722,6 +722,7 @@ impl<R: Resolve + 'static, D: Dial> Relay<'_, R, D> {
                     let request = request.into();
                     if self.flights.len() < self.limits.max_concurrent_streams as usize {
                         self.open(stream_id, request);
+                        driver.request_accepted();
                     } else {
                         // A closed stream can still occupy an exchange slot while
                         // its capture settles. Keep processing frames while the
@@ -825,6 +826,7 @@ impl<R: Resolve + 'static, D: Dial> Relay<'_, R, D> {
                 }
                 if let Some((id, request)) = self.pending.pop_first() {
                     self.open(id, request);
+                    driver.request_accepted();
                 }
                 Ok(())
             }

@@ -17,10 +17,10 @@ use std::time::Duration;
 use asupersync::bytes::{Bytes, BytesMut};
 use asupersync::http::h2::connection::CLIENT_PREFACE;
 use asupersync::http::h2::frame::{
-    ContinuationFrame, DataFrame, HeadersFrame, PingFrame, RstStreamFrame, SettingsFrame,
-    WindowUpdateFrame,
+    ContinuationFrame, DataFrame, HeadersFrame, PingFrame, PriorityFrame, PrioritySpec,
+    RstStreamFrame, SettingsFrame, WindowUpdateFrame,
 };
-use asupersync::http::h2::{ErrorCode, Frame, Header, HpackEncoder};
+use asupersync::http::h2::{ErrorCode, Frame, Header, HpackEncoder, Setting};
 use asupersync::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use asupersync::lab::{LabConfig, LabRunReport, run_async_under_lab_with_config};
 use asupersync::net::tcp::VirtualTcpStream;
@@ -1056,6 +1056,274 @@ fn continuation_window_and_overhead_limits_refuse_their_floods() {
         overhead,
         ErrorCode::EnhanceYourCalm,
     );
+}
+
+/// What `frames` bring a server driver that answers each request at once: the
+/// requests it saw and how the connection ended.
+fn answered(frames: Vec<Frame>, limits: Limits) -> (usize, ConnectionEnd) {
+    served(frames, limits, true)
+}
+
+/// [`answered`], or with every request refused by the adapter.
+fn served(frames: Vec<Frame>, limits: Limits, accept: bool) -> (usize, ConnectionEnd) {
+    let mut config = LabConfig::new(0x1f0f).worker_count(1).max_steps(10_000_000);
+    config.auto_advance_time = true;
+    let (run, report) = run_async_under_lab_with_config(config, move |_cx| async move {
+        let stream = FixedDuplex::new(server_input(frames), false);
+        let clock = LabClock::default().shared();
+        let mut driver = Driver::server(stream, limits, clock, TraceRecorder::default(), AllowAll);
+        driver.enable_bounded_streaming();
+        let mut requests = 0;
+        while let Some(event) = driver.next_event().await? {
+            match event {
+                Event::Head { stream_id, .. } if accept => {
+                    requests += 1;
+                    driver.request_accepted();
+                    driver
+                        .send_headers(stream_id, response_headers(), true)
+                        .await?;
+                }
+                Event::Head { stream_id, .. } => {
+                    requests += 1;
+                    driver
+                        .reset_stream(stream_id, ErrorCode::RefusedStream)
+                        .await?;
+                }
+                Event::ConnectionEnd(end) => return Ok::<_, BoxError>((requests, end)),
+                _ => {}
+            }
+        }
+        Err("no end".into())
+    });
+    assert!(report.quiescent, "{report:?}");
+    run.expect("run")
+}
+
+/// A request as Firefox 162 sends it (`spikes/mirror/h2_capture.py`): HEADERS,
+/// then more window for its stream.
+fn firefox_request(id: u32) -> [Frame; 2] {
+    [
+        Frame::Headers(HeadersFrame::new(id, hpack(&headers("/")[..4]), true, true)),
+        Frame::WindowUpdate(WindowUpdateFrame::new(id, 12_451_840)),
+    ]
+}
+
+/// bn-1vpuh: the update that comes with each request added up, and the
+/// connection ended at request 1025.
+#[test]
+fn firefoxs_window_updates_do_not_add_up_to_the_overhead_limit() {
+    let requests = 5_000;
+    let mut frames = vec![Frame::WindowUpdate(WindowUpdateFrame::new(0, 12_517_377))];
+    frames.extend((0..requests).flat_map(|n| firefox_request(3 + 2 * n)));
+    let (seen, end) = answered(frames, Limits::default());
+    assert_eq!(seen, requests as usize);
+    assert_eq!(end, ConnectionEnd::Clean);
+}
+
+/// bn-1vpuh: frames that belong to no work end the connection at the limit,
+/// each kind, also after many requests and when a few requests come between.
+#[test]
+fn a_flood_of_each_kind_of_overhead_frame_is_ended_also_after_much_work() {
+    const LIMIT: u32 = 50;
+    let limits = Limits {
+        max_overhead_frames: LIMIT,
+        ..Limits::default()
+    };
+    let last = 2_001;
+    let kinds: [(&str, Frame); 7] = [
+        ("PING", Frame::Ping(PingFrame::new([1; 8]))),
+        ("SETTINGS", Frame::Settings(SettingsFrame::new(Vec::new()))),
+        ("SETTINGS ACK", Frame::Settings(SettingsFrame::ack())),
+        (
+            "WINDOW_UPDATE of the connection",
+            Frame::WindowUpdate(WindowUpdateFrame::new(0, 1)),
+        ),
+        (
+            "WINDOW_UPDATE of a stream",
+            Frame::WindowUpdate(WindowUpdateFrame::new(last, 1)),
+        ),
+        (
+            "PRIORITY",
+            Frame::Priority(PriorityFrame {
+                stream_id: last,
+                priority: PrioritySpec {
+                    exclusive: false,
+                    dependency: 0,
+                    weight: 1,
+                },
+            }),
+        ),
+        (
+            "empty DATA",
+            Frame::Data(DataFrame::new(last + 2, Bytes::new(), false)),
+        ),
+    ];
+    for (kind, frame) in kinds {
+        let before = (0..=last / 2).flat_map(|n| firefox_request(1 + 2 * n));
+        // An open request, for the empty DATA.
+        let open = Frame::Headers(HeadersFrame::new(
+            last + 2,
+            hpack(&headers("/")[..4]),
+            false,
+            true,
+        ));
+        let flood = |count: u32| -> Vec<Frame> {
+            before
+                .clone()
+                .chain([open.clone()])
+                .chain((0..count).map(|_| frame.clone()))
+                .collect()
+        };
+        let calm = |end: &ConnectionEnd| {
+            matches!(end, ConnectionEnd::Protocol { code: ErrorCode::EnhanceYourCalm, reason }
+                if reason.contains("overhead limit 50"))
+        };
+        let (_, end) = answered(flood(LIMIT), limits);
+        assert!(!calm(&end), "{kind}, {LIMIT} frames: {end:?}");
+        let (_, end) = answered(flood(LIMIT + 1), limits);
+        assert!(calm(&end), "{kind}, one more: {end:?}");
+
+        // Ten for each request is more than a request pays for.
+        let mixed = (0..100)
+            .flat_map(|n| {
+                let request = firefox_request(last + 4 + 2 * n);
+                request
+                    .into_iter()
+                    .chain((0..10).map(|_| frame.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let all = before.clone().chain([open.clone()]).chain(mixed).collect();
+        let (seen, end) = answered(all, limits);
+        assert!(calm(&end), "{kind}, ten a request: {end:?}");
+        assert!(seen < 1_050, "{kind}: ended after {seen} requests");
+    }
+}
+
+/// bn-1vpuh, cr-3b6swf: only a request that was taken on pays.
+#[test]
+fn refused_requests_do_not_pay_for_overhead_frames() {
+    const LIMIT: u32 = 50;
+    let limits = Limits {
+        max_overhead_frames: LIMIT,
+        ..Limits::default()
+    };
+    let frames: Vec<_> = (0..100)
+        .flat_map(|n| {
+            let request = hpack(&headers("/")[..4]);
+            let ping = || Frame::Ping(PingFrame::new([1; 8]));
+            [
+                Frame::Headers(HeadersFrame::new(1 + 2 * n, request, true, true)),
+                ping(),
+                ping(),
+                ping(),
+                ping(),
+            ]
+        })
+        .collect();
+    let (seen, end) = served(frames.clone(), limits, true);
+    assert_eq!((seen, end), (100, ConnectionEnd::Clean));
+    let (seen, end) = served(frames, limits, false);
+    assert_eq!(seen, 13, "4 pings each: the 51st comes after request 13");
+    assert!(
+        matches!(&end, ConnectionEnd::Protocol { code: ErrorCode::EnhanceYourCalm, reason }
+            if reason.contains("overhead limit 50")),
+        "{end:?}"
+    );
+}
+
+/// bn-1vpuh, cr-3b6swf: 16 KiB of DATA pays for one frame when it goes out,
+/// not while it waits for the peer's window.
+#[test]
+fn data_that_waits_for_the_window_does_not_pay_for_overhead_frames() {
+    let run = |window: u32, bounded: bool| {
+        let frames = vec![
+            Frame::WindowUpdate(WindowUpdateFrame::new(0, 1)),
+            Frame::Headers(HeadersFrame::new(1, hpack(&headers("/")[..4]), false, true)),
+            Frame::Ping(PingFrame::new([1; 8])),
+            // The driver's owner sends its DATA at this event.
+            Frame::Data(DataFrame::new(1, Bytes::from_static(b"x"), false)),
+            Frame::Ping(PingFrame::new([2; 8])),
+        ];
+        let mut config = LabConfig::new(0x1f10).worker_count(1).max_steps(100_000);
+        config.auto_advance_time = true;
+        let (run, report) = run_async_under_lab_with_config(config, move |_cx| async move {
+            let mut input = CLIENT_PREFACE.to_vec();
+            let settings = vec![Setting::InitialWindowSize(window)];
+            input.extend(encoded(&Frame::Settings(SettingsFrame::new(settings))));
+            input.extend(encoded(&Frame::Settings(SettingsFrame::ack())));
+            for frame in frames {
+                input.extend(encoded(&frame));
+            }
+            let stream = FixedDuplex::new(input, false);
+            let clock = LabClock::default().shared();
+            let limits = Limits {
+                max_overhead_frames: 2,
+                ..Limits::default()
+            };
+            let mut driver =
+                Driver::server(stream, limits, clock, TraceRecorder::default(), AllowAll);
+            if bounded {
+                driver.enable_bounded_streaming();
+            }
+            while let Some(event) = driver.next_event().await? {
+                match event {
+                    Event::Head { stream_id, .. } => {
+                        driver
+                            .send_headers(stream_id, response_headers(), false)
+                            .await?;
+                    }
+                    Event::BodyChunk { stream_id, .. } => {
+                        let data = Bytes::from(vec![0; 16 * 1024]);
+                        let sent = driver.send_data(stream_id, data, false).await;
+                        assert_eq!(sent.is_ok(), !bounded || window > 0, "{sent:?}");
+                    }
+                    Event::ConnectionEnd(end) => return Ok::<_, BoxError>(end),
+                    _ => {}
+                }
+            }
+            Err("no end".into())
+        });
+        assert!(report.quiescent, "{report:?}");
+        matches!(
+            run.expect("run"),
+            ConnectionEnd::Protocol {
+                code: ErrorCode::EnhanceYourCalm,
+                ..
+            }
+        )
+    };
+    for bounded in [false, true] {
+        assert!(!run(65_535, bounded), "written DATA pays: {bounded}");
+        assert!(run(0, bounded), "waiting DATA does not: {bounded}");
+    }
+}
+
+/// bn-1vpuh, cr-3b6swf: DATA for a stream that was reset does no work.
+#[test]
+fn data_for_a_reset_stream_does_not_pay_for_overhead_frames() {
+    let limits = Limits {
+        max_overhead_frames: 1,
+        ..Limits::default()
+    };
+    let calm = |accept: bool| {
+        let frames = vec![
+            Frame::Headers(HeadersFrame::new(1, hpack(&headers("/")[..4]), false, true)),
+            Frame::Ping(PingFrame::new([1; 8])),
+            Frame::Data(DataFrame::new(1, Bytes::from(vec![0; 16 * 1024]), false)),
+            Frame::Ping(PingFrame::new([2; 8])),
+        ];
+        let (_, end) = served(frames, limits, accept);
+        matches!(
+            end,
+            ConnectionEnd::Protocol {
+                code: ErrorCode::EnhanceYourCalm,
+                ..
+            }
+        )
+    };
+    assert!(!calm(true), "DATA of an open request pays");
+    assert!(calm(false), "DATA of a refused one does not");
 }
 
 /// The complete frames in `wire`, as (type, flags, stream id, payload).

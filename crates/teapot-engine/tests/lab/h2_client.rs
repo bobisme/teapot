@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use asupersync::bytes::Bytes;
 use asupersync::http::h2::connection::CLIENT_PREFACE;
-use asupersync::http::h2::frame::{DataFrame, HeadersFrame, SettingsFrame};
+use asupersync::http::h2::frame::{DataFrame, HeadersFrame, PingFrame, SettingsFrame};
 use asupersync::http::h2::{ErrorCode, Frame, Header};
 use asupersync::io::{AsyncReadExt, AsyncWriteExt};
 use asupersync::signal::ShutdownController;
@@ -1047,6 +1047,69 @@ fn adapter_and_core_share_the_peer_reset_budget() {
             }
         }
         assert_eq!(reset, BTreeSet::from([policy, first, second]));
+    });
+    assert_eq!(origin.head_octets.load(Ordering::Relaxed), 0);
+}
+
+/// Sends up to 20 requests for `authority`, one after the other: the first with
+/// 1000 PINGs, the others with four. Returns the requests that ended and how
+/// the connection did.
+async fn requests_with_pings(tls: &mut Client, authority: &str) -> (u32, Option<ErrorCode>) {
+    let mut start = CLIENT_PREFACE.to_vec();
+    let settings = Frame::Settings(SettingsFrame::new(Vec::new()));
+    start.extend(encode(&settings).expect("frame").bytes());
+    tls.write_all(&start).await.expect("preface");
+    let mut encoder = veilway_hpack::Encoder::new();
+    let mut reader = FrameReader::new(16384);
+    let ping = encode(&Frame::Ping(PingFrame::new([1; 8]))).expect("frame");
+    for n in 0..20 {
+        let pings = if n == 0 { 1_000 } else { 4 };
+        let id = 1 + 2 * n;
+        let block = encoder.encode([
+            (b":method".as_slice(), b"GET".as_slice()),
+            (b":scheme", b"https"),
+            (b":authority", authority.as_bytes()),
+            (b":path", b"/"),
+        ]);
+        let head = Frame::Headers(HeadersFrame::new(id, Bytes::from(block), true, true));
+        let mut bytes = encode(&head).expect("frame").bytes().to_vec();
+        for _ in 0..pings {
+            bytes.extend(ping.bytes());
+        }
+        tls.write_all(&bytes).await.expect("request");
+        let (mut acks, mut ended) = (0, false);
+        while acks < pings || !ended {
+            let read = asupersync::time::timeout(
+                asupersync::Cx::current().expect("context").now(),
+                TIMEOUT,
+                reader.read_from(tls),
+            );
+            let frame = read.await.expect("in time").expect("read").expect("frame");
+            match frame.frame {
+                Frame::Ping(ping) if ping.ack => acks += 1,
+                Frame::RstStream(reset) => ended |= reset.stream_id == id,
+                Frame::Headers(head) => ended |= head.stream_id == id && head.end_stream,
+                Frame::Data(data) => ended |= data.stream_id == id && data.end_stream,
+                Frame::GoAway(end) => return (n, Some(end.error_code)),
+                _ => {}
+            }
+        }
+    }
+    (20, None)
+}
+
+/// bn-1vpuh, cr-3b6swf: a request for a host that is not the tunnel's is
+/// refused, and does not pay for the PINGs that come with it.
+#[test]
+fn only_requests_the_relay_takes_on_pay_for_pings() {
+    run(true, None, |mut client, _, _| async move {
+        let (requests, end) = requests_with_pings(&mut client, HOST).await;
+        assert_eq!((requests, end), (20, None));
+    });
+    let origin = run(true, None, |mut client, _, _| async move {
+        let (requests, end) = requests_with_pings(&mut client, "other.test").await;
+        assert_eq!(end, Some(ErrorCode::EnhanceYourCalm));
+        assert_eq!(requests, 7, "1024 pings, and one more");
     });
     assert_eq!(origin.head_octets.load(Ordering::Relaxed), 0);
 }

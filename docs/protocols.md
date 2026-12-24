@@ -40,6 +40,20 @@ messages can be inspected as base64, forwarded unchanged or dropped.
 On a live connection, `I` opens the text injection editor. Sending to the
 server requires confirmation.
 
+## HTTP/2 frames that carry no request
+
+Browsers and servers send HTTP/2 frames beside the requests: pings, window
+updates, settings, priorities, empty DATA. teapot ends a connection that
+floods it with them, with `ENHANCE_YOUR_CALM`. A ping, a priority, an unknown
+frame, an empty DATA frame, a repeated SETTINGS, and a window update that gives
+back more than was used each count as one. Each request that teapot takes on
+takes four off the count, every 16 KiB of DATA sent or received one, and every
+second four; refused requests take nothing off. The connection ends when
+the count would pass `proxy.h2-max-overhead-frames` (1024). A long session does
+not add up to that, and quiet times are not saved up for later.
+
+Resets have a limit of their own, `proxy.h2-max-resets-per-second` (100).
+
 ## Compressed WebSocket messages
 
 A browser offers `permessage-deflate` on every WebSocket. Teapot sends that

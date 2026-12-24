@@ -102,8 +102,9 @@ pub struct Limits {
     pub initial_window_bytes: u32,
     /// Maximum idle time inside an unfinished header block.
     pub continuation_timeout: Duration,
-    /// PING, unsolicited SETTINGS, PRIORITY, unknown and empty DATA frames
-    /// accepted over the life of one connection.
+    /// PING, unsolicited SETTINGS and `WINDOW_UPDATE`, PRIORITY, unknown and
+    /// empty DATA frames accepted beyond what the connection's streams, DATA
+    /// and time pay for.
     pub max_overhead_frames: u32,
 }
 
@@ -504,6 +505,72 @@ impl HeaderBuilder {
     }
 }
 
+/// Overhead frames each new request stream pays for. Firefox sends one
+/// `WINDOW_UPDATE` with every request (bn-1vpuh).
+const OVERHEAD_PER_STREAM: u32 = 4;
+/// Bytes of DATA, sent or received, that pay for one overhead frame.
+const OVERHEAD_DATA_BYTES: u64 = 16 * 1024;
+/// Overhead frames each second pays for, as for the pings of a quiet
+/// connection.
+const OVERHEAD_PER_SECOND: u64 = 4;
+
+/// The overhead frames a connection has not paid for yet. Its work (streams,
+/// DATA, time) takes from the count, so a long connection does not add up to
+/// the limit, and a flood without work reaches it. Nothing is saved up: the
+/// count stops at zero, so a flood after much work ends as early.
+///
+/// Only work that was done pays, never work that was asked for: a request once
+/// the adapter took it on ([`Driver::request_accepted`]) or, for a client, once
+/// its HEADERS went out; DATA once it was written, or was read for a stream
+/// that is still open.
+struct Overhead {
+    unpaid: u32,
+    /// DATA bytes since the last frame they paid for.
+    data: u64,
+    /// Up to when time has paid.
+    paid_until: Time,
+}
+
+impl Overhead {
+    const fn new(now: Time) -> Self {
+        Self {
+            unpaid: 0,
+            data: 0,
+            paid_until: now,
+        }
+    }
+
+    const fn pay(&mut self, frames: u32) {
+        self.unpaid = self.unpaid.saturating_sub(frames);
+    }
+
+    const fn stream(&mut self) {
+        self.pay(OVERHEAD_PER_STREAM);
+    }
+
+    fn data(&mut self, bytes: usize) {
+        self.data = self.data.saturating_add(bytes as u64);
+        let frames = self.data / OVERHEAD_DATA_BYTES;
+        self.data %= OVERHEAD_DATA_BYTES;
+        self.pay(u32::try_from(frames).unwrap_or(u32::MAX));
+    }
+
+    /// Counts one overhead frame; `false` when `limit` are unpaid already.
+    fn count(&mut self, now: Time, limit: u32) -> bool {
+        let seconds = now.duration_since(self.paid_until) / 1_000_000_000;
+        if seconds > 0 {
+            self.paid_until = self.paid_until + Duration::from_secs(seconds);
+            let frames = seconds.saturating_mul(OVERHEAD_PER_SECOND);
+            self.pay(u32::try_from(frames).unwrap_or(u32::MAX));
+        }
+        if self.unpaid >= limit {
+            return false;
+        }
+        self.unpaid += 1;
+        true
+    }
+}
+
 struct BoundedStreaming {
     sent_connection_credit: u64,
     sent_stream_credit: BTreeMap<u32, u64>,
@@ -551,7 +618,7 @@ pub struct Driver<S, R = NoopRecorder, G = AllowAll> {
     field_decoder: Option<FieldDecoder>,
     literal_output: Option<(u32, Bytes)>,
     continuations: VecDeque<Frame>,
-    overhead_frames: u32,
+    overhead: Overhead,
     peer_input: PeerInput,
     readiness_ping: Option<ReadinessPing>,
     last_readiness_ping: Option<[u8; 8]>,
@@ -579,7 +646,7 @@ impl<S: fmt::Debug, R: fmt::Debug, G: fmt::Debug> fmt::Debug for Driver<S, R, G>
             .field("gate", &self.gate)
             .field("streams", &self.streams)
             .field("pending", &self.pending)
-            .field("overhead_frames", &self.overhead_frames)
+            .field("overhead_frames", &self.overhead.unpaid)
             .field("started", &self.started)
             .field("terminated", &self.terminated)
             .finish_non_exhaustive()
@@ -639,7 +706,7 @@ where
             field_decoder: None,
             literal_output: None,
             continuations: VecDeque::new(),
-            overhead_frames: 0,
+            overhead: Overhead::new(runtime_now()),
             peer_input: PeerInput::default(),
             readiness_ping: None,
             last_readiness_ping: None,
@@ -848,6 +915,13 @@ where
         }
     }
 
+    /// The adapter of a server took a request on: its head is valid, no policy
+    /// refused it, and the work on it begins. Call once for each such request.
+    /// Without it, a connection's requests do not pay for its overhead frames.
+    pub const fn request_accepted(&mut self) {
+        self.overhead.stream();
+    }
+
     /// Opt in to bounded streaming. The adapter must defer receive credit on
     /// each incoming stream before reading its first DATA frame and release
     /// credit only after consuming those bytes. Capacity-change events allow it
@@ -989,6 +1063,7 @@ where
         self.literal_output = None;
         result?;
         self.ensure_open()?;
+        self.overhead.stream();
         Ok(stream_id)
     }
 
@@ -1100,10 +1175,11 @@ where
                 limit: self.available_send_capacity(stream_id),
             });
         }
-        let len = bytes.len() as u64;
+        let len = bytes.len();
         self.connection
             .send_data(stream_id, bytes, end_stream)
             .map_err(local_protocol)?;
+        let len = len as u64;
         if let Some(streaming) = &mut self.bounded_streaming {
             if len > 0 {
                 streaming.sent_connection_credit =
@@ -1861,16 +1937,13 @@ where
 
     fn pre_process_limits(&mut self, decoded: &DecodedFrame) -> Option<(ErrorCode, String)> {
         if self.is_overhead(&decoded.frame) {
-            if self.overhead_frames >= self.limits.max_overhead_frames {
+            let limit = self.limits.max_overhead_frames;
+            if !self.overhead.count(runtime_now(), limit) {
                 return Some((
                     ErrorCode::EnhanceYourCalm,
-                    format!(
-                        "connection frame overhead limit {} exceeded",
-                        self.limits.max_overhead_frames
-                    ),
+                    format!("connection frame overhead limit {limit} exceeded"),
                 ));
             }
-            self.overhead_frames = self.overhead_frames.saturating_add(1);
         }
 
         match &decoded.frame {
@@ -1992,6 +2065,7 @@ where
                 data,
                 end_stream,
             } => {
+                self.overhead.data(data.len());
                 if end_stream {
                     self.finish_stream(stream_id, StreamEnd::Complete);
                 }
@@ -2341,6 +2415,9 @@ where
                 let _ = self.terminate(&outcome);
                 return Err(DriverError::Record(error));
             }
+            if let Frame::Data(data) = &frame {
+                self.overhead.data(data.data.len());
+            }
         }
 
         let flush = self.stream.flush();
@@ -2535,6 +2612,62 @@ const fn connection_code(outcome: &ConnectionEnd) -> Option<ErrorCode> {
 /// (`crate::browser::gate::refusal`).
 fn gate_refused() -> Option<io::Error> {
     (!crate::browser::gate::write_allowed()).then(crate::browser::gate::refusal)
+}
+
+#[cfg(test)]
+mod overhead_tests {
+    use super::{Duration, OVERHEAD_DATA_BYTES, Overhead, Time};
+
+    const LIMIT: u32 = 100;
+
+    /// How many frames in a row are accepted at `now`.
+    fn accepted(overhead: &mut Overhead, now: Time) -> u32 {
+        (0..=LIMIT)
+            .find(|_| !overhead.count(now, LIMIT))
+            .expect("the limit holds")
+    }
+
+    #[test]
+    fn work_pays_for_overhead_and_nothing_is_saved_up() {
+        let now = Time::from_secs(5);
+        let mut overhead = Overhead::new(now);
+        overhead.stream();
+        overhead.data(1 << 30);
+        assert_eq!(accepted(&mut overhead, now), LIMIT, "no credit from before");
+        overhead.stream();
+        assert_eq!(accepted(&mut overhead, now), 4);
+        // Small pieces of DATA add up to one frame.
+        for _ in 0..OVERHEAD_DATA_BYTES {
+            assert_eq!(accepted(&mut overhead, now), 0);
+            overhead.data(1);
+        }
+        assert_eq!(accepted(&mut overhead, now), 1);
+    }
+
+    #[test]
+    fn time_pays_for_the_pings_of_a_quiet_connection() {
+        let mut now = Time::from_secs(5);
+        let mut overhead = Overhead::new(now);
+        assert_eq!(accepted(&mut overhead, now), LIMIT);
+        now = now + Duration::from_millis(999);
+        assert_eq!(accepted(&mut overhead, now), 0);
+        now = now + Duration::from_millis(1);
+        assert_eq!(accepted(&mut overhead, now), 4);
+        for _ in 0..10_000 {
+            now = now + Duration::from_secs(1);
+            assert!(overhead.count(now, LIMIT), "one ping a second");
+        }
+        // Parts of a second are not lost: four frames at 0.9 s steps.
+        let mut overhead = Overhead::new(now);
+        assert_eq!(accepted(&mut overhead, now), LIMIT);
+        let paid: u32 = (0..10)
+            .map(|_| {
+                now = now + Duration::from_millis(900);
+                accepted(&mut overhead, now)
+            })
+            .sum();
+        assert_eq!(paid, 9 * 4);
+    }
 }
 
 #[cfg(test)]
