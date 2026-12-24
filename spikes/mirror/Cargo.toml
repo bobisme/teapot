@@ -1,0 +1,42 @@
+[package]
+name = "teapot-mirror-spike"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "bn-1l2l1: loopback-only spike, teapot's own TLS sends a ClientHello of a browser's shape"
+
+# Deliberately outside teapot's production workspace. `rustls/` is not in git:
+# prepare.sh makes it from the registry's rustls 0.23.49 and rustls.patch.
+[workspace]
+exclude = ["rustls"]
+
+[lib]
+name = "mirror"
+
+[dependencies]
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "tls12", "aws_lc_rs", "brotli", "zlib"] }
+aws-lc-rs = { version = "1.20.0", default-features = false }
+zstd = "0.13.5"
+teapot-engine = { path = "../../crates/teapot-engine" }
+teapot-tls = { path = "../../crates/teapot-tls" }
+
+[dev-dependencies]
+# BoringSSL as a server; needs cmake and clang. The version wreq uses.
+btls = "=0.5.6"
+btls-sys = "=0.5.6"
+foreign-types = "0.5"
+# teapot's own HTTP/2, and a decoder to print what it sends.
+asupersync = { version = "=0.6.2", default-features = false }
+veilway-hpack = "=0.3.1-veilway.1"
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
+
+[patch.crates-io]
+rustls = { path = "rustls" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
