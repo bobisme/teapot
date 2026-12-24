@@ -92,6 +92,13 @@ the project: as written, through a link, or with a `..`. A pass outside the
 project is read and charged by its path, and an enforced engine gets its pass
 from its launcher, as before.
 
+So is a pass whose path leads through a bind mount of the project itself. The
+mount stays with the project, so the right ledger is charged for as long as it
+is mounted. If you remove it while the engine runs, originated requests are
+refused, and if you put a copy with an identical pass in its place, the copy's
+ledger is charged. Give the pass by its path in the project, not through the
+mount.
+
 The check is made when a command starts. A command, job or script that was
 already running when the project moved goes on, and can still read or change
 what is at the old path; so can one that starts at the very moment of the
