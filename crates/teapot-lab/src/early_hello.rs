@@ -30,7 +30,6 @@ use std::time::Duration;
 use asupersync::Cx;
 use asupersync::io::{AsyncWrite, AsyncWriteExt};
 use asupersync::time::sleep;
-use rustls::crypto::ring;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore};
 
@@ -108,8 +107,9 @@ impl EarlyHello {
         })
     }
 
-    /// [`Self::new`] with a default client config: ring, no roots (a hello is
-    /// written before any certificate is checked), the lab clock.
+    /// [`Self::new`] with a default client config: teapot's crypto provider, no
+    /// roots (a hello is written before any certificate is checked), the lab
+    /// clock.
     ///
     /// # Errors
     ///
@@ -178,14 +178,14 @@ impl EarlyHello {
     }
 }
 
-/// A client config good for producing a hello: ring, empty roots, the lab
-/// clock (rustls configs take their time from a clock, never the system).
+/// A client config good for producing a hello: teapot's crypto provider, empty
+/// roots, the lab clock (rustls configs take their time from a clock, never the system).
 ///
 /// # Errors
 ///
 /// [`rustls::Error`] if the provider has no usable protocol version.
 pub fn default_client_config() -> Result<ClientConfig, rustls::Error> {
-    let provider = Arc::new(ring::default_provider());
+    let provider = teapot_tls::provider();
     let time =
         teapot_engine::clock::ClockTimeProvider::new(LabClock::default().shared()).into_provider();
     Ok(ClientConfig::builder_with_details(provider, time)

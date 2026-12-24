@@ -1930,16 +1930,15 @@ fn a_change_cuts_a_request_with_no_head_after_the_connect_timeout() {
         .expect("origin certificate parameters")
         .self_signed(&key)
         .expect("origin certificate");
-    let mut server =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .expect("origin TLS versions")
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![certificate.der().clone()],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
-            )
-            .expect("origin TLS server config");
+    let mut server = ServerConfig::builder_with_provider(teapot_tls::provider())
+        .with_safe_default_protocol_versions()
+        .expect("origin TLS versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certificate.der().clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        )
+        .expect("origin TLS server config");
     server.alpn_protocols = vec![b"http/1.1".to_vec()];
     let (seen_tx, seen) = mpsc::sync_channel(1);
     let peer = thread::spawn(move || {
@@ -2105,16 +2104,15 @@ fn response_head_releases_clearance_and_backend_mutation_lease_before_slow_body(
         .expect("origin TLS certificate parameters")
         .self_signed(&key)
         .expect("origin TLS certificate");
-    let mut server =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .expect("origin TLS versions")
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![certificate.der().clone()],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
-            )
-            .expect("origin TLS server config");
+    let mut server = ServerConfig::builder_with_provider(teapot_tls::provider())
+        .with_safe_default_protocol_versions()
+        .expect("origin TLS versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certificate.der().clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        )
+        .expect("origin TLS server config");
     server.alpn_protocols = vec![b"http/1.1".to_vec()];
     let server = Arc::new(server);
     let (head_tx, head_rx) = mpsc::sync_channel(1);

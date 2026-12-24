@@ -27,6 +27,8 @@ sha2.workspace = true
 # The listeners bind exactly one address, IPv6 with IPV6_V6ONLY (as the setup listener).
 socket2 = "=0.6.5"
 teapot-core.workspace = true
+# bn-3mmjy: the crypto provider of every rustls configuration.
+teapot-tls.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tracing.workspace = true

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use asupersync::Cx;
 use asupersync::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use asupersync::net::tcp::{VirtualTcpListener, VirtualTcpStream};
-use asupersync::tls::{Certificate, TlsConnector};
+use asupersync::tls::TlsConnector;
 use teapot_lab::driver::{Lab, name_task};
 use teapot_lab::seed_loop::SeedLoop;
 use teapot_test_support::facility::{Facility, has};
@@ -664,13 +664,11 @@ fn rustls_client(ca: &rustls_pki_types::CertificateDer<'static>) -> Arc<rustls::
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca.clone()).expect("root");
     Arc::new(
-        rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth(),
+        rustls::ClientConfig::builder_with_provider(teapot_tls::provider())
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
     )
 }
 
@@ -1140,10 +1138,7 @@ async fn run_async<S: AsyncRead + AsyncWrite + Unpin>(cx: &Cx, io: &mut S, case:
 /// arrived and when.
 async fn lab_catalogue(cx: Cx, cases: Arc<Vec<Case>>, tls_cases: Vec<usize>) -> LabTrace {
     let pki = tls::mint(KeyAlg::Ed25519).expect("mint");
-    let connector = TlsConnector::builder()
-        .add_root_certificate(&Certificate::from_der(pki.ca_der.to_vec()))
-        .build()
-        .expect("connector");
+    let connector = TlsConnector::new((*rustls_client(&pki.ca_der)).clone());
     let recorder = Recorder::new();
     let plain_listener = VirtualTcpListener::new(addr(ORIGIN));
     let tls_listener = VirtualTcpListener::new(addr(ORIGIN_TLS));

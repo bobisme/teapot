@@ -1763,13 +1763,11 @@ mod tests {
                 Ok(())
             }
         }
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("versions")
-        .with_root_certificates(rustls::RootCertStore::empty())
-        .with_no_client_auth();
+        let config = rustls::ClientConfig::builder_with_provider(teapot_tls::provider())
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
         let mut tls = rustls::ClientConnection::new(
             Arc::new(config),
             "target.test".try_into().expect("name"),

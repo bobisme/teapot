@@ -45,3 +45,17 @@ the curl child, the guide clears HTTP and HTTPS proxy variables so curl
 selects the SOCKS proxy.
 
 See [Bot protection](bot-protection.md) for challenge diagnostics and clearance.
+
+## TLS key exchange
+
+To the site and to your client, teapot speaks TLS 1.2 and 1.3. With a TLS 1.3
+peer that supports it, the key exchange is X25519MLKEM768, which combines
+X25519 with the post-quantum ML-KEM-768; otherwise it is P-384, X25519 or
+P-256. A site whose TLS 1.3 has only X25519 or P-256 costs one more round trip
+each time a connection opens. A site on the `impersonate` backend sees the key
+exchange of the browser that is presented instead (see
+[Bot protection](bot-protection.md)).
+
+A site's certificate may be signed with ECDSA (P-256, P-384 or P-521), RSA of
+2048 to 8192 bits, Ed25519 or ML-DSA; SHA-1 signatures and shorter RSA keys are
+refused.

@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
-use teapot_oob::cert::{Pin, SERVER_NAME, SuppliedError, pinned_client_config};
+use teapot_oob::cert::{Pin, PinnedVerifier, SERVER_NAME, SuppliedError, pinned_client_config};
 use teapot_oob::client_hello;
 use teapot_oob::delegation::{Lookup, Resolve, SystemResolver};
 use teapot_oob::dns::{self, Name};
@@ -1018,10 +1018,70 @@ fn https_fixture(limits: Limits) -> (Fixture, Pin, SocketAddr) {
     (f, pin, https)
 }
 
+/// The key exchange group a client from [`TARGET`] with only `groups` agrees
+/// on with the TLS listener at `addr`, whose certificate has `pin`.
+fn key_exchange(
+    addr: SocketAddr,
+    pin: Pin,
+    sni: &str,
+    groups: &[rustls::NamedGroup],
+) -> Option<rustls::NamedGroup> {
+    let mut provider = (*teapot_tls::provider()).clone();
+    provider.kx_groups = groups
+        .iter()
+        .map(|name| {
+            let all = teapot_tls::provider();
+            let found = all.kx_groups.iter().find(|g| g.name() == *name);
+            *found.expect("a group the provider has")
+        })
+        .collect();
+    let provider = Arc::new(provider);
+    let verifier = Arc::new(PinnedVerifier::new(pin, &provider));
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    let mut conn =
+        rustls::ClientConnection::new(Arc::new(config), server_name(sni)).expect("client");
+    let mut sock = target_tcp(addr);
+    while conn.is_handshaking() {
+        conn.complete_io(&mut sock).expect("handshake");
+    }
+    conn.negotiated_key_exchange_group()
+        .map(rustls::crypto::SupportedKxGroup::name)
+}
+
+/// bn-3mmjy: the HTTPS listener, which reads the hello itself before rustls
+/// does, and the API both take the post-quantum group; a client without it is
+/// still served, one whose first hello has no share for the server's choice
+/// (P-384) after a `HelloRetryRequest`.
+#[test]
+fn https_and_the_api_agree_on_the_strongest_group_of_the_client() {
+    use rustls::NamedGroup::{X25519, X25519MLKEM768, secp256r1, secp384r1};
+    let (f, pin, https) = https_fixture(Limits::default());
+    let api = (f.server().api(), f.server().pin(), SERVER_NAME);
+    for (groups, agreed) in [
+        (vec![X25519MLKEM768, X25519], X25519MLKEM768),
+        (vec![X25519], X25519),
+        (vec![secp256r1], secp256r1),
+        (vec![X25519, secp384r1], secp384r1),
+    ] {
+        for (addr, pin, sni) in [(https, pin, "www.oob.test"), api] {
+            assert_eq!(
+                key_exchange(addr, pin, sni, &groups),
+                Some(agreed),
+                "{sni}: a client with {groups:?}"
+            );
+        }
+    }
+}
+
 /// A client that validates the certificate against no root at all, so it
 /// refuses every one, as a target refuses a certificate it does not trust.
 fn refusing_client() -> Arc<rustls::ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = teapot_tls::provider();
     Arc::new(
         rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

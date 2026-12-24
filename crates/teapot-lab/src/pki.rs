@@ -10,7 +10,7 @@
 //! - **Fixed serials**: the engine's 20-byte serial ([`teapot_engine::ca::serial::SERIAL_LEN`]).
 //! - **Seeded keys**: each key is made from a 32-byte seed drawn from the
 //!   scenario seed and the certificate's role and name, then wrapped as a
-//!   PKCS #8 v1 document that rcgen and the rustls ring provider both load
+//!   PKCS #8 v1 document that rcgen and the rustls provider both load
 //!   (`Ed25519KeyPair::from_pkcs8_maybe_unchecked`). No OS randomness is read.
 //!   So for one seed the certificate *bytes* repeat, not only their lengths,
 //!   and different seeds give different keys.
@@ -19,7 +19,7 @@
 //!   take their time from the same clock, so advancing virtual time past a
 //!   leaf's end makes verification fail.
 //!
-//! What this does not make deterministic: rustls and ring still draw OS
+//! What this does not make deterministic: rustls's crypto provider still draws OS
 //! randomness for the handshake (ephemeral key shares, hello randoms, nonces),
 //! so *ciphertext bytes* differ per run. Compare HTTP traces, schedules and byte
 //! counts, never byte traces. Nothing seeds a rustls `CryptoProvider`.
@@ -246,7 +246,7 @@ impl LabPki {
     ///
     /// [`PkiError::Root`] if a root cannot be made.
     pub fn new(seed: u64, clock: SharedClock) -> Result<Self, PkiError> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = teapot_tls::provider();
         let made_at = clock.now_utc() - ROOT_AGE;
         let make = |role: &str, owner: &str| {
             CertificateAuthority::generate(
@@ -291,7 +291,7 @@ impl LabPki {
         &self.rogue
     }
 
-    /// The rustls crypto provider the PKI uses (ring).
+    /// The rustls crypto provider the PKI uses ([`teapot_tls::provider`]).
     #[must_use]
     pub const fn provider(&self) -> &Arc<CryptoProvider> {
         &self.provider

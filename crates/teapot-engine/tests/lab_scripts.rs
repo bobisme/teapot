@@ -192,3 +192,6 @@ mod session_retry;
 mod store_fixture;
 #[path = "lab/testbed_spa.rs"]
 mod testbed_spa;
+// bn-3mmjy: the signatures accepted from a site, and those refused.
+#[path = "lab/upstream_signatures.rs"]
+mod upstream_signatures;

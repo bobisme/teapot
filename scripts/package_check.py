@@ -168,8 +168,8 @@ def check_rider_text(text, crates, rider):
 
 def check_notices(notices, crates, rider):
     markers = list(SECTION.finditer(notices))
-    require([marker[1] for marker in markers] == [b"1", b"2", b"3", b"4", b"5", b"6"],
-            "expected notice sections 1 through 6 in order")
+    require([marker[1] for marker in markers] == [b"1", b"2", b"3", b"4", b"5", b"6", b"7"],
+            "expected notice sections 1 through 7 in order")
     rider_section = notices[markers[0].end():markers[1].start()]
     ordinary_section = notices[markers[1].end():markers[2].start()]
     intro = f"\nThese crates declare the licence {RIDER}:\n".encode()
@@ -207,8 +207,17 @@ def check_notices(notices, crates, rider):
             "BoringSSL notice must reproduce the pinned btls-sys deps/boringssl/LICENSE")
     # bn-39uj: the bundled parameter word list (teapot's own; a teapot-core
     # test keeps the version line equal to the list's header).
-    require(b"crates/teapot-core/wordlists/param-names.txt" in notices[markers[5].end():],
+    require(b"crates/teapot-core/wordlists/param-names.txt" in notices[markers[5].end():markers[6].start()],
             "section 6 must name the bundled parameter word list")
+    # bn-3mmjy: cargo-about cannot fill in AWS-LC's copyright notices.
+    aws_lc = notices[markers[6].end():]
+    aws_lc_license = source_dir(crate_named(crates, "aws-lc-sys")) / "LICENSE"
+    require(aws_lc_license.read_bytes() in aws_lc,
+            "AWS-LC notice must reproduce the pinned aws-lc-sys LICENSE")
+    aws_lc_rs = (source_dir(crate_named(crates, "aws-lc-rs")) / "LICENSE").read_bytes()
+    isc = aws_lc_rs.partition(b"\nISC license\n")[2].partition(b"\n\n")[2].strip(b"\n")
+    require(isc.startswith(b"Copyright ") and isc in aws_lc,
+            "AWS-LC notice must reproduce the ISC licence of the pinned aws-lc-rs")
 
 
 def archive_documents(archive):

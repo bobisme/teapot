@@ -41,6 +41,8 @@ tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
 # bn-2jf84: captured browser-profile hellos, read by the testbed's own parser
 # and judged by its fingerprint fixture.
 teapot-testbed.workspace = true
+# bn-3mmjy: the crypto provider of the tests' rustls configurations.
+teapot-tls.workspace = true
 flate2.workspace = true
 rcgen.workspace = true
 rustls.workspace = true

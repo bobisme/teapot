@@ -84,7 +84,7 @@ impl Randomness for SeededRandom {
 }
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    teapot_tls::provider()
 }
 
 fn subject() -> CaSubject {

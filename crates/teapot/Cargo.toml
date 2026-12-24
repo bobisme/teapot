@@ -75,3 +75,5 @@ teapot-testbed.workspace = true
 tempfile.workspace = true
 # bn-2sce: a role run again from its test binary ends with its test.
 teapot-test-support.workspace = true
+# bn-3mmjy: the crypto provider of the tests' rustls configurations.
+teapot-tls.workspace = true

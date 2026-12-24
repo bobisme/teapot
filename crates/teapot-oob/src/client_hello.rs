@@ -31,7 +31,7 @@ use crate::dns::Name;
 /// one this reader gives up on (review th-3izu3c, round 2). Past it the
 /// hello gives no name, and rustls refuses it too.
 ///
-/// rustls 0.23.46 buffers at most `0xffff` bytes of records while it joins a
+/// rustls 0.23.49 buffers at most `0xffff` bytes of records while it joins a
 /// handshake message, headers included (`MAX_HANDSHAKE_SIZE` in
 /// `DeframerVecBuffer::prepare_read`, src/msgs/deframer/buffers.rs), and
 /// refuses more with "message buffer full". Its other bound, a message body
@@ -349,7 +349,7 @@ mod tests {
 
     /// A `ClientHello` from rustls itself, in one record, for `sni`.
     fn rustls_hello(sni: &str) -> Vec<u8> {
-        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let provider = teapot_tls::provider();
         let config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .expect("versions")

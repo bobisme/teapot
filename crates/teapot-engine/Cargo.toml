@@ -49,6 +49,8 @@ signal-hook = "=0.3.18"
 socket2 = "=0.6.5"
 teapot-api.workspace = true
 teapot-core.workspace = true
+# bn-3mmjy: the crypto provider of every rustls configuration.
+teapot-tls.workspace = true
 # bn-3pqx (M3): the two Lua states (notes/m3-layout.md); `engine/lua/` hosts them.
 teapot-lua.workspace = true
 teapot-impersonate.workspace = true
@@ -82,6 +84,9 @@ teapot-engine = { path = ".", features = ["test-watchdog", "test-hooks"] }
 # bn-1r35: gzip bodies (and a bomb) for the API description fetch tests.
 flate2.workspace = true
 insta.workspace = true
+# bn-3mmjy: signs a test handshake with RSA 1024 or SHA-1, which no library
+# here signs. Already in the tree through der-parser.
+num-bigint = "0.4.8"
 proptest.workspace = true
 # bn-3h1n: the lab peers read a connection's end with poll(POLLRDHUP), the
 # kernel's view, not when a peer thread gets to it.

@@ -12,15 +12,12 @@
 //! The validity window is fixed (2025-01-01 to 2049-12-31) rather than read from
 //! the wall clock, so it covers both real time and the lab clock's 2030 base date.
 
-use std::sync::Arc;
-
 use asupersync::tls::TlsAcceptor;
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose, SanType, SerialNumber, SignatureAlgorithm,
 };
 use rustls::ServerConfig;
-use rustls::crypto::ring;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use time::OffsetDateTime;
 use time::macros::datetime;
@@ -152,7 +149,7 @@ pub fn mint_offering(alg: KeyAlg, alpn: &[&[u8]]) -> Result<TestbedTls, TlsError
     leaf.not_after = NOT_AFTER;
     let leaf_cert = leaf.signed_by(&leaf_key, &issuer)?;
 
-    let mut config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let mut config = ServerConfig::builder_with_provider(teapot_tls::provider())
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(

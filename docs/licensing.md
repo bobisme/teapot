@@ -137,6 +137,24 @@ wrapper's MIT licence, so section 5 of `about.hbs` separately reproduces the
 complete vendored `deps/boringssl/LICENSE` (Apache-2.0 plus notices for support
 code). Recheck and replace that verbatim section whenever `btls-sys` changes.
 
+## TLS crypto: AWS-LC
+
+teapot's own TLS takes its cryptography from `aws-lc-rs` 1.20.0, which
+compiles AWS-LC through `aws-lc-sys` 0.48.0 (bn-3mmjy). It is there for the
+post-quantum key exchange X25519MLKEM768, which `ring` does not have. The
+licences are `ISC AND (Apache-2.0 OR ISC)` for `aws-lc-rs`, and for
+`aws-lc-sys` the same with parts under Apache-2.0, MIT and BSD-3-Clause. The
+one other new crate, `dunce` 1.0.5 (build only), is `CC0-1.0 OR MIT-0 OR
+Apache-2.0`. All are on the allow-list, so `deny.toml` needs no entry.
+
+cargo-about lists both crates but cannot fill in their copyright notices, so
+section 7 of `about.hbs` reproduces the `LICENSE` of `aws-lc-sys` verbatim and
+the ISC licence of `aws-lc-rs`. `just package-check` compares them with the
+pinned crates. Replace that section whenever either crate changes.
+
+`ring` stays in the tree: asupersync's `tls` feature, `rcgen` and `token sign`
+use it.
+
 ## Checks
 
 `cargo deny check` (config: `deny.toml`) fails if any crate has a licence that is
@@ -145,8 +163,8 @@ not on the allow-list. The rider is allowed only for the named `asupersync`,
 the rider, or any other unlisted licence, fails the check.
 
 `just package-check` verifies archive documents, workspace licences, dependency
-coverage, the rider exceptions in `deny.toml`, and the verbatim rider, hallpass
-and BoringSSL notices. With no archive argument it packages the committed
+coverage, the rider exceptions in `deny.toml`, and the verbatim rider, hallpass,
+BoringSSL and AWS-LC notices. With no archive argument it packages the committed
 notices into a temporary fixture. CI runs that check and compares the notice
 bytes against fresh generation. `just release` checks its finished archive
 before moving the release outputs into `dist/`.

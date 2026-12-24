@@ -204,10 +204,10 @@ Added to `[workspace.dependencies]` and referenced per crate with `workspace = t
 
 | Crate | Version | Crates | For | Notes |
 |---|---|---|---|---|
-| rustls | 0.23.39 (lock 0.23.46), `default-features = false`, `std`, `tls12`, `ring` | engine, lab, testbed | bn-2t4, bn-3cn, bn-3as, bn-2fs, bn-2sl, bn-9tg | The same copy asupersync 0.6.2 uses. Keep default features off so nothing turns on aws-lc. 0.24 is only a pre-release |
+| rustls | 0.23.49, `default-features = false`, `std`, `tls12`, `aws_lc_rs` (bn-3mmjy; until then `ring`) | engine, oob, lab, testbed, tls | bn-2t4, bn-3cn, bn-3as, bn-2fs, bn-2sl, bn-9tg | The same copy asupersync 0.6.2 uses. Every configuration takes its provider from `teapot_tls::provider` (aws-lc-rs, for X25519MLKEM768); a guard test checks it. asupersync's `tls` feature still turns `ring` on. Keep `fips` off: it needs cmake and Go. 0.24 is only a pre-release |
 | rustls-pki-types | 1.14.1 (lock 1.16.0), `std` | engine, lab, testbed | certificate and key types | asupersync's own requirement |
 | rustls-native-certs | 0.8.5 | engine | bn-3as (system roots) | already in the tree through asupersync |
-| rcgen | 0.14.10, `default-features = false`, `crypto`, `pem`, `ring` | engine, lab, testbed | bn-2t4, bn-1gh, bn-9tg | ring, not aws-lc; Ed25519 and P-256 both through ring. Spike 1 and 4 version |
+| rcgen | 0.14.10, `default-features = false`, `crypto`, `pem`, `ring` | engine, lab, testbed | bn-2t4, bn-1gh, bn-9tg | Signs with ring; Ed25519 and P-256 both through it. Spike 1 and 4 version |
 | sha2 | 0.11.1 | engine | bn-1a5 (SPKI pin), bn-p77 (fingerprint) | already in the tree through asupersync; hallpass uses 0.11.1 too |
 | httparse | 1.10.1 | core, testbed | bn-136, bn-9tg | spike version |
 | memchr | 2.8.3 | core | bn-136, bn-3gj | already in the tree |

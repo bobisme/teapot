@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use asupersync::Cx;
-use asupersync::io::AsyncReadExt;
+use asupersync::io::{AsyncReadExt, AsyncWriteExt};
 use asupersync::net::tcp::VirtualTcpStream;
 use asupersync::runtime::TaskHandle;
 use asupersync::time::sleep;
@@ -25,8 +25,9 @@ use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
     KeyUsagePurpose, SanType,
 };
-use rustls::ServerConfig;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::{NamedGroup, ServerConfig, SupportedProtocolVersion};
 use teapot_core::flow::connection::{Scheme, Verification};
 use teapot_core::names::canonical::{WireHost, canonicalize_authority};
 use teapot_engine::clock::{ClockTimeProvider, SharedClock};
@@ -34,7 +35,7 @@ use teapot_engine::tls::client_config::{TrustSettings, UpstreamTls};
 use teapot_engine::tls::verify::InsecurePolicy;
 use teapot_engine::upstream::connector::{
     AttemptOutcome, ConnectError, ConnectErrorKind, Connected, Connector, ConnectorParts,
-    ConnectorSettings, Target,
+    ConnectorSettings, Target, UpstreamStream,
 };
 use teapot_engine::upstream::dial::{Dial, DialError};
 use teapot_engine::upstream::gate_hook::{Admission, Admit, Candidate, CandidateSource};
@@ -46,7 +47,7 @@ use teapot_lab::resolver::{ScriptedResolver, Step};
 use teapot_lab::seed_loop::SeedLoop;
 use time::OffsetDateTime;
 
-fn ip(s: &str) -> IpAddr {
+pub fn ip(s: &str) -> IpAddr {
     s.parse().expect("ip")
 }
 
@@ -62,7 +63,7 @@ fn http(h: &str) -> Target {
     Target::new(Scheme::Http, host(h), 80)
 }
 
-fn https(h: &str) -> Target {
+pub fn https(h: &str) -> Target {
     Target::new(Scheme::Https, host(h), 443)
 }
 
@@ -87,14 +88,14 @@ struct Asked {
 /// Allows the listed addresses (any port), refuses the rest, records every
 /// question.
 #[derive(Debug, Default)]
-struct Gate {
+pub struct Gate {
     allow: Mutex<Vec<IpAddr>>,
     destination: Mutex<Option<String>>,
     asked: Mutex<Vec<Asked>>,
 }
 
 impl Gate {
-    fn allowing(ips: &[&str]) -> Arc<Self> {
+    pub fn allowing(ips: &[&str]) -> Arc<Self> {
         let gate = Self::default();
         *lock(&gate.allow) = ips.iter().map(|s| ip(s)).collect();
         *lock(&gate.destination) = Some("lab".to_owned());
@@ -134,7 +135,7 @@ impl Admit for Gate {
 
 /// What an address does when dialled.
 #[derive(Clone)]
-enum Peer {
+pub enum Peer {
     /// Accept a plain connection.
     Accept,
     /// Nothing listens (`ECONNREFUSED`).
@@ -149,21 +150,30 @@ enum Peer {
 
 /// The test network: per-address behaviour, every dial recorded.
 #[derive(Default)]
-struct TestDial {
+pub struct TestDial {
     peers: Mutex<HashMap<SocketAddr, Peer>>,
     /// Every dial: the address and the virtual time in ms.
     dials: Mutex<Vec<(SocketAddr, u64)>>,
     /// The far ends of accepted plain connections.
     far: Mutex<Vec<(SocketAddr, VirtualTcpStream)>>,
     servers: Mutex<Vec<TaskHandle<()>>>,
+    /// bn-3mmjy: the key exchange group of each TLS server's handshake.
+    groups: Arc<Mutex<Vec<Option<NamedGroup>>>>,
+    /// bn-3mmjy: what the TLS servers read inside TLS.
+    received: Arc<Mutex<Vec<u8>>>,
     next_port: AtomicU16,
 }
 
 impl TestDial {
-    fn with(peers: &[(&str, Peer)]) -> Arc<Self> {
+    pub fn with(peers: &[(&str, Peer)]) -> Arc<Self> {
         let dial = Self::default();
         *lock(&dial.peers) = peers.iter().map(|(a, p)| (sock(a), p.clone())).collect();
         Arc::new(dial)
+    }
+
+    /// What the TLS servers read inside TLS, once [`Self::finish`] is done.
+    pub fn received(&self) -> Vec<u8> {
+        lock(&self.received).clone()
     }
 
     fn dialed(&self) -> Vec<SocketAddr> {
@@ -185,7 +195,7 @@ impl TestDial {
     }
 
     /// Ends the scenario: closes the far ends and waits for TLS servers.
-    async fn finish(&self, cx: &Cx) {
+    pub async fn finish(&self, cx: &Cx) {
         lock(&self.far).clear();
         let servers = std::mem::take(&mut *lock(&self.servers));
         for mut server in servers {
@@ -214,12 +224,17 @@ impl TestDial {
             Peer::Tls(config) => {
                 let (near, far) = VirtualTcpStream::pair(local, addr);
                 let acceptor = TlsAcceptor::new((*config).clone());
+                let groups = Arc::clone(&self.groups);
+                let received = Arc::clone(&self.received);
                 let server = cx
                     .spawn(move |scx| async move {
                         name_task(&scx, format!("tls server {addr}"));
                         if let Ok(mut tls) = acceptor.accept(far).await {
+                            lock(&groups).push(tls.negotiated_key_exchange_group());
                             let mut buf = [0_u8; 256];
-                            while matches!(tls.read(&mut buf).await, Ok(n) if n > 0) {}
+                            while let Ok(n @ 1..) = tls.read(&mut buf).await {
+                                lock(&received).extend_from_slice(&buf[..n]);
+                            }
                         }
                     })
                     .expect("spawn server");
@@ -251,20 +266,20 @@ impl Dial for TestDial {
 
 // ---- the connector ---------------------------------------------------------
 
-type LabConnector = Connector<PinnedFirst<ScriptedResolver>, TestDial>;
+pub type LabConnector = Connector<PinnedFirst<ScriptedResolver>, TestDial>;
 
-struct Parts {
+pub struct Parts {
     resolver: ScriptedResolver,
     pins: PinTable,
     dial: Arc<TestDial>,
     gate: Arc<Gate>,
-    tls: Option<UpstreamTls>,
+    pub tls: Option<UpstreamTls>,
     insecure: InsecurePolicy,
     settings: ConnectorSettings,
 }
 
 impl Parts {
-    fn new(resolver: ScriptedResolver, dial: &Arc<TestDial>, gate: &Arc<Gate>) -> Self {
+    pub fn new(resolver: ScriptedResolver, dial: &Arc<TestDial>, gate: &Arc<Gate>) -> Self {
         Self {
             resolver,
             pins: PinTable::new(),
@@ -280,7 +295,7 @@ impl Parts {
         }
     }
 
-    fn build(self, clock: SharedClock) -> LabConnector {
+    pub fn build(self, clock: SharedClock) -> LabConnector {
         let admit: Arc<dyn Admit> = self.gate;
         Connector::new(ConnectorParts {
             resolver: Arc::new(PinnedFirst::new(self.pins, self.resolver)),
@@ -954,12 +969,12 @@ fn dropping_a_name_or_an_address_closes_its_pooled_connections_and_the_next_requ
 // ---- TLS -------------------------------------------------------------------
 
 /// A test CA.
-struct Pki {
-    der: Vec<u8>,
+pub struct Pki {
+    pub der: Vec<u8>,
     issuer: Issuer<'static, KeyPair>,
 }
 
-fn ca(name: &str) -> Pki {
+pub fn ca(name: &str) -> Pki {
     let key = KeyPair::generate().expect("key");
     let mut params = CertificateParams::default();
     let mut dn = DistinguishedName::new();
@@ -1006,10 +1021,26 @@ fn server(
     key: PrivateKeyDer<'static>,
     clock: &SharedClock,
 ) -> Arc<ServerConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    server_with(
+        chain,
+        key,
+        clock,
+        teapot_tls::provider(),
+        rustls::DEFAULT_VERSIONS,
+    )
+}
+
+/// As [`server`], with the groups of `provider` and only `versions`.
+fn server_with(
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    clock: &SharedClock,
+    provider: Arc<CryptoProvider>,
+    versions: &[&'static SupportedProtocolVersion],
+) -> Arc<ServerConfig> {
     let time = ClockTimeProvider::new(clock.clone()).into_provider();
     let mut config = ServerConfig::builder_with_details(provider, time)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(versions)
         .expect("versions")
         .with_no_client_auth()
         .with_single_cert(chain, key)
@@ -1020,16 +1051,16 @@ fn server(
 
 /// What a TLS connect recorded.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct TlsSeen {
+pub struct TlsSeen {
     ok: bool,
     sni: Option<String>,
     chain_len: usize,
-    verification: Verification,
+    pub verification: Verification,
     version: Option<String>,
     alpn: Option<Vec<u8>>,
 }
 
-fn tls_seen(result: &Result<Connected<VirtualTcpStream>, ConnectError>) -> TlsSeen {
+pub fn tls_seen(result: &Result<Connected<VirtualTcpStream>, ConnectError>) -> TlsSeen {
     let (ok, record) = match result {
         Ok(c) => (true, &c.record),
         Err(e) => (false, &*e.record),
@@ -1086,6 +1117,103 @@ fn tls_scenario(
         (recorded, message)
     });
     run.output
+}
+
+/// bn-3mmjy: connects to a server whose provider has only `groups` and that
+/// speaks only `versions`. The TLS version, and the key exchange group as
+/// teapot's end and the server's end each report it.
+fn key_exchange(
+    seed: u64,
+    groups: Vec<NamedGroup>,
+    versions: &'static [&'static SupportedProtocolVersion],
+) -> (String, Option<NamedGroup>, Option<NamedGroup>) {
+    let run = Lab::new("key exchange").run(seed, move |cx| async move {
+        let clock = LabClock::default().shared();
+        let pki = ca("lab ca");
+        let (chain, key) = leaf(
+            &pki,
+            dns("app.test"),
+            DEFAULT_BASE + time::Duration::days(30),
+        );
+        let mut provider = (*teapot_tls::provider()).clone();
+        provider.kx_groups.retain(|g| groups.contains(&g.name()));
+        assert_eq!(provider.kx_groups.len(), groups.len(), "every group exists");
+        let config = server_with(chain, key, &clock, Arc::new(provider), versions);
+        let dial = TestDial::with(&[("192.0.2.80:443", Peer::Tls(config))]);
+        let gate = Gate::allowing(&["192.0.2.80"]);
+        let resolver =
+            ScriptedResolver::new().script("app.test", [Step::answer([ip("192.0.2.80")])]);
+        let mut parts = Parts::new(resolver, &dial, &gate);
+        parts.tls = Some(
+            UpstreamTls::new(clock.clone(), &TrustSettings::only(vec![pki.der.clone()]))
+                .expect("tls"),
+        );
+        let connector = parts.build(clock);
+        let connected = connector
+            .connect(&cx, &https("app.test"))
+            .await
+            .expect("the server is reached");
+        let UpstreamStream::Tls(mut tls) = connected.stream else {
+            panic!("not TLS");
+        };
+        let ours = tls.negotiated_key_exchange_group();
+        let version = tls.protocol_version().map(|v| format!("{v:?}"));
+        // A clean end: the server finishes its handshake (its session tickets
+        // too) before it sees one.
+        tls.shutdown().await.expect("shut down");
+        let mut rest = Vec::new();
+        let _ = tls.read_to_end(&mut rest).await;
+        drop(tls);
+        drop(connector);
+        dial.finish(&cx).await;
+        let theirs = lock(&dial.groups).pop().expect("a finished handshake");
+        (version.expect("version"), ours, theirs)
+    });
+    run.output
+}
+
+const TLS13: &str = "TLSv1_3";
+const TLS12: &str = "TLSv1_2";
+
+/// bn-3mmjy: a native connection to a server that has the post-quantum
+/// group uses it, as the user's browser would without teapot.
+#[test]
+fn a_server_with_the_post_quantum_group_gets_it() {
+    let all = vec![
+        NamedGroup::X25519MLKEM768,
+        NamedGroup::secp384r1,
+        NamedGroup::X25519,
+        NamedGroup::secp256r1,
+    ];
+    for (seed, groups) in [(90, vec![NamedGroup::X25519MLKEM768]), (91, all)] {
+        let hybrid = Some(NamedGroup::X25519MLKEM768);
+        assert_eq!(
+            key_exchange(seed, groups, rustls::DEFAULT_VERSIONS),
+            (TLS13.to_owned(), hybrid, hybrid)
+        );
+    }
+}
+
+/// bn-3mmjy: a server without the post-quantum group is still reached: one
+/// with a single classical group (X25519 and P-256 through a
+/// `HelloRetryRequest`, as teapot's first hello has no share for them), and
+/// one that speaks only TLS 1.2.
+#[test]
+fn servers_with_only_classical_key_exchange_are_still_reached() {
+    const ONLY_TLS12: &[&SupportedProtocolVersion] = &[&rustls::version::TLS12];
+    for (seed, group) in [
+        (92, NamedGroup::X25519),
+        (93, NamedGroup::secp256r1),
+        (94, NamedGroup::secp384r1),
+    ] {
+        for (versions, version) in [(rustls::DEFAULT_VERSIONS, TLS13), (ONLY_TLS12, TLS12)] {
+            assert_eq!(
+                key_exchange(seed, vec![group], versions),
+                (version.to_owned(), Some(group), Some(group)),
+                "{group:?} over {version}"
+            );
+        }
+    }
 }
 
 #[test]

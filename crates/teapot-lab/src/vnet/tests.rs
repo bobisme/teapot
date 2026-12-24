@@ -10,7 +10,6 @@ use asupersync::signal::ShutdownController;
 use asupersync::time::sleep;
 use asupersync::tls::{TlsAcceptor, TlsConnector};
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, PKCS_ED25519};
-use rustls::crypto::ring;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use rustls_pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use teapot_engine::clock::ClockTimeProvider;
@@ -488,7 +487,7 @@ fn a_peer_not_started_queues_attempts_but_accepts_nothing() {
 
 #[test]
 fn an_http_peer_over_tls_records_the_server_name_and_host() {
-    let provider = Arc::new(ring::default_provider());
+    let provider = teapot_tls::provider();
     let time = ClockTimeProvider::new(LabClock::default().shared()).into_provider();
     let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("ca params");
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);

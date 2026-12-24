@@ -206,7 +206,7 @@ fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
 fn verifies(root: &CertificateAuthority, leaf: &rustls::sign::CertifiedKey, name: &str) -> bool {
     let mut roots = RootCertStore::empty();
     roots.add(root.cert_der().clone()).expect("root");
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = teapot_tls::provider();
     let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
         .build()
         .expect("verifier");

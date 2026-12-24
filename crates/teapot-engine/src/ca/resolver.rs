@@ -61,14 +61,15 @@ pub struct MinterParts {
 }
 
 impl MinterParts {
-    /// Production parts: P-256 leaves, OS randomness, `ring`, 2,000 entries.
+    /// Production parts: P-256 leaves, OS randomness, teapot's crypto provider
+    /// ([`teapot_tls::provider`]), 2,000 entries.
     #[must_use]
     pub fn production(clock: SharedClock) -> Self {
         Self {
             keys: RingKeys::ecdsa_p256().shared(),
             rng: OsRandom::shared(),
             clock,
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
+            provider: teapot_tls::provider(),
             capacity: DEFAULT_CAPACITY,
         }
     }

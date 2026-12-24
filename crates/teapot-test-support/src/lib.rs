@@ -149,6 +149,7 @@ pub mod procs;
 pub mod refused;
 pub mod shadow;
 pub mod sock;
+pub mod tls_signatures;
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;

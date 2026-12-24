@@ -1,0 +1,19 @@
+[package]
+name = "teapot-tls"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# bn-3mmjy: one function, `provider`. Its own crate because the engine, the
+# out-of-band server and the testbed all build TLS and share no other crate that
+# may depend on rustls (teapot-core stays free of it, and its fuzz workspace too).
+[dependencies]
+rustls.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true

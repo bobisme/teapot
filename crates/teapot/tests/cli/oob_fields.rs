@@ -151,7 +151,7 @@ fn https_request(full: &Full, sni: &str, request: &[u8]) -> Vec<u8> {
 /// A handshake with `sni` that the client ends by refusing the
 /// certificate, as a target does with one it does not trust: no request.
 fn refused_handshake(full: &Full, sni: &str) {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = teapot_tls::provider();
     let config = Arc::new(
         rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

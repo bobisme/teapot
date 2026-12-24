@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use asupersync::time::sleep;
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+use rustls::ServerConnection;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::time_provider::TimeProvider as _;
 use rustls::{CertificateError, ClientConfig, ClientConnection, RootCertStore, ServerConfig};
-use rustls::{ServerConnection, crypto::ring};
 use teapot_engine::clock::{Clock, ClockTimeProvider, SharedClock};
 use teapot_lab::clock::{DEFAULT_BASE, LabClock};
 use teapot_lab::driver::Lab;
@@ -74,7 +74,7 @@ fn pki(not_before: OffsetDateTime, not_after: OffsetDateTime) -> Pki {
 
 /// A full in-memory TLS handshake. Both configs take their time from `clock`.
 fn handshake(clock: &SharedClock, pki: &Pki) -> Result<(), rustls::Error> {
-    let provider = Arc::new(ring::default_provider());
+    let provider = teapot_tls::provider();
     let time = ClockTimeProvider::new(clock.clone()).into_provider();
     let mut roots = RootCertStore::empty();
     roots.add(pki.ca_der.clone()).expect("root");

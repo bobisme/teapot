@@ -74,7 +74,7 @@ fn client_config(
 ) -> Arc<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca.clone()).expect("root");
-    let mut provider = rustls::crypto::ring::default_provider();
+    let mut provider = (*teapot_tls::provider()).clone();
     if browser_shape {
         provider.secure_random = Box::leak(Box::new(SeedRandom {
             calls: AtomicUsize::new(0),

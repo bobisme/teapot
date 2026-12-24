@@ -351,14 +351,11 @@ impl World {
         let mut roots = RootCertStore::empty();
         roots.add(self.teapot_root.clone()).expect("teapot root");
         let time = ClockTimeProvider::new(self.clock.shared()).into_provider();
-        let mut config = ClientConfig::builder_with_details(
-            Arc::new(rustls::crypto::ring::default_provider()),
-            time,
-        )
-        .with_safe_default_protocol_versions()
-        .expect("protocol versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let mut config = ClientConfig::builder_with_details(teapot_tls::provider(), time)
+            .with_safe_default_protocol_versions()
+            .expect("protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Arc::new(config)
     }

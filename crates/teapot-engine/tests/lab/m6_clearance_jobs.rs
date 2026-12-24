@@ -262,16 +262,15 @@ fn tls_server_config() -> Arc<ServerConfig> {
         .expect("TLS names")
         .self_signed(&key)
         .expect("TLS certificate");
-    let mut config =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .expect("TLS versions")
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![certificate.der().clone()],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
-            )
-            .expect("TLS server config");
+    let mut config = ServerConfig::builder_with_provider(teapot_tls::provider())
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certificate.der().clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        )
+        .expect("TLS server config");
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Arc::new(config)
 }

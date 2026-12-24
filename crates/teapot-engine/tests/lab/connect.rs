@@ -33,8 +33,9 @@ use asupersync::Cx;
 use asupersync::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use asupersync::net::tcp::TcpListenerApi;
 use asupersync::tls::{TlsAcceptor, TlsConnector, TlsStream};
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::CertificateDer;
-use rustls::{ClientConfig, RootCertStore};
+use rustls::{ClientConfig, NamedGroup, RootCertStore};
 use teapot_core::codec::event::Event;
 use teapot_core::codec::head::{Feed, HeadParser, MessageKind as HeadKind};
 use teapot_core::codec::limits::Limits;
@@ -42,6 +43,7 @@ use teapot_core::flow::{
     ConnectionFacts, FlowId, FlowState, Provenance, Scheme, Timing, TunnelSummary,
 };
 use teapot_core::names::canonical::WireHost;
+use teapot_engine::browser::gate::{GateChecked, SandboxGate, gated};
 use teapot_engine::ca::authority::{CaSubject, CertificateAuthority};
 use teapot_engine::ca::mint::{LeafName, RingKeys};
 use teapot_engine::ca::resolver::{Minter, MinterParts};
@@ -396,19 +398,24 @@ fn origin_acceptor(minter: &Arc<Minter>) -> TlsAcceptor {
 }
 
 fn client_config(root: Option<&CertificateDer<'static>>, clock: &SharedClock) -> Arc<ClientConfig> {
+    client_config_with(teapot_tls::provider(), root, clock)
+}
+
+fn client_config_with(
+    provider: Arc<CryptoProvider>,
+    root: Option<&CertificateDer<'static>>,
+    clock: &SharedClock,
+) -> Arc<ClientConfig> {
     let mut roots = RootCertStore::empty();
     if let Some(root) = root {
         roots.add(root.clone()).expect("root");
     }
     let time = ClockTimeProvider::new(clock.clone()).into_provider();
-    let mut config = ClientConfig::builder_with_details(
-        Arc::new(rustls::crypto::ring::default_provider()),
-        time,
-    )
-    .with_safe_default_protocol_versions()
-    .expect("versions")
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let mut config = ClientConfig::builder_with_details(provider, time)
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Arc::new(config)
 }
@@ -1067,6 +1074,127 @@ fn every_early_hello_variant_completes_the_handshake() {
             Variant::SplitInHello => assert_eq!(side.leftover, 10, "{variant:?}"),
         }
     }
+}
+
+// ---- the key exchange (bn-3mmjy) -------------------------------------------------
+
+/// One intercepted request from a client with only `groups`, in that order,
+/// sent as `how`, the proxy's reads cut as `plan` says, on a browser's gated
+/// listener when `browser`: the status, and the group the client agreed on
+/// with teapot.
+fn intercepted_with(
+    seed: u64,
+    groups: Vec<NamedGroup>,
+    how: Send,
+    plan: Option<DirPlan>,
+    browser: bool,
+) -> (u16, Option<NamedGroup>) {
+    let run = lab("client key exchange").run(seed, move |cx| async move {
+        let w = World::new(Setup::default());
+        if let Some(plan) = plan {
+            let plan = FaultPlan::new().read(plan);
+            w.net.fault(proxy_addr(), End::Far, ConnSel::Nth(0), plan);
+        }
+        let peers = w.net.start(&cx).expect("peers");
+        let listener = w.net.listen(proxy_addr());
+        let served = Arc::clone(&w);
+        // As the engine's listener serves a browser: the stream behind the
+        // open gate, the task under its ticket.
+        let gate = SandboxGate::new();
+        gate.open();
+        let ticket = gate.ticket();
+        let mut proxy = cx
+            .spawn(move |scx| async move {
+                name_task(&scx, "proxy");
+                let (stream, remote) = listener.accept().await.expect("accept");
+                if browser {
+                    let front = front(&scx, &served, GateChecked(stream), remote);
+                    gated(ticket, Box::pin(front))
+                        .await
+                        .expect("the gate stays open")
+                } else {
+                    Box::pin(front(&scx, &served, stream, remote)).await
+                }
+            })
+            .expect("spawn proxy");
+        let mut provider = (*teapot_tls::provider()).clone();
+        provider.kx_groups = groups
+            .iter()
+            .map(|name| {
+                let all = teapot_tls::provider();
+                let found = all.kx_groups.iter().find(|g| g.name() == *name);
+                *found.expect("a group the provider has")
+            })
+            .collect();
+        let config =
+            client_config_with(Arc::new(provider), Some(&w.teapot_root), &w.clock.shared());
+        let mut tls = tls_client(&w, "app.example.test:443", APP, config, how, true)
+            .await
+            .expect("handshake");
+        let group = tls.negotiated_key_exchange_group();
+        let (status, _) = get(&mut tls, APP).await;
+        drop(tls);
+        let side = proxy.join(&cx).await.expect("proxy");
+        assert_eq!(side.outcome.route, Route::Intercepted);
+        peers.stop(&cx).await;
+        (status, group)
+    });
+    run.output
+}
+
+/// A client that offers the post-quantum group to teapot gets it, whatever
+/// else it offers first; a client without it is served with what it has.
+#[test]
+fn a_client_gets_the_strongest_group_it_offers() {
+    use NamedGroup::{X25519, X25519MLKEM768, secp256r1, secp384r1};
+    for (seed, offers, agreed) in [
+        (1, vec![X25519MLKEM768, X25519], X25519MLKEM768),
+        (2, vec![X25519, X25519MLKEM768], X25519MLKEM768),
+        (3, vec![X25519], X25519),
+        (4, vec![secp256r1], secp256r1),
+        (5, vec![secp384r1], secp384r1),
+        // The first hello has a share for X25519 only: a HelloRetryRequest.
+        (6, vec![X25519, secp256r1, secp384r1], secp384r1),
+    ] {
+        for browser in [false, true] {
+            assert_eq!(
+                intercepted_with(seed, offers.clone(), Send::Waiting, None, browser),
+                (200, Some(agreed)),
+                "a client with {offers:?}, a gated browser: {browser}"
+            );
+        }
+    }
+}
+
+/// A hello with a post-quantum share is larger than one TCP segment (1460
+/// bytes on Ethernet), so it often arrives in parts. Cut at each boundary a
+/// reader could trip on, and byte by byte, after the head and on its own.
+#[test]
+fn a_post_quantum_hello_in_pieces_is_read_whole() {
+    let head = connect_head("app.example.test:443", true).len() as u64;
+    let offers = || vec![NamedGroup::X25519MLKEM768, NamedGroup::X25519];
+    let agreed = (200, Some(NamedGroup::X25519MLKEM768));
+    // Into the hello: the record header, the handshake header, the random,
+    // one segment, and just past it.
+    for (seed, at) in [1, 4, 5, 6, 9, 11, 43, 1000, 1220, 1459, 1460]
+        .into_iter()
+        .enumerate()
+    {
+        for send in [Send::Early, Send::Waiting] {
+            let plan = DirPlan::new().cut_at(head + at);
+            assert_eq!(
+                intercepted_with(seed as u64, offers(), send, Some(plan), false),
+                agreed,
+                "cut {at} bytes into the hello, {send:?}"
+            );
+        }
+    }
+    let plan = DirPlan::new().one_byte_at_a_time();
+    assert_eq!(
+        intercepted_with(99, offers(), Send::Early, Some(plan), true),
+        agreed,
+        "one byte at a time, through a browser's gate"
+    );
 }
 
 // ---- plain HTTP and raw tunnels -----------------------------------------------------

@@ -282,7 +282,7 @@ server is section 7's.
   file is checked on the opened file: owned by the server's user, no group
   or other bits, at most 1 MiB; otherwise `serve` exits 2 with the fix
   (`chmod 600 FILE`, or the `chown`). rustls refuses a key that does not
-  match the certificate. ring, TLS 1.2 and 1.3, `http/1.1`. The connection
+  match the certificate. aws-lc-rs (bn-3mmjy), TLS 1.2 and 1.3, `http/1.1`. The connection
   cap is `--http`'s value, counted apart (`https-connections`); a handshake
   that does not end in 10 s is counted (`https-handshake-ms`). A handshake
   with an SNI label and no request was not recorded; since bn-qmt1 it is
@@ -451,7 +451,7 @@ A handshake with a label in its SNI and no request is an interaction.
   records that carry the `ClientHello` (it may span records) into a buffer
   of at most `MAX_HELLO`, within the handshake timeout, and never reads
   past the hello. `MAX_HELLO` is `0xffff` bytes on the wire, record headers
-  included: the largest hello rustls 0.23.46 accepts (it buffers at most
+  included: the largest hello rustls 0.23.49 accepts (it buffers at most
   `0xffff` bytes while it joins a handshake message, `MAX_HANDSHAKE_SIZE`
   in `DeframerVecBuffer::prepare_read`, and refuses more with "message
   buffer full"; its body bound of `0xffff` is never reached first). The

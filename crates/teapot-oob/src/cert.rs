@@ -70,21 +70,21 @@ impl ApiCert {
         Pin::of(&self.cert_der)
     }
 
-    /// The API's TLS server configuration: ring, the safe default versions,
-    /// no client certificates, `http/1.1` only.
+    /// The API's TLS server configuration: teapot's crypto provider
+    /// ([`teapot_tls::provider`]), the safe default versions, no client
+    /// certificates, `http/1.1` only.
     ///
     /// # Errors
     ///
     /// rustls's refusal of the stored certificate or key.
     pub fn server_config(&self) -> Result<ServerConfig, rustls::Error> {
-        let mut config =
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()?
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![CertificateDer::from(self.cert_der.clone())],
-                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_der.clone())),
-                )?;
+        let mut config = ServerConfig::builder_with_provider(teapot_tls::provider())
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(self.cert_der.clone())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_der.clone())),
+            )?;
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(config)
     }
@@ -197,14 +197,14 @@ impl ServerCertVerifier for PinnedVerifier {
     }
 }
 
-/// A rustls client configuration that trusts only `pin` (ring, the safe
-/// default versions, `http/1.1`).
+/// A rustls client configuration that trusts only `pin` (teapot's crypto
+/// provider, the safe default versions, `http/1.1`).
 ///
 /// # Errors
 ///
 /// rustls's refusal of the provider's versions.
 pub fn pinned_client_config(pin: Pin) -> Result<rustls::ClientConfig, rustls::Error> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = teapot_tls::provider();
     let verifier = Arc::new(PinnedVerifier::new(pin, &provider));
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
@@ -332,8 +332,8 @@ fn read_pem(path: &std::path::Path, key: bool) -> Result<Vec<u8>, SuppliedError>
 
 /// The TLS configuration of the HTTPS interaction listener (bn-bze7).
 ///
-/// The operator's PEM certificate chain and key, ring, the safe default
-/// versions, no client certificates, `http/1.1` only. Nothing is made or
+/// The operator's PEM certificate chain and key, teapot's crypto provider, the
+/// safe default versions, no client certificates, `http/1.1` only. Nothing is made or
 /// fetched: there are no automatic certificates.
 ///
 /// # Errors
@@ -360,11 +360,10 @@ pub fn supplied_server_config(
         return Err(SuppliedError::NoCertificate(cert.to_owned()));
     }
     let key_der = PrivateKeyDer::from_pem_slice(&key_pem).map_err(pem(key))?;
-    let mut config =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()?
-            .with_no_client_auth()
-            .with_single_cert(chain, key_der)?;
+    let mut config = ServerConfig::builder_with_provider(teapot_tls::provider())
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(chain, key_der)?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(config)
 }

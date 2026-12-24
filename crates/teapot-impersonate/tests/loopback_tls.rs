@@ -11,7 +11,7 @@ use rcgen::{
     KeyUsagePurpose,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use rustls::{NamedGroup, ServerConfig, ServerConnection, StreamOwned};
 use teapot_impersonate::{
     AddressEvidence, AlpnPolicy, AuthorizationGate, BodyFraming, BrowserProfile, DEFAULT_PER_HOST,
     ImpersonateClient, Method, Protocol, Request, RequestCancellation, RequestScope,
@@ -56,19 +56,18 @@ fn tls_fixture_with_alpn(name: &str, alpn: &[&[u8]]) -> TlsFixture {
         .signed_by(&leaf_key, &issuer)
         .expect("leaf certificate");
 
-    let mut server =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .expect("TLS versions")
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![
-                    leaf.der().clone(),
-                    CertificateDer::from(root.der().to_vec()),
-                ],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
-            )
-            .expect("server config");
+    let mut server = ServerConfig::builder_with_provider(teapot_tls::provider())
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![
+                leaf.der().clone(),
+                CertificateDer::from(root.der().to_vec()),
+            ],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+        )
+        .expect("server config");
     server.alpn_protocols = alpn.iter().map(|id| id.to_vec()).collect();
     TlsFixture {
         root: root.der().to_vec(),
@@ -342,8 +341,9 @@ fn capture_client_hello(run: impl FnOnce(SocketAddr)) -> Vec<u8> {
 }
 
 fn rustls_client_hello(address: SocketAddr) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let config = rustls::ClientConfig::builder()
+    let config = rustls::ClientConfig::builder_with_provider(teapot_tls::provider())
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
         .with_root_certificates(rustls::RootCertStore::empty())
         .with_no_client_auth();
     let name = rustls::pki_types::ServerName::try_from("sni.test")
@@ -738,6 +738,102 @@ fn explicit_startup_roots_control_verified_tls_and_insecure_remains_explicit() {
     assert!(
         reached_http,
         "explicit insecure peer received the HTTP request"
+    );
+}
+
+/// Serves two clients whose connections are up at the same time: each is
+/// answered `ok` only once both handshakes are done. The key exchange groups.
+fn serve_two(server: Arc<ServerConfig>) -> (SocketAddr, thread::JoinHandle<Vec<NamedGroup>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind TLS listener");
+    let address = listener.local_addr().expect("TLS listener address");
+    let worker = thread::spawn(move || {
+        let mut clients: Vec<_> = (0..2)
+            .map(|_| {
+                let (stream, _) = listener.accept().expect("accept TLS client");
+                let mut stream = bounded_within(stream, HANG_GUARD);
+                let mut conn = ServerConnection::new(Arc::clone(&server)).expect("server");
+                while conn.is_handshaking() {
+                    conn.complete_io(&mut stream).expect("handshake");
+                }
+                StreamOwned::new(conn, stream)
+            })
+            .collect();
+        clients
+            .iter_mut()
+            .map(|tls| {
+                let mut head = Vec::new();
+                let mut byte = [0_u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    tls.read_exact(&mut byte).expect("request head");
+                    head.push(byte[0]);
+                }
+                tls.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                )
+                .expect("response");
+                tls.conn.send_close_notify();
+                tls.flush().expect("flush");
+                tls.conn
+                    .negotiated_key_exchange_group()
+                    .expect("a finished handshake")
+                    .name()
+            })
+            .collect()
+    });
+    (address, worker)
+}
+
+/// bn-3mmjy: an impersonated client (`BoringSSL`) and a native one (rustls over
+/// AWS-LC) live in one process, connected at the same time to one server,
+/// and both use the post-quantum key exchange. The two libraries are forks of
+/// one code base, so a clash of their symbols would show here, or at link.
+#[test]
+fn an_impersonated_and_a_native_connection_work_side_by_side() {
+    let fixture = tls_fixture("parity.test");
+    let (address, server) = serve_two(Arc::clone(&fixture.server));
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(fixture.root.clone()))
+        .expect("root");
+    let config = rustls::ClientConfig::builder_with_provider(teapot_tls::provider())
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = rustls::pki_types::ServerName::try_from("parity.test").expect("server name");
+    let mut conn = rustls::ClientConnection::new(Arc::new(config), name).expect("native client");
+    let stream = TcpStream::connect(address).expect("connect");
+    let mut stream = bounded_within(stream, HANG_GUARD);
+    while conn.is_handshaking() {
+        conn.complete_io(&mut stream).expect("native handshake");
+    }
+    let mut native = StreamOwned::new(conn, stream);
+
+    // The native connection is open; the impersonated one is made beside it.
+    let gate = AuthorizationGate::new();
+    let client = ImpersonateClient::spawn(gate.clone(), &[fixture.root]).expect("spawn worker");
+    let request = request(&gate, address, false);
+    let impersonated = thread::spawn(move || {
+        client
+            .reserve(&request.scope)?
+            .send(request)?
+            .body
+            .collect_limited(2)
+    });
+    native
+        .write_all(b"GET / HTTP/1.1\r\nHost: parity.test\r\n\r\n")
+        .expect("native request");
+    let mut answer = Vec::new();
+    native.read_to_end(&mut answer).expect("native response");
+    assert!(answer.ends_with(b"\r\n\r\nok"), "{answer:?}");
+    assert_eq!(
+        impersonated.join().expect("join").expect("impersonated"),
+        b"ok"
+    );
+    assert_eq!(
+        server.join().expect("join TLS server"),
+        [NamedGroup::X25519MLKEM768; 2]
     );
 }
 

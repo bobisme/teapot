@@ -985,7 +985,7 @@ mod tests {
             calls: AtomicUsize::new(0),
             seed,
         }));
-        let mut provider = rustls::crypto::ring::default_provider();
+        let mut provider = (*teapot_tls::provider()).clone();
         provider.secure_random = random;
         let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()

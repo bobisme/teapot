@@ -492,10 +492,11 @@ impl ServerCertVerifier for Noting {
     }
 }
 
-/// The TLS configuration: ring, the safe default versions, `http/1.1`, no
-/// resumption, and only the pinned certificate trusted.
+/// The TLS configuration: teapot's crypto provider ([`teapot_tls::provider`]),
+/// the safe default versions, `http/1.1`, no resumption, and only the pinned
+/// certificate trusted.
 fn tls_config(pin: Pin, seen: Arc<Seen>) -> Result<rustls::ClientConfig, rustls::Error> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = teapot_tls::provider();
     let verifier = Arc::new(Noting {
         inner: PinnedVerifier::new(pin, &provider),
         seen,
@@ -931,4 +932,125 @@ where
         written_ns: 0,
         read_ns: 0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read as _, Write as _};
+
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    use rustls::sign::{CertifiedKey, SingleCertAndKey};
+    use rustls::{
+        CertificateError, ClientConfig, ClientConnection, ServerConfig, ServerConnection,
+    };
+    use teapot_test_support::tls_signatures::{NEW_WITH_AWS_LC, P521_OTHER_KEY, P521_SHA512};
+
+    use super::*;
+
+    const REQUEST: &[u8] = b"GET /v1/health HTTP/1.1\r\nAuthorization: Bearer SECRET\r\n\r\n";
+
+    /// A client whose request is queued before the handshake meets a server
+    /// that presents `leaf` and signs with `key`: the client's verdict, and
+    /// what the server read of the request.
+    fn meet(client: ClientConfig, leaf: &[u8], key: &[u8]) -> (Result<(), rustls::Error>, Vec<u8>) {
+        let provider = teapot_tls::provider();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec()));
+        let key = provider.key_provider.load_private_key(key).expect("key");
+        let chain = vec![CertificateDer::from(leaf.to_vec())];
+        // A resolver: rustls does not compare the key with the certificate.
+        let presented = SingleCertAndKey::from(CertifiedKey::new(chain, key));
+        let mut server = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(presented));
+        server.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let mut server = ServerConnection::new(Arc::new(server)).expect("server");
+        let name = ServerName::try_from(teapot_oob::cert::SERVER_NAME).expect("name");
+        let mut client = ClientConnection::new(Arc::new(client), name).expect("client");
+        client.writer().write_all(REQUEST).expect("queue");
+
+        let (mut verdict, mut got) = (Ok(()), Vec::new());
+        for _ in 0..5 {
+            let mut wire = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut wire).expect("client writes");
+            }
+            let mut rest = &wire[..];
+            while !rest.is_empty() {
+                server.read_tls(&mut rest).expect("server reads");
+                // The client's alert is an error here; its verdict says why.
+                let Ok(state) = server.process_new_packets() else {
+                    break;
+                };
+                let mut plain = vec![0; state.plaintext_bytes_to_read()];
+                server.reader().read_exact(&mut plain).expect("plaintext");
+                got.extend(plain);
+            }
+            let mut wire = Vec::new();
+            while server.wants_write() {
+                server.write_tls(&mut wire).expect("server writes");
+            }
+            let mut rest = &wire[..];
+            while verdict.is_ok() && !rest.is_empty() {
+                client.read_tls(&mut rest).expect("client reads");
+                verdict = client.process_new_packets().map(|_| ());
+            }
+        }
+        (verdict, got)
+    }
+
+    /// Both clients that trust one pin: this module's, and teapot-oob's.
+    fn pinned_to(pin: Pin) -> [ClientConfig; 2] {
+        [
+            tls_config(pin, Arc::default()).expect("config"),
+            teapot_oob::cert::pinned_client_config(pin).expect("config"),
+        ]
+    }
+
+    /// bn-3mmjy: aws-lc-rs verifies more signature algorithms than ring did.
+    /// The pin still decides: such a certificate is refused unless it is the
+    /// pinned one, and then the server must have its key.
+    #[test]
+    fn a_new_signature_algorithm_does_not_get_past_the_pin() {
+        let own = teapot_oob::cert::ApiCert::generate()
+            .expect("certificate")
+            .pin();
+        for signed in &NEW_WITH_AWS_LC {
+            for client in pinned_to(own) {
+                assert_eq!(
+                    meet(client, signed.leaf, signed.key),
+                    (
+                        Err(rustls::Error::InvalidCertificate(
+                            CertificateError::ApplicationVerificationFailure
+                        )),
+                        Vec::new()
+                    ),
+                    "{}: another certificate",
+                    signed.what
+                );
+            }
+            // The algorithm is not what refused it.
+            for client in pinned_to(Pin::of(signed.leaf)) {
+                assert_eq!(
+                    meet(client, signed.leaf, signed.key),
+                    (Ok(()), REQUEST.to_vec()),
+                    "{}: the pinned certificate",
+                    signed.what
+                );
+            }
+        }
+        for client in pinned_to(Pin::of(P521_SHA512.leaf)) {
+            assert_eq!(
+                meet(client, P521_SHA512.leaf, P521_OTHER_KEY),
+                (
+                    Err(rustls::Error::InvalidCertificate(
+                        CertificateError::BadSignature
+                    )),
+                    Vec::new()
+                ),
+                "the pinned certificate without its key"
+            );
+        }
+    }
 }

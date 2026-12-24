@@ -19,6 +19,8 @@ rustls.workspace = true
 rustls-pki-types.workspace = true
 teapot-core.workspace = true
 teapot-engine.workspace = true
+# bn-3mmjy: the crypto provider of every rustls configuration.
+teapot-tls.workspace = true
 thiserror.workspace = true
 time.workspace = true
 

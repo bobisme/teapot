@@ -77,6 +77,8 @@ teapot-impersonate = { path = "crates/teapot-impersonate" }
 teapot-test-support = { path = "crates/teapot-test-support" }
 # bn-gwy8: the out-of-band interaction server (notes/oob-layout.md).
 teapot-oob = { path = "crates/teapot-oob" }
+# bn-3mmjy: the one crypto provider of every rustls configuration.
+teapot-tls = { path = "crates/teapot-tls" }
 
 # Engagement rules, from crates.io at an exact version (notes/hallpass-api.md);
 # default-features = false drops clap and the hallpass binary.
@@ -110,12 +112,18 @@ mlua = { version = "0.12.2", default-features = false, features = [
   "serialize",
 ] }
 
-# TLS and certificates. rustls must stay the one 0.23 copy asupersync 0.6.2 uses
-# (ring provider, no aws-lc); keep default-features off so no crate turns aws-lc on.
-rustls = { version = "0.23.39", default-features = false, features = [
+# TLS and certificates. rustls must stay the one 0.23 copy asupersync 0.6.2 uses.
+# bn-3mmjy: the aws-lc-rs provider, for the post-quantum key exchange
+# X25519MLKEM768, which ring does not have. Only `teapot_tls::provider` names it;
+# every rustls configuration gets it from there. ring stays linked: asupersync's
+# `tls` feature turns `rustls/ring` on, and rcgen and the token signer use ring.
+# 0.23.49 at least: it sends the key shares crates/teapot-tls describes. Never
+# `fips`, nor aws-lc-rs's `bindgen`: they need cmake, Go or libclang, and without
+# them AWS-LC builds with only a C compiler.
+rustls = { version = "0.23.49", default-features = false, features = [
   "std",
   "tls12",
-  "ring",
+  "aws_lc_rs",
 ] }
 rustls-pki-types = { version = "1.14.1", features = ["std"] }
 rustls-native-certs = "0.8.5"
@@ -126,7 +134,7 @@ rcgen = { version = "0.14.10", default-features = false, features = [
 ] }
 sha2 = "0.11.1"
 # bn-2znx (M6.5, plan 5.3): `token sign` signs HS*, RS*, PS* and ES* with ring,
-# the copy rustls and rcgen already use (no new package). `alloc` is RSA
+# the copy rcgen and asupersync's rustls already use (no new package). `alloc` is RSA
 # signing; default features stay off.
 ring = { version = "0.17.14", default-features = false, features = ["alloc"] }
 x509-parser = "0.18.1"

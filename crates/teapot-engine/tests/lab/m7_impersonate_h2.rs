@@ -190,16 +190,15 @@ fn origin(alpn: &'static [u8]) -> (SocketAddr, thread::JoinHandle<Seen>) {
         .expect("certificate parameters")
         .self_signed(&key)
         .expect("origin certificate");
-    let mut server =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .expect("TLS versions")
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![certificate.der().clone()],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
-            )
-            .expect("origin TLS config");
+    let mut server = ServerConfig::builder_with_provider(teapot_tls::provider())
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certificate.der().clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        )
+        .expect("origin TLS config");
     server.alpn_protocols = vec![alpn.to_vec()];
     let server = Arc::new(server);
     let listener = TcpListener::bind("127.0.0.1:0").expect("loopback origin");

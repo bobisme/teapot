@@ -130,7 +130,7 @@ impl UpstreamTls {
     /// [`ClientConfigError::BadAnchor`] for an extra anchor rustls cannot
     /// use, [`ClientConfigError::NoRoots`] when there is no anchor at all.
     pub fn new(clock: SharedClock, trust: &TrustSettings) -> Result<Self, ClientConfigError> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = teapot_tls::provider();
         Self::with_provider(clock, trust, provider)
     }
 

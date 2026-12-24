@@ -243,14 +243,11 @@ fn client_config(root: Option<&CertificateDer<'static>>, clock: &SharedClock) ->
         roots.add(root.clone()).expect("root");
     }
     let time = ClockTimeProvider::new(clock.clone()).into_provider();
-    let mut config = ClientConfig::builder_with_details(
-        Arc::new(rustls::crypto::ring::default_provider()),
-        time,
-    )
-    .with_safe_default_protocol_versions()
-    .expect("versions")
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let mut config = ClientConfig::builder_with_details(teapot_tls::provider(), time)
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Arc::new(config)
 }
@@ -1876,6 +1873,31 @@ fn a_client_hello_split_across_reads_is_still_parsed() {
         "three reads, a second apart: {} ms",
         s.millis
     );
+}
+
+/// bn-3mmjy: a hello with a post-quantum key share is over one TCP segment
+/// (1460 bytes on Ethernet), so a client's often comes in two reads. Cut at
+/// each boundary the reader could trip on, it is read and relayed whole.
+#[test]
+fn a_post_quantum_client_hello_in_two_parts_is_read_whole() {
+    let hello = client_hello(&client_config(None, &LabClock::default().shared()), APP);
+    assert!(hello.len() > 1200, "it has the key share: {}", hello.len());
+    // The record header, the handshake header, the random, inside the key
+    // share, and the last byte.
+    for (seed, at) in [1, 3, 5, 6, 9, 11, 43, 700, hello.len() - 1]
+        .into_iter()
+        .enumerate()
+    {
+        let pieces = vec![hello[..at].to_vec(), hello[at..].to_vec()];
+        let s = screened(true, pieces, 100 + seed as u64);
+        assert!(
+            matches!(s.outcome.route, Route::Tunnel(_)),
+            "cut at {at}: {:?}",
+            s.outcome.route
+        );
+        assert_eq!(s.origin_sni.len(), 1, "cut at {at}: the origin was reached");
+        assert_eq!(s.origin_received, hello.len() as u64, "cut at {at}");
+    }
 }
 
 // ---- the real engine ----------------------------------------------------------------

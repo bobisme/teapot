@@ -299,13 +299,11 @@ async fn reverse_exchange_on(
 
 /// A TLS `ClientHello` naming `APP` (its bytes only; nothing is answered).
 fn client_hello() -> Vec<u8> {
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("versions")
-    .with_root_certificates(rustls::RootCertStore::empty())
-    .with_no_client_auth();
+    let config = rustls::ClientConfig::builder_with_provider(teapot_tls::provider())
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
     let name = rustls::pki_types::ServerName::try_from(APP.to_owned()).expect("name");
     let mut conn = rustls::ClientConnection::new(Arc::new(config), name).expect("client");
     let mut out = Vec::new();
