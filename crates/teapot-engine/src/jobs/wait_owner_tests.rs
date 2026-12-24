@@ -732,6 +732,7 @@ fn challenge_notice_bound_preserves_a_dropped_switch_and_error_undo() {
                 outcome: crate::challenge::SwitchOutcome::Disabled,
                 undo: None,
                 flow: None,
+                missing: None,
             });
         }
         job_ref.record_challenge_notice(crate::challenge::SwitchNotice {
@@ -742,6 +743,7 @@ fn challenge_notice_bound_preserves_a_dropped_switch_and_error_undo() {
                 crate::challenge::AUTO_IMPERSONATE_OFF,
             )),
             flow: None,
+            missing: None,
         });
         let live = jobs.challenge_notice_summary(id);
         assert_eq!(live.notices.len(), CHALLENGE_NOTICES_LISTED);
@@ -859,6 +861,7 @@ fn switch_advice_offers_the_clear_only_while_the_override_is_in_effect() {
                 outcome: crate::challenge::SwitchOutcome::Switched,
                 undo: Some(crate::challenge::override_clear_command("app.example.test")),
                 flow: Some(9),
+                missing: None,
             });
         let ctx = JobsCommandCtx {
             jobs: jobs.clone(),

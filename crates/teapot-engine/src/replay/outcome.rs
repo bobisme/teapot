@@ -152,6 +152,10 @@ pub struct Hop {
     /// First-challenge backend action to show in the command/TUI envelope.
     #[serde(skip)]
     pub(crate) challenge_notice: Option<crate::challenge::SwitchNotice>,
+    /// bn-z11rw: whether the impersonate backend sends requests with the
+    /// final headers this one had.
+    #[serde(skip)]
+    pub(crate) browser: crate::challenge::BrowserFit,
     /// Whether the hop's outgoing identity came from the clearance store.
     /// Kept out of command serialization; the stored flow provenance is the
     /// durable public record.

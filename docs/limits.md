@@ -28,6 +28,11 @@ The impersonate backend is a reachability aid with narrow limits:
   bodies up to the proxy buffer limit (`buffer-limit-bytes`). It refuses other
   methods, upgrades and WebSockets, raw sends, races, malformed requests,
   request trailers, chunk extensions and a repeated framing header.
+- It presents only the browser versions it has a profile for, and refuses a
+  request that names another one. The newest profiles are Chrome 149,
+  Firefox 151, Safari 26 and Safari on iOS 26. A current Chrome or Firefox is
+  newer, so it needs the native backend. See
+  [Browser versions](bot-protection.md#browser-versions).
 - It needs a DNS name, and does not work while teapot uses an upstream proxy:
   no host is switched to it then, by a challenge or by hand.
 - It runs up to `[jobs] concurrency` requests at once to one host. The rest

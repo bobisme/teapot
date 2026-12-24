@@ -2763,6 +2763,7 @@ mod tests {
                 crate::challenge::AUTO_IMPERSONATE_OFF,
             )),
             flow: None,
+            missing: None,
         };
         let advice = crate::challenge::switch_advice(&notice);
         assert_eq!(advice.kind, "challenge-backend");

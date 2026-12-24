@@ -529,6 +529,17 @@ impl BrowserProfile {
             Self::SafariIos(major) => format!("safari-ios-{major}"),
         }
     }
+
+    /// The browser as a person names it: `Chrome 149`.
+    #[must_use]
+    pub fn name(self) -> String {
+        match self {
+            Self::Chrome(major) => format!("Chrome {major}"),
+            Self::Firefox(major) => format!("Firefox {major}"),
+            Self::Safari(major) => format!("Safari {major}"),
+            Self::SafariIos(major) => format!("Safari on iOS {major}"),
+        }
+    }
 }
 
 fn profile_name_error() -> String {
@@ -690,33 +701,141 @@ impl Default for AuthorizationGate {
     }
 }
 
+/// bn-z11rw: a browser version that a request names and that no compiled
+/// profile can present.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MissingProfile {
+    /// The browser the request names.
+    pub named: BrowserProfile,
+    /// The newest profile of its family.
+    pub newest: BrowserProfile,
+}
+
+/// Why a request's headers select no profile ([`named_profile`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NotSelected {
+    /// The browser version they name has no profile.
+    Missing(MissingProfile),
+    /// They are malformed or ambiguous, or contradict each other: a fixed
+    /// text that says how, with nothing of the headers in it.
+    Unusable(&'static str),
+}
+
+impl fmt::Display for NotSelected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing(missing) => write!(
+                f,
+                "{} has no compiled profile (the newest is {})",
+                missing.named.name(),
+                missing.newest.name()
+            ),
+            Self::Unusable(why) => f.write_str(why),
+        }
+    }
+}
+
+/// The profile of the browser that a request's headers name: the User-Agent,
+/// or else the Chromium client hint. `None` when they name none, and the
+/// request gets the configured default.
+///
+/// The one place that decides this. What sends a request and what only asks
+/// whether it could be sent both come here, so they cannot disagree.
+///
+/// # Errors
+///
+/// [`NotSelected`]: such a request is never sent.
+pub fn named_profile(
+    user_agent: &str,
+    headers: &[(String, String)],
+) -> Result<Option<BrowserProfile>, NotSelected> {
+    let hinted = hinted_chromium_major(headers).map_err(NotSelected::Unusable)?;
+    let named = named_browser(user_agent)
+        .map_err(NotSelected::Unusable)?
+        .or_else(|| hinted.map(BrowserProfile::Chrome));
+    let Some(named) = named else {
+        return Ok(None);
+    };
+    if wreq_profile(named).is_err() {
+        let newest = newest_profiles()
+            .into_iter()
+            .find(|newest| std::mem::discriminant(newest) == std::mem::discriminant(&named))
+            .ok_or(NotSelected::Unusable("the browser family has no profile"))?;
+        return Err(NotSelected::Missing(MissingProfile { named, newest }));
+    }
+    match (hinted, named) {
+        (None, _) => Ok(Some(named)),
+        (Some(hinted), BrowserProfile::Chrome(major)) if hinted == major => Ok(Some(named)),
+        (Some(_), BrowserProfile::Chrome(_)) => Err(NotSelected::Unusable(
+            "Sec-CH-UA does not match the selected Chromium major",
+        )),
+        (Some(_), _) => Err(NotSelected::Unusable(
+            "Sec-CH-UA is inconsistent with a non-Chromium profile",
+        )),
+    }
+}
+
+/// The newest compiled profile of each browser family.
+#[must_use]
+pub fn newest_profiles() -> Vec<BrowserProfile> {
+    let families: [fn(u16) -> BrowserProfile; 4] = [
+        BrowserProfile::Chrome,
+        BrowserProfile::Firefox,
+        BrowserProfile::Safari,
+        BrowserProfile::SafariIos,
+    ];
+    families
+        .into_iter()
+        .filter_map(|family| {
+            (0..=999)
+                .rev()
+                .map(family)
+                .find(|&profile| wreq_profile(profile).is_ok())
+        })
+        .collect()
+}
+
+/// The family and major a User-Agent names, with a profile or not. `None`
+/// when it names no known browser.
+fn named_browser(user_agent: &str) -> Result<Option<BrowserProfile>, &'static str> {
+    const NO_MAJOR: &str = "the User-Agent's browser major version is out of range";
+    type Family = fn(u16) -> BrowserProfile;
+    let families: [(&str, Family); 3] = [
+        ("Firefox/", BrowserProfile::Firefox),
+        ("CriOS/", BrowserProfile::Chrome),
+        ("Chrome/", BrowserProfile::Chrome),
+    ];
+    for (token, family) in families {
+        if let Some(major) = token_major(user_agent, token) {
+            return major.map(family).map(Some).ok_or(NO_MAJOR);
+        }
+    }
+    if !user_agent.contains("Safari/") {
+        return Ok(None);
+    }
+    let major = token_major(user_agent, "Version/")
+        .ok_or("unsupported User-Agent: Safari has no Version major")?
+        .ok_or(NO_MAJOR)?;
+    Ok(Some(
+        if user_agent.contains("iPhone") || user_agent.contains("iPad") {
+            BrowserProfile::SafariIos(major)
+        } else {
+            BrowserProfile::Safari(major)
+        },
+    ))
+}
+
 /// Select the exact supported family and major version named by a User-Agent.
 ///
 /// # Errors
 ///
 /// Returns an error when the User-Agent is not a supported browser family.
 pub fn profile_for_user_agent(user_agent: &str) -> Result<BrowserProfile, String> {
-    let profile = if let Some(major) = token_major(user_agent, "Firefox/") {
-        BrowserProfile::Firefox(major)
-    } else if let Some(major) =
-        token_major(user_agent, "CriOS/").or_else(|| token_major(user_agent, "Chrome/"))
-    {
-        BrowserProfile::Chrome(major)
-    } else if user_agent.contains("Safari/") {
-        let major = token_major(user_agent, "Version/")
-            .ok_or_else(|| "unsupported User-Agent: Safari has no Version major".to_owned())?;
-        if user_agent.contains("iPhone") || user_agent.contains("iPad") {
-            BrowserProfile::SafariIos(major)
-        } else {
-            BrowserProfile::Safari(major)
-        }
-    } else {
-        return Err(
-            "unsupported User-Agent: no matching Chrome, Firefox or Safari family".to_owned(),
-        );
-    };
-    wreq_profile(profile)?;
-    Ok(profile)
+    named_profile(user_agent, &[])
+        .map_err(|why| why.to_string())?
+        .ok_or_else(|| {
+            "unsupported User-Agent: no matching Chrome, Firefox or Safari family".to_owned()
+        })
 }
 
 /// Selects an exact profile from a recognizable browser UA, otherwise the
@@ -730,16 +849,7 @@ pub fn profile_for_user_agent_or(
     user_agent: &str,
     fallback: BrowserProfile,
 ) -> Result<BrowserProfile, String> {
-    if token_major(user_agent, "Firefox/").is_some()
-        || token_major(user_agent, "CriOS/").is_some()
-        || token_major(user_agent, "Chrome/").is_some()
-        || user_agent.contains("Safari/")
-    {
-        profile_for_user_agent(user_agent)
-    } else {
-        wreq_profile(fallback)?;
-        Ok(fallback)
-    }
+    profile_for_request(user_agent, &[], fallback)
 }
 
 /// Selects a profile from a recognizable UA, then Chromium client hints, then
@@ -755,32 +865,21 @@ pub fn profile_for_request(
     headers: &[(String, String)],
     fallback: BrowserProfile,
 ) -> Result<BrowserProfile, String> {
-    let recognizable = token_major(user_agent, "Firefox/").is_some()
-        || token_major(user_agent, "CriOS/").is_some()
-        || token_major(user_agent, "Chrome/").is_some()
-        || user_agent.contains("Safari/");
-    let hinted = hinted_chromium_major(headers)?;
-    let profile = if recognizable {
-        profile_for_user_agent(user_agent)?
-    } else if let Some(major) = hinted {
-        let profile = BrowserProfile::Chrome(major);
-        wreq_profile(profile)?;
-        profile
-    } else {
-        profile_for_user_agent_or(user_agent, fallback)?
-    };
-    validate_client_hints(profile, headers)?;
-    Ok(profile)
+    if let Some(profile) = named_profile(user_agent, headers).map_err(|why| why.to_string())? {
+        return Ok(profile);
+    }
+    wreq_profile(fallback)?;
+    Ok(fallback)
 }
 
-fn hinted_chromium_major(headers: &[(String, String)]) -> Result<Option<u16>, String> {
+fn hinted_chromium_major(headers: &[(String, String)]) -> Result<Option<u16>, &'static str> {
     let hints: Vec<&str> = headers
         .iter()
         .filter(|(name, _)| name.eq_ignore_ascii_case("sec-ch-ua"))
         .map(|(_, value)| value.as_str())
         .collect();
     if hints.len() > 1 {
-        return Err("duplicate Sec-CH-UA is ambiguous".to_owned());
+        return Err("duplicate Sec-CH-UA is ambiguous");
     }
     let Some(hint) = hints.first() else {
         return Ok(None);
@@ -788,33 +887,33 @@ fn hinted_chromium_major(headers: &[(String, String)]) -> Result<Option<u16>, St
     parse_chromium_hint(hint).map(Some)
 }
 
-fn parse_chromium_hint(hint: &str) -> Result<u16, String> {
+fn parse_chromium_hint(hint: &str) -> Result<u16, &'static str> {
     let mut selected = None;
     for member in hint.split(',') {
         let member = member.trim();
         let Some(quoted) = member.strip_prefix('"') else {
-            return Err("Sec-CH-UA is malformed".to_owned());
+            return Err("Sec-CH-UA is malformed");
         };
         let Some((brand, parameters)) = quoted.split_once('"') else {
-            return Err("Sec-CH-UA is malformed".to_owned());
+            return Err("Sec-CH-UA is malformed");
         };
         if brand.is_empty() || !parameters.trim_start().starts_with(';') {
-            return Err("Sec-CH-UA is malformed".to_owned());
+            return Err("Sec-CH-UA is malformed");
         }
         let mut version = None;
         for parameter in parameters.split(';').skip(1) {
             let Some((name, value)) = parameter.trim().split_once('=') else {
-                return Err("Sec-CH-UA is malformed".to_owned());
+                return Err("Sec-CH-UA is malformed");
             };
             if name.trim() != "v" {
                 continue;
             }
             if version.is_some() {
-                return Err("Sec-CH-UA has duplicate version parameters".to_owned());
+                return Err("Sec-CH-UA has duplicate version parameters");
             }
             let value = value.trim();
             let Some(value) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
-                return Err("Sec-CH-UA version is malformed".to_owned());
+                return Err("Sec-CH-UA version is malformed");
             };
             let mut components = value.split('.');
             let major = components.next().unwrap_or_default();
@@ -824,35 +923,41 @@ fn parse_chromium_hint(hint: &str) -> Result<u16, String> {
                     component.is_empty() || !component.bytes().all(|byte| byte.is_ascii_digit())
                 })
             {
-                return Err("Sec-CH-UA Chromium major is invalid".to_owned());
+                return Err("Sec-CH-UA Chromium major is invalid");
             }
             version = Some(
                 major
                     .parse::<u16>()
-                    .map_err(|_| "Sec-CH-UA Chromium major is invalid".to_owned())?,
+                    .map_err(|_| "Sec-CH-UA Chromium major is invalid")?,
             );
         }
         let Some(version) = version else {
-            return Err("Sec-CH-UA member has no version".to_owned());
+            return Err("Sec-CH-UA member has no version");
         };
         if matches!(brand, "Chromium" | "Google Chrome" | "Chrome") {
             if selected.is_some_and(|selected| selected != version) {
-                return Err("Sec-CH-UA Chromium brands disagree".to_owned());
+                return Err("Sec-CH-UA Chromium brands disagree");
             }
             selected = Some(version);
         }
     }
-    selected.ok_or_else(|| "Sec-CH-UA has no recognizable Chromium major".to_owned())
+    selected.ok_or("Sec-CH-UA has no recognizable Chromium major")
 }
 
-fn token_major(value: &str, token: &str) -> Option<u16> {
+/// The number after `token`: `None` without one, `Some(None)` when it is
+/// larger than any version.
+#[allow(
+    clippy::option_option,
+    reason = "no version and one out of range are different answers"
+)]
+fn token_major(value: &str, token: &str) -> Option<Option<u16>> {
     let rest = value.split_once(token)?.1;
     let digits = rest
         .as_bytes()
         .iter()
         .take_while(|b| b.is_ascii_digit())
         .count();
-    (digits > 0).then(|| rest[..digits].parse().ok()).flatten()
+    (digits > 0).then(|| rest[..digits].parse().ok())
 }
 
 /// The request methods this transport sends (bn-1x3zm).
@@ -2771,8 +2876,20 @@ fn validate_request_scope(request: &RequestScope) -> Result<(), String> {
         return Err("invalid certificates may be accepted only for loopback tests".to_owned());
     }
     validate_host_header(&request.host_header)?;
+    validate_headers(&request.headers)?;
+    validate_framing(request)
+}
+
+/// Whether [`RequestScope::headers`] may be `headers`: every name and value
+/// is one the transport can send, none is reserved ([`RESERVED_HEADERS`]),
+/// and User-Agent and Connection come once.
+///
+/// # Errors
+///
+/// Which header is not, and why.
+pub fn validate_headers(headers: &[(String, String)]) -> Result<(), String> {
     let (mut agents, mut connections) = (0, 0);
-    for (name, value) in &request.headers {
+    for (name, value) in headers {
         wreq::header::HeaderName::from_bytes(name.as_bytes())
             .map_err(|error| format!("header name {name:?} is not valid ({error})"))?;
         agents += usize::from(name.eq_ignore_ascii_case("user-agent"));
@@ -2796,7 +2913,7 @@ fn validate_request_scope(request: &RequestScope) -> Result<(), String> {
     if agents > 1 || connections > 1 {
         return Err("a repeated User-Agent or Connection header is ambiguous".to_owned());
     }
-    validate_framing(request)
+    Ok(())
 }
 
 /// bn-1x3zm: the framing header in `headers` is exactly the one
@@ -2846,22 +2963,6 @@ fn validate_body(request: &Request) -> Result<(), String> {
     } else {
         Err("the request body does not match its approved framing".to_owned())
     }
-}
-
-fn validate_client_hints(
-    profile: BrowserProfile,
-    headers: &[(String, String)],
-) -> Result<(), String> {
-    let Some(hinted_major) = hinted_chromium_major(headers)? else {
-        return Ok(());
-    };
-    let BrowserProfile::Chrome(major) = profile else {
-        return Err("Sec-CH-UA is inconsistent with a non-Chromium profile".to_owned());
-    };
-    if hinted_major != major {
-        return Err("Sec-CH-UA does not match the selected Chromium major".to_owned());
-    }
-    Ok(())
 }
 
 /// Parse the complete absolute request URI with the exact parser wreq accepts
@@ -3763,6 +3864,79 @@ mod tests {
             .is_err(),
             "a known family must not silently change major or use the default"
         );
+    }
+
+    /// bn-z11rw: the docs name the newest profiles. An upgrade that adds one
+    /// fails here until they say so.
+    #[test]
+    fn the_docs_name_the_newest_profiles() {
+        let names: Vec<String> = newest_profiles().iter().map(|p| p.name()).collect();
+        let (last, rest) = names.split_last().expect("profiles");
+        let sentence = format!("The newest profiles are {} and {last}.", rest.join(", "));
+        let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
+        for page in ["bot-protection.md", "limits.md"] {
+            let text = std::fs::read_to_string(docs.join(page)).expect("read the page");
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(text.contains(&sentence), "docs/{page} must say: {sentence}");
+        }
+    }
+
+    #[test]
+    fn a_browser_version_without_a_profile_is_named_with_the_newest_one() {
+        let named = |ua: &str, hint: Option<&str>| {
+            let headers: Vec<(String, String)> = hint
+                .map(|hint| ("sec-ch-ua".to_owned(), hint.to_owned()))
+                .into_iter()
+                .collect();
+            match named_profile(ua, &headers) {
+                Err(NotSelected::Missing(missing)) => {
+                    Some((missing.named.name(), missing.newest.name()))
+                }
+                _ => None,
+            }
+        };
+        let pair = |a: &str, b: &str| Some((a.to_owned(), b.to_owned()));
+        let newest: Vec<String> = newest_profiles().iter().map(|p| p.name()).collect();
+        let [chrome, firefox, safari, ios] = newest.as_slice() else {
+            panic!("one newest profile per family: {newest:?}");
+        };
+        assert_eq!(
+            named("Mozilla/5.0 Chrome/999.0.0.0 Safari/537.36", None),
+            pair("Chrome 999", chrome)
+        );
+        // A gap in the table, older than the newest.
+        assert_eq!(
+            named("Mozilla/5.0 Chrome/122.0.0.0 Safari/537.36", None),
+            pair("Chrome 122", chrome)
+        );
+        assert_eq!(
+            named(
+                "Mozilla/5.0 (X11; rv:999.0) Gecko/20100101 Firefox/999.0",
+                None
+            ),
+            pair("Firefox 999", firefox)
+        );
+        assert_eq!(
+            named("Mozilla/5.0 (Macintosh) Version/99.0 Safari/605.1.15", None),
+            pair("Safari 99", safari)
+        );
+        assert_eq!(
+            named("Mozilla/5.0 (iPhone) Version/99.0 Safari/604.1", None),
+            pair("Safari on iOS 99", ios)
+        );
+        assert_eq!(
+            named("app/1", Some(r#""Chromium";v="999""#)),
+            pair("Chrome 999", chrome)
+        );
+        for (ua, hint) in [
+            ("Mozilla/5.0 Chrome/149.0.0.0 Safari/537.36", None),
+            ("curl/8", None),
+            ("", None),
+            ("Mozilla/5.0 Safari/605.1.15", None),
+            ("app/1", Some("not a hint")),
+        ] {
+            assert_eq!(named(ua, hint), None, "{ua}");
+        }
     }
 
     #[test]

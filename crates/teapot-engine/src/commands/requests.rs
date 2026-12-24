@@ -928,6 +928,7 @@ mod tests {
             tags: vec![crate::replay::WIRE_UNKNOWN_TAG.to_owned()],
             upstream_backend: None,
             challenge_notice: None,
+            browser: crate::challenge::BrowserFit::Usable,
             clearance: false,
             blocked: None,
             location: None,

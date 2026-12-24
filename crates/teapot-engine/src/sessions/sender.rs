@@ -509,6 +509,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
                 vendor,
                 hop.upstream_backend,
                 hop.flow,
+                hop.browser.clone(),
             )
             .await?;
         hop.challenge_notice = Some(notice.clone());
@@ -1257,6 +1258,7 @@ mod tests {
             tags: Vec::new(),
             upstream_backend: None,
             challenge_notice: None,
+            browser: crate::challenge::BrowserFit::Usable,
             clearance: false,
             blocked: None,
             location: None,

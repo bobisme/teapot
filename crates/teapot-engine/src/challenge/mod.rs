@@ -68,6 +68,9 @@
 //!   a job's backend refuses is kept per host by `SessionSend`
 //!   ([`crate::jobs::backend_refusals`]) and shown by
 //!   [`backend_refusal_advice`].
+//! - bn-z11rw, th-35wfhd: a host is switched only when the impersonate
+//!   backend's own check of the challenged request's final headers accepts
+//!   them ([`BrowserFit`]); else it stays native and open to the next client.
 //! - bn-f05w8: while teapot sends through an upstream proxy no host is
 //!   switched ([`SwitchOutcome::UpstreamProxy`]), and no advice offers the
 //!   switch: the impersonate backend cannot send through a proxy.
@@ -186,10 +189,85 @@ pub enum SwitchOutcome {
     /// impersonate backend cannot, so a switch would only make every later
     /// request to the host fail.
     UpstreamProxy,
+    /// bn-z11rw: the challenged request names a browser version that has no
+    /// impersonation profile, so a switch would only make that browser's
+    /// every later request to the host fail.
+    NoProfile,
+    /// th-35wfhd: the challenged request's headers do not fit together as one
+    /// browser's or cannot be read, so the impersonate backend would refuse
+    /// it and every request like it.
+    UnusableHeaders,
     /// bn-2zg9: an operator cleared this host's override with `upstream
     /// override clear`, so automatic switching stays off for it until the
     /// engine stops. Reported once, on the first challenge after the clear.
     Cleared,
+}
+
+/// bn-z11rw: a browser version that a request names and that has no
+/// impersonation profile.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct MissingProfile {
+    /// The browser the request names: `Chrome 160`.
+    pub browser: String,
+    /// The newest version of it that has a profile: `Chrome 149`.
+    pub newest: String,
+}
+
+impl MissingProfile {
+    /// Why that browser cannot use the backend, as a clause after its name.
+    #[must_use]
+    pub fn why(&self) -> String {
+        format!(
+            "which has no impersonation profile (the newest is {})",
+            self.newest
+        )
+    }
+}
+
+/// th-35wfhd: whether the impersonate backend sends requests with a given set
+/// of headers.
+///
+/// Only [`Self::Usable`] may switch a host: the backend would refuse every
+/// later request of any other client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowserFit {
+    /// It does. Always the answer of a build without the backend, where no
+    /// host is ever switched.
+    Usable,
+    /// Their browser version has no profile.
+    NoProfile(MissingProfile),
+    /// Their browser fields contradict each other, or a field cannot be read
+    /// or sent.
+    Unusable,
+}
+
+impl BrowserFit {
+    /// Of a request's final headers, by the check the backend itself makes
+    /// before it dials (`upstream::impersonate::browser_headers`).
+    #[must_use]
+    #[cfg_attr(
+        not(feature = "impersonate"),
+        allow(
+            clippy::missing_const_for_fn,
+            reason = "const only without the feature"
+        )
+    )]
+    pub fn of_headers(headers: &Headers) -> Self {
+        #[cfg(feature = "impersonate")]
+        {
+            use crate::upstream::impersonate::{Unfit, browser_headers};
+            match browser_headers(headers) {
+                Ok(_) => Self::Usable,
+                Err(Unfit::NoProfile(missing)) => Self::NoProfile(missing),
+                Err(Unfit::Other(_)) => Self::Unusable,
+            }
+        }
+        #[cfg(not(feature = "impersonate"))]
+        {
+            let _ = headers;
+            Self::Usable
+        }
+    }
 }
 
 /// Operator-visible result of the first challenged native response.
@@ -208,6 +286,10 @@ pub struct SwitchNotice {
     /// bn-2zg9: the challenged flow, kept as evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow: Option<u64>,
+    /// bn-z11rw: the browser without a profile, for
+    /// [`SwitchOutcome::NoProfile`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<MissingProfile>,
 }
 
 impl SwitchNotice {
@@ -215,6 +297,16 @@ impl SwitchNotice {
     #[must_use]
     pub const fn switched(&self) -> bool {
         matches!(self.outcome, SwitchOutcome::Switched)
+    }
+
+    /// Whether the host is still open to the next client's challenge: this
+    /// one's requests could not use the backend.
+    #[must_use]
+    pub const fn leaves_open(&self) -> bool {
+        matches!(
+            self.outcome,
+            SwitchOutcome::NoProfile | SwitchOutcome::UnusableHeaders
+        )
     }
 
     /// Whether the advice offers the command that switches the host to the
@@ -266,6 +358,24 @@ impl SwitchNotice {
             ),
             SwitchOutcome::UpstreamProxy => format!(
                 "{} is behind {} bot protection; the host stayed on native because teapot sends through an upstream proxy and the impersonate backend cannot, so a switch would refuse every request to it. The challenge is recorded{}",
+                self.host,
+                self.vendor,
+                self.flow
+                    .map_or_else(String::new, |id| format!(" (flow {id}, tag `challenge`)")),
+            ),
+            SwitchOutcome::NoProfile => format!(
+                "{} is behind {} bot protection; the host stayed on native because the request names {}, so the impersonate backend would refuse every request of that browser. The challenge is recorded{}. To present a browser fingerprint, use a browser version that has a profile",
+                self.host,
+                self.vendor,
+                self.missing.as_ref().map_or_else(
+                    || "a browser version that has no impersonation profile".to_owned(),
+                    |missing| format!("{}, {}", missing.browser, missing.why()),
+                ),
+                self.flow
+                    .map_or_else(String::new, |id| format!(" (flow {id}, tag `challenge`)")),
+            ),
+            SwitchOutcome::UnusableHeaders => format!(
+                "{} is behind {} bot protection; the host stayed on native because the request's browser headers (User-Agent and client hints) do not fit together, or one of its headers cannot be read or sent, so the impersonate backend would refuse every request that carries them. The challenge is recorded{}. To present a browser fingerprint, send the headers of one browser unchanged",
                 self.host,
                 self.vendor,
                 self.flow
@@ -452,6 +562,10 @@ pub struct ChallengeSwitcher {
     attempted: Arc<Mutex<HashSet<String>>>,
     /// bn-2zg9: cleared hosts already told that they stay native.
     told_cleared: Arc<Mutex<HashSet<String>>>,
+    /// bn-z11rw: hosts reported as [`SwitchOutcome::NoProfile`].
+    told_no_profile: Arc<Mutex<HashSet<String>>>,
+    /// th-35wfhd: hosts reported as [`SwitchOutcome::UnusableHeaders`].
+    told_unusable: Arc<Mutex<HashSet<String>>>,
 }
 
 impl std::fmt::Debug for ChallengeSwitcher {
@@ -484,6 +598,8 @@ impl ChallengeSwitcher {
             proxied: false,
             attempted: Arc::default(),
             told_cleared: Arc::default(),
+            told_no_profile: Arc::default(),
+            told_unusable: Arc::default(),
         }
     }
 
@@ -499,6 +615,15 @@ impl ChallengeSwitcher {
     /// the native backend. The audit row must be committed before the
     /// in-memory override is mutated, and live scope is then revalidated and
     /// held fixed through that mutation.
+    ///
+    /// `browser` is the backend's own answer for the challenged request's
+    /// final headers. Unless it is [`BrowserFit::Usable`] the host is not
+    /// switched, and stays open to the first challenge of a client whose
+    /// requests the backend sends (bn-z11rw, th-35wfhd).
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the ordered checks before one audited switch"
+    )]
     #[must_use]
     pub async fn consider(
         &self,
@@ -506,32 +631,26 @@ impl ChallengeSwitcher {
         vendor: &str,
         backend: Option<UpstreamBackend>,
         flow: Option<FlowId>,
+        browser: BrowserFit,
     ) -> Option<SwitchNotice> {
         if backend != Some(UpstreamBackend::Native) {
             return None;
         }
         let canonical = canonicalize_server_name(host.as_bytes()).ok()?;
-        let key = match &canonical {
-            teapot_core::names::canonical::WireHost::Name(name) => name.as_str().to_owned(),
-            teapot_core::names::canonical::WireHost::Address(address) => {
-                address.to_canonical().to_string()
-            }
-            _ => return None,
-        };
+        let key = host_key(&canonical)?;
         let notice = |outcome| SwitchNotice {
             host: key.clone(),
             vendor: vendor.to_owned(),
             outcome,
             undo: matches!(outcome, SwitchOutcome::Switched).then(|| override_clear_command(&key)),
             flow: flow.map(|id| id.0),
+            missing: None,
         };
         // bn-2zg9: an operator cleared this host's override. Automatic
         // switching stays off for it; the first challenge after the clear
         // says so, once, and later ones are only recorded.
         if self.backends.auto_switch_off(&canonical) {
-            return self
-                .tell_cleared(&key)
-                .then(|| notice(SwitchOutcome::Cleared));
+            return tell_once(&self.told_cleared, &key).then(|| notice(SwitchOutcome::Cleared));
         }
         {
             let mut attempted = self
@@ -559,6 +678,23 @@ impl ChallengeSwitcher {
             teapot_core::names::canonical::WireHost::Address(_)
         ) {
             return Some(notice(SwitchOutcome::AddressHost));
+        }
+        // bn-z11rw: before the config check too, for the same reason.
+        match browser {
+            BrowserFit::Usable => {}
+            BrowserFit::NoProfile(missing) => {
+                return self
+                    .stay_open(&self.told_no_profile, &key)
+                    .then(|| SwitchNotice {
+                        missing: Some(missing),
+                        ..notice(SwitchOutcome::NoProfile)
+                    });
+            }
+            BrowserFit::Unusable => {
+                return self
+                    .stay_open(&self.told_unusable, &key)
+                    .then(|| notice(SwitchOutcome::UnusableHeaders));
+            }
         }
         if !self.config.auto_impersonate {
             return Some(notice(SwitchOutcome::Disabled));
@@ -614,24 +750,40 @@ impl ChallengeSwitcher {
             Ok(Install::Installed) => Some(notice(SwitchOutcome::Switched)),
             Ok(Install::NotNative) => None,
             // bn-2zg9: cleared while the audit row was written.
-            Ok(Install::AutoOff) => self
-                .tell_cleared(&key)
-                .then(|| notice(SwitchOutcome::Cleared)),
+            Ok(Install::AutoOff) => {
+                tell_once(&self.told_cleared, &key).then(|| notice(SwitchOutcome::Cleared))
+            }
             Err(()) => Some(notice(SwitchOutcome::OutOfScope)),
         }
     }
 
-    /// bn-2zg9: true the first time a cleared `key` is reported.
-    fn tell_cleared(&self, key: &str) -> bool {
-        let mut told = self
-            .told_cleared
+    /// bn-z11rw: gives `key`'s one action back, since the client cannot use
+    /// it. True the first time for `told`.
+    fn stay_open(&self, told: &Mutex<HashSet<String>>, key: &str) -> bool {
+        self.attempted
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if told.len() >= MAX_ADVISED_HOSTS {
-            return false;
-        }
-        told.insert(key.to_owned())
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key);
+        tell_once(told, key)
     }
+}
+
+/// The name a host is kept under here; `None` for what is neither a name nor
+/// an address.
+fn host_key(host: &teapot_core::names::canonical::WireHost) -> Option<String> {
+    match host {
+        teapot_core::names::canonical::WireHost::Name(name) => Some(name.as_str().to_owned()),
+        teapot_core::names::canonical::WireHost::Address(address) => {
+            Some(address.to_canonical().to_string())
+        }
+        _ => None,
+    }
+}
+
+/// Whether `key` is not in `told` yet, which it then is.
+fn tell_once(told: &Mutex<HashSet<String>>, key: &str) -> bool {
+    let mut told = told.lock().unwrap_or_else(PoisonError::into_inner);
+    told.len() < MAX_ADVISED_HOSTS && told.insert(key.to_owned())
 }
 
 /// Why a response is blocked rather than an answer to compare (plan 9.4,

@@ -2197,7 +2197,16 @@ impl JobRef {
     /// bound is a second defensive limit.
     pub fn record_challenge_notice(&self, notice: crate::challenge::SwitchNotice) {
         let mut notices = locked(&self.shared.challenge_notices);
-        if notices.notices.iter().any(|seen| seen.host == notice.host) {
+        if let Some(seen) = notices
+            .notices
+            .iter_mut()
+            .find(|seen| seen.host == notice.host)
+        {
+            // th-35wfhd: a later client settled the host, so "it stayed on
+            // native" no longer holds, and a switch must show its undo.
+            if seen.leaves_open() && !notice.leaves_open() {
+                *seen = notice;
+            }
             return;
         }
         if notices.notices.len() < CHALLENGE_NOTICES_LISTED {

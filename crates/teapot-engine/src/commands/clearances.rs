@@ -59,6 +59,41 @@ fn info(clearance: &Clearance, now: OffsetDateTime) -> ClearanceInfo {
     }
 }
 
+/// bn-z11rw: a send that carries the clearance also carries the User-Agent
+/// that earned it, which the impersonate backend refuses when that browser
+/// version has no profile. teapot's own browser can be such a one.
+fn no_profile_advice(clearance: &Clearance) -> Option<teapot_api::registry::Advice> {
+    use crate::challenge::BrowserFit;
+    let mut headers = teapot_core::flow::Headers::new();
+    headers.push("user-agent", clearance.user_agent.expose_secret());
+    for (name, value) in &clearance.client_hints {
+        headers.push(name.as_str(), value.expose_secret());
+    }
+    let whose = match BrowserFit::of_headers(&headers) {
+        BrowserFit::Usable => return None,
+        BrowserFit::NoProfile(missing) => {
+            format!(
+                "{} earned this clearance, {}",
+                missing.browser,
+                missing.why()
+            )
+        }
+        BrowserFit::Unusable => {
+            "the browser headers stored with this clearance do not fit together or cannot be sent"
+                .to_owned()
+        }
+    };
+    Some(teapot_api::registry::Advice::new(
+        teapot_api::registry::AdviceLevel::Warn,
+        "clearance-no-profile",
+        format!(
+            "{whose}: the native backend sends it, and the impersonate backend refuses every \
+             request that carries it, so keep {} on native",
+            clearance.host,
+        ),
+    ))
+}
+
 fn store_error(error: &teapot_store::clearances::ClearanceError) -> CommandError {
     CommandError::system("clearance-store", error.to_string()).with_fix("teapot projects verify")
 }
@@ -101,6 +136,10 @@ fn show(
         })?;
     let info = info(&clearance, ctx.clock().now_utc());
     let reply = Reply::new(info);
+    let reply = match no_profile_advice(&clearance) {
+        Some(advice) => reply.advise(advice),
+        None => reply,
+    };
     Ok(if clearance.egress.alpn().is_none() {
         reply.advise(
             teapot_api::registry::Advice::new(
@@ -199,6 +238,46 @@ impl Handler<EngineCtx> for ClearancesDrop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// bn-z11rw: the operator is told before the refusal.
+    #[cfg(feature = "impersonate")]
+    #[test]
+    fn a_clearance_of_a_browser_without_a_profile_says_so() {
+        use std::collections::BTreeMap;
+        use teapot_core::session::{
+            ClearanceRecordId, EgressIdentity, Secret, TransportGeneration,
+        };
+        let earned_by = |user_agent: &str| Clearance {
+            record_id: ClearanceRecordId::from_bytes([1; 16]),
+            host: "app.example.test".to_owned(),
+            cookies: BTreeMap::new(),
+            user_agent: Secret::new(user_agent),
+            client_hints: BTreeMap::new(),
+            earned_at: OffsetDateTime::from_unix_timestamp(0).expect("a time"),
+            expires_at: None,
+            egress: EgressIdentity::direct(
+                TransportGeneration::parse("00000000000000000000000000000001").expect("generation"),
+                teapot_core::flow::connection::UpstreamBackend::Native,
+            ),
+        };
+        let advice = no_profile_advice(&earned_by("Mozilla/5.0 Chrome/999.0.1.2 Safari/537.36"))
+            .expect("advice");
+        assert_eq!(advice.kind, "clearance-no-profile");
+        for part in ["Chrome 999 earned", "the newest is Chrome ", "on native"] {
+            assert!(advice.message.contains(part), "{part}: {}", advice.message);
+        }
+        assert!(!advice.message.contains("999.0"), "{}", advice.message);
+        assert!(
+            no_profile_advice(&earned_by("Mozilla/5.0 Chrome/149.0.0.0 Safari/537.36")).is_none()
+        );
+        // th-35wfhd: hints that contradict the User-Agent are refused too.
+        let mut torn = earned_by("Mozilla/5.0 Chrome/149.0.0.0 Safari/537.36");
+        torn.client_hints
+            .insert("sec-ch-ua".to_owned(), Secret::new(r#""Chromium";v="160""#));
+        let advice = no_profile_advice(&torn).expect("advice");
+        assert!(advice.message.contains("do not fit together"));
+        assert!(!advice.message.contains("160"), "{}", advice.message);
+    }
 
     #[test]
     fn host_is_exact_and_canonical() {

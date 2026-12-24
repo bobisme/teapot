@@ -18,15 +18,15 @@ use std::time::Duration;
 
 use asupersync::Cx;
 use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
-use teapot_core::flow::Request;
 use teapot_core::flow::connection::Scheme;
+use teapot_core::flow::{Headers, Request};
 use teapot_core::names::canonical::WireHost;
 #[cfg(feature = "test-hooks")]
 use teapot_impersonate::WireDispatchPause;
 use teapot_impersonate::{
     AddressEvidence, AlpnPolicy, AuthorizationGate, BodyFraming, BrowserProfile, Concurrency,
-    ImpersonateClient, Method, Phase, PhaseLimits, Protocol, RequestCancellation, RequestScope,
-    SendPermit, TransactionEvidence, profile_for_request,
+    ImpersonateClient, Method, NotSelected, Phase, PhaseLimits, Protocol, RequestCancellation,
+    RequestScope, SendPermit, TransactionEvidence, named_profile, validate_headers,
 };
 
 use teapot_store::config::proxy::ProxySettings;
@@ -35,6 +35,7 @@ use super::backend::{Backend, BackendOpen};
 use super::connector::CheckedRequest;
 use super::connector::RefusalReason;
 use crate::browser::gate::CloseStep;
+use crate::challenge::MissingProfile;
 use crate::clock::SharedClock;
 use crate::pipeline::headers_phase::DEFAULT_BUFFER_LIMIT;
 
@@ -483,13 +484,7 @@ impl<S> Backend<S> for ImpersonateBackend {
                 // host, a header the backend cannot rebuild), so a refusal
                 // says what it is about.
                 Err(why) => {
-                    return Err(checked.refused(
-                        cx,
-                        RefusalReason::new(
-                            "the request has a host, header or target this backend cannot send unchanged",
-                            format!("the checked request scope is invalid: {why}"),
-                        ),
-                    ));
+                    return Err(checked.refused(cx, invalid_scope(&why)));
                 }
             };
             // bn-2xtfq: the profile's ALPN (h2 first) where the Host field
@@ -553,70 +548,66 @@ impl<S> Backend<S> for ImpersonateBackend {
     }
 }
 
-fn queue_full(why: String) -> RefusalReason {
+/// What a job's client is told when its browser has no profile. The version
+/// is request data, so only the operator's text has it (bn-16w2u).
+const NO_PROFILE: &str = "User-Agent or client hints name an unavailable browser profile";
+
+/// What it is told when they contradict each other or cannot be read.
+const UNFIT_HEADERS: &str =
+    "User-Agent and client hints do not fit together or name no usable version";
+
+fn invalid_scope(why: &str) -> RefusalReason {
     RefusalReason::new(
-        "the backend's queue is full; retry when a request ends",
-        why,
+        "the request has a host, header or target this backend cannot send unchanged",
+        format!("the checked request scope is invalid: {why}"),
     )
 }
 
-/// bn-ykgl9: what a stream holds while the client sends the body.
-struct Uploading {
-    /// Gives the request its place once the body is whole.
-    client: Arc<ImpersonateClient>,
+/// The profile a request's headers name, and the headers as the transport
+/// takes them.
+type ProfiledHeaders = (Option<BrowserProfile>, Vec<(String, String)>);
+
+/// Why the backend sends no request with a given set of headers.
+pub(crate) enum Unfit {
+    /// Their browser version has no profile.
+    NoProfile(MissingProfile),
+    /// Any other reason.
+    Other(RefusalReason),
 }
 
-fn checked_scope(
-    checked: &CheckedRequest<'_>,
-    default_profile: BrowserProfile,
-) -> Result<(RequestScope, Vec<u8>), &'static str> {
-    let request = checked
-        .request()
-        .ok_or("the selected backend requires a final HTTP request")?;
-    if !request.anomalies.is_empty() {
-        return Err("an anomalous request cannot be rebuilt safely");
+impl From<&'static str> for Unfit {
+    fn from(reason: &'static str) -> Self {
+        Self::Other(reason.into())
     }
-    let line = request
-        .line
-        .as_ref()
-        .ok_or("the request line is malformed")?;
-    let method = Method::parse(line.method.as_bytes())
-        .ok_or("only GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS requests are supported")?;
-    let framing = body_framing(request)?;
-    if request.headers.count(b"upgrade") > 0
-        || header_has_token(request, b"connection", b"upgrade")
-        || header_has_token(request, b"proxy-connection", b"upgrade")
-    {
-        return Err("Upgrade requests require the native upstream backend");
+}
+
+impl From<Unfit> for RefusalReason {
+    fn from(unfit: Unfit) -> Self {
+        match unfit {
+            Unfit::NoProfile(missing) => no_profile(&missing),
+            Unfit::Other(reason) => reason,
+        }
     }
-    // bn-1x3zm: the body itself is what the adapter writes after the head
-    // (the stream reads it by `framing`); a request's trailers cannot be
-    // sent unchanged.
-    if request.trailers.is_some() {
-        return Err("request trailers cannot be sent without changing them");
-    }
-    let path_and_query = std::str::from_utf8(line.target.as_bytes())
-        .map_err(|_| "the request target is not UTF-8")?;
-    let server_wide = method == Method::Options && path_and_query == "*";
-    if !server_wide && !path_and_query.starts_with('/') {
-        return Err("the request target is not origin form");
-    }
-    let host = one_text_header(request, b"host", "Host is missing or ambiguous")?;
-    let user_agents: Vec<&[u8]> = request.headers.get_all(b"user-agent").collect();
-    if user_agents.len() > 1 {
-        return Err("User-Agent is ambiguous");
-    }
-    let user_agent = match user_agents.first() {
-        Some(value) => std::str::from_utf8(value).map_err(|_| "User-Agent is not UTF-8")?,
-        None => "",
+}
+
+/// th-35wfhd: the one answer to whether the backend sends a request with
+/// these final headers. It gives them as the transport takes them, and the
+/// profile of the browser they name (`None`: the configured default).
+///
+/// The dial sends what this returns, and an automatic switch happens only
+/// for a request it accepts ([`crate::challenge::BrowserFit`]), so a host is
+/// not switched for a client whose every request would then be refused. Host,
+/// the target, the method and the body are one request's own and are checked
+/// at the dial.
+pub(crate) fn browser_headers(fields: &Headers) -> Result<ProfiledHeaders, Unfit> {
+    let user_agents: Vec<&[u8]> = fields.get_all(b"user-agent").collect();
+    let user_agent = match user_agents.as_slice() {
+        [] => "",
+        [value] => std::str::from_utf8(value).map_err(|_| "User-Agent is not UTF-8")?,
+        _ => return Err("User-Agent is ambiguous".into()),
     };
-    let tls_server_name = match &checked.target().host {
-        WireHost::Name(name) => name.as_str().to_owned(),
-        WireHost::Address(address) => address.to_canonical().to_string(),
-        _ => return Err("the checked host form is unsupported"),
-    };
-    let mut headers = Vec::with_capacity(request.headers.len());
-    for header in &request.headers {
+    let mut headers = Vec::with_capacity(fields.len());
+    for header in fields {
         // bn-2nl0c: the head is already written for the next hop, so the
         // fields the client's Connection named are gone and it says no more
         // than keep-alive.
@@ -645,16 +636,96 @@ fn checked_scope(
             .to_owned();
         headers.push((name, value));
     }
-    let profile = profile_for_request(user_agent, &headers, default_profile)
-        .map_err(|_| "User-Agent or client hints name an unavailable browser profile")?;
+    let profile = named_profile(user_agent, &headers).map_err(|why| match why {
+        NotSelected::Missing(missing) => Unfit::NoProfile(MissingProfile {
+            browser: missing.named.name(),
+            newest: missing.newest.name(),
+        }),
+        NotSelected::Unusable(why) => Unfit::Other(RefusalReason::new(
+            UNFIT_HEADERS,
+            format!("{UNFIT_HEADERS}: {why}"),
+        )),
+    })?;
+    validate_headers(&headers).map_err(|why| Unfit::Other(invalid_scope(&why)))?;
+    Ok((profile, headers))
+}
+
+fn no_profile(missing: &MissingProfile) -> RefusalReason {
+    RefusalReason::new(
+        NO_PROFILE,
+        format!(
+            "the User-Agent or client hints (the client's, or a stored clearance's) name {}, {}, \
+             and teapot does not send another version's TLS hello under that name; use a browser \
+             version that has a profile, or send the host with native",
+            missing.browser,
+            missing.why(),
+        ),
+    )
+}
+
+fn queue_full(why: String) -> RefusalReason {
+    RefusalReason::new(
+        "the backend's queue is full; retry when a request ends",
+        why,
+    )
+}
+
+/// bn-ykgl9: what a stream holds while the client sends the body.
+struct Uploading {
+    /// Gives the request its place once the body is whole.
+    client: Arc<ImpersonateClient>,
+}
+
+fn checked_scope(
+    checked: &CheckedRequest<'_>,
+    default_profile: BrowserProfile,
+) -> Result<(RequestScope, Vec<u8>), RefusalReason> {
+    let request = checked
+        .request()
+        .ok_or("the selected backend requires a final HTTP request")?;
+    if !request.anomalies.is_empty() {
+        return Err("an anomalous request cannot be rebuilt safely".into());
+    }
+    let line = request
+        .line
+        .as_ref()
+        .ok_or("the request line is malformed")?;
+    let method = Method::parse(line.method.as_bytes())
+        .ok_or("only GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS requests are supported")?;
+    let framing = body_framing(request)?;
+    if request.headers.count(b"upgrade") > 0
+        || header_has_token(request, b"connection", b"upgrade")
+        || header_has_token(request, b"proxy-connection", b"upgrade")
+    {
+        return Err("Upgrade requests require the native upstream backend".into());
+    }
+    // bn-1x3zm: the body itself is what the adapter writes after the head
+    // (the stream reads it by `framing`); a request's trailers cannot be
+    // sent unchanged.
+    if request.trailers.is_some() {
+        return Err("request trailers cannot be sent without changing them".into());
+    }
+    let path_and_query = std::str::from_utf8(line.target.as_bytes())
+        .map_err(|_| "the request target is not UTF-8")?;
+    let server_wide = method == Method::Options && path_and_query == "*";
+    if !server_wide && !path_and_query.starts_with('/') {
+        return Err("the request target is not origin form".into());
+    }
+    let host = one_text_header(request, b"host", "Host is missing or ambiguous")?;
+    let tls_server_name = match &checked.target().host {
+        WireHost::Name(name) => name.as_str().to_owned(),
+        WireHost::Address(address) => address.to_canonical().to_string(),
+        _ => return Err("the checked host form is unsupported".into()),
+    };
+    let (profile, headers) = browser_headers(&request.headers)?;
     let scope = RequestScope {
-        profile,
+        profile: profile.unwrap_or(default_profile),
         method,
         framing,
         scheme: match checked.target().scheme {
             Scheme::Http => "http",
             Scheme::Https => "https",
-            _ => return Err("the checked scheme is unsupported"),
+            _ => return Err("the checked scheme is unsupported".into()),
         }
         .to_owned(),
         tls_server_name,
@@ -1756,9 +1827,11 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use proptest::strategy::Strategy as _;
+
     use super::{
-        BodyFraming, BodyIntake, PhaseLimits, RequestCancellation, TransactionEvidence,
-        bind_ticket_control,
+        BodyFraming, BodyIntake, MissingProfile, NO_PROFILE, PhaseLimits, RequestCancellation,
+        TransactionEvidence, bind_ticket_control, no_profile,
     };
 
     /// Feeds `wire` one byte at a time and then whole, so a split anywhere
@@ -2254,5 +2327,66 @@ mod tests {
         assert_eq!(first.2.evidence(), TransactionEvidence::Started);
         assert_eq!(second.2.evidence(), TransactionEvidence::Dormant);
         assert!(seen.try_recv().is_err(), "the host saw one request");
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
+
+        /// th-35wfhd: headers that would switch a host are ones the
+        /// transport's own gate authorizes, whatever they are.
+        #[test]
+        fn headers_that_would_switch_are_authorized(
+            fields in proptest::collection::vec((
+                proptest::sample::select(vec![
+                    "User-Agent", "sec-ch-ua", "Connection", "TE", "x-a", "bad name",
+                    "proxy-authorization",
+                ]),
+                proptest::prop_oneof![
+                    proptest::sample::select(vec![
+                        &b"Mozilla/5.0 Chrome/149.0.0.0 Safari/537.36"[..],
+                        b"Mozilla/5.0 Firefox/151.0",
+                        b"Mozilla/5.0 Version/26.0 Safari/605.1.15",
+                        b"Mozilla/5.0 Chrome/70000.0",
+                        br#""Chromium";v="149""#,
+                        br#""Chromium";v="160""#,
+                        b"keep-alive",
+                    ]).prop_map(<[u8]>::to_vec),
+                    proptest::collection::vec(proptest::prelude::any::<u8>(), 0..12),
+                ],
+            ), 0..5),
+        ) {
+            let mut headers = teapot_core::flow::Headers::new();
+            for (name, value) in fields {
+                headers.push(name, value);
+            }
+            let switches = crate::challenge::BrowserFit::of_headers(&headers)
+                == crate::challenge::BrowserFit::Usable;
+            let sent = super::browser_headers(&headers);
+            proptest::prop_assert_eq!(switches, sent.is_ok());
+            if let Ok((profile, headers)) = sent {
+                let gate = teapot_impersonate::AuthorizationGate::new();
+                let address = "127.0.0.1:80".parse().expect("address");
+                let mut scope = transport_request(&gate, address).scope;
+                scope.profile = profile.unwrap_or(scope.profile);
+                scope.headers = headers;
+                proptest::prop_assert_eq!(gate.authorize_for(HANG_GUARD, &scope).err(), None);
+            }
+        }
+    }
+
+    /// bn-z11rw, bn-16w2u: a job's client can be a hostile page, so the
+    /// version is in the operator's text only.
+    #[test]
+    fn a_missing_profile_is_named_to_the_operator_and_not_to_the_client() {
+        let reason = no_profile(&MissingProfile {
+            browser: "Chrome 999".to_owned(),
+            newest: "Chrome 149".to_owned(),
+        });
+        assert_eq!(reason.client(), NO_PROFILE);
+        assert!(!reason.client().contains(|c: char| c.is_ascii_digit()));
+        let told = reason.to_string();
+        for part in ["name Chrome 999", "the newest is Chrome 149", "with native"] {
+            assert!(told.contains(part), "{part}: {told}");
+        }
     }
 }

@@ -542,6 +542,41 @@ fn run_challenged_job_request_with(
     Vec<Event>,
     teapot_store::jobs::JobCounters,
 ) {
+    run_challenged_job_request_as(address, method, follow, config, FIREFOX_UA)
+}
+
+fn run_challenged_job_request_as(
+    address: SocketAddr,
+    method: &str,
+    follow: u8,
+    config: ChallengeConfig,
+    user_agent: &str,
+) -> (
+    teapot_engine::sessions::SessionSent,
+    Vec<teapot_engine::challenge::SwitchNotice>,
+    UpstreamBackend,
+    Vec<Event>,
+    teapot_store::jobs::JobCounters,
+) {
+    let fields = [("user-agent", user_agent.as_bytes())];
+    run_challenged_job_requests(address, method, follow, config, &[&fields])
+}
+
+/// One job request after the other, each with its own browser fields in
+/// place of the User-Agent; the answer is the last one's.
+fn run_challenged_job_requests(
+    address: SocketAddr,
+    method: &str,
+    follow: u8,
+    config: ChallengeConfig,
+    clients: &[&[(&str, &[u8])]],
+) -> (
+    teapot_engine::sessions::SessionSent,
+    Vec<teapot_engine::challenge::SwitchNotice>,
+    UpstreamBackend,
+    Vec<Event>,
+    teapot_store::jobs::JobCounters,
+) {
     let clock = LabClock::default().shared();
     let gate = unbound(clock.clone());
     let backends = Arc::new(BackendChoice::default());
@@ -570,21 +605,27 @@ fn run_challenged_job_request_with(
             .expect("job starts");
         let job = handle.job_ref();
         let id = job.id().0;
-        let mut replay = replay_request_with_method(address, Scheme::Http, method);
-        replay.kind = WorkKind::Job;
-        replay.job = Some(job.id());
-        replay.follow = follow;
-        let sent = sender
-            .send(
-                &cx,
-                SessionRequest::new(replay, None)
-                    .with_options(SendOptions::default().in_job(job.clone())),
-            )
-            .await
-            .expect("challenged job request");
-        if !sent.job_block_accounted() {
-            job.record_block(HOST, sent.blocked());
+        let mut last = None;
+        for fields in clients {
+            let mut replay = replay_request_with_method(address, Scheme::Http, method);
+            set_browser_fields(&mut replay, fields);
+            replay.kind = WorkKind::Job;
+            replay.job = Some(job.id());
+            replay.follow = follow;
+            let sent = sender
+                .send(
+                    &cx,
+                    SessionRequest::new(replay, None)
+                        .with_options(SendOptions::default().in_job(job.clone())),
+                )
+                .await
+                .expect("challenged job request");
+            if !sent.job_block_accounted() {
+                job.record_block(HOST, sent.blocked());
+            }
+            last = Some(sent);
         }
+        let sent = last.expect("a request");
         let counters = job.counters();
         drop(job);
         let _ = handle.finish(json!({}));
@@ -595,6 +636,16 @@ fn run_challenged_job_request_with(
     let host = canonicalize_server_name(HOST.as_bytes()).expect("host");
     let backend = backends.for_host(&host);
     (sent, notices, backend, audit.events(), counters)
+}
+
+fn set_browser_fields(replay: &mut Replay, fields: &[(&str, &[u8])]) {
+    let Message::Request { request, .. } = &mut replay.message else {
+        panic!("a request to edit");
+    };
+    request.headers.remove_all(b"user-agent");
+    for (name, value) in fields {
+        request.headers.push(*name, *value);
+    }
 }
 
 fn logged_out_sessions(clock: teapot_engine::clock::SharedClock) -> (Sessions, SessionRef) {
@@ -915,6 +966,280 @@ fn default_config_challenge_keeps_the_host_native_and_advises_the_switch_command
             "{limit}: {}",
             advice.message
         );
+    }
+}
+
+/// A browser version newer than every profile there will be for a while.
+const UNKNOWN_CHROME: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/999.0.0.0 Safari/537.36";
+
+/// bn-z11rw: with auto-impersonate on, a challenge to a browser that has no
+/// profile leaves its host on native: a switch would refuse every request.
+#[test]
+fn a_challenge_to_a_browser_without_a_profile_keeps_the_host_native() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    let challenge = b"HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+    let (requests_rx, peer) = serve_responses_and_count(listener, vec![challenge]);
+
+    let (_, notices, backend, audits, _) =
+        run_challenged_job_request_as(address, "GET", 0, auto_on(), UNKNOWN_CHROME);
+    let requests = requests_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("counted requests");
+    peer.join().expect("peer");
+
+    assert_eq!(requests.len(), 1, "no switch, so no impersonate retry");
+    assert_eq!(backend, UpstreamBackend::Native);
+    assert!(audits.is_empty(), "{audits:?}");
+    assert_eq!(notices.len(), 1);
+    assert_eq!(
+        notices[0].outcome,
+        teapot_engine::challenge::SwitchOutcome::NoProfile
+    );
+    let message = notices[0].message();
+    assert!(message.contains("Chrome 999"), "{message}");
+}
+
+/// The headers of a client whose User-Agent and hint contradict each other.
+const CONFLICTING: &[(&str, &[u8])] = &[
+    ("user-agent", b"Mozilla/5.0 Chrome/149.0.0.0 Safari/537.36"),
+    ("sec-ch-ua", br#""Chromium";v="160""#),
+];
+
+/// th-35wfhd: the backend refuses every request of such a client, so its
+/// challenge leaves the host native; the next client the backend can send
+/// for still switches it.
+#[test]
+fn a_challenge_to_contradicting_headers_keeps_the_host_native_and_open() {
+    use teapot_engine::challenge::SwitchOutcome;
+    let good: &[(&str, &[u8])] = &[("user-agent", FIREFOX_UA.as_bytes())];
+    for (clients, expected, backend) in [
+        (
+            vec![CONFLICTING, CONFLICTING],
+            SwitchOutcome::UnusableHeaders,
+            UpstreamBackend::Native,
+        ),
+        (
+            vec![CONFLICTING, good],
+            SwitchOutcome::Switched,
+            UpstreamBackend::Impersonate,
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+        let address = listener.local_addr().expect("peer address");
+        let challenge = b"HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        let (requests_rx, peer) =
+            serve_responses_and_count(listener, vec![challenge; clients.len()]);
+        let (_, notices, ended_on, audits, _) =
+            run_challenged_job_requests(address, "GET", 0, auto_on(), &clients);
+        let requests = requests_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("counted requests");
+        peer.join().expect("peer");
+
+        let outcomes: Vec<_> = notices.iter().map(|notice| notice.outcome).collect();
+        assert_eq!(outcomes, [expected], "the job shows where the host ended");
+        assert_eq!(ended_on, backend);
+        let switches = usize::from(backend == UpstreamBackend::Impersonate);
+        assert_eq!(audits.len(), switches, "{audits:?}");
+        assert_eq!(requests.len(), clients.len() + switches, "one retry each");
+        let message = notices[0].message();
+        assert_eq!(notices[0].undo.is_some(), switches == 1, "{message}");
+        if switches == 1 {
+            continue;
+        }
+        assert!(message.contains("do not fit together"), "{message}");
+        assert!(
+            !message.contains("149") && !message.contains("160"),
+            "{message}"
+        );
+    }
+}
+
+/// A peer that answers `first` once and then 200, until the test ends.
+fn answering_peer(first: Option<&'static [u8]>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+    let address = listener.local_addr().expect("peer address");
+    thread::spawn(move || {
+        let mut first = first;
+        for stream in listener.incoming() {
+            let mut stream = bounded_within(stream.expect("connection"), Duration::from_secs(10));
+            let mut head = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n > 0) {
+                head.push(byte[0]);
+            }
+            let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(first.take().unwrap_or(ok));
+        }
+    });
+    address
+}
+
+/// Whether a host already on the impersonate backend gets a request with
+/// `fields`: the backend's own answer, asked by sending.
+fn impersonate_sends(fields: &[(&str, &[u8])]) -> bool {
+    let address = answering_peer(None);
+    let clock = LabClock::default().shared();
+    let gate = unbound(clock.clone());
+    let replay = tcp_replay_client(
+        clock.clone(),
+        &gate,
+        backend_choice(),
+        ImpersonateBackend::spawn("chrome-149", &[]).expect("backend"),
+        address,
+    );
+    let sender = SessionSend::new(replay, Sessions::new(clock));
+    let mut request = replay_request(address, Scheme::Http);
+    set_browser_fields(&mut request, fields);
+    let sent =
+        on_runtime(
+            move |cx| async move { sender.send(&cx, SessionRequest::new(request, None)).await },
+        );
+    match sent {
+        Ok(sent) => {
+            let status = sent.replayed.hops.first().and_then(|hop| hop.status);
+            assert_eq!(status, Some(200), "{fields:?}");
+            true
+        }
+        Err(error) => {
+            assert!(error.to_string().contains("nothing was sent"), "{error}");
+            false
+        }
+    }
+}
+
+/// th-35wfhd: a challenge switches a host exactly when the backend then
+/// sends that client's requests.
+#[test]
+fn a_challenge_switches_exactly_for_the_headers_the_backend_sends() {
+    const CHROME: &[u8] = b"Mozilla/5.0 Chrome/149.0.0.0 Safari/537.36";
+    const SAFARI: &[u8] = b"Mozilla/5.0 (Macintosh) Version/26.0 Safari/605.1.15";
+    const FIREFOX: &[u8] = FIREFOX_UA.as_bytes();
+    const HINT: &[u8] = br#""Chromium";v="149", "Not A(Brand";v="99""#;
+    const UA: &str = "user-agent";
+    const CH: &str = "sec-ch-ua";
+    type Fields<'a> = &'a [(&'a str, &'a [u8])];
+    let cases: &[(Fields<'_>, bool)] = &[
+        (&[(UA, CHROME)], true),
+        (&[(UA, CHROME), (CH, HINT)], true),
+        (&[(UA, FIREFOX)], true),
+        (&[(UA, SAFARI)], true),
+        (&[(UA, b"app/1")], true),
+        (&[], true),
+        (&[(UA, b"app/1"), (CH, HINT)], true),
+        (&[(CH, HINT)], true),
+        (CONFLICTING, false),
+        (&[(UA, FIREFOX), (CH, HINT)], false),
+        (&[(UA, SAFARI), (CH, HINT)], false),
+        (
+            &[(UA, b"Mozilla/5.0 Chrome/65536.0.0.0 Safari/537.36")],
+            false,
+        ),
+        (&[(UA, b"Mozilla/5.0 Chrome/65536.0")], false),
+        (
+            &[(UA, b"Mozilla/5.0 (iPhone) CriOS/65536.0 Safari/604.1")],
+            false,
+        ),
+        (
+            &[(UA, b"Mozilla/5.0 Gecko/20100101 Firefox/65536.0")],
+            false,
+        ),
+        (
+            &[(UA, b"Mozilla/5.0 Version/65536.0 Safari/605.1.15")],
+            false,
+        ),
+        (
+            &[(UA, b"Mozilla/5.0 (iPhone) Version/65536.0 Safari/604.1")],
+            false,
+        ),
+        (&[(UA, b"Mozilla/5.0 Safari/605.1.15")], false),
+        (
+            &[(UA, b"Mozilla/5.0 Chrome/999.0.0.0 Safari/537.36")],
+            false,
+        ),
+        (&[(CH, br#""Chromium";v="999""#)], false),
+        (&[(CH, br#""Chromium";v="65536""#)], false),
+        (&[(CH, b"not a hint")], false),
+        (&[(CH, br#""Not A(Brand";v="99""#)], false),
+        (&[(UA, CHROME), (CH, b"not a hint")], false),
+        (&[(UA, CHROME), (CH, HINT), (CH, HINT)], false),
+        (&[(UA, CHROME), (UA, CHROME)], false),
+        (&[(UA, b"Mozilla/5.0 \xff Chrome/149.0.0.0")], false),
+        (&[(UA, CHROME), (CH, b"\"Chromium\xff\";v=\"149\"")], false),
+        (&[(UA, CHROME), ("x-raw", b"\xff\xfe")], false),
+    ];
+    let challenge = b"HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    for (fields, expected) in cases {
+        let shown: Vec<_> = fields
+            .iter()
+            .map(|(name, value)| format!("{name}: {}", value.escape_ascii()))
+            .collect();
+        let address = answering_peer(Some(challenge));
+        let (_, _, backend, _, _) =
+            run_challenged_job_requests(address, "GET", 0, auto_on(), &[fields]);
+        let switched = backend == UpstreamBackend::Impersonate;
+        assert_eq!(switched, impersonate_sends(fields), "{shown:?}");
+        assert_eq!(switched, *expected, "{shown:?}");
+    }
+}
+
+/// bn-z11rw: a request of a browser without a profile, and one that gets such
+/// a browser's name from a stored clearance, are refused before a dial, with
+/// the version named.
+#[test]
+fn a_browser_without_a_profile_is_refused_by_name_and_so_is_its_clearance() {
+    for from_clearance in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("loopback peer");
+        let address = listener.local_addr().expect("peer address");
+        let clock = LabClock::default().shared();
+        let gate = unbound(clock.clone());
+        let backends = backend_choice();
+        let clearances = Clearances::memory(clock.clone());
+        clearances.bind_configured_egress(ConfiguredEgress::new(
+            generation(),
+            None,
+            Arc::clone(&backends),
+        ));
+        let mut request = replay_request(address, Scheme::Https);
+        if from_clearance {
+            clearances
+                .record(
+                    &Destination {
+                        scheme: Scheme::Https,
+                        host: HOST.to_owned(),
+                        port: address.port(),
+                    },
+                    CapturedClearance {
+                        user_agent: Secret::new(UNKNOWN_CHROME),
+                        ..clearance(None)
+                    },
+                )
+                .expect("record clearance");
+        } else if let Message::Request { request, .. } = &mut request.message {
+            request.headers.set(b"user-agent", UNKNOWN_CHROME);
+        }
+        let replay = replay_client(
+            clock.clone(),
+            &gate,
+            backends,
+            ImpersonateBackend::spawn("chrome-149", &[]).expect("backend"),
+            address,
+        );
+        let sender = SessionSend::new(replay, Sessions::new(clock)).with_clearances(clearances);
+        let error = on_runtime(move |cx| async move {
+            sender.send(&cx, SessionRequest::new(request, None)).await
+        })
+        .expect_err("refused");
+        let told = error.to_string();
+        for part in [
+            "name Chrome 999, which has no impersonation profile",
+            "the newest is Chrome ",
+            "nothing was sent",
+        ] {
+            assert!(told.contains(part), "{from_clearance} {part}: {told}");
+        }
+        assert_no_peer(&listener);
     }
 }
 

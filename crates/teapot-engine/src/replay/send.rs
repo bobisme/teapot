@@ -1200,6 +1200,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         attempt.report(outbound.write_report());
         let written = outbound.written;
         let sent_bytes_known = !outbound.wire_unknown;
+        let browser = crate::challenge::BrowserFit::of_headers(&outbound.sent.headers);
         let kept_sent = keep.then_some(outbound.sent);
         // bn-wef0: the session learns from every response head that came,
         // whatever happened to the body.
@@ -1444,6 +1445,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             tags: rec.tags,
             upstream_backend,
             challenge_notice: None,
+            browser,
             clearance: clearance.is_some(),
             blocked: challenge.map(crate::challenge::Blocked::from),
             location,

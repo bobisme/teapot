@@ -472,6 +472,7 @@ fn automatic_switch_is_scoped_once_and_audited_before_mutation() {
         "cloudflare",
         Some(teapot_core::flow::connection::UpstreamBackend::Native),
         Some(teapot_core::flow::FlowId(42)),
+        BrowserFit::Usable,
     ))
     .expect("first native challenge notice");
     #[cfg(feature = "impersonate")]
@@ -511,10 +512,82 @@ fn automatic_switch_is_scoped_once_and_audited_before_mutation() {
             "cloudflare",
             Some(teapot_core::flow::connection::UpstreamBackend::Native),
             None,
+            BrowserFit::Usable
         ))
         .is_none(),
         "one action per host per engine"
     );
+}
+
+/// bn-z11rw: a browser without a profile never switches its host and is not
+/// offered the switch; it is told why, once. The host stays open to the first
+/// challenge of a client that has a profile.
+#[test]
+fn a_browser_without_a_profile_does_not_switch_its_host() {
+    let missing = || {
+        BrowserFit::NoProfile(MissingProfile {
+            browser: "Chrome 999".to_owned(),
+            newest: "Chrome 149".to_owned(),
+        })
+    };
+    let native = Some(teapot_core::flow::connection::UpstreamBackend::Native);
+    let host = canonicalize_server_name(b"app.example.test").expect("host");
+    for auto_impersonate in [true, false] {
+        let audit = Arc::new(MemorySink::new());
+        let (switch, backends) = switcher(
+            ChallengeConfig {
+                auto_impersonate,
+                ..ChallengeConfig::default()
+            },
+            true,
+            immediate(audit.clone()),
+        );
+        let consider = |missing| {
+            ready(switch.consider("app.example.test", "cloudflare", native, None, missing))
+        };
+        let notice = consider(missing()).expect("the first challenge is told");
+        assert_eq!(notice.outcome, SwitchOutcome::NoProfile);
+        assert!(!notice.switched() && !notice.offers_switch());
+        assert_eq!(audit.records().len(), 0);
+        assert_eq!(
+            backends.for_host(&host),
+            teapot_core::flow::connection::UpstreamBackend::Native
+        );
+        let advice = switch_advice(&notice);
+        assert_eq!(advice.command, None);
+        assert!(
+            advice.message.contains("Chrome 999, which has no")
+                && advice.message.contains("the newest is Chrome 149"),
+            "{}",
+            advice.message
+        );
+        assert!(
+            !advice.message.contains("backend set"),
+            "{}",
+            advice.message
+        );
+        assert!(consider(missing()).is_none(), "told once");
+
+        // th-35wfhd: headers no backend request can carry, the same way.
+        let notice = consider(BrowserFit::Unusable).expect("told too");
+        assert_eq!(notice.outcome, SwitchOutcome::UnusableHeaders);
+        assert!(!notice.switched() && !notice.offers_switch());
+        assert_eq!(switch_advice(&notice).command, None);
+        assert!(!notice.message().contains("backend set"));
+        assert!(consider(BrowserFit::Unusable).is_none(), "told once");
+        assert_eq!(audit.records().len(), 0);
+
+        let other = consider(BrowserFit::Usable)
+            .expect("a client with a profile has its own first challenge");
+        let expected = if !auto_impersonate {
+            SwitchOutcome::Disabled
+        } else if cfg!(feature = "impersonate") {
+            SwitchOutcome::Switched
+        } else {
+            SwitchOutcome::Unavailable
+        };
+        assert_eq!(other.outcome, expected);
+    }
 }
 
 #[test]
@@ -527,6 +600,7 @@ fn the_default_config_stays_native_and_advises_the_exact_switch_command() {
         "cloudflare",
         Some(teapot_core::flow::connection::UpstreamBackend::Native),
         None,
+        BrowserFit::Usable,
     ))
     .expect("first challenge notice");
     assert_eq!(notice.outcome, SwitchOutcome::Disabled);
@@ -548,6 +622,7 @@ fn the_default_config_stays_native_and_advises_the_exact_switch_command() {
             "cloudflare",
             Some(teapot_core::flow::connection::UpstreamBackend::Native),
             None,
+            BrowserFit::Usable
         ))
         .is_none(),
         "the advice is given once per host"
@@ -580,6 +655,7 @@ fn behind_an_upstream_proxy_nothing_switches_and_nothing_is_offered() {
                 "cloudflare",
                 Some(teapot_core::flow::connection::UpstreamBackend::Native),
                 None,
+                BrowserFit::Usable,
             ))
             .expect("first challenge notice");
             assert_eq!(notice.outcome, SwitchOutcome::UpstreamProxy, "{host}");
@@ -616,6 +692,7 @@ fn config_off_and_out_of_scope_stay_native_without_an_audit_row() {
             "cloudflare",
             Some(teapot_core::flow::connection::UpstreamBackend::Native),
             None,
+            BrowserFit::Usable,
         ))
         .expect("notice");
         assert_eq!(notice.outcome, outcome);
@@ -644,6 +721,7 @@ fn a_challenge_observed_on_impersonate_never_oscillates_the_backend() {
             "cloudflare",
             Some(teapot_core::flow::connection::UpstreamBackend::Impersonate),
             None,
+            BrowserFit::Usable
         ))
         .is_none(),
         "an impersonate challenge is observation only"
@@ -680,6 +758,7 @@ fn a_cleared_host_stays_native_and_is_told_once_while_others_keep_their_override
         "cloudflare",
         Some(Native),
         Some(teapot_core::flow::FlowId(7)),
+        BrowserFit::Usable,
     ))
     .expect("switch");
     assert_eq!(switched.outcome, SwitchOutcome::Switched);
@@ -720,6 +799,7 @@ fn a_cleared_host_stays_native_and_is_told_once_while_others_keep_their_override
         "cloudflare",
         Some(Native),
         Some(teapot_core::flow::FlowId(9)),
+        BrowserFit::Usable,
     ))
     .expect("the first challenge after the clear is reported");
     assert_eq!(told.outcome, SwitchOutcome::Cleared);
@@ -733,7 +813,14 @@ fn a_cleared_host_stays_native_and_is_told_once_while_others_keep_their_override
     assert!(advice.message.contains("flow 9"), "{}", advice.message);
     for _ in 0..3 {
         assert!(
-            ready(switch.consider("app.example.test", "cloudflare", Some(Native), None)).is_none(),
+            ready(switch.consider(
+                "app.example.test",
+                "cloudflare",
+                Some(Native),
+                None,
+                BrowserFit::Usable
+            ))
+            .is_none(),
             "told once, then only recorded"
         );
     }
@@ -870,6 +957,7 @@ fn an_audit_failure_refuses_the_switch() {
         "cloudflare",
         Some(teapot_core::flow::connection::UpstreamBackend::Native),
         None,
+        BrowserFit::Usable,
     ))
     .expect("notice");
     assert_eq!(notice.outcome, SwitchOutcome::AuditUnavailable);
@@ -949,6 +1037,7 @@ fn scope_removed_while_audit_waits_refuses_the_override_and_retry_authority() {
         "cloudflare",
         Some(teapot_core::flow::connection::UpstreamBackend::Native),
         Some(teapot_core::flow::FlowId(43)),
+        BrowserFit::Usable
     ));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(matches!(future.as_mut().poll(&mut cx), Poll::Pending));

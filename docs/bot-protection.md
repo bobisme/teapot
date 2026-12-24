@@ -138,9 +138,36 @@ and OPTIONS, so a browser's CORS preflight works. It refuses:
 - a body over the proxy buffer limit (`[proxy] buffer-limit-bytes`, 8 MiB by
   default)
 - a `User-Agent` or client hint that names a browser version with no profile
+  (see [Browser versions](#browser-versions))
 - a host that is an IP address
 - every request while teapot itself uses an upstream proxy (see
   [Behind an upstream proxy](#behind-an-upstream-proxy))
+
+#### Browser versions
+
+The newest profiles are Chrome 149, Firefox 151, Safari 26 and
+Safari on iOS 26. Some older versions have none either. A
+request that names a version without a profile is refused before anything is
+sent, and the refusal names the version and the newest one that has a profile.
+Teapot never sends another version's TLS hello under that name, because the
+mismatch gives it away more surely than the native hello does. A client that
+names no browser (curl, a script) gets `upstream.impersonate-default-profile`.
+
+So an up-to-date Chrome or Firefox cannot use a host on this backend. Send the
+host with native, or use a browser version that has a profile. While a browser
+has no profile:
+
+- A challenge to it never switches its host, whatever `auto-impersonate` says.
+  The notice says why and offers no command.
+- `teapot upstream backend set HOST impersonate` cannot know which browser you
+  will use, so it does not warn.
+- A clearance it earned is sent on native only. The impersonate backend refuses
+  each request that carries the clearance, because the clearance brings the
+  browser's `User-Agent` with it. Teapot's own browser can be such a one: it is
+  the Chromium installed here, often newer than the profiles.
+  `teapot clearances show HOST` warns about it.
+
+#### How a request is sent
 
 **Headers.** Headers go out in the request's own order, after `Host`, and the
 browser profile adds none. So a browser that uses teapot as its proxy keeps the
@@ -256,6 +283,11 @@ To get the old behaviour, set `teapot config set challenge.auto-impersonate true
 and restart. The first challenge then switches the exact host for the engine's
 lifetime, across its ports, and audits the change. Configs that already set
 this key keep their value.
+
+A challenge switches the host only when the backend could send the challenged
+request's headers. If its User-Agent and client hints contradict each other, or
+a header is ambiguous or not text, the host stays on native, the notice says
+so, and the next client's challenge can still switch it.
 
 ### Behind an upstream proxy
 

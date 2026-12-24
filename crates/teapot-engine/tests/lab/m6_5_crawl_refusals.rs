@@ -76,7 +76,7 @@ fn answer(method: &str, path: &str, nth: usize) -> Vec<u8> {
         .into_bytes()
     };
     match (method, path, nth) {
-        ("GET", "/", 0) => CHALLENGE.to_vec(),
+        ("GET", "/" | "/a\\b", 0) => CHALLENGE.to_vec(),
         ("GET", "/", _) => html(PAGE),
         ("GET", "/about", _) => html("<html><body>about</body></html>"),
         _ => NOT_FOUND.to_vec(),
@@ -448,13 +448,14 @@ fn the_retry_after_a_switch_is_refused_and_recorded_with_the_clear_command() {
         let mut headers = Headers::default();
         headers.push("host", format!("{HOST}:{port}").as_bytes());
         headers.push("user-agent", "Mozilla/5.0 Firefox/151.0");
-        headers.push("x-raw", b"\xff\xfe".to_vec());
         let mut send = Replay::replay(
             Message::Request {
                 request: Box::new(Request {
                     line: Some(RequestLine {
                         method: WireBytes::from("GET"),
-                        target: WireBytes::from("/"),
+                        // The headers are fine, so the host is switched; this
+                        // one target the backend cannot send unchanged.
+                        target: WireBytes::from("/a\\b"),
                         version: HttpVersion::Http11,
                     }),
                     headers,
@@ -502,14 +503,14 @@ fn the_retry_after_a_switch_is_refused_and_recorded_with_the_clear_command() {
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert_eq!(notices[0].outcome, SwitchOutcome::Switched);
     // The challenged answer was the one sent; the retry never was.
-    assert_eq!(site.requests(), ["GET /"], "the retry reached the peer");
+    assert_eq!(site.requests(), ["GET /a\\b"], "the retry reached the peer");
     assert_eq!(counters.refused, 1, "{counters:?}");
     assert_eq!(refusals.total("backend-refused"), 1);
     let group = &refusals.groups()[0];
     assert_eq!(group.host, HOST);
     assert_eq!(group.count, 1);
     assert_eq!(group.examples[0].method, "GET");
-    for needle in ["a header value is not UTF-8", "nothing was sent", CLEAR] {
+    for needle in ["must not contain a backslash", "nothing was sent", CLEAR] {
         assert!(
             group.message.contains(needle),
             "{needle:?} in {}",

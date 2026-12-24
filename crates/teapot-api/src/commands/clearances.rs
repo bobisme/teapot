@@ -86,7 +86,8 @@ impl Command for ClearancesShow {
         "The stored browser clearance for exactly HOST: the ALPN offer it was earned with \
          (`h2,http/1.1`, `http/1.1`, or `unrecorded` for a clearance stored before teapot \
          recorded the offer), and when it was earned and expires. Cookies, the User-Agent \
-         and client hints are never shown. Parent names and \
+         and client hints are never shown, except that a warning names the browser version \
+         when it has no impersonation profile. Parent names and \
          subdomains are never matched; a host with none is a usage error. Read-only; works \
          with or without a running engine.",
     )
