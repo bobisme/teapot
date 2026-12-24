@@ -284,8 +284,11 @@ pub struct WebSocketSnapshot {
     pub direction: WsDirection,
     /// Data opcode. Queue construction never accepts a control opcode.
     pub opcode: WsOpcode,
-    /// Complete unmasked payload the operator may forward, edit or drop.
+    /// Unmasked payload the operator may forward, edit or drop.
     pub payload: Vec<u8>,
+    /// `payload` is only the first part of a message of this many bytes: it
+    /// can be forwarded or dropped, but not edited (bn-3dgxq).
+    pub cut_from: Option<u64>,
     /// The current-scope check for a client-to-server edit.
     pub(crate) edit_guard: Option<WebSocketEditGuard>,
 }
@@ -319,6 +322,7 @@ impl fmt::Debug for WebSocketSnapshot {
             .field("direction", &self.direction)
             .field("opcode", &self.opcode)
             .field("payload_len", &self.payload.len())
+            .field("cut_from", &self.cut_from)
             .field("has_edit_guard", &self.edit_guard.is_some())
             .finish_non_exhaustive()
     }
@@ -768,6 +772,7 @@ impl InterceptQueue {
         direction: WsDirection,
         opcode: WsOpcode,
         payload: &[u8],
+        cut_from: Option<u64>,
         held_wire_bytes: usize,
         edit_guard: Option<WebSocketEditGuard>,
         connection: &Arc<WebSocketConnectionBudget>,
@@ -813,6 +818,7 @@ impl InterceptQueue {
                     // The global and per-connection reservations are held
                     // before this first queue-owned payload clone.
                     payload: payload.to_vec(),
+                    cut_from,
                     edit_guard,
                 },
                 retained_bytes: charge,

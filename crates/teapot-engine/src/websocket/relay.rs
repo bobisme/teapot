@@ -45,7 +45,8 @@
 //! data message longer than the capture cap (plus [`HOLD_SLACK`]) is not
 //! held whole, in one frame or in fragments: its bytes are released as they
 //! come, its hooks do not run, no rule pauses it,
-//! and the flow is tagged `script-ws-skipped`.
+//! and the flow is tagged `script-ws-skipped` where a hook covers it and
+//! `intercept-ws-skipped:byte-budget` where an intercept rule does (bn-3dgxq).
 //! The store keeps each message as it was received; edits and drops are
 //! tagged on the flow.
 //!
@@ -75,6 +76,11 @@
 //!   or rule could judge it, so where one covers it teapot drops it, tagged
 //!   [`UNREAD_TAG_PREFIX`] with [`CUT_SHORT`], and the direction ends as it
 //!   would have. Any other end of the relay writes nothing more at all.
+//!   And so is a `101` that is not a valid WebSocket handshake (bn-3dgxq):
+//!   nothing is parsed then, so where a hook or rule covers either direction
+//!   the connection ends before a byte after the `101` goes on
+//!   ([`CLOSED_HANDSHAKE_TAG_PREFIX`]). Where none does the bytes pass, and
+//!   the question is asked again before each later write in either direction.
 //! - **A message that does not go on as it came** (edited or dropped). With
 //!   context takeover the ones after it may refer to it, and the receiver
 //!   never saw it. From there on the direction is *rewritten*: every later
@@ -107,8 +113,8 @@ use teapot_core::flow::{
 use super::WsLimits;
 use super::deflate::{self, Answer, Deflater};
 use super::frames::{Captured, FrameSpan, Observed, Observer, Reading, Violation};
-use super::handshake::{COMPRESSED_TAG, HANDSHAKE_TAG_PREFIX, RAW_UPGRADE_TAG, Switch};
-use super::intercept::WebSocketIntercept;
+use super::handshake::{COMPRESSED_TAG, HANDSHAKE_TAG_PREFIX, Invalid, RAW_UPGRADE_TAG, Switch};
+use super::intercept::{BYTE_BUDGET_TAG, WebSocketIntercept};
 use crate::capture::flow::{FlowCapture, Marks};
 use crate::clock::SharedClock;
 use crate::gate::{Lease, RevokeReason};
@@ -137,6 +143,10 @@ pub const CLOSED_UNREAD_TAG_PREFIX: &str = "websocket-closed-unread:";
 /// bn-3s5la: prefix of the tag for a connection closed because a message
 /// could not be sent on after an edit or a drop before it.
 pub const CLOSED_REWRITE_TAG_PREFIX: &str = "websocket-closed-rewrite:";
+/// bn-3dgxq: prefix of the tag for a connection closed because a hook or an
+/// intercept rule covers it and its `101` is not a valid WebSocket handshake
+/// (`websocket-closed-handshake:<reason>`).
+pub const CLOSED_HANDSHAKE_TAG_PREFIX: &str = "websocket-closed-handshake:";
 
 /// Bytes each side sent past the `101` exchange that the HTTP readers had
 /// already read: they are relayed (and observed) first.
@@ -193,7 +203,8 @@ pub enum WsEnd {
     /// connection closes because continuing would leave invalid framing.
     OriginatedStopped(crate::stop::StopReason),
     /// bn-3s5la: teapot closed it: a message could not be read or rewritten
-    /// where it had to be (tagged with the reason).
+    /// where it had to be, or (bn-3dgxq) the handshake was not valid (tagged
+    /// with the reason).
     Unreadable,
 }
 
@@ -361,6 +372,22 @@ struct HoldPolicy<'a> {
     miss_check: Option<&'a WebSocketIntercept>,
 }
 
+/// What a pump asks the recorder, each time with the rules of that moment.
+struct Asks<'a, 'p> {
+    policy: &'a dyn Fn() -> HoldPolicy<'p>,
+    /// th-1zo9xx: [`Recorder::unparsed_covered`].
+    covered: &'a dyn Fn(WsDirection, NotParsed) -> bool,
+}
+
+/// Why a direction's bytes are not parsed.
+#[derive(Debug, Clone, Copy)]
+enum NotParsed {
+    /// They broke the protocol.
+    Broken(Violation),
+    /// bn-3dgxq: there was no valid WebSocket handshake.
+    NoHandshake(Invalid),
+}
+
 #[derive(Default)]
 enum ReadCapture {
     #[default]
@@ -427,9 +454,14 @@ struct Pump {
     rewriting: bool,
     /// A message could not be rewritten: the connection must end.
     unsendable: bool,
-    /// th-1tf78a: what stopped the observer, once it has. Every read after
-    /// that is judged before it is written.
-    stopped: Option<Violation>,
+    /// th-1tf78a: why nothing is parsed (any more). Every byte after that is
+    /// judged before it is written.
+    stopped: Option<NotParsed>,
+    /// th-1zo9xx: where in `buf` the bytes nobody could parse begin
+    /// (`usize::MAX`: none), and the same for `out`, counted as `out_done`
+    /// is. What is before them was parsed and is not asked about again.
+    unparsed_read: usize,
+    unparsed_out: Option<u64>,
     /// The stream offset of the first byte of `buf`.
     read_base: u64,
     /// bn-3flm1: the part of `buf` behind the message boundary where a hold
@@ -513,6 +545,8 @@ impl Pump {
             rewriting: false,
             unsendable: false,
             stopped: None,
+            unparsed_read: usize::MAX,
+            unparsed_out: None,
             read_base: 0,
             rest: 0..0,
             filled: 0,
@@ -613,7 +647,17 @@ impl Pump {
         }
         self.take_read();
         // th-1tf78a: with no hold these would be written next.
-        if self.filled > 0 && self.observer.as_ref().is_some_and(Observer::is_stopped) {
+        let parsed = match &self.observer {
+            Some(observer) => !observer.is_stopped(),
+            // A protocol that is not WebSocket passes unasked.
+            None => self.stopped.is_none(),
+        };
+        self.unparsed_read = if parsed {
+            usize::MAX
+        } else {
+            self.before_violation(self.read_base)
+        };
+        if self.filled > 0 && !parsed {
             self.read_capture = ReadCapture::Stopped;
             return true;
         }
@@ -630,15 +674,54 @@ impl Pump {
         }
     }
 
+    /// How many bytes from stream offset `base` on come before the frame
+    /// that broke the protocol: none where nothing was ever parsed.
+    fn before_violation(&self, base: u64) -> usize {
+        let before = self
+            .observer
+            .as_ref()
+            .map_or(0, |observer| observer.frame_start().saturating_sub(base));
+        usize::try_from(before).unwrap_or(usize::MAX)
+    }
+
+    /// bn-2nel: nothing more is parsed and nothing covers it: what is held
+    /// goes on as it is.
+    fn release_unparsed(&mut self) {
+        if let Some(mut hold) = self.hold.take() {
+            let parsed = self.before_violation(hold.from).min(hold.held.len());
+            self.unparsed_out = Some(self.out_appended() + parsed as u64);
+            hold.release_all(&mut self.out);
+        }
+    }
+
     /// th-1tf78a: drops what came after the Close frame and keeps what came
     /// before it, with a Close that waits inside an open message.
     fn discard_after_close(&mut self) {
         self.discard_held();
-        let keep = self.observer.as_ref().map_or(0, |observer| {
-            observer.frame_start().saturating_sub(self.read_base)
-        });
-        self.filled = self.filled.min(usize::try_from(keep).unwrap_or(usize::MAX));
+        self.filled = self.filled.min(self.unparsed_read);
         self.flush |= self.filled > 0;
+        if let Some(from) = self.unparsed_out.take() {
+            let keep = usize::try_from(from.saturating_sub(self.out_done)).unwrap_or(usize::MAX);
+            self.out.truncate(self.out_at.saturating_add(keep));
+        }
+    }
+
+    /// th-1zo9xx: a hook or rule covers the unparsed bytes that would be
+    /// written next. The drain then decides what becomes of them.
+    ///
+    /// Asked directly before each write, since a rule can come after the
+    /// drain let them pass: before the first write, between two partial
+    /// ones, or from the other direction's. That is the bound: a rule that
+    /// comes between this answer and the write itself is too late for that
+    /// one write.
+    fn unparsed_stops(&mut self, asks: &Asks<'_, '_>) -> bool {
+        let covered = self
+            .stopped
+            .is_some_and(|why| (asks.covered)(self.direction, why));
+        if covered {
+            self.read_capture = ReadCapture::Stopped;
+        }
+        covered
     }
 
     /// What was read, once observed, goes to the hold when there is one.
@@ -749,9 +832,10 @@ impl Pump {
         }
     }
 
-    /// Moves the read buffer's messages to `sent` once it is written.
+    /// Moves the read buffer's messages to `sent` once it is written, or the
+    /// part of it that was parsed.
     fn confirm_read(&mut self) {
-        if self.written < self.filled {
+        if self.written < self.filled.min(self.unparsed_read) {
             return;
         }
         for unsent in self.unsent_read.drain(..) {
@@ -801,6 +885,7 @@ impl Pump {
             return;
         }
         let end = self.out_appended();
+        let end = self.unparsed_out.map_or(end, |from| end.min(from));
         for unsent in &mut self.unsent {
             if unsent.end.is_none() {
                 unsent.end = Some(end.max(unsent.start));
@@ -972,14 +1057,14 @@ impl Pump {
         clippy::too_many_lines,
         reason = "the ordered write, pause, drain, shutdown and read state machine is one atomic poll transition"
     )]
-    fn poll<'p, R, W>(
+    fn poll<R, W>(
         &mut self,
         cx: &Cx,
         task: &mut Context<'_>,
         from: &mut R,
         to: &mut W,
         progressed: &mut bool,
-        policy: &dyn Fn() -> HoldPolicy<'p>,
+        asks: &Asks<'_, '_>,
     ) -> Poll<Result<(), (Side, io::Error)>>
     where
         R: AsyncRead + Unpin,
@@ -1056,9 +1141,19 @@ impl Pump {
             }
             // bn-2nel: what the hold released goes first.
             if self.out_at < self.out.len() {
-                match self
-                    .poll_edit_io(|| Pin::new(&mut *to).poll_write(task, &self.out[self.out_at..]))
-                {
+                let mut end = self.out.len();
+                if let Some(from) = self.unparsed_out {
+                    let parsed = from.saturating_sub(self.out_done);
+                    if parsed > 0 {
+                        let parsed = usize::try_from(parsed).unwrap_or(usize::MAX);
+                        end = end.min(self.out_at.saturating_add(parsed));
+                    } else if self.unparsed_stops(asks) {
+                        return Poll::Pending;
+                    }
+                }
+                match self.poll_edit_io(|| {
+                    Pin::new(&mut *to).poll_write(task, &self.out[self.out_at..end])
+                }) {
                     Poll::Ready(Ok(0)) => {
                         self.fail_active_edit();
                         return Poll::Ready(Err((Side::To, io::ErrorKind::WriteZero.into())));
@@ -1079,6 +1174,7 @@ impl Pump {
                         if self.out_at == self.out.len() {
                             self.out.clear();
                             self.out_at = 0;
+                            self.unparsed_out = None;
                         }
                         continue;
                     }
@@ -1090,7 +1186,14 @@ impl Pump {
                 }
             }
             if self.written < self.filled {
-                match Pin::new(&mut *to).poll_write(task, &self.buf[self.written..self.filled]) {
+                let end = if self.written < self.unparsed_read {
+                    self.filled.min(self.unparsed_read)
+                } else if self.unparsed_stops(asks) {
+                    return Poll::Pending;
+                } else {
+                    self.filled
+                };
+                match Pin::new(&mut *to).poll_write(task, &self.buf[self.written..end]) {
                     Poll::Ready(Ok(0)) => {
                         self.fail_active_edit();
                         return Poll::Ready(Err((Side::To, io::ErrorKind::WriteZero.into())));
@@ -1131,7 +1234,7 @@ impl Pump {
             }
             if self.feeding() {
                 *progressed = true;
-                if self.feed(policy()) {
+                if self.feed((asks.policy)()) {
                     return Poll::Pending;
                 }
                 if self.feeding() {
@@ -1269,15 +1372,21 @@ where
             None
         }
         Switch::Invalid(invalid) => {
-            tracing::debug!(%invalid, "101 without a valid WebSocket handshake: relayed raw");
-            rec.tag(RAW_UPGRADE_TAG.to_owned()).await;
+            tracing::debug!(%invalid, "101 without a valid WebSocket handshake");
             rec.tag(format!("{HANDSHAKE_TAG_PREFIX}{}", invalid.code()))
                 .await;
+            if !rec.no_handshake(invalid).await {
+                rec.tag(RAW_UPGRADE_TAG.to_owned()).await;
+            }
             None
         }
     };
     let initial_hold = rec.hold_policy(&limits).limit;
     let (mut up, mut down) = pumps(observers, early, initial_hold);
+    if let Switch::Invalid(invalid) = switch {
+        up.stopped = Some(NotParsed::NoHandshake(invalid));
+        down.stopped = Some(NotParsed::NoHandshake(invalid));
+    }
     let idle = limits.idle;
     let mut timer = pin!(asupersync::time::sleep(cx.now(), idle));
     let mut revoked = pin!(lease.revoked(cx));
@@ -1326,12 +1435,15 @@ where
                 false
             };
             // Asked by the pumps once they have the bytes, never before.
-            let policy = || rec.hold_policy(&limits);
-            let up_state = up.poll(cx, task, client, server, &mut progressed, &policy);
+            let asks = Asks {
+                policy: &|| rec.hold_policy(&limits),
+                covered: &|direction, why| rec.unparsed_covered(direction, why),
+            };
+            let up_state = up.poll(cx, task, client, server, &mut progressed, &asks);
             if let Poll::Ready(Err((side, e))) = up_state {
                 return Poll::Ready(Some(failed(side, &e, true)));
             }
-            let down_state = down.poll(cx, task, server, client, &mut progressed, &policy);
+            let down_state = down.poll(cx, task, server, client, &mut progressed, &asks);
             if let Poll::Ready(Err((side, e))) = down_state {
                 return Poll::Ready(Some(failed(side, &e, false)));
             }
@@ -1645,16 +1757,27 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
     /// bn-3s5la: ends the connection, with the tag that says why. No hook
     /// and no rule sees anything more.
     async fn cut(&mut self, prefix: &str, direction: WsDirection, reason: &str) {
+        self.cut_with(format!("{prefix}{}:{reason}", direction.as_str()))
+            .await;
+    }
+
+    /// [`Self::cut`] with the whole tag.
+    async fn cut_with(&mut self, tag: String) {
         self.cut = true;
         self.hooks = None;
         self.intercept = None;
-        self.tag_once(format!("{prefix}{}:{reason}", direction.as_str()))
-            .await;
+        self.tag_once(tag).await;
     }
 
     /// Whether a hook or an intercept rule covers a message of which only
     /// `direction` and `opcode` are known.
     fn covered(&self, direction: WsDirection, opcode: WsOpcode) -> bool {
+        let (hook, rule) = self.covered_by(direction, opcode);
+        hook || rule
+    }
+
+    /// [`Self::covered`], apart: by a hook, and by an intercept rule.
+    fn covered_by(&self, direction: WsDirection, opcode: WsOpcode) -> (bool, bool) {
         let unread = Captured {
             opcode,
             payload: Vec::new(),
@@ -1666,8 +1789,55 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
             inflated: false,
         };
         let message = Self::message(direction, unread, self.seq, self.capture.clock.now_utc());
-        self.hooks.as_ref().is_some_and(|h| h.applies(&message))
-            || self.intercept.as_ref().is_some_and(|i| i.applies(&message))
+        (
+            self.hooks.as_ref().is_some_and(|h| h.applies(&message)),
+            self.intercept.as_ref().is_some_and(|i| i.applies(&message)),
+        )
+    }
+
+    /// bn-3dgxq: a message goes on without a hook or a rule having seen it
+    /// whole: the tag of each that covers it.
+    async fn passed_unseen(&mut self, (hook, rule): (bool, bool)) {
+        if hook {
+            self.tag_once(WS_SKIPPED_TAG.to_owned()).await;
+        }
+        if rule {
+            self.tag_once(BYTE_BUDGET_TAG.to_owned()).await;
+        }
+    }
+
+    /// Whether a hook or rule covers bytes of `direction` that are not
+    /// parsed. Their opcode is unknown, so one for either kind of data
+    /// message counts; without a valid handshake, one for either direction.
+    ///
+    /// th-1zo9xx: the pumps and [`Self::unparsed`] ask this same question. A
+    /// pump that stops where `unparsed` lets the bytes pass would be sent
+    /// back to them without end.
+    fn unparsed_covered(&self, direction: WsDirection, why: NotParsed) -> bool {
+        let data = |direction| {
+            self.covered(direction, WsOpcode::Text) || self.covered(direction, WsOpcode::Binary)
+        };
+        !self.ending
+            && match why {
+                NotParsed::Broken(_) => data(direction),
+                NotParsed::NoHandshake(_) => {
+                    data(WsDirection::ClientToServer) || data(WsDirection::ServerToClient)
+                }
+            }
+    }
+
+    /// bn-3dgxq: whether the connection ends because its handshake was not
+    /// valid and a hook or rule covers it. Nothing of it was parsed, so one
+    /// for either direction and either kind of data message counts.
+    async fn no_handshake(&mut self, invalid: Invalid) -> bool {
+        // Which direction asks makes no difference.
+        let covered =
+            self.unparsed_covered(WsDirection::ClientToServer, NotParsed::NoHandshake(invalid));
+        if covered {
+            self.cut_with(format!("{CLOSED_HANDSHAKE_TAG_PREFIX}{}", invalid.code()))
+                .await;
+        }
+        covered
     }
 
     /// bn-3s5la: a data message that cannot be read has begun, or became
@@ -1690,19 +1860,27 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
     }
 
     /// th-1tf78a: what becomes of a direction's bytes that broke the protocol
-    /// with `violation`, or came after such bytes. Their opcode is unknown,
-    /// so a hook or rule for either kind of data message counts.
-    async fn unparsed(&mut self, pump: &Pump, violation: Violation) -> Unparsed {
+    /// with `violation`, or came after such bytes. Without a valid handshake
+    /// see [`Self::no_handshake`].
+    async fn unparsed(&mut self, pump: &Pump, why: NotParsed) -> Unparsed {
         if self.ending {
             return Unparsed::Pass;
         }
         if self.cut {
             return Unparsed::Closed;
         }
+        let violation = match why {
+            NotParsed::Broken(violation) => violation,
+            NotParsed::NoHandshake(invalid) => {
+                return if self.no_handshake(invalid).await {
+                    Unparsed::Closed
+                } else {
+                    Unparsed::Pass
+                };
+            }
+        };
         let direction = pump.direction;
-        let covered = [WsOpcode::Text, WsOpcode::Binary]
-            .into_iter()
-            .any(|opcode| self.covered(direction, opcode));
+        let covered = self.unparsed_covered(direction, why);
         let prefix = if covered && violation == Violation::FrameAfterClose {
             return Unparsed::Discard;
         } else if covered {
@@ -1903,16 +2081,13 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
                 Observed::Stopped(violation) => {
                     tracing::debug!(?direction, %violation, "WebSocket capture stopped for one direction");
                     self.tag_stopped(direction, violation).await;
-                    pump.stopped = Some(violation);
-                    match self.unparsed(pump, violation).await {
+                    let why = NotParsed::Broken(violation);
+                    pump.stopped = Some(why);
+                    match self.unparsed(pump, why).await {
                         Unparsed::Closed => return,
                         Unparsed::Discard => pump.discard_after_close(),
                         // bn-2nel: nothing more is parsed: relay raw from here.
-                        Unparsed::Pass => {
-                            if let Some(mut hold) = pump.hold.take() {
-                                hold.release_all(&mut pump.out);
-                            }
-                        }
+                        Unparsed::Pass => pump.release_unparsed(),
                     }
                 }
             }
@@ -1931,9 +2106,9 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
         }
         // th-1tf78a: what covers the direction may have changed since.
         if matches!(read_capture, ReadCapture::Stopped)
-            && let Some(violation) = pump.stopped
+            && let Some(why) = pump.stopped
         {
-            match self.unparsed(pump, violation).await {
+            match self.unparsed(pump, why).await {
                 Unparsed::Closed => return,
                 Unparsed::Discard => pump.discard_after_close(),
                 Unparsed::Pass => {}
@@ -1944,7 +2119,7 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
         }
         // bn-2nel: a message too long to hold, and the end of the stream,
         // let the held bytes go as they are.
-        let mut skipped = false;
+        let mut unseen = None;
         if !self.ending && !self.cut {
             let stuck = pump.rewriting
                 && pump
@@ -1970,15 +2145,16 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
             if over && !hold.passing && !self.ending && !self.gate_cut {
                 hold.passing = true;
                 hold.controls.clear();
-                skipped = true;
+                unseen = pump.observer.as_ref().and_then(Observer::open_opcode);
             }
             if hold.passing || pump.eof {
                 hold.release_all(&mut pump.out);
             }
         }
         pump.resolve_unsent();
-        if skipped {
-            self.tag_once(WS_SKIPPED_TAG.to_owned()).await;
+        if let Some(opcode) = unseen {
+            let by = self.covered_by(direction, opcode);
+            self.passed_unseen(by).await;
         }
     }
 
@@ -2034,10 +2210,14 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
             }
             _ => None,
         };
-        // An unreadable one has its own tag.
-        if !holdable && !passing && !unreadable {
-            self.tag_once(WS_SKIPPED_TAG.to_owned()).await;
-        }
+        // Over the cap: no hook runs, and a rule sees only what was kept of
+        // it. An unreadable one has its own tag.
+        let (hook, rule) = if !holdable && !passing && !unreadable {
+            self.covered_by(message.direction, message.opcode)
+        } else {
+            (false, false)
+        };
+        self.passed_unseen((hook, false)).await;
         let (action, tags) =
             verdict.map_or((WsAction::Forward, Vec::new()), |v| (v.action, v.tags));
         for tag in tags {
@@ -2146,6 +2326,7 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
                 .await
             }
             None => {
+                self.passed_unseen((false, rule)).await;
                 Self::apply_decision(
                     pump,
                     held,

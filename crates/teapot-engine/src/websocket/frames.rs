@@ -378,6 +378,11 @@ impl Observer {
         self.data.as_ref().is_some_and(|data| data.compressed)
     }
 
+    /// bn-3dgxq: the kind of the data message that is open.
+    pub(crate) fn open_opcode(&self) -> Option<WsOpcode> {
+        self.data.as_ref().map(|data| data.opcode)
+    }
+
     /// Bytes already observed. A hold that starts at a protocol boundary
     /// uses this as its first retained stream offset.
     #[must_use]

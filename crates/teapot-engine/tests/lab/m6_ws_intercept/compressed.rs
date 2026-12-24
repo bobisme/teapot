@@ -14,7 +14,7 @@ use teapot_engine::websocket::relay::{
 use super::*;
 
 const OFFER: &str = "permessage-deflate; client_max_window_bits";
-const TAKEOVER: &str = "permessage-deflate";
+pub(super) const TAKEOVER: &str = "permessage-deflate";
 const FRESH: &str = "permessage-deflate; client_no_context_takeover; server_no_context_takeover";
 
 /// One side's compressor: `message` is what goes in one message's frames.
@@ -111,7 +111,7 @@ fn quiet_origin(net: &VirtualNet, answer: &str, push: Vec<u8>) {
 }
 
 /// What reached the origin: its request head, and the bytes after it.
-fn at_origin(net: &VirtualNet) -> (String, Vec<u8>) {
+pub(super) fn at_origin(net: &VirtualNet) -> (String, Vec<u8>) {
     let all = net.handle(addr(ORIGIN)).connections()[0]
         .far
         .received
@@ -138,7 +138,7 @@ async fn upgraded(net: &VirtualNet) -> NetStream {
     stream
 }
 
-fn opts(store: &Store, intercept: &Intercept, lua: LuaEvents) -> Opts {
+pub(super) fn opts(store: &Store, intercept: &Intercept, lua: LuaEvents) -> Opts {
     Opts {
         sandbox: None,
         stages: None,
@@ -150,7 +150,7 @@ fn opts(store: &Store, intercept: &Intercept, lua: LuaEvents) -> Opts {
     }
 }
 
-fn no_rules() -> Intercept {
+pub(super) fn no_rules() -> Intercept {
     intercept(&Section::default())
 }
 
@@ -172,7 +172,7 @@ fn send(seed: u64, net: &VirtualNet, opts: Opts, frames: Vec<Vec<u8>>) -> Vec<u8
 }
 
 /// The flow's tags but the gate's: no pass is bound here.
-fn tags(store: &mut Store) -> Vec<String> {
+pub(super) fn tags(store: &mut Store) -> Vec<String> {
     let mut tags = store.tags();
     tags.retain(|tag| tag != "unbound");
     tags
@@ -252,7 +252,7 @@ fn an_untouched_compressed_connection_passes_byte_for_byte_and_is_readable() {
     assert_eq!(tags(&mut store), Vec::<String>::new());
 }
 
-const REWRITE: &str = "local t = require('teapot')\nt.on('websocket_message', function(flow)\n  if flow.message.text == 'drop this' then flow:drop() end\n  if flow.message.text == 'edit this' then flow.message.text = 'edited' end\nend)\n";
+pub(super) const REWRITE: &str = "local t = require('teapot')\nt.on('websocket_message', function(flow)\n  if flow.message.text == 'drop this' then flow:drop() end\n  if flow.message.text == 'edit this' then flow.message.text = 'edited' end\nend)\n";
 
 /// After an edit or a drop the messages behind it still mean what the
 /// client sent, in every negotiated state.
@@ -357,6 +357,41 @@ fn an_operator_edit_and_a_forward_after_it_reach_a_receiver_that_inflates() {
         .expect("edited");
     assert_eq!(edited.sent, b"by hand");
     assert_eq!(edited.received.as_deref(), Some(&b"pause and edit"[..]));
+}
+
+/// An edit replaces the whole message, so it is refused for one of which only
+/// the first part was kept: the operator never saw the rest. The message stays
+/// paused, and forwarding it sends every byte.
+#[test]
+fn an_edit_of_a_message_that_was_not_kept_whole_is_refused() {
+    let text = [&b"pause me"[..], &[b'a'; 2040]].concat();
+    let frame = frame_of(WebSocketDirection::ClientToServer, 0x81, &text);
+    let net = VirtualNet::new();
+    quiet_origin(&net, TAKEOVER, Vec::new());
+    let store = Store::start();
+    let rules = rule_for_payload(WebSocketDirection::ClientToServer, "pause me");
+    let seen = rules.clone();
+    let options = Opts {
+        message_cap: Some(1024),
+        ..opts(&store, &rules, LuaEvents::off())
+    };
+    let sent = frame.clone();
+    let (kept, edit, forward) = run(310, &net, options, move |cx, net| async move {
+        let mut stream = upgraded(&net).await;
+        stream.write_all(&sent).await.expect("frame");
+        let paused = wait_paused(&cx, &seen).await;
+        let edit = seen.websocket_edit(paused.id, b"by hand".to_vec());
+        let forward = seen.websocket_forward(paused.id);
+        sleep(cx.now(), Duration::from_millis(20)).await;
+        let _ = stream.shutdown().await;
+        let _ = stream.read_to_end(&mut Vec::new()).await;
+        (paused.payload_len, edit, forward)
+    });
+    assert_eq!(kept, 1024);
+    assert_eq!(at_origin(&net).1, frame, "every byte: {edit:?}");
+    let refusal = edit.expect_err("refused").to_string();
+    assert!(refusal.contains("first 1024 of 2048 bytes"), "{refusal}");
+    forward.expect("still paused");
 }
 
 fn rule_on_text(contains: Option<&str>) -> Section {
@@ -614,7 +649,7 @@ fn headed(first: u8, mut frame: Vec<u8>) -> Vec<u8> {
 }
 
 /// A frame of `direction`'s sender.
-fn frame_of(direction: WebSocketDirection, first: u8, payload: &[u8]) -> Vec<u8> {
+pub(super) fn frame_of(direction: WebSocketDirection, first: u8, payload: &[u8]) -> Vec<u8> {
     headed(
         first,
         if direction == WebSocketDirection::ClientToServer {
@@ -626,13 +661,13 @@ fn frame_of(direction: WebSocketDirection, first: u8, payload: &[u8]) -> Vec<u8>
 }
 
 /// A rule on text messages that contain `payload`.
-fn rule_for_payload(direction: WebSocketDirection, payload: &str) -> Intercept {
+pub(super) fn rule_for_payload(direction: WebSocketDirection, payload: &str) -> Intercept {
     let mut section = section(direction, 8, 10);
     section.websocket_rules[0].payload_contains = Some(payload.to_owned());
     intercept(&section)
 }
 
-fn rule_for(direction: WebSocketDirection, host: &str) -> Intercept {
+pub(super) fn rule_for(direction: WebSocketDirection, host: &str) -> Intercept {
     let mut section = section(direction, 8, 10);
     section.websocket_rules[0].payload_contains = None;
     section.websocket_rules[0].filter = Some(format!("host:{host}"));
@@ -641,7 +676,7 @@ fn rule_for(direction: WebSocketDirection, host: &str) -> Intercept {
 
 /// Sends `pieces`, each a write of its own, in `direction`. Returns what
 /// came out on the other side.
-fn through(
+pub(super) fn through(
     seed: u64,
     options: Opts,
     answer: &str,
@@ -687,7 +722,7 @@ fn through(
     })
 }
 
-const BOTH_WAYS: [(WebSocketDirection, &str); 2] = [
+pub(super) const BOTH_WAYS: [(WebSocketDirection, &str); 2] = [
     (WebSocketDirection::ClientToServer, "client_to_server"),
     (WebSocketDirection::ServerToClient, "server_to_client"),
 ];
@@ -1267,10 +1302,15 @@ fn a_single_frame_over_the_hold_limit_goes_on_before_it_is_complete() {
                     assert!(got.starts_with(&long), "{case}: the long one is unchanged");
                     let last = &got[long.len()..];
                     let tags = tags(&mut store);
-                    assert!(tags.iter().any(|t| t == WS_SKIPPED_TAG), "{case}: {tags:?}");
+                    // bn-3dgxq: each only where that is what covers it.
+                    assert_eq!(
+                        tags.iter().any(|t| t == WS_SKIPPED_TAG),
+                        cover == "hook",
+                        "{case}: {tags:?}"
+                    );
                     assert_eq!(
                         tags.iter().any(|t| t == BYTE_BUDGET_TAG),
-                        cover == "rule on all",
+                        cover != "hook",
                         "{case}: {tags:?}"
                     );
                     if cover == "hook" {

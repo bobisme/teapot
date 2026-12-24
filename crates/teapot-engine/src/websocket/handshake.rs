@@ -12,7 +12,8 @@
 //!   WebSocket handshake (the request asked for it with a key, the response
 //!   agreed with the matching `Sec-WebSocket-Accept`). Only then are the
 //!   streams parsed as frames; any other `101` is relayed as a raw tunnel and
-//!   the flow tagged.
+//!   the flow tagged. Where a hook or an intercept rule covers the flow, the
+//!   relay closes a WebSocket that is not valid instead (bn-3dgxq).
 //!
 //! Owner: bn-qap.
 
@@ -42,7 +43,7 @@ pub enum Switch {
     /// Not WebSocket at all (another `Upgrade` protocol): relay raw.
     OtherProtocol,
     /// The request asked for WebSocket but the handshake is not valid:
-    /// relay raw.
+    /// relay raw, or close where a hook or an intercept rule covers it.
     Invalid(Invalid),
 }
 

@@ -93,11 +93,26 @@ message captured before teapot recorded them.
   and the connection ends normally. The message is kept as received and not sent
   (`dropped`), and the flow gets the tag `websocket-unread:DIRECTION:cut-short`.
 
+- **A `101` that is not a valid WebSocket handshake.** The client asked for a
+  WebSocket, but the server's `Sec-WebSocket-Accept` is wrong or missing, say, or
+  the request had no key. Teapot does not read messages then. The flow gets the
+  tag `websocket-handshake:REASON`. The bytes pass, with the tag `upgrade-raw`,
+  unless a hook or rule covers WebSocket messages of that flow in either
+  direction. Then the connection closes right after the `101`, with the tag
+  `websocket-closed-handshake:REASON`. A rule you add later closes it before the
+  next bytes are written in either direction, those already read included.
+
 Known limits:
 
-- **A message over the capture cap.** One that inflates past the cap but to at
-  most 64 MiB passes hooks and intercept rules unseen, with the tag
-  `script-ws-skipped`, as an uncompressed message of that size does.
+- **A message over the capture cap.** Teapot does not hold it whole, compressed
+  or not. No hook sees it, and an intercept rule sees at most the part that was
+  kept. The message passes. The flow gets the tag `script-ws-skipped` where a hook
+  covers the message, and `intercept-ws-skipped:byte-budget` where an intercept
+  rule does. Teapot refuses to edit a paused message of which it kept only a
+  part, because the rest would be lost. Such a message can be forwarded unchanged
+  or dropped.
+- **A full intercept queue.** A message that would be paused passes instead, with
+  the tag `intercept-ws-skipped:queue-full` or `intercept-ws-skipped:byte-budget`.
 - **A hook loaded later.** If no script had a `websocket_message` hook when the
   connection opened, one loaded after that does not apply to the connection.
   Reconnect to have it apply. Intercept rules apply from the next message.

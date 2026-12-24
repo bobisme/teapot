@@ -445,6 +445,11 @@ fn edit_error(error: WebSocketEditError) -> CommandError {
         WebSocketEditError::Queue(error) => not_held(&error),
         WebSocketEditError::Refused(refusal) => CommandError::from(refusal.as_ref()),
         WebSocketEditError::InvalidUtf8 => CommandError::usage("invalid-utf8", error.to_string()),
+        WebSocketEditError::Cut { id, .. } => CommandError::usage("message-cut", error.to_string())
+            .with_fix(CommandLine::with_classed(
+                "teapot intercept ws forward {}",
+                &[(ArgClass::Filter, &id.0)],
+            )),
         WebSocketEditError::TooLarge => CommandError::usage("input-too-large", error.to_string()),
         WebSocketEditError::NoDestination => {
             CommandError::usage("no-destination", error.to_string())

@@ -42,7 +42,8 @@ use crate::noise::FlowNoise;
 
 /// A saturated WebSocket queue fails open and records this tag on the flow.
 pub const QUEUE_FULL_TAG: &str = "intercept-ws-skipped:queue-full";
-/// A message that would exceed a retained-byte budget fails open with this
+/// A message that would exceed a retained-byte budget, or (bn-3dgxq) that is
+/// over the capture cap where a rule covers it, fails open with this
 /// non-secret tag.
 pub const BYTE_BUDGET_TAG: &str = "intercept-ws-skipped:byte-budget";
 /// A message encountered after shutdown began fails open with this tag.
@@ -266,6 +267,13 @@ impl WebSocketIntercept {
             return None;
         }
         let payload = message_bytes(message)?;
+        let cut_from = (message.payload.completeness != Completeness::Complete).then(|| {
+            let kept = payload.len() as u64;
+            message
+                .payload
+                .observed_len
+                .map_or(kept, |len| len.max(kept))
+        });
         let set = self.intercept.current();
         let mut scope = None;
         let rule = set.websocket.iter().find(|rule| {
@@ -292,6 +300,7 @@ impl WebSocketIntercept {
                     message.direction,
                     message.opcode,
                     payload,
+                    cut_from,
                     held_wire_bytes,
                     self.edit_guard.clone(),
                     &self.connection_budget,
@@ -325,6 +334,18 @@ pub enum WebSocketEditError {
     /// A text edit must remain valid UTF-8.
     #[error("a WebSocket text-message edit must be valid UTF-8")]
     InvalidUtf8,
+    /// Only the first part of the message was kept. An edit would replace
+    /// all of it, and the operator never saw the rest.
+    #[error("{}", cut_refusal(*kept, *len))]
+    Cut {
+        /// The paused message.
+        id: HoldId,
+        /// Bytes kept.
+        kept: usize,
+        /// Bytes seen of the message. No more than `kept` when the rest could
+        /// not be inflated: its length is not known then.
+        len: u64,
+    },
     /// Bounded operator edit size.
     #[error("a WebSocket message edit is larger than {MAX_EDIT_BYTES} bytes")]
     TooLarge,
@@ -344,6 +365,17 @@ pub enum WebSocketEditError {
     /// The handle was not bound to its engine's stop controller.
     #[error("the WebSocket edit stop controller is unavailable")]
     StopUnavailable,
+}
+
+fn cut_refusal(kept: usize, len: u64) -> String {
+    let of = if len > kept as u64 {
+        format!("{kept} of {len} bytes")
+    } else {
+        format!("{kept} bytes")
+    };
+    format!(
+        "teapot kept only the first {of} of this WebSocket message, and an edit would lose the rest; the message stays paused: forward it unchanged or drop it"
+    )
 }
 
 /// An operator replacement's authorization, carried through partial writes
@@ -420,7 +452,8 @@ impl Intercept {
     ///
     /// # Errors
     ///
-    /// [`WebSocketEditError`] when the message is gone, the payload is too
+    /// [`WebSocketEditError`] when the message is gone or was not kept whole,
+    /// the payload is too
     /// large or invalid UTF-8 text, or a client-to-server edit is outside the
     /// current scope.
     pub fn websocket_edit(&self, id: HoldId, payload: Vec<u8>) -> Result<(), WebSocketEditError> {
@@ -428,6 +461,24 @@ impl Intercept {
             .queue()
             .websocket_get(id)
             .ok_or(WebSocketQueueError::NotHeld(id))?;
+        // A guard: with today's limits no message over the capture cap gets
+        // here. The cap is 20 MiB (`DEFAULT_MESSAGE_CAP`, not a setting), a
+        // pause is charged four times the kept part plus the wire bytes
+        // (`websocket_retained_charge`), so 80 MiB and more, and the largest
+        // `intercept.websocket-message-retained-bytes` is 32 MiB. It matters
+        // once one of the three changes.
+        //
+        // One that fails to inflate part-way can get here at any size: held
+        // for one rule, and matched by another that was added after the
+        // failure. It is refused too. One that could not be inflated from its
+        // start is not: it is kept whole, but as its compressed wire bytes.
+        if let Some(len) = held.snapshot.cut_from {
+            return Err(WebSocketEditError::Cut {
+                id,
+                kept: held.snapshot.payload.len(),
+                len,
+            });
+        }
         if payload.len() > MAX_EDIT_BYTES {
             return Err(WebSocketEditError::TooLarge);
         }
@@ -871,6 +922,370 @@ mod tests {
             }
         }
 
+        /// bn-3dgxq: the same without a valid handshake, where nothing is
+        /// parsed: the connection ends before a byte of that read goes on,
+        /// whichever side sent it.
+        #[test]
+        fn a_rule_that_comes_during_a_read_closes_a_connection_without_a_handshake() {
+            for direction in [WsDirection::ClientToServer, WsDirection::ServerToClient] {
+                let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+                runtime.block_on(async {
+                    let cx = Cx::current().expect("task context");
+                    let (intercept, websocket, _) = setup(&Section::default());
+                    let source = RuleInRead {
+                        reads: [b"before".to_vec(), b"after".to_vec()].into(),
+                        rule: Some((&intercept, section(4))),
+                        written: Vec::new(),
+                    };
+                    let sink = RuleInRead {
+                        reads: std::collections::VecDeque::new(),
+                        rule: None,
+                        written: Vec::new(),
+                    };
+                    let (mut client, mut server) = match direction {
+                        WsDirection::ClientToServer => (source, sink),
+                        WsDirection::ServerToClient => (sink, source),
+                    };
+                    let records = Sink {
+                        records: Arc::default(),
+                        accept_batch: true,
+                    };
+                    let bus = EventBus::new(BusConfig::default(), Arc::new(Counters::default()));
+                    let mut recorder = FlowCapture::new(Some(records), Arc::default(), &bus);
+                    let report = Box::pin(relay(
+                        &cx,
+                        &mut client,
+                        &mut server,
+                        Early::default(),
+                        Switch::Invalid(crate::websocket::handshake::Invalid::NoKey),
+                        WsLimits::default(),
+                        WsCapture {
+                            recorder: &mut recorder,
+                            clock: clock(),
+                            give_up: Duration::from_secs(1),
+                            hooks: None,
+                            intercept: Some(websocket),
+                            injection: None,
+                        },
+                        &Lease::never(),
+                    ))
+                    .await;
+                    let received = match direction {
+                        WsDirection::ClientToServer => server.written,
+                        WsDirection::ServerToClient => client.written,
+                    };
+                    assert_eq!(received, b"before", "{direction:?}");
+                    assert_eq!(report.end, WsEnd::Unreadable, "{direction:?}");
+                });
+            }
+        }
+
+        /// th-1zo9xx: a peer that takes at most `take` bytes a write, after
+        /// `stalls` polls that take none, and whose write puts a rule in
+        /// place before it returns, once so many bytes have arrived. One that
+        /// `resets` sends nothing and fails once it got a byte.
+        struct RuleInWrite<'a> {
+            reads: std::collections::VecDeque<Vec<u8>>,
+            take: usize,
+            stalls: usize,
+            resets: bool,
+            rule: Option<(&'a Intercept, Section, usize)>,
+            written: Vec<u8>,
+        }
+
+        impl RuleInWrite<'_> {
+            fn sending(bytes: &[u8]) -> Self {
+                Self {
+                    reads: [bytes.to_vec()].into(),
+                    take: usize::MAX,
+                    stalls: 0,
+                    resets: false,
+                    rule: None,
+                    written: Vec::new(),
+                }
+            }
+        }
+
+        impl AsyncRead for RuleInWrite<'_> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                task: &mut Context<'_>,
+                out: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.resets {
+                    if !self.written.is_empty() {
+                        return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+                    }
+                    task.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                if let Some(read) = self.reads.pop_front() {
+                    out.put_slice(&read);
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncWrite for RuleInWrite<'_> {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                task: &mut Context<'_>,
+                data: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if self.stalls > 0 {
+                    self.stalls -= 1;
+                    task.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                let n = data.len().min(self.take);
+                self.written.extend_from_slice(&data[..n]);
+                let arrived = self.written.len();
+                if let Some((intercept, rule, _)) = self.rule.take_if(|(_, _, at)| arrived >= *at) {
+                    intercept.replace(&rule).expect("rule");
+                }
+                Poll::Ready(Ok(n))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        const BOTH: [WsDirection; 2] = [WsDirection::ClientToServer, WsDirection::ServerToClient];
+
+        /// [`section`] with its rule for text messages in `direction`.
+        fn section_for(direction: WsDirection) -> Section {
+            let mut section = section(4);
+            section.websocket_rules[0].direction = match direction {
+                WsDirection::ClientToServer => WebSocketDirection::ClientToServer,
+                WsDirection::ServerToClient => WebSocketDirection::ServerToClient,
+            };
+            section
+        }
+
+        /// Relays `direction` from `source` to `sink` until the end. What
+        /// each side got, how it ended, and what was recorded.
+        fn relay_between(
+            direction: WsDirection,
+            switch: Switch,
+            websocket: WebSocketIntercept,
+            mut source: RuleInWrite<'_>,
+            mut sink: RuleInWrite<'_>,
+        ) -> (Vec<u8>, Vec<u8>, WsEnd, Vec<Record>) {
+            let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+            runtime.block_on(async {
+                let cx = Cx::current().expect("task context");
+                let records = Sink {
+                    records: Arc::default(),
+                    accept_batch: true,
+                };
+                let bus = EventBus::new(BusConfig::default(), Arc::new(Counters::default()));
+                let mut recorder = FlowCapture::new(Some(records.clone()), Arc::default(), &bus);
+                recorder
+                    .record(
+                        CaptureEvent::Start(Box::new(FlowStart::from_flow(&websocket.flow))),
+                        std::future::pending(),
+                    )
+                    .await;
+                let (client, server) = match direction {
+                    WsDirection::ClientToServer => (&mut source, &mut sink),
+                    WsDirection::ServerToClient => (&mut sink, &mut source),
+                };
+                let report = Box::pin(relay(
+                    &cx,
+                    client,
+                    server,
+                    Early::default(),
+                    switch,
+                    WsLimits::default(),
+                    WsCapture {
+                        recorder: &mut recorder,
+                        clock: clock(),
+                        give_up: Duration::from_secs(1),
+                        hooks: None,
+                        intercept: Some(websocket),
+                        injection: None,
+                    },
+                    &Lease::never(),
+                ))
+                .await;
+                let records = std::mem::take(&mut *records.records.lock().expect("sink"));
+                (source.written, sink.written, report.end, records)
+            })
+        }
+
+        const NO_HANDSHAKE: Switch = Switch::Invalid(crate::websocket::handshake::Invalid::NoKey);
+
+        /// th-1zo9xx: a rule that comes between two partial writes stops the
+        /// rest of a read that passed when it was looked at.
+        #[test]
+        fn a_rule_that_comes_during_a_write_stops_the_rest_without_a_handshake() {
+            for direction in BOTH {
+                let (intercept, websocket, _) = setup(&Section::default());
+                let mut sink = RuleInWrite::sending(b"");
+                sink.take = 1;
+                sink.rule = Some((&intercept, section(4), 1));
+                let source = RuleInWrite::sending(b"AB");
+                let (_, got, end, records) =
+                    relay_between(direction, NO_HANDSHAKE, websocket, source, sink);
+                assert_eq!(got, b"A", "{direction:?}");
+                assert_eq!(end, WsEnd::Unreadable, "{direction:?}");
+                let records = format!("{records:?}");
+                assert!(
+                    records.contains("websocket-closed-handshake:"),
+                    "{direction:?}: {records}"
+                );
+            }
+        }
+
+        /// th-1zo9xx: the same where the other direction's write brings the
+        /// rule, and this one has written nothing of its read yet.
+        #[test]
+        fn a_rule_that_comes_during_the_other_directions_write_stops_a_read_that_waits() {
+            for direction in BOTH {
+                let (intercept, websocket, _) = setup(&Section::default());
+                let mut source = RuleInWrite::sending(b"waits");
+                source.rule = Some((&intercept, section(4), 1));
+                let mut sink = RuleInWrite::sending(b"goes");
+                sink.stalls = 1;
+                let (back, got, end, _) =
+                    relay_between(direction, NO_HANDSHAKE, websocket, source, sink);
+                assert_eq!(back, b"goes", "{direction:?}");
+                assert_eq!(got, b"", "{direction:?}");
+                assert_eq!(end, WsEnd::Unreadable, "{direction:?}");
+            }
+        }
+
+        /// th-1zo9xx: the connection ends for another reason in the same
+        /// step in which the rule stopped the rest: it ends, and nothing
+        /// more is written.
+        #[test]
+        fn a_connection_that_ends_as_a_rule_stops_the_rest_writes_no_more() {
+            let (intercept, websocket, _) = setup(&Section::default());
+            let source = RuleInWrite::sending(b"AB");
+            let mut sink = RuleInWrite::sending(b"");
+            sink.resets = true;
+            sink.take = 1;
+            sink.rule = Some((&intercept, section(4), 1));
+            let (_, got, end, _) = relay_between(
+                WsDirection::ClientToServer,
+                NO_HANDSHAKE,
+                websocket,
+                source,
+                sink,
+            );
+            assert_eq!(got, b"A");
+            assert!(!matches!(end, WsEnd::Closed | WsEnd::Unreadable), "{end:?}");
+        }
+
+        /// th-1zo9xx: without a rule every byte passes, however slowly.
+        #[test]
+        fn what_nothing_covers_passes_whole_through_partial_writes() {
+            for direction in BOTH {
+                let (_, websocket, _) = setup(&Section::default());
+                let mut sink = RuleInWrite::sending(b"");
+                sink.take = 1;
+                let source = RuleInWrite::sending(b"not a frame");
+                let (_, got, end, _) =
+                    relay_between(direction, NO_HANDSHAKE, websocket, source, sink);
+                assert_eq!(got, b"not a frame", "{direction:?}");
+                assert_eq!(end, WsEnd::Closed, "{direction:?}");
+            }
+        }
+
+        /// th-1zo9xx: after bytes that break the protocol. The frame before
+        /// them was parsed and goes on whole. Of the rest nothing more is
+        /// written: the connection closes, or, behind a Close, goes on to its
+        /// end without them. `held`: a rule for the other direction had
+        /// teapot hold the bytes first.
+        #[test]
+        fn a_rule_that_comes_during_a_write_stops_the_rest_of_a_broken_stream() {
+            for direction in BOTH {
+                for held in [false, true] {
+                    for after_close in [false, true] {
+                        for past in [false, true] {
+                            check_rule_in_broken_write(direction, held, after_close, past);
+                        }
+                    }
+                }
+            }
+        }
+
+        /// The rule comes with the first byte of the good frame, or, `past`
+        /// it, with the first byte that was not parsed.
+        fn check_rule_in_broken_write(
+            direction: WsDirection,
+            held: bool,
+            after_close: bool,
+            past: bool,
+        ) {
+            let case = format!("{direction:?} held={held} after_close={after_close} past={past}");
+            let other = match direction {
+                WsDirection::ClientToServer => WsDirection::ServerToClient,
+                WsDirection::ServerToClient => WsDirection::ClientToServer,
+            };
+            let first = if held {
+                section_for(other)
+            } else {
+                Section::default()
+            };
+            let (intercept, websocket, _) = setup(&first);
+            let mut good = frame_bytes(direction, WsOpcode::Text, &[0x03, 0xe8]).expect("frame");
+            if after_close {
+                // The same two bytes as a Close's code.
+                good[0] = 0x88;
+            }
+            let mut bad = frame_bytes(direction, WsOpcode::Text, b"command=list").expect("frame");
+            if !after_close {
+                // A reserved opcode.
+                bad[0] = 0x83;
+            }
+            let wire = [&good[..], &bad[..]].concat();
+            let rule_at = if past { good.len() + 1 } else { 1 };
+            let mut sink = RuleInWrite::sending(b"");
+            sink.take = 1;
+            sink.rule = Some((&intercept, section_for(direction), rule_at));
+            let (_, got, end, records) = relay_between(
+                direction,
+                Switch::WebSocket {
+                    extensions: crate::websocket::deflate::Answer::None,
+                },
+                websocket,
+                RuleInWrite::sending(&wire),
+                sink,
+            );
+            assert_eq!(got, wire[..good.len() + usize::from(past)], "{case}");
+            let messages: Vec<_> = records
+                .iter()
+                .filter_map(|record| match record {
+                    Record::WebSocket(message) => Some(message),
+                    _ => None,
+                })
+                .collect();
+            let [message] = messages.as_slice() else {
+                panic!("{case}: expected one message, got {messages:?}");
+            };
+            // It went out whole, and is recorded once and so.
+            assert_eq!(message.completeness, Completeness::Complete, "{case}");
+            assert_eq!(
+                message.provenance,
+                teapot_core::flow::WsProvenance::Relayed,
+                "{case}"
+            );
+            let tagged = format!("{records:?}").contains("websocket-closed-unread:");
+            assert_eq!(tagged, !after_close, "{case}");
+            let expected = if after_close {
+                WsEnd::Closed
+            } else {
+                WsEnd::Unreadable
+            };
+            assert_eq!(end, expected, "{case}");
+        }
+
         fn check_rule_in_read(direction: WsDirection, compressed: bool, tail: bool) {
             let case = format!("{direction:?} compressed={compressed} tail={tail}");
             let how = crate::websocket::deflate::Direction {
@@ -1073,6 +1488,25 @@ mod tests {
         intercept.websocket_forward(id).expect("explicit forward");
         drop(first);
         assert_eq!(intercept.queue().websocket_len(), 0);
+    }
+
+    /// bn-3dgxq: also where inflating failed part-way, so that the length of
+    /// the rest is not known.
+    #[test]
+    fn an_edit_of_a_cut_message_is_refused_and_says_what_was_kept() {
+        for (observed, says) in [(40, "first 12 of 40 bytes of"), (12, "first 12 bytes of")] {
+            let (intercept, websocket, _) = setup(&section(1));
+            let mut cut = message(WsDirection::ClientToServer, WsOpcode::Text, b"command=list");
+            cut.payload.completeness = Completeness::Truncated;
+            cut.payload.observed_len = Some(observed);
+            let _pause = websocket.hold(&cut, 0).expect("match").expect("room");
+            let id = intercept.queue().websocket_list()[0].id;
+            let refusal = intercept
+                .websocket_edit(id, b"command=delete".to_vec())
+                .expect_err("refused");
+            assert!(refusal.to_string().contains(says), "{refusal}");
+            intercept.websocket_forward(id).expect("still paused");
+        }
     }
 
     #[test]

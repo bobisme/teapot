@@ -984,6 +984,12 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     ("teapot-engine/src/websocket/relay.rs", "interrupted", SLICE),
     ("teapot-engine/src/websocket/relay.rs", "take_read", SLICE),
+    // th-1zo9xx: wire bytes after a WebSocket Close, never sent.
+    (
+        "teapot-engine/src/websocket/relay.rs",
+        "discard_after_close",
+        SLICE,
+    ),
     (
         "teapot-engine/src/websocket/relay.rs",
         "record_failed_injection",

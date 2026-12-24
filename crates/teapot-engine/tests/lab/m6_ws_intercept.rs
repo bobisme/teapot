@@ -63,6 +63,8 @@ use crate::lua_stage::{HANG_GUARD, ScriptHost, wait_for_hook};
 
 #[path = "m6_ws_intercept/compressed.rs"]
 mod compressed;
+#[path = "m6_ws_intercept/unseen.rs"]
+mod unseen;
 
 const PROXY: &str = "127.0.0.1:8080";
 const ORIGIN: &str = "192.0.2.10:80";
