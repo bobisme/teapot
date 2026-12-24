@@ -24,7 +24,8 @@
 //!   header; the port defaults from the scheme. The URL is the absolute-form
 //!   target as sent, or `scheme://host[:port]target` with the port left out
 //!   when it is the scheme's default.
-//! - **`path`**: the target up to `?` or `#`.
+//! - **`path`**: the target up to `?` or `#`; for an absolute URL with nothing
+//!   after the host, the path the origin is sent (`/`, or `*` for OPTIONS).
 //! - **`type`**: the response `Content-Type` up to the first `;`, trimmed.
 //! - **`method`**: the request method, byte for byte (the parser upper-cases
 //!   the filter side; methods are case-sensitive on the wire).
@@ -99,6 +100,7 @@ use super::fields::{
     BODY_IGNORE_CASE, FIELDS, FieldKind, HEADER_VALUE_IGNORE_CASE, NAME_RULES, TextMatch, TextRules,
 };
 use super::glob::Glob;
+use crate::codec::head::TargetForm;
 use crate::flow::{
     Body, BodyRef, Destination, Flow, FlowProtocol, FlowState, Headers, Origin, Request, Response,
     Scheme,
@@ -830,7 +832,9 @@ fn find_target<'a>(request: &'a Request, destination: Option<&'a Destination>) -
     let target = target_str(request);
     let mut t = Target::default();
     let mut authority = None;
-    if let Some(target) = target {
+    if let Some((target, line)) = target.zip(request.line.as_ref()) {
+        // What the origin is sent, not an empty path (bn-sqkk7).
+        t.path = TargetForm::path_and_query(line.method.as_bytes(), target).0;
         if let Some((scheme, rest)) = target.split_once("://")
             && !scheme.is_empty()
             && scheme
@@ -841,11 +845,6 @@ fn find_target<'a>(request: &'a Request, destination: Option<&'a Destination>) -
             authority = Some(&rest[..end]);
             t.scheme = Some(scheme);
             t.absolute = Some(target);
-            t.path = Some(rest[end..].split(['?', '#']).next().unwrap_or(""));
-        } else if target.starts_with('/') {
-            t.path = target.split(['?', '#']).next();
-        } else if target == "*" {
-            t.path = Some("*");
         }
     }
     if let Some(authority) = authority {

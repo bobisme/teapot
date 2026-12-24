@@ -152,6 +152,43 @@ impl TargetForm {
         }
     }
 
+    /// The path without the query, and the query, of the target an origin is
+    /// sent for `target`: of the origin form (`/a?b`), of the absolute form
+    /// (`http://h/a?b`, by [`TargetForm::for_origin`], so never empty) and
+    /// `*`. `None` for any other form.
+    ///
+    /// What the filter language, and the `path` and `query` of a recorded
+    /// flow, mean by a path (bn-sqkk7).
+    #[must_use]
+    pub fn path_and_query<'a>(
+        method: &[u8],
+        target: &'a str,
+    ) -> (Option<&'a str>, Option<&'a str>) {
+        let rest = if let Some((scheme, rest)) = target.split_once("://")
+            && !scheme.is_empty()
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            &rest[rest.find(['/', '?', '#']).unwrap_or(rest.len())..]
+        } else if target.starts_with('/') {
+            target
+        } else if target == "*" {
+            return (Some(target), None);
+        } else {
+            return (None, None);
+        };
+        let written = rest.split('#').next().unwrap_or("");
+        let (path, query) = written
+            .split_once('?')
+            .map_or((written, None), |(path, query)| (path, Some(query)));
+        if !path.is_empty() {
+            return (Some(path), query);
+        }
+        let sent = Self::for_origin(method, rest.as_bytes());
+        (Some(if *sent == *b"*" { "*" } else { "/" }), query)
+    }
+
     /// True when this form is the expected one for `method` (exact case):
     /// authority-form for `CONNECT` and only for it, asterisk-form only for
     /// `OPTIONS`, origin or absolute form for everything else.

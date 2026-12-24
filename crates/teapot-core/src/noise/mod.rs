@@ -59,6 +59,7 @@ use std::sync::LazyLock;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::codec::head::TargetForm;
 use crate::filter::glob::Glob;
 
 /// The noise class of a flow.
@@ -178,9 +179,10 @@ impl<'a> NoiseInput<'a> {
         Self {
             method: line.and_then(|l| std::str::from_utf8(l.method.as_bytes()).ok()),
             host: flow.destination.as_ref().map(|d| d.host.as_str()),
-            path: line
-                .and_then(|l| std::str::from_utf8(l.target.as_bytes()).ok())
-                .and_then(path_of_target),
+            path: line.and_then(|l| {
+                let target = std::str::from_utf8(l.target.as_bytes()).ok()?;
+                TargetForm::path_and_query(l.method.as_bytes(), target).0
+            }),
             content_type: flow
                 .response
                 .as_ref()
@@ -189,27 +191,6 @@ impl<'a> NoiseInput<'a> {
             in_scope: false,
         }
     }
-}
-
-/// The path of a request target, without query or fragment: origin form
-/// (`/a?b`) and absolute form (`http://h/a?b`). `None` for authority form
-/// (`CONNECT`) and anything else.
-#[must_use]
-pub fn path_of_target(target: &str) -> Option<&str> {
-    let rest = match target.split_once("://") {
-        Some((scheme, rest))
-            if !scheme.is_empty()
-                && scheme
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) =>
-        {
-            &rest[rest.find(['/', '?', '#']).unwrap_or(rest.len())..]
-        }
-        _ if target.starts_with('/') => target,
-        _ if target == "*" => return Some("*"),
-        _ => return None,
-    };
-    rest.split(['?', '#']).next()
 }
 
 /// Something that classifies flows as the store's writer records them.

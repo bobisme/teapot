@@ -359,7 +359,9 @@ impl Command for FlowsList {
              header, req.header, res.header, body, req.body, res.body, is, has, state, proto, noise, \
              tag, session, in. `host:example.com` includes its subdomains. `path:/admin` is a \
              prefix on a segment boundary (/admin, /admin/x; not /administrator) and \
-             `path:/api/*` is a glob over the whole path. `status:` is the HTTP status \
+             `path:/api/*` is a glob over the whole path. A URL with nothing after the \
+             host has the path `/` (`*` for OPTIONS), never an empty one: write \
+             `path~/^\\/$/`, not `path~/^$/`. `status:` is the HTTP status \
              (`404`, `5xx`, `>=400`), never the flow's state: use `state:` (live, \
              intercepted, complete, error, passthrough, malformed, interrupted). \
              `proto:h1` matches HTTP/1.0 and HTTP/1.1, `proto:h2` HTTP/2, and \
@@ -382,7 +384,9 @@ impl Command for FlowsList {
              leaves them out. (The TUI hides noise by default.) Traffic to a host in \
              scope is never noise, except static assets (a stylesheet of the target \
              is `static`). The bundled list can be extended and overridden in \
-             `config.toml` (`[noise] extra`, `never`; read when the engine starts). A \
+             `config.toml` (`[noise] extra`, `never`; read when the engine starts). \
+             An `extra` rule for the path `/` also covers a URL with nothing after the \
+             host; to keep those requests visible, leave `/` out of the rule. A \
              flow captured before noise classes existed (project schema 3) has no class \
              until the engine first starts over the project: it classifies each such flow \
              once, with the `[noise]` and scope of that start, and until then the flow \

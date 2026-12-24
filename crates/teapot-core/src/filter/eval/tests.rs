@@ -1330,3 +1330,26 @@ proptest! {
         }
     }
 }
+
+/// bn-sqkk7: an absolute URL with nothing after the host has the path the
+/// origin is sent.
+#[test]
+fn an_absolute_target_without_a_path_has_the_path_that_is_sent() {
+    let on = |method: &str, target: &str, filter: &str| {
+        let mut f = flow();
+        f.request.line = Some(RequestLine {
+            method: method.into(),
+            target: target.into(),
+            version: HttpVersion::Http11,
+        });
+        run(filter, &f)
+    };
+    for target in ["http://h", "https://h?x"] {
+        for filter in ["path:/", "path:/*", "path~/^\\/$/"] {
+            assert!(on("GET", target, filter), "{target} {filter}");
+        }
+    }
+    assert!(on("OPTIONS", "http://h", "path~/^\\*$/"));
+    assert!(!on("OPTIONS", "http://h", "path:/"));
+    assert!(on("OPTIONS", "http://h?x", "path:/*"));
+}

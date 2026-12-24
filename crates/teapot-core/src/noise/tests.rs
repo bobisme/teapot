@@ -781,19 +781,3 @@ fn hostile_text_never_panics() {
         }
     }
 }
-
-#[test]
-fn targets_give_their_path() {
-    for (target, want) in [
-        ("/a/b?x=1", Some("/a/b")),
-        ("/a#frag", Some("/a")),
-        ("http://h.test/a.png?q", Some("/a.png")),
-        ("http://h.test?q", Some("")),
-        ("*", Some("*")),
-        ("h.test:443", None),
-        ("", None),
-        ("://x/y", None),
-    ] {
-        assert_eq!(path_of_target(target), want, "{target:?}");
-    }
-}

@@ -39,7 +39,7 @@
 //! | `host:` plain | `host_rev` index range: exact. `host:example.com` is `example.com` and its subdomains, so the reversed host (`moc.elpmaxe` and `moc.elpmaxe.*`) is a range; trailing dots are trimmed as the evaluator does | a flow with no destination: the evaluator falls back to the target or `Host` header, so the row is unknown |
 //! | `host:` glob | `LIKE` on `host` (literal prefix) or reversed on `host_rev` (literal suffix): exact, ASCII case folded as the evaluator | as above |
 //! | `scheme:`, `port:` | destination columns: exact | as above |
-//! | `path:` plain | `path = p OR path in [p/, p0)`: a prefix ending on a segment boundary, case-sensitive: exact | a path with U+FFFD may be a non-UTF-8 target (the evaluator has no path then): unknown |
+//! | `path:` plain | `path = p OR path in [p/, p0)`: a prefix ending on a segment boundary, case-sensitive: exact | a path with U+FFFD may be a non-UTF-8 target (the evaluator has no path then), and an empty one was recorded before bn-sqkk7 for `http://host` (the evaluator says `/` or `*`): unknown |
 //! | `path:` glob | `GLOB` with `?` and `[` escaped (only `*` is a wildcard): exact | as above |
 //! | `type:` | `res_content_type` (lower-cased media type): `instr`/`LIKE`: exact | U+FFFD as above; a NULL column is an empty media type when the response has a `Content-Type` of only parameters, so a pattern that matches `""` is unknown there |
 //! | `size:` | `req_size`/`res_size`; a message with no body is size 0; the response must exist (`messages` row): exact | |
@@ -1120,7 +1120,8 @@ impl Builder<'_> {
     }
 
     /// `path:`; a NULL path is no path (false), U+FFFD may be a lossy copy of
-    /// a non-UTF-8 target (unknown).
+    /// a non-UTF-8 target (unknown). So is an empty path: older versions
+    /// recorded one for `http://host`, which the origin was sent as `/` or `*`.
     fn path(&mut self, pattern: &Pattern) -> Cond {
         let cond = if pattern.has_wildcards {
             let p = self.param(glob_pattern(&pattern.text));
@@ -1142,9 +1143,13 @@ impl Builder<'_> {
             "(instr(flows.path, char(65533)) > 0 \
              AND instr(flows.path, char(65533)) < 9223372036854775807)",
         );
+        let empty = Sql::expr("flows.path = ''");
         Cond {
-            maybe: Sql::and([present.clone(), Sql::or([lossy.clone(), cond.clone()])]),
-            sure: Sql::and([present, lossy.not(), cond]),
+            maybe: Sql::and([
+                present.clone(),
+                Sql::or([lossy.clone(), empty.clone(), cond.clone()]),
+            ]),
+            sure: Sql::and([present, lossy.not(), empty.not(), cond]),
         }
     }
 

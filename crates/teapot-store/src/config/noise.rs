@@ -82,7 +82,7 @@ impl Section for Noise {
             "string",
             None,
             AtStart,
-            "A path glob over the path without its query; starts with / or *",
+            "A path glob over the path without its query; starts with / or *; the path / also covers a URL with nothing after the host",
         ),
         KeyInfo::new(
             "noise.extra[].class",

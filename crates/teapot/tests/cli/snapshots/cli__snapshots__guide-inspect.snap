@@ -16,7 +16,7 @@ Read what was captured
 4. The [noise] keys, with their types, defaults and when a change takes effect
    teapot config keys noise
 
-5. Class more traffic as noise (`noise.extra`), or protect a host from it (`noise.never`). A change applies to flows captured after the engine restarts
+5. Class more traffic as noise (`noise.extra`), or protect a host from it (`noise.never`). A rule for the path `/` also covers a URL with nothing after the host. A change applies to flows captured after the engine restarts
    teapot config set noise.never '["analytics.target.example"]'
 
 6. One flow in full; bodies are cut with the command to get the rest

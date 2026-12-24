@@ -47,6 +47,7 @@ use std::rc::Rc;
 use mlua::{
     AnyUserData, Lua, LuaSerdeExt, MetaMethod, UserData, UserDataFields, UserDataMethods, Value,
 };
+use teapot_core::codec::head::TargetForm;
 use teapot_core::flow::{Headers, Request, Response, Timing};
 
 use super::edit::{self, Access, View};
@@ -289,26 +290,31 @@ fn split_target<'a>(target: &'a [u8], method: &[u8]) -> Option<UrlParts<'a>> {
     if method.eq_ignore_ascii_case(b"CONNECT") {
         return None;
     }
-    let target = target
-        .iter()
-        .position(|&b| b == b'#')
-        .map_or(target, |hash| &target[..hash]);
-    let rest = absolute_rest(target).map_or(target, |after_scheme| {
+    let after_authority = absolute_rest(target).map(|after_scheme| {
         let end = after_scheme
             .iter()
-            .position(|&b| matches!(b, b'/' | b'?'))
+            .position(|&b| matches!(b, b'/' | b'?' | b'#'))
             .unwrap_or(after_scheme.len());
         &after_scheme[end..]
     });
+    let rest = after_authority.unwrap_or(target);
+    let rest = rest
+        .iter()
+        .position(|&b| b == b'#')
+        .map_or(rest, |hash| &rest[..hash]);
     let (path, query) = rest
         .iter()
         .position(|&b| b == b'?')
         .map_or((rest, None), |q| (&rest[..q], Some(&rest[q + 1..])));
-    // `http://host?x` has no path on the wire; the path is then `/`.
-    let path: &[u8] = if path.is_empty() && absolute_rest(target).is_some() {
-        b"/"
-    } else {
-        path
+    // `http://host` has no path here; the path is then the one the origin is
+    // sent: `/`, or `*` for OPTIONS (bn-sqkk7). Decided on all that follows
+    // the authority, as the serializer does: with a fragment there it is `/`.
+    let path: &[u8] = match after_authority {
+        Some(all) if path.is_empty() => match &*TargetForm::for_origin(method, all) {
+            b"*" => b"*",
+            _ => b"/",
+        },
+        _ => path,
     };
     Some(UrlParts { path, query })
 }
@@ -978,6 +984,42 @@ mod tests {
         assert_eq!(r.7, "https://api.example.com:8443/a/b?x=1&y=%41+b");
         let version: String = run("return flow.request.version");
         assert_eq!(version, "HTTP/1.1");
+    }
+
+    /// bn-sqkk7: the path is the one the origin is sent.
+    #[test]
+    fn options_for_a_whole_server_has_the_path_star() {
+        for (method, target, path, query) in [
+            ("OPTIONS", "http://h", "*", None),
+            ("OPTIONS", "http://h#f", "/", None),
+            ("OPTIONS", "http://h#", "/", None),
+            ("OPTIONS", "http://h#f?x", "/", None),
+            ("OPTIONS", "http://h?x", "/", Some("x")),
+            ("OPTIONS", "http://h?x#f", "/", Some("x")),
+            ("OPTIONS", "*", "*", None),
+            ("GET", "http://h", "/", None),
+            ("GET", "http://h#f", "/", None),
+            ("GET", "http://h#", "/", None),
+            ("GET", "http://h?x", "/", Some("x")),
+            ("GET", "http://h/a#f", "/a", None),
+            ("GET", "/a?x#f", "/a", Some("x")),
+        ] {
+            let parts = split_target(target.as_bytes(), method.as_bytes()).expect("a path");
+            assert_eq!(
+                (parts.path, parts.query),
+                (path.as_bytes(), query.map(str::as_bytes)),
+                "{method} {target}"
+            );
+            // The filters read the same.
+            assert_eq!(
+                TargetForm::path_and_query(method.as_bytes(), target),
+                (Some(path), query),
+                "{method} {target}"
+            );
+        }
+        // Bytes that are not UTF-8 keep their path.
+        let raw = split_target(b"http://h/\xff#f", b"GET").expect("a path");
+        assert_eq!(raw.path, b"/\xff");
     }
 
     #[test]

@@ -81,6 +81,7 @@ use std::sync::{Mutex, PoisonError};
 use base64::Engine as _;
 use serde::Serialize;
 use teapot_api::commands::macros_record::{DROPPED_LISTED, Dropped, ValueNote};
+use teapot_core::codec::head::TargetForm;
 use teapot_core::cookie::{CookieRequest, Ignored, Jar};
 use teapot_core::correlate::value::{Strength, strength};
 use teapot_core::correlate::{self, Encoding, Exchange, Why};
@@ -424,7 +425,9 @@ pub fn asset_reason(req: &Request, response: Option<&Response>) -> Option<DropRe
     let safe = matches!(line.method.as_bytes(), b"GET" | b"HEAD");
     if safe && dest.as_deref() != Some("document") && dest.as_deref() != Some("iframe") {
         let target = String::from_utf8_lossy(line.target.as_bytes());
-        let path = teapot_core::noise::path_of_target(&target).unwrap_or("");
+        let path = TargetForm::path_and_query(line.method.as_bytes(), &target)
+            .0
+            .unwrap_or("");
         let file = path.rsplit('/').next().unwrap_or("");
         if let Some((_, ext)) = file.rsplit_once('.')
             && ASSET_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())

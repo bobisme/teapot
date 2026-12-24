@@ -5,6 +5,7 @@ use std::borrow::Cow;
 
 use rusqlite::OptionalExtension as _;
 
+use teapot_core::codec::head::TargetForm;
 use teapot_core::flow::{
     BodyHash, Completeness, ConnectionFacts, Delivery, FlowHttpVersion, FlowId, FlowState, Headers,
     Provenance,
@@ -89,32 +90,6 @@ fn opt_int(value: Option<u64>) -> Result<Option<i64>, Fault> {
 
 fn lossy(bytes: &[u8]) -> Cow<'_, str> {
     String::from_utf8_lossy(bytes)
-}
-
-/// Path without the query, and the query, from a request target, the way
-/// the filter language reads them (teapot-core `filter::eval`): origin form
-/// `/a?b`, absolute form `http://h/a?b`, `*`. `None` for authority form.
-fn path_and_query(target: &str) -> (Option<&str>, Option<&str>) {
-    let rest = if let Some((scheme, rest)) = target.split_once("://")
-        && !scheme.is_empty()
-        && scheme
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.')
-    {
-        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        &rest[end..]
-    } else if target.starts_with('/') {
-        target
-    } else if target == "*" {
-        return (Some("*"), None);
-    } else {
-        return (None, None);
-    };
-    let rest = rest.split('#').next().unwrap_or("");
-    match rest.split_once('?') {
-        Some((path, query)) => (Some(path), Some(query)),
-        None => (Some(rest), None),
-    }
 }
 
 /// The media type of a `Content-Type`, lower-cased, without parameters.
@@ -350,7 +325,9 @@ impl<S: BlobSink> Run<S> {
         match head.kind {
             MessageKind::Request => {
                 let target = target.map(lossy);
-                let (path, query) = target.as_deref().map_or((None, None), path_and_query);
+                let (path, query) = target.as_deref().map_or((None, None), |target| {
+                    TargetForm::path_and_query(method.unwrap_or_default(), target)
+                });
                 let changed = self
                     .conn
                     .prepare_cached(concat!(
@@ -849,16 +826,6 @@ mod tests {
         for state in [FlowState::Live, FlowState::Intercepted] {
             assert!(!state.is_final());
         }
-    }
-
-    #[test]
-    fn targets_split_like_the_filter_language() {
-        assert_eq!(path_and_query("/a/b?x=1#f"), (Some("/a/b"), Some("x=1")));
-        assert_eq!(path_and_query("/a"), (Some("/a"), None));
-        assert_eq!(path_and_query("http://h:8080/p?q"), (Some("/p"), Some("q")));
-        assert_eq!(path_and_query("http://h"), (Some(""), None));
-        assert_eq!(path_and_query("*"), (Some("*"), None));
-        assert_eq!(path_and_query("example.com:443"), (None, None));
     }
 
     #[test]

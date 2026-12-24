@@ -406,8 +406,13 @@ fn random_flow(rng: &mut Rng) -> Flow {
     }
     let target: Vec<u8> = match rng.below(12) {
         0 => {
-            let host = rng.pick(HOSTS);
-            format!("https://{host}:8443/Path/To?Query=Value").into_bytes()
+            // Two hosts of the list have no path after them (bn-sqkk7).
+            let rest = match *rng.pick(HOSTS) {
+                host @ "example.com." => format!("{host}:8443"),
+                host @ "shop.example" => format!("{host}?Query=Value"),
+                host => format!("{host}:8443/Path/To?Query=Value"),
+            };
+            format!("https://{rest}").into_bytes()
         }
         1 => b"*".to_vec(),
         2 => b"example.com:443".to_vec(),
@@ -1289,6 +1294,82 @@ fn filter_strategy() -> impl Strategy<Value = String> {
             inner.prop_map(|a| format!("({a})")),
         ]
     })
+}
+
+/// bn-sqkk7: an absolute URL with nothing after the host is stored with the
+/// path the origin was sent, and a row of an older version, with an empty
+/// path, still gets the evaluator's answer. The raw target stays as it came.
+#[test]
+fn an_absolute_target_without_a_path_is_found_by_the_path_that_was_sent() {
+    let (_tmp, dir, acquired) = project();
+    let writer = start_writer(&dir, &acquired);
+    let tx = writer.sender();
+    let mut rng = Rng(0x5eed_0002);
+    let mut flows = Vec::new();
+    for (method, target, path) in [
+        ("GET", "http://example.com", "/"),
+        ("GET", "https://example.com?x=1", "/"),
+        ("OPTIONS", "http://example.com", "*"),
+        ("OPTIONS", "http://example.com?x=1", "/"),
+        ("GET", "http://example.com/a", "/a"),
+    ] {
+        let mut flow = random_flow(&mut rng);
+        flow.request.line = Some(RequestLine {
+            method: method.into(),
+            target: target.into(),
+            version: HttpVersion::Http11,
+        });
+        flows.push((store(&tx, &flow), flow, target, path));
+    }
+    committed(&writer);
+    let reader = FlowReader::open(&dir).expect("reader");
+    let conn = crate::open::open_write(&dir, &acquired.lock).expect("write");
+    for (id, flow, target, path) in &flows {
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT path FROM flows WHERE id = ?1",
+                [id.to_rowid().expect("rowid")],
+                |r| r.get(0),
+            )
+            .expect("path");
+        assert_eq!(stored.as_deref(), Some(*path), "{target}");
+        let read = reader.get(*id).expect("read").expect("stored");
+        let line = read.request.line.as_ref().expect("line");
+        assert_eq!(line.target.as_bytes(), target.as_bytes());
+        assert_eq!(line, flow.request.line.as_ref().expect("line"));
+    }
+    let check = |rows: &str| {
+        for src in [
+            "path:/",
+            "not path:/",
+            "path:/*",
+            "path:*",
+            "path:/a",
+            "path~/^\\/$/",
+            "path~/^$/",
+        ] {
+            let filter = parse(src);
+            let matcher = Matcher::new(&filter);
+            let want: Vec<FlowId> = flows
+                .iter()
+                .filter(|(_, flow, ..)| matcher.matches_default(flow))
+                .map(|(id, ..)| *id)
+                .collect();
+            let got = all_ids(&reader, &filter, Order::OldestFirst);
+            assert_eq!(got, want, "{src} over {rows} rows");
+        }
+    };
+    check("new");
+    for (id, _, target, _) in &flows[..4] {
+        let changed = conn
+            .execute(
+                "UPDATE flows SET path = '' WHERE id = ?1",
+                [id.to_rowid().expect("rowid")],
+            )
+            .expect("update");
+        assert_eq!(changed, 1, "{target}");
+    }
+    check("old");
 }
 
 #[test]

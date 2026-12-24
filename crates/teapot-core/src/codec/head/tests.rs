@@ -626,3 +626,23 @@ fn only_an_absolute_form_target_has_an_authority() {
         assert_eq!(parts(target), None, "{target}");
     }
 }
+
+/// bn-sqkk7: a path is the one the origin is sent.
+#[test]
+fn path_and_query_are_of_what_the_origin_is_sent() {
+    let get = |target| TargetForm::path_and_query(b"GET", target);
+    let options = |target| TargetForm::path_and_query(b"OPTIONS", target);
+    assert_eq!(get("/a/b?x=1#f"), (Some("/a/b"), Some("x=1")));
+    assert_eq!(get("/a"), (Some("/a"), None));
+    assert_eq!(get("http://h:8080/p?q"), (Some("/p"), Some("q")));
+    assert_eq!(get("http://h"), (Some("/"), None));
+    assert_eq!(get("https://h?x"), (Some("/"), Some("x")));
+    assert_eq!(get("http://h#f"), (Some("/"), None));
+    assert_eq!(options("http://h"), (Some("*"), None));
+    assert_eq!(options("http://h/"), (Some("/"), None));
+    assert_eq!(options("http://h?x"), (Some("/"), Some("x")));
+    assert_eq!(options("*"), (Some("*"), None));
+    for none in ["example.com:443", "", "://x/y"] {
+        assert_eq!(get(none), (None, None), "{none:?}");
+    }
+}

@@ -473,7 +473,7 @@ pub const TOPICS: &[Topic] = &[
                 "teapot config keys noise",
             ),
             step(
-                "Class more traffic as noise (`noise.extra`), or protect a host from it (`noise.never`). A change applies to flows captured after the engine restarts",
+                "Class more traffic as noise (`noise.extra`), or protect a host from it (`noise.never`). A rule for the path `/` also covers a URL with nothing after the host. A change applies to flows captured after the engine restarts",
                 "teapot config set noise.never '[\"analytics.target.example\"]'",
             ),
             step(
