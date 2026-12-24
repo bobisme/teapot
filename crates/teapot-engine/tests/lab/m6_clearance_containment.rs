@@ -136,6 +136,18 @@ pub(super) fn gate_at(
     (dir, gate)
 }
 
+/// Has `gate` judge its pass now, and asserts that the clock is past the end
+/// of the window for it. Not that this recheck was the first to see it: a
+/// request under way asks for the end at each poll and may latch it sooner
+/// (bn-6visq). An edit of the pass file is seen by a recheck only.
+pub(super) fn assert_expired(gate: &Gate) {
+    let _ = gate.recheck();
+    let stop = gate
+        .latched_stop()
+        .expect("the end of the window is latched");
+    assert_eq!(stop.refusal.code(), "expired", "{stop:?}");
+}
+
 pub(super) fn backend_choice() -> Arc<BackendChoice> {
     let config = Config::parse_with(
         Path::new("config.toml"),

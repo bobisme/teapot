@@ -53,7 +53,7 @@ use teapot_lab::resolver::ScriptedResolver;
 use teapot_lab::vnet::{NetListener, NetStream, VirtualNet};
 use teapot_store::config::jobs::JobLimits;
 
-use super::m6_clearance_containment::{OTHER_NAME, PASS_FILE, gate_at, pass_text};
+use super::m6_clearance_containment::{OTHER_NAME, PASS_FILE, assert_expired, gate_at, pass_text};
 use super::m6_impersonate::{HOST, backend_choice, unbound};
 use super::m7_impersonate_concurrency::{HANG_GUARD, LONG_TIME, h1_lab, h2_lab, lock, open};
 use super::m7_impersonate_cut_together::{
@@ -544,7 +544,10 @@ fn what_ends_during_the_upload_is_never_sent() {
                 Ends::Narrowed => {
                     std::fs::write(path, pass_text(address, OTHER_NAME)).expect("narrow");
                 }
-                Ends::Expired => clock.advance(Duration::from_hours(2)),
+                Ends::Expired => {
+                    clock.advance(Duration::from_hours(2));
+                    assert_expired(&running.gate);
+                }
                 Ends::Stop => {
                     let _ = running.stop.stop(StopReason::Operator, "stop");
                 }
@@ -552,8 +555,11 @@ fn what_ends_during_the_upload_is_never_sent() {
                     let _ = running.jobs.stop_job(running.job.id(), "stop");
                 }
             }
-            if matches!(ends, Ends::Revoked | Ends::Narrowed | Ends::Expired) {
-                assert!(!matches!(running.gate.recheck(), Recheck::Unchanged));
+            if matches!(ends, Ends::Revoked | Ends::Narrowed) {
+                assert!(
+                    !matches!(running.gate.recheck(), Recheck::Unchanged),
+                    "{ends:?}"
+                );
             }
             // The relay may have closed the connection already.
             let _ = client.write_all(b"bbbb").await;

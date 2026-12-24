@@ -29,7 +29,8 @@ use teapot_lab::resolver::{ScriptedResolver, Step};
 use teapot_test_support::pair;
 
 use super::m6_clearance_containment::{
-    HOST, OTHER_NAME, PASS_FILE, assert_untouched, gate_at, pass_text, replay_client_with, request,
+    HOST, OTHER_NAME, PASS_FILE, assert_expired, assert_untouched, gate_at, pass_text,
+    replay_client_with, request,
 };
 use super::m6_impersonate::on_runtime;
 use super::m7_impersonate_concurrency::{HANG_GUARD, LONG_TIME, h1_lab, h2_lab, lock, wait_for};
@@ -139,9 +140,14 @@ fn a_waiting_post_is_not_sent(ends: Ends, scheme: Scheme) {
         Ends::Narrowed => {
             std::fs::write(path, pass_text(address, OTHER_NAME)).expect("narrow");
         }
-        Ends::Expired => clock.advance(Duration::from_hours(2)),
+        Ends::Expired => {
+            clock.advance(Duration::from_hours(2));
+            assert_expired(&gate);
+        }
     }
-    assert!(!matches!(gate.recheck(), Recheck::Unchanged), "{ends:?}");
+    if !matches!(ends, Ends::Expired) {
+        assert!(!matches!(gate.recheck(), Recheck::Unchanged), "{ends:?}");
+    }
     let seen =
         on_workers(async |cx| seen_once_the_turn_is_free(&cx, &backend, &lab, &unsent_cut).await);
     let _ = first.join().expect("holder");
