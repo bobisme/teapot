@@ -3388,3 +3388,6 @@
 1798068996674965	teapot-jend	itc:AQ		item.comment	bn-32x2b	{"body":"Fixed in a1d511188, with the same mistake in fuzz/content.rs and macros/verify.rs. The new tests fail on main; check-all queued."}	blake3:twn5cPMWmr0UczFSd5gQw4Sdqh8q93sAtG5QTe1feLA
 1798069571685193	teapot-lead	itc:AQ		item.move	bn-v362f	{"state":"doing"}	blake3:mNEMvjMoEHVLJ5Tv4_f9IODhwXzveE63nZIs2gJ6nEE
 1798069571846349	teapot-lead	itc:AQ		item.assign	bn-v362f	{"action":"assign","agent":"teapot-lead"}	blake3:iBSIHnDx2eBBwBnhgst1m8NalttJ_Glx2YvyfxnFJ2Q
+1798070167137677	teapot-lead	itc:AQ		item.comment	bn-32x2b	{"body":"Review requested: cr-209m3j, workspace: bn-32x2b. Rite anchor 01MAJNAR5D32V25R0ZMA8ZB2FF."}	blake3:jAT_eTxh1HJ-EFMPbE8E4Q1WpKlY2VJKjNgDHfv1ryc
+1798071102042574	teapot-lead	itc:AQ		item.comment	bn-32x2b	{"body":"Completed by dispatched worker; reviewed by teapot-lead; security LGTM cr-209m3j."}	blake3:lF6EuH_g91DUrgLTdj0MjsWOLUH0STPs0MRftheeRvQ
+1798071102112898	teapot-lead	itc:AQ		item.move	bn-32x2b	{"reason":"fix: map-remote, content fuzzing and macro verify no longer take a URL in a request's path or query for its own host (bn-32x2b)","state":"done"}	blake3:6r4hGDXFtcxRBkCrVGDda_Jx0KX-KV0NfabjPwFigA8
