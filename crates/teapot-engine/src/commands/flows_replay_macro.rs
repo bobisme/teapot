@@ -46,6 +46,7 @@
 //! rule kept off step N (`withheld`, names only).
 
 use std::fmt::Write as _;
+use std::sync::{Arc, OnceLock};
 use teapot_api::registry::{ArgClass, CommandLine};
 
 use asupersync::Cx;
@@ -653,6 +654,8 @@ pub(super) async fn replay_macro(
     } else {
         None
     };
+    let pages_open: Arc<OnceLock<String>> = Arc::default();
+    let seen_open = Arc::clone(&pages_open);
     let mut find = move |built: &Built| {
         let reader = reader.as_ref()?;
         let skip = built.caller_set.clone();
@@ -660,8 +663,11 @@ pub(super) async fn replay_macro(
             request: Box::new(built.request.clone()),
             body: built.body.clone(),
         };
-        refresh::find(reader, &built.url.destination, &message, &skip)
-            .map(|found| refresh::Refresh::new(found, skip, None))
+        let looked = refresh::find(reader, &built.url.destination, &message, &skip);
+        if let Some(note) = looked.note() {
+            let _ = seen_open.set(note);
+        }
+        (looked.found).map(|found| refresh::Refresh::new(found, skip, None))
     };
     let mut refreshed: Option<refresh::Refresh> = None;
     let edited = Box::pin(run_edited_step(
@@ -729,6 +735,13 @@ pub(super) async fn replay_macro(
     );
     if let Some(line) = answer.value.csrf.as_ref().and_then(refresh::line) {
         let _ = writeln!(answer.value.text, "{line}");
+    }
+    if let Some(note) = pages_open.get() {
+        answer = answer.advise(Advice::new(
+            AdviceLevel::Info,
+            "csrf-page-open",
+            note.clone(),
+        ));
     }
     if let Some(w) = &withheld {
         answer = answer.advise(withheld_advice(&chosen.used, w, &destination));

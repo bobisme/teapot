@@ -120,3 +120,44 @@ fn the_summary_names_a_few_found_names_and_counts_the_rest() {
     );
     assert!(!text.contains("n39"), "{text}");
 }
+
+/// bn-31z5n: a script still arriving is counted, not passed over in silence;
+/// one lost with its flow counts as not read.
+#[test]
+fn a_script_that_has_not_ended_is_counted_and_read_once_it_has() {
+    use crate::commands::flows::tests::{Project, open_answer};
+    use teapot_core::flow::FlowState;
+
+    let p = Project::new();
+    let id = p.store(&open_answer("/app.js", "application/javascript"));
+    let gone = p.store(&open_answer("/gone.js", "application/javascript"));
+    let count = || {
+        let reader = open_reader(&p.offline()).expect("reader");
+        let (set, unread) =
+            harvest(&reader, &[PointClass::Query], Budget::default()).expect("harvest");
+        let named = set
+            .candidates
+            .iter()
+            .any(|c| format!("{c:?}").contains("hiddenflagx"));
+        let s = candidate_sources(&set, unread);
+        (s.scripts_read, s.scripts_skipped, s.scripts_open, named)
+    };
+    assert_eq!(count(), (0, 0, 2, false));
+    p.end_answer(
+        id,
+        Some(b"fetch('/api/x?hiddenflagx=1');"),
+        FlowState::Complete,
+    );
+    p.end_answer(gone, None, FlowState::Interrupted);
+    assert_eq!(count(), (1, 1, 0, true));
+
+    let mut out = result();
+    assert!(open_scripts(&out).is_none());
+    out.candidates.scripts_open = 2;
+    let advice = open_scripts(&out).expect("advice");
+    assert!(
+        advice
+            .message
+            .starts_with("2 captured script(s) had not ended")
+    );
+}

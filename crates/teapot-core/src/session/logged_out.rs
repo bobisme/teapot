@@ -199,6 +199,17 @@ const LOCATION_PATH: &str = "x-teapot-location-path";
 /// Delimits a path in [`LOCATION_PATH`].
 const PATH_MARK: char = '\u{1}';
 
+/// How much of an answer's body is there ([`CompiledRule::known`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyPart {
+    /// All of it.
+    Whole,
+    /// What has arrived: more may come.
+    Arriving,
+    /// What was kept of it when its flow broke off: no more will come.
+    Kept,
+}
+
 impl CompiledRule {
     /// Compiles a declared rule.
     ///
@@ -313,8 +324,33 @@ impl CompiledRule {
         body: &[u8],
         has_body: bool,
     ) -> bool {
+        self.judge(
+            response,
+            request,
+            (has_body.then_some(body), BodyPart::Whole),
+        ) == Some(true)
+    }
+
+    /// bn-31z5n: as [`Self::matches`], where only the start of the body may
+    /// be there. `body` is `None` when none of it is, `part` is how much.
+    ///
+    /// `None` when the answer depends on what is not there
+    /// ([`Matcher::on_partial_response`]). The rule reads
+    /// [`MAX_BODY_PREFIX`] bytes at most, so a body that long is whole for
+    /// it: a response that never ends does not stay unknown.
+    #[must_use]
+    pub fn known(&self, response: &Response, body: Option<&[u8]>, part: BodyPart) -> Option<bool> {
+        self.judge(response, None, (body, part))
+    }
+
+    fn judge(
+        &self,
+        response: &Response,
+        request: Option<RequestAt<'_>>,
+        (body, part): (Option<&[u8]>, BodyPart),
+    ) -> Option<bool> {
         if self.needs_request && request.is_none() {
-            return false;
+            return Some(false);
         }
         let base = request.map(|r| r.target);
         let response = base.map_or(Cow::Borrowed(response), |b| {
@@ -326,11 +362,16 @@ impl CompiledRule {
             response
         };
         let flow = view(&response, request);
-        let body = body.get(..MAX_BODY_PREFIX).unwrap_or(body);
+        let prefix = body.and_then(|b| b.get(..MAX_BODY_PREFIX));
         let context = Prefix {
-            body: (self.needs_body && has_body).then_some(body),
+            body: prefix.or(body).filter(|_| self.needs_body),
         };
-        self.matcher.matches(&flow, &context)
+        if part == BodyPart::Whole || prefix.is_some() {
+            Some(self.matcher.matches(&flow, &context))
+        } else {
+            self.matcher
+                .on_partial_response(&flow, &context, part == BodyPart::Kept)
+        }
     }
 }
 
@@ -1787,5 +1828,70 @@ mod tests {
                 prop_assert!(p.rule.text().bytes().all(|b| (b' '..=b'~').contains(&b)));
             }
         }
+    }
+
+    /// th-3hyfjh, th-1lgo6f: what the start of a body that is still arriving
+    /// decides, the whole body never takes back, wherever the cut is and
+    /// whatever comes (a NUL makes it binary); the whole decides everything.
+    #[test]
+    fn an_answer_known_from_the_start_of_a_body_is_the_answer() {
+        let r = response(200, &[("content-type", "text/html")]);
+        let bodies: [&[u8]; 2] = [
+            b"<html>a secret and a token</html>",
+            b"<html>a secret and a token</html>\0",
+        ];
+        let terms = [
+            "status:200",
+            "status:404",
+            "res.body:secret",
+            "res.body:nowhere",
+            "res.body~/token<.html>$/",
+        ];
+        let mut rules: Vec<String> = Vec::new();
+        for a in terms {
+            for b in terms {
+                rules.extend([
+                    format!("{a} and {b}"),
+                    format!("{a} or {b}"),
+                    format!("{a} and not {b}"),
+                    format!("not ({a} or not {b})"),
+                ]);
+            }
+        }
+        let mut decided = 0;
+        for text in &rules {
+            let rule = CompiledRule::parse(text).expect("rule");
+            for body in bodies {
+                let full = rule.matches(&r, body, true);
+                let whole = rule.known(&r, Some(body), BodyPart::Whole);
+                assert_eq!(whole, Some(full), "{text}");
+                let cuts = (0..=body.len()).map(|at| Some(&body[..at]));
+                for start in cuts.chain([None]) {
+                    if let Some(known) = rule.known(&r, start, BodyPart::Arriving) {
+                        assert_eq!(known, full, "{text} with {start:?}");
+                        decided += 1;
+                    }
+                }
+            }
+        }
+        assert!(decided > 0);
+        // Only what a broken-off flow kept is settled.
+        let rule = CompiledRule::parse("res.body:secret").expect("rule");
+        let known = |body: &[u8], part| rule.known(&r, Some(body), part);
+        assert_eq!(known(b"a secret", BodyPart::Arriving), None);
+        assert_eq!(known(b"a secret", BodyPart::Kept), Some(true));
+        assert_eq!(known(b"a secret\0", BodyPart::Kept), None);
+        assert_eq!(known(b"a secret\0", BodyPart::Whole), Some(false));
+    }
+
+    /// A rule reads no further than its prefix, so a response that never
+    /// ends is decided once that much is there.
+    #[test]
+    fn a_body_as_long_as_the_rule_reads_is_whole_for_it() {
+        let r = response(200, &[]);
+        let rule = CompiledRule::parse("not res.body~/secret/").expect("rule");
+        let body = vec![b'a'; MAX_BODY_PREFIX];
+        assert_eq!(rule.known(&r, Some(&body[1..]), BodyPart::Arriving), None);
+        assert_eq!(rule.known(&r, Some(&body), BodyPart::Arriving), Some(true));
     }
 }

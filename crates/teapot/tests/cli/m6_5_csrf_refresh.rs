@@ -913,3 +913,133 @@ fn a_macro_replay_refreshes_from_history() {
     );
     assert_eq!(w.seen("GET /app/csrf/loose") - pages, 1);
 }
+
+/// A peer whose page `GET /slow` never ends: its head and a first tag come,
+/// and the connection stays until the test is over. It answers any other
+/// request with `ok`, and counts the posts.
+#[allow(
+    clippy::collection_is_never_read,
+    reason = "it holds the open pages' connections"
+)]
+fn slow_peer() -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use std::io::{Read as _, Write as _};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let posts = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&posts);
+    std::thread::spawn(move || {
+        let mut open = Vec::new();
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { break };
+            let mut stream = bounded_within(stream, std::time::Duration::from_secs(30));
+            let mut buf = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            // Every post of the test ends in `&note=hi`.
+            while !(buf.ends_with(b"note=hi")
+                || buf.starts_with(b"GET ") && buf.ends_with(b"\r\n\r\n"))
+            {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            if buf.starts_with(b"GET /slow ") {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5000\r\n\r\n<html>",
+                );
+                open.push(stream);
+                continue;
+            }
+            counted.fetch_add(usize::from(buf.starts_with(b"POST ")), Ordering::SeqCst);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok",
+            );
+        }
+    });
+    (addr, posts)
+}
+
+/// bn-31z5n: while a page of the origin has not ended, it may hold the
+/// request's token. Each command that would refresh from history sends the
+/// request as recorded and says so; `--no-refresh` looks at no page.
+#[test]
+fn a_page_that_has_not_ended_is_said_and_the_request_still_goes() {
+    use std::io::Write as _;
+    use std::sync::atomic::Ordering;
+    const BODY: &str = "serial=Zk3v9QpX7rT2mW8sLb4N&note=hi";
+    let (peer, posts) = slow_peer();
+    let w = World::with_ports(1000, &[peer.port()]);
+    let url = format!("http://{peer}/submit");
+    let send = |extra: &[&str]| {
+        let mut args = vec!["requests", "send", "POST", &url, "--session", "none"];
+        args.extend_from_slice(&["--header", FORM, "--body", BODY]);
+        args.extend_from_slice(extra);
+        let (exit, value) = w.json(&args);
+        assert_eq!(exit, 0, "{value:#}");
+        value
+    };
+    let said = |value: &Value| value.to_string().contains("had not ended");
+    let first = send(&[]);
+    assert!(!said(&first), "no page is open: {first:#}");
+    let post = first["sent"]["flow"].as_u64().expect("a flow");
+
+    let (_, status) = w.json(&["proxy", "status"]);
+    let proxy = status["proxy"]["engine"]["listener"]
+        .as_str()
+        .expect("a listener");
+    let mut client = std::net::TcpStream::connect(proxy).expect("the proxy");
+    write!(
+        client,
+        "GET http://{peer}/slow HTTP/1.1\r\nHost: {peer}\r\n\r\n"
+    )
+    .expect("a request");
+    // A hang guard, not a performance bound.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let (_, open) = w.json(&["flows", "list", "state:live status:200"]);
+        if open["flows"].as_array().is_some_and(|f| f.len() == 1) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{open:#}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let dir = w.project().join(".teapot/macros");
+    std::fs::create_dir_all(&dir).expect("macros dir");
+    let text = format!(
+        "format = 1\n\n[[steps]]\nstate_changing = true\n\n[steps.request]\nmethod = \"POST\"\nurl = \"{url}\"\nheaders = [\n    [\"Content-Type\", \"application/x-www-form-urlencoded\"],\n]\nbody = {{ text = \"{BODY}\" }}\n"
+    );
+    std::fs::write(dir.join("post.toml"), text).expect("macro");
+    let macro_replay = |extra: &[&str]| {
+        let mut args = vec!["flows", "replay", "--macro", "post", "--step", "1"];
+        args.extend_from_slice(&["--session", "none", "--yes"]);
+        args.extend_from_slice(extra);
+        let (exit, value) = w.json(&args);
+        assert_eq!(exit, 0, "{value:#}");
+        value
+    };
+    let flow_replay = |extra: &[&str]| {
+        let (exit, value) = replay(&w, post, extra);
+        assert_eq!(exit, 0, "{value:#}");
+        value
+    };
+    for (what, run) in [
+        ("requests send", &send as &dyn Fn(&[&str]) -> Value),
+        ("flows replay", &flow_replay),
+        ("flows replay --macro", &macro_replay),
+    ] {
+        let before = posts.load(Ordering::SeqCst);
+        let value = run(&[]);
+        assert!(said(&value), "{what}: {value:#}");
+        assert_eq!(posts.load(Ordering::SeqCst), before + 1, "{what}: sent");
+        let value = run(&["--no-refresh"]);
+        assert!(!said(&value), "{what}: {value:#}");
+    }
+    assert!(said(&send(&["--dry-run"])), "a dry run says it too");
+    drop(client);
+}

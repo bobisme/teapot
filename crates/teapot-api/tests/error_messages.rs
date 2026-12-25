@@ -486,7 +486,7 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ("teapot-core/src/session/csrf.rs", "pair_occurrences", SLICE),
     ("teapot-core/src/session/csrf.rs", "replace_pair", SLICE),
     ("teapot-core/src/session/csrf.rs", "substitute_found", SLICE),
-    ("teapot-core/src/session/logged_out.rs", "matches_at", CAP),
+    ("teapot-core/src/session/logged_out.rs", "judge", CAP),
     ("teapot-core/src/session/logged_out.rs", "body_text", CAP),
     ("teapot-core/src/session/logged_out.rs", "text", CAP),
     ("teapot-core/src/session/logged_out.rs", "with_prefix", CAP),

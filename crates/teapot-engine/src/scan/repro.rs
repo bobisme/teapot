@@ -401,11 +401,11 @@ pub async fn run_stage(
         }
         let chosen = crate::findings::source::of(&**engine, row)
             .unwrap_or(crate::findings::source::Source::NoFlow);
-        if let crate::findings::source::Source::NoneMeets { judged, .. } = chosen {
+        if let crate::findings::source::Source::NoneMeets { unmet, .. } = chosen {
             tally.full(
                 id,
                 reasons::CONDITION_NOT_IN_EVIDENCE,
-                json!({"evidence": judged}),
+                json!({"evidence": unmet.flows, "open": unmet.open, "lost": unmet.lost}),
             );
             continue;
         }

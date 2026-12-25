@@ -1299,3 +1299,53 @@ fn the_printed_fixes_and_next_lines_are_the_commands_that_exist() {
     let out = w.run(&["findings", "repro", "--help"]);
     assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
 }
+
+/// th-3muvqv, th-3hyfjh: evidence that lost its body is no
+/// verdict where the condition reads what is missing: nothing is sent and
+/// nothing is stored. Where the head decides the condition the flow is the
+/// source. (An engine that starts marks an open flow as broken off, so an open
+/// one is judged in `findings::source`.)
+#[test]
+fn verify_keeps_no_verdict_of_evidence_it_cannot_judge() {
+    let _guard = switches();
+    let w = Bed::new();
+    let flow = w.record("GET", "/app/vuln/xss/html?q=tea", &[]);
+    let (unknown, known) = w.plant(|conn| {
+        // The flow as it is stored when its body never came.
+        let id = i64::try_from(flow).expect("id");
+        conn.execute("UPDATE flows SET state = 'interrupted' WHERE id = ?1", [id])
+            .expect("state");
+        conn.execute(
+            "UPDATE messages SET body_hash = NULL, body_captured = NULL, body_observed = NULL, \
+                 body_completeness = NULL, body_delivery = NULL, body_done_at = NULL \
+                 WHERE flow_id = ?1 AND kind = 'response'",
+            [id],
+        )
+        .expect("body");
+        let body = json!({"verify": "res.body:tea"});
+        let head = json!({"verify": "status:200 or res.body:nowhere"});
+        let a = w.plant_on("xss.unknown", flow, None, body);
+        let b = w.plant_on("xss.known", flow, None, head);
+        (plant(conn, &a, 11), plant(conn, &b, 12))
+    });
+    let sent = "GET /app/vuln/xss/html?q=tea";
+    let before = w.seen(sent);
+    let (exit, value) = w.verify(unknown, &[]);
+    assert_eq!(exit, 0, "{value:#}");
+    let v = &value["repro"]["verify"];
+    assert_eq!(v["verdict"], "condition-not-in-evidence", "{value:#}");
+    let summary = v["summary"].as_str().expect("a summary");
+    assert!(summary.contains("lost their body"), "{summary}");
+    assert_eq!(w.seen(sent), before, "nothing sent");
+    let (_, shown) = w.json(&["findings", "show", &unknown.to_string()]);
+    let kept = &shown["finding"]["reproduction"]["verify"];
+    assert!(kept.is_null(), "{shown:#}");
+
+    let (exit, value) = w.verify(known, &[]);
+    assert_eq!(exit, 0, "{value:#}");
+    assert_eq!(
+        value["repro"]["verify"]["verdict"], "reproduces",
+        "{value:#}"
+    );
+    assert_eq!(w.seen(sent), before + 1, "sent once");
+}

@@ -692,18 +692,21 @@ impl Handler<EngineCtx> for RequestsSend {
             // recorded page held is refreshed from it first, as `flows
             // replay` does (`crate::sessions::history_refresh`). Every field
             // is the caller's here, so none is left out by name.
+            let mut pages_open = None;
             let mut history = if !args.no_refresh
                 && chosen.reference.is_none()
                 && matches!(built.message, Message::Request { .. })
             {
                 let reader = super::flows::open_reader(ctx)?;
-                refresh::find(
+                let looked = refresh::find(
                     &reader,
                     &built.destination,
                     &built.message,
                     &CallerSet::default(),
-                )
-                .map(|found| refresh::Refresh::new(found, CallerSet::default(), None))
+                );
+                pages_open = (looked.note())
+                    .map(|note| Advice::new(AdviceLevel::Info, "csrf-page-open", note));
+                (looked.found).map(|found| refresh::Refresh::new(found, CallerSet::default(), None))
             } else {
                 None
             };
@@ -714,7 +717,8 @@ impl Handler<EngineCtx> for RequestsSend {
                     &chosen,
                     (reference.as_deref(), args.http2),
                     history.as_ref(),
-                );
+                )
+                .map(|reply| pages_open.into_iter().fold(reply, Reply::advise));
             }
             let cx = Cx::current().ok_or_else(|| {
                 CommandError::system(
@@ -823,7 +827,7 @@ impl Handler<EngineCtx> for RequestsSend {
                 }
             }
             out.value.relogin = relogin;
-            if let Some(advice) = unrecorded {
+            for advice in pages_open.into_iter().chain(unrecorded) {
                 out = out.advise(advice);
             }
             Ok(out)

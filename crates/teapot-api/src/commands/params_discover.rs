@@ -346,8 +346,12 @@ pub struct CandidateSources {
     /// Captured scripts read whole.
     pub scripts_read: u64,
     /// Captured scripts not read (binary, oversized, malformed, truncated,
-    /// past a cap).
+    /// lost when their flow broke off, past a cap).
     pub scripts_skipped: u64,
+    /// Scripts not read because they had not ended: run again when they have
+    /// to try the names in them.
+    #[serde(default)]
+    pub scripts_open: u64,
     /// Names the name rule refused (never kept or shown).
     pub refused: u64,
 }

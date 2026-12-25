@@ -308,6 +308,13 @@ expression: pretty(schema)
             "minimum": 0,
             "type": "integer"
           },
+          "scripts_open": {
+            "default": 0,
+            "description": "Scripts not read because they had not ended: run again when they have\nto try the names in them.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "scripts_read": {
             "description": "Captured scripts read whole.",
             "format": "uint64",
@@ -315,7 +322,7 @@ expression: pretty(schema)
             "type": "integer"
           },
           "scripts_skipped": {
-            "description": "Captured scripts not read (binary, oversized, malformed, truncated,\npast a cap).",
+            "description": "Captured scripts not read (binary, oversized, malformed, truncated,\nlost when their flow broke off, past a cap).",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"

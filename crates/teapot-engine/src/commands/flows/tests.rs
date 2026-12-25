@@ -126,6 +126,27 @@ impl Project {
         panic!("the writer did not commit");
     }
 
+    /// bn-31z5n: the answer of flow `id` ends in `state`, with `body` when it
+    /// came.
+    pub fn end_answer(&self, id: FlowId, body: Option<&[u8]>, state: FlowState) {
+        let tx = self.sender();
+        if let Some(body) = body {
+            let body = Body::complete_bytes(body.to_vec());
+            let end =
+                BodyEnd::from_body(id, MessageKind::Response, &body, None, None).expect("body");
+            tx.send_blocking(Record::Body(Box::new(end))).expect("send");
+        }
+        tx.send_blocking(Record::FlowEnd(FlowEnd {
+            flow: id,
+            state,
+            ended_at: T0 + time::Duration::seconds(1),
+            error: None,
+            tunnel: None,
+        }))
+        .expect("send");
+        self.committed();
+    }
+
     pub fn offline(&self) -> Offline {
         Offline::new(Some(self.tmp.path().to_owned()))
     }
@@ -334,6 +355,20 @@ pub fn plain(path: &str, status: u16) -> Flow {
         status,
         ..Spec::default()
     })
+}
+
+/// bn-31z5n: a flow whose response head is there and whose body is not yet.
+pub fn open_answer(path: &str, content_type: &str) -> Flow {
+    let mut flow = plain(path, 200);
+    flow.state = FlowState::Live;
+    let response = flow.response.as_mut().expect("a response");
+    response.headers = Headers::default();
+    response
+        .headers
+        .push(b"content-type".to_vec(), content_type.as_bytes().to_vec());
+    response.body = None;
+    response.timing.body_done = None;
+    flow
 }
 
 fn ids(env: &Envelope) -> Vec<u64> {

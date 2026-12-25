@@ -1139,8 +1139,9 @@ async fn replay(
     // stale CSRF token's page is found.
     let skip = built.written.clone();
     let mut history = if refresh::wanted(&args, &built.message, chosen.reference.is_some()) {
-        refresh::find(&reader, &built.destination, &built.message, &skip)
-            .map(|found| refresh::Refresh::new(found, skip, Some(id)))
+        let looked = refresh::find(&reader, &built.destination, &built.message, &skip);
+        built.notes.extend(looked.note());
+        (looked.found).map(|found| refresh::Refresh::new(found, skip, Some(id)))
     } else {
         None
     };

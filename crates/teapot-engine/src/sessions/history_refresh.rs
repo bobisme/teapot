@@ -66,7 +66,9 @@ use teapot_core::cookie::{CookieRequest, MAX_COOKIE_HEADER_LEN};
 use teapot_core::decode::{Limits as DecodeLimits, Status, decode_body};
 use teapot_core::edit::EditList;
 use teapot_core::filter::Filter;
-use teapot_core::flow::{Completeness, Destination, FlowId, Headers, Origin, Request};
+use teapot_core::flow::{
+    BodyPresence, Completeness, Destination, FlowId, Headers, Origin, Request,
+};
 use teapot_core::html::Url;
 use teapot_core::session::csrf::history::{self, PageField, RequestField};
 use teapot_core::session::csrf::{BodyMedia, CallerSet, MAX_SCAN_BYTES, Replaced, body_media};
@@ -248,29 +250,50 @@ pub const fn wanted(args: &FlowsReplayArgs, message: &Message, named: bool) -> b
         && matches!(message, Message::Request { .. })
 }
 
+/// What [`find`] saw.
+#[derive(Default)]
+pub struct Looked {
+    /// The page the tokens came from.
+    pub found: Option<Found>,
+    /// bn-31z5n: pages that had not ended, and held none of the tokens in
+    /// what had arrived of them.
+    pub open: u64,
+}
+
+impl Looked {
+    /// What to say when no page is fetched again and an open one may be it.
+    #[must_use]
+    pub fn note(&self) -> Option<String> {
+        let fetches = self.found.as_ref().is_some_and(|f| !f.mismatch);
+        (self.open > 0 && !fetches).then(|| {
+            format!(
+                "{} page(s) of this origin had not ended, and one of them may hold this request's CSRF token; the request goes with the token as recorded. Run it again when they have ended (teapot flows list state:live)",
+                self.open
+            )
+        })
+    }
+}
+
 /// Looks through the recorded `GET` answers to `destination` for the page
-/// `message`'s tokens came from. A store error is no page.
+/// `message`'s tokens came from. A store error is no page. Of a page still
+/// arriving, what has arrived is read: a token in it is found.
 pub fn find(
     reader: &FlowReader,
     destination: &Destination,
     message: &Message,
     skip: &CallerSet,
-) -> Option<Found> {
+) -> Looked {
+    let mut looked = Looked::default();
     let Message::Request { request, body } = message else {
-        return None;
+        return looked;
     };
     let wanted: Vec<RequestField> = history::request_fields(request, body.as_deref())
         .into_iter()
         .filter(|f| !skip.skips(&f.carried, f.index))
         .collect();
     if wanted.is_empty() {
-        return None;
+        return looked;
     }
-    let filter = Filter::parse(&format!(
-        "method:get and status:2xx and port:{}",
-        destination.port
-    ))
-    .ok()?;
     let options = ListOptions {
         sort: SortKey::Id,
         order: Order::NewestFirst,
@@ -280,9 +303,14 @@ pub fn find(
         skip_origins: Origin::ACTIVE,
         ..ListOptions::default()
     };
-    let page = reader.list(&filter, &options).ok()?;
+    let filter = Filter::parse(&format!(
+        "method:get and status:2xx and port:{}",
+        destination.port
+    ));
+    let Some(page) = filter.ok().and_then(|f| reader.list(&f, &options).ok()) else {
+        return looked;
+    };
     let mut read = 0_usize;
-    let mut mismatch: Option<Found> = None;
     for summary in &page.flows {
         let same = summary
             .host
@@ -311,6 +339,7 @@ pub fn find(
         ) {
             continue;
         }
+        let open = flow.response_body_presence() == BodyPresence::Open;
         let Ok(Some(bytes)) = reader.read_body(
             summary.id,
             MessageKind::Response,
@@ -319,6 +348,7 @@ pub fn find(
                 max_bytes: MAX_SCAN_BYTES,
             },
         ) else {
+            looked.open += u64::from(open);
             continue;
         };
         read += bytes.bytes.len();
@@ -330,7 +360,9 @@ pub fn find(
             .into_iter()
             .cloned()
             .collect();
-        if !held.is_empty() {
+        if held.is_empty() {
+            looked.open += u64::from(open);
+        } else {
             let found = Found {
                 flow: summary.id,
                 url,
@@ -344,15 +376,16 @@ pub fn find(
                 ),
             };
             if !found.mismatch {
-                return Some(found);
+                looked.found = Some(found);
+                return looked;
             }
-            mismatch.get_or_insert(found);
+            looked.found.get_or_insert(found);
         }
         if read > MAX_HISTORY_BYTES {
             break;
         }
     }
-    mismatch
+    looked
 }
 
 /// `csrf-not-refreshed`: the source page could not be fetched again, so the
@@ -1638,5 +1671,41 @@ mod tests {
         let used = other.would();
         assert_eq!(used.source_origin, None);
         assert_eq!(used.source_flow, Some(7));
+    }
+
+    /// bn-31z5n: a page still arriving is counted while it holds none of the
+    /// request's tokens; once they are there it is the page.
+    #[test]
+    fn a_page_that_has_not_ended_is_counted_and_not_taken_for_one_without_the_token() {
+        use crate::commands::flows::open_reader;
+        use crate::commands::flows::tests::{Project, open_answer, plain};
+
+        let p = Project::new();
+        let id = p.store(&open_answer("/form", "text/html"));
+        // A page of another kind is no candidate.
+        p.store(&open_answer("/live", "text/event-stream"));
+        let mut post = plain("/save", 200).request;
+        post.line.as_mut().expect("line").method = WireBytes::from("POST");
+        post.headers
+            .push("Content-Type", "application/x-www-form-urlencoded");
+        let to = plain("/save", 200).destination.expect("destination");
+        let message = Message::Request {
+            request: Box::new(post),
+            body: Some(b"csrf_token=Zk3v9QpX7rT2mW8sLb4N&a=1".to_vec()),
+        };
+        let look = || {
+            let reader = open_reader(&p.offline()).expect("reader");
+            find(&reader, &to, &message, &CallerSet::default())
+        };
+        let looked = look();
+        assert!(looked.found.is_none());
+        assert_eq!(looked.open, 1);
+        assert!(looked.note().expect("a note").contains("had not ended"));
+
+        let page = b"<form><input type=hidden name=csrf_token value=Zk3v9QpX7rT2mW8sLb4N></form>";
+        p.end_answer(id, Some(page), teapot_core::flow::FlowState::Complete);
+        let looked = look();
+        assert_eq!(looked.found.as_ref().map(|f| f.flow), Some(id));
+        assert_eq!((looked.open, looked.note()), (0, None));
     }
 }

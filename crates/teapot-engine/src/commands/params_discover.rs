@@ -53,7 +53,7 @@ use teapot_api::registry::{
 };
 use teapot_core::decode::decode_body;
 use teapot_core::edit::ApplyOptions;
-use teapot_core::flow::{FlowId, Origin};
+use teapot_core::flow::{BodyPresence, FlowId, Origin};
 use teapot_core::param_candidates::{
     Budget, CandidateSet, Harvest, Script, ScriptOutcome, Sources, WORD_LIST,
 };
@@ -120,6 +120,7 @@ struct Planned {
     chosen: Chosen,
     classes: Vec<PlannedClass>,
     set: CandidateSet,
+    unread: Unread,
     batch_size: u32,
     max_depth: u32,
     seed: u64,
@@ -233,16 +234,26 @@ fn script_flows(reader: &FlowReader, max: usize) -> Result<Vec<FlowId>, CommandE
         .collect())
 }
 
-/// The candidates (module doc, step 3).
+/// Captured scripts whose body the store does not hold (bn-31z5n).
+#[derive(Debug, Clone, Copy, Default)]
+struct Unread {
+    /// They had not ended.
+    open: u64,
+    /// Their flow broke off.
+    lost: u64,
+}
+
+/// The candidates (module doc, step 3), and the scripts not there to read.
 fn harvest(
     reader: &FlowReader,
     classes: &[PointClass],
     budget: Budget,
-) -> Result<CandidateSet, CommandError> {
+) -> Result<(CandidateSet, Unread), CommandError> {
     let mut harvest = Harvest::new(classes, budget)
         .map_err(|e| usage(reasons::BAD_CLASS, e.to_string(), None))?;
     observe(reader, &mut harvest, budget.max_observed)?;
     let mut scripts = harvest.scripts();
+    let mut unread = Unread::default();
     for id in script_flows(reader, budget.max_scripts)? {
         let Ok(Some(flow)) = reader.get(id) else {
             continue;
@@ -250,6 +261,18 @@ fn harvest(
         let Some(response) = flow.response.as_ref() else {
             continue;
         };
+        // A script that is not there whole is not one without names.
+        match flow.response_body_presence() {
+            BodyPresence::Open => {
+                unread.open += 1;
+                continue;
+            }
+            BodyPresence::Lost if response.body.is_none() => {
+                unread.lost += 1;
+                continue;
+            }
+            _ => {}
+        }
         let read = BodyRead {
             decode: false,
             max_bytes: budget.max_script_bytes.saturating_add(1),
@@ -264,7 +287,7 @@ fn harvest(
             capture_complete: got.completeness == teapot_core::flow::Completeness::Complete,
         });
     }
-    Ok(scripts.finish())
+    Ok((scripts.finish(), unread))
 }
 
 /// The reference body as the edit language reads it (decoded, with the
@@ -560,7 +583,7 @@ async fn plan(ctx: &EngineCtx, args: &ParamsDiscoverArgs) -> Result<Planned, Com
         max_candidates: usize::try_from(max_candidates).unwrap_or(usize::MAX),
         ..Budget::default()
     };
-    let set = harvest(&reader, &classes, budget)?;
+    let (set, unread) = harvest(&reader, &classes, budget)?;
     drop(reader);
     let (seed, seed_source) = if let Some(seed) = args.seed {
         (seed, "flag")
@@ -604,6 +627,7 @@ async fn plan(ctx: &EngineCtx, args: &ParamsDiscoverArgs) -> Result<Planned, Com
         chosen,
         classes: planned,
         set,
+        unread,
         batch_size,
         max_depth,
         seed,
@@ -626,7 +650,7 @@ fn sources_of(s: Sources) -> Vec<String> {
     .collect()
 }
 
-fn candidate_sources(set: &CandidateSet) -> CandidateSources {
+fn candidate_sources(set: &CandidateSet, unread: Unread) -> CandidateSources {
     let read = set
         .scripts
         .iter()
@@ -639,7 +663,8 @@ fn candidate_sources(set: &CandidateSet) -> CandidateSources {
         observed_read: set.observed_read as u64,
         observed_cut: set.observed_cut,
         scripts_read: read,
-        scripts_skipped: set.scripts.len() as u64 - read + set.scripts_unlisted,
+        scripts_skipped: set.scripts.len() as u64 - read + set.scripts_unlisted + unread.lost,
+        scripts_open: unread.open,
         refused: set.refused.iter().map(|r| r.count).sum(),
     }
 }
@@ -682,7 +707,7 @@ fn base(p: &Planned) -> ParamsDiscovered {
                 inconclusive: Vec::new(),
             })
             .collect(),
-        candidates: candidate_sources(&p.set),
+        candidates: candidate_sources(&p.set, p.unread),
         trace: Vec::new(),
         evidence: Vec::new(),
         leads: Vec::new(),
@@ -705,6 +730,20 @@ fn dry_summary(out: &ParamsDiscovered) -> String {
         .join("; ")
 }
 
+/// bn-31z5n: the scripts whose names were not tried, as they had not ended.
+fn open_scripts(out: &ParamsDiscovered) -> Option<Advice> {
+    let open = out.candidates.scripts_open;
+    (open > 0).then(|| {
+        Advice::new(
+            AdviceLevel::Info,
+            "params-open-scripts",
+            format!(
+                "{open} captured script(s) had not ended, so the names in them are not among the candidates; run this again when they have ended (teapot flows list state:live)"
+            ),
+        )
+    })
+}
+
 /// `--dry-run`: the estimate beside what is left.
 fn dry_run(mut out: ParamsDiscovered) -> Reply<ParamsDiscovered> {
     out.dry_run = true;
@@ -718,7 +757,11 @@ fn dry_run(mut out: ParamsDiscovered) -> Reply<ParamsDiscovered> {
     );
     let over = out.units_left.filter(|left| out.estimate > *left);
     let bound = out.estimate;
+    let open = open_scripts(&out);
     let mut reply = Reply::new(out).advise(Advice::new(AdviceLevel::Info, "dry-run", words));
+    if let Some(open) = open {
+        reply = reply.advise(open);
+    }
     if let Some(left) = over {
         reply = reply.advise(Advice::new(
             AdviceLevel::Warn,
@@ -1030,6 +1073,9 @@ fn finished(
             out.summary
         ),
     ));
+    if let Some(open) = open_scripts(&out) {
+        reply = reply.advise(open);
+    }
     if let Some(late) = late {
         reply = reply.advise(late);
     }

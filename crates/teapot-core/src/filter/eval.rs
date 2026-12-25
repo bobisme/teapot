@@ -402,17 +402,57 @@ impl Matcher {
             return Some(true);
         };
         let mut head = Head::new(request, None, destination, scratch);
-        decide(root, &mut head)
+        decide(root, &mut |leaf| match leaf {
+            Leaf::Head(leaf) => Some(eval_head(leaf, &mut head)),
+            _ => None,
+        })
+    }
+
+    /// bn-31z5n: the filter's answer for a flow whose response body is there
+    /// in part only, or not at all, when what is there decides it; `None`
+    /// when it depends on the rest.
+    ///
+    /// Three values, as [`Self::on_request_head`] has them. The terms on the
+    /// heads and the status are judged as in a full match, and every other
+    /// term is unknown, with one exception: once the flow has `ended`, what
+    /// was kept of the body is all there will be, and a text in it is found.
+    /// One that is not in it may have been in the rest. A pattern stays
+    /// unknown (`$` may match a cut).
+    ///
+    /// While the body is still arriving not even a text it holds counts
+    /// (th-1lgo6f): a full match finds no text in a body it takes for binary,
+    /// and a NUL that comes later makes it that.
+    #[must_use]
+    pub fn on_partial_response<C: FlowContext + ?Sized>(
+        &self,
+        flow: &Flow,
+        ctx: &C,
+        ended: bool,
+    ) -> Option<bool> {
+        let Some(root) = &self.root else {
+            return Some(true);
+        };
+        let mut scratch = Scratch::new();
+        let mut view = View::new(flow, ctx, &mut scratch);
+        decide(root, &mut |leaf| match leaf {
+            Leaf::Head(_) | Leaf::Status(_) => Some(eval_leaf(leaf, &mut view)),
+            Leaf::Body {
+                side: Side::Response,
+                test: BodyCheck::Contains(_),
+            } if ended => eval_leaf(leaf, &mut view).then_some(true),
+            _ => None,
+        })
     }
 }
 
-/// [`Matcher::on_request_head`]'s three-valued evaluation: `None` is unknown.
-fn decide(node: &Node, head: &mut Head<'_>) -> Option<bool> {
+/// The three-valued evaluation over what `known` says of each term: `None`
+/// is unknown.
+fn decide(node: &Node, known: &mut dyn FnMut(&Leaf) -> Option<bool>) -> Option<bool> {
     match node {
         Node::And(items) => {
             let mut unknown = false;
             for item in items {
-                match decide(item, head) {
+                match decide(item, known) {
                     Some(false) => return Some(false),
                     Some(true) => {}
                     None => unknown = true,
@@ -423,7 +463,7 @@ fn decide(node: &Node, head: &mut Head<'_>) -> Option<bool> {
         Node::Or(items) => {
             let mut unknown = false;
             for item in items {
-                match decide(item, head) {
+                match decide(item, known) {
                     Some(true) => return Some(true),
                     Some(false) => {}
                     None => unknown = true,
@@ -431,9 +471,8 @@ fn decide(node: &Node, head: &mut Head<'_>) -> Option<bool> {
             }
             (!unknown).then_some(false)
         }
-        Node::Not(inner) => decide(inner, head).map(|b| !b),
-        Node::Leaf(Leaf::Head(leaf)) => Some(eval_head(leaf, head)),
-        Node::Leaf(_) => None,
+        Node::Not(inner) => decide(inner, known).map(|b| !b),
+        Node::Leaf(leaf) => known(leaf),
     }
 }
 

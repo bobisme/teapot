@@ -85,7 +85,7 @@ struct Source {
     /// bn-2gvy: the finding records a condition and none of this many
     /// evidence flows recorded an answer that meets it. `flow` is then the
     /// first evidence flow, shown and never judged.
-    unmet: Option<usize>,
+    unmet: Option<chooser::Unmet>,
 }
 
 fn shown(text: &str) -> String {
@@ -126,7 +126,7 @@ fn source(
         chooser::Source::Meets(flow) | chooser::Source::First(flow) => {
             Ok(evidence_source(flow, None))
         }
-        chooser::Source::NoneMeets { first, judged } => Ok(evidence_source(first, Some(judged))),
+        chooser::Source::NoneMeets { first, unmet } => Ok(evidence_source(first, Some(unmet))),
         chooser::Source::NoFlow => Err(CommandError::usage(
             reasons::NO_REPRODUCTION,
             format!(
@@ -521,8 +521,8 @@ fn printed(
             ),
         ));
     }
-    if let Some(judged) = l.source.unmet {
-        reply = reply.advise(unmet_advice(&l.row, judged));
+    if let Some(unmet) = l.source.unmet {
+        reply = reply.advise(unmet_advice(&l.row, unmet));
     }
     for note in &made.notes {
         reply = reply.advise(Advice::new(AdviceLevel::Warn, "repro-note", note.clone()));
@@ -531,13 +531,15 @@ fn printed(
 }
 
 /// bn-2gvy: the warning of a finding whose condition no evidence flow met.
-fn unmet_advice(row: &FindingRow, judged: usize) -> Advice {
+fn unmet_advice(row: &FindingRow, unmet: chooser::Unmet) -> Advice {
     Advice::new(
         AdviceLevel::Warn,
         verdicts::CONDITION_NOT_IN_EVIDENCE,
         format!(
-            "finding {} records a verify condition and none of its {judged} evidence flow(s) recorded an answer that meets it: this is its first evidence flow, which did not show the condition, so `--verify` will not judge by it",
-            row.id
+            "finding {} records a verify condition and none of its {} evidence flow(s) is known to have recorded an answer that meets it{}: this is its first evidence flow, which did not show the condition, so `--verify` will not judge by it",
+            row.id,
+            unmet.flows,
+            unmet.unknown()
         ),
     )
     .with_command(teapot_api::registry::CommandLine::with_ids("teapot findings show {}", &[&row.id]))
@@ -859,16 +861,24 @@ async fn verify(
     args: &FindingsReproArgs,
     l: &Loaded,
 ) -> Result<ReproVerified, CommandError> {
-    if let Some(judged) = l.source.unmet {
+    if let Some(unmet) = l.source.unmet {
         // bn-2gvy: replaying a flow that never showed the condition cannot
         // say `fixed`. Nothing is sent and the state does not change.
         let word = verdicts::CONDITION_NOT_IN_EVIDENCE;
-        let state_after = record(ctx, &l.row, word, ctx.clock.now_utc()).await?;
+        // bn-31z5n, th-3muvqv: where an answer had not ended, or its body
+        // was lost, that is no verdict to keep.
+        let state_after = if unmet.open + unmet.lost > 0 {
+            l.row.state.as_str()
+        } else {
+            record(ctx, &l.row, word, ctx.clock.now_utc()).await?
+        };
         return Ok(ReproVerified {
             verdict: word.to_owned(),
             judged_by: "condition".to_owned(),
             summary: format!(
-                "none of the finding's {judged} evidence flow(s) recorded an answer that meets the condition it recorded, so no request is known to show it: nothing was sent and the finding is unchanged"
+                "none of the finding's {} evidence flow(s) is known to have recorded an answer that meets the condition it recorded, so no request is known to show it: nothing was sent and the finding is unchanged{}",
+                unmet.flows,
+                unmet.unknown()
             ),
             flow: None,
             status: None,
