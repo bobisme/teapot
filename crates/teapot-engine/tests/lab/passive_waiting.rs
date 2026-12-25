@@ -875,8 +875,10 @@ fn store(project: &Path) -> rusqlite::Connection {
 }
 
 /// Plants flow `id`, live, a request for `/planted` over HTTP/2 that nothing
-/// says has ended; with a whole response when `answered`.
-fn plant(conn: &rusqlite::Connection, id: i64, method: &str, answered: bool) {
+/// says has ended; with a whole response when `answered`. In a transaction: a flow
+/// with a status and no request is one the engine never writes, and the runner takes
+/// it for one out of scope until its end (bn-3crot).
+fn plant(conn: &rusqlite::Transaction<'_>, id: i64, method: &str, answered: bool) {
     let headers = teapot_core::flow::Headers::default().to_blob();
     let status = answered.then_some(200);
     conn.execute(
@@ -924,9 +926,11 @@ t.check.passive{
     let engine = Running::start(tmp.path(), &project);
     engine.ok("scope.add", &json!({"target": "127.0.0.1"}));
     engine.started.engine.passive.set_patience(NEVER, 100);
-    let conn = store(&project);
+    let mut conn = store(&project);
     for (id, method) in (1_i64..).zip(["GET", "HEAD", "OPTIONS", "DELETE", "TRACE", "POST"]) {
-        plant(&conn, id, method, true);
+        let tx = conn.transaction().expect("begin");
+        plant(&tx, id, method, true);
+        tx.commit().expect("commit");
         let n = u64::try_from(id).expect("id");
         until("it waits", || engine.passive().waiting == 1);
         assert_eq!(engine.counters("lab.status").calls, n, "{method}");
