@@ -48,6 +48,7 @@
 -- one authorization across flows (bn-33mr9, engine leads/oauth.rs).
 
 local t = require("teapot")
+local media_type = require("media-type")
 
 local MAX_PARAMS = 64
 local VALUE_MAX = 512
@@ -72,17 +73,6 @@ local function safe_name(name)
   return type(name) == "string" and #name >= 1 and #name <= 64 and name:find("^[%w_%.%-]+$") ~= nil
 end
 
-local function lower_header(msg, name)
-  if msg == nil then
-    return ""
-  end
-  local v = msg.headers:get(name)
-  if v == nil then
-    return ""
-  end
-  return v:lower()
-end
-
 local function status_of(flow)
   local r = flow.response
   return r and r.status or nil
@@ -105,19 +95,19 @@ local function body_text(msg)
   return msg.body
 end
 
--- The media type of a message in lower case, "" when it names none. Only this
--- says what a body is: a parameter behind it may hold any words.
-local function media_type(msg)
-  return lower_header(msg, "content-type"):match("^%s*([^;,%s]+)") or ""
+-- The media type of a message, "" when it names none.
+local function type_of(msg)
+  return msg and media_type.of(msg.headers:get_all("content-type")) or ""
 end
 
 local function is_json(msg)
-  return media_type(msg):find("json", 1, true) ~= nil
+  return type_of(msg):find("json", 1, true) ~= nil
 end
 
 local function is_textual(msg)
-  local kind = media_type(msg)
-  return kind:find("^text/") ~= nil
+  local kind = type_of(msg)
+  return media_type.html(msg.headers:get_all("content-type"))
+    or kind:find("^text/") ~= nil
     or kind:find("json", 1, true) ~= nil
     or kind:find("xml", 1, true) ~= nil
     or kind:find("javascript", 1, true) ~= nil
@@ -220,7 +210,7 @@ local function request_params(flow)
     end
   end
 
-  if media_type(req) == "application/x-www-form-urlencoded" then
+  if type_of(req) == "application/x-www-form-urlencoded" then
     local fok, form = pcall(function()
       return (req:form())
     end)
@@ -302,7 +292,7 @@ local BOUNDARY_MAX = 8192
 -- So what a file holds is never read as a head.
 local function parts_of(req)
   local body = req.body
-  if body == nil or media_type(req) ~= "multipart/form-data" then
+  if body == nil or type_of(req) ~= "multipart/form-data" then
     return nil
   end
   local boundary = param(req.headers:get("content-type"), "boundary") or ""
@@ -795,7 +785,7 @@ local function body_mentions_csrf(req)
     return t.util.re.find(head .. CSRF_PART .. ")", parts) ~= nil
   end
   return mentions_csrf(body:sub(1, CSRF_TEXT):lower())
-    or media_type(req) == "application/x-www-form-urlencoded" and t.util.re.find(CSRF_FIELD, body) ~= nil
+    or type_of(req) == "application/x-www-form-urlencoded" and t.util.re.find(CSRF_FIELD, body) ~= nil
 end
 
 t.lead{
@@ -886,14 +876,18 @@ t.lead{
 
 -- What each pattern says it is; frames and message shapes only, so prose
 -- about exceptions never matches. Tried in this order; the first two kinds
--- are database errors (injection is the question), then traces.
+-- are database errors (injection is the question), then traces. A path, a
+-- message or an argument may be in any charset: `(?-u:...)` takes a byte that
+-- is no character too. The limits count characters; those of .NET count bytes,
+-- since the other form costs eight times as much on a hostile page. A name in
+-- the code may have such bytes too, a code of a database has none.
 local ERROR_SHAPES = {
-  { kind = "a database error message", re = [[(?i)(you have an error in your sql syntax|ORA-\d{5}:|SQLSTATE\[\w+\]|unclosed quotation mark after|PG::[A-Z]\w+Error|psycopg2\.errors\.|sqlite3?\.(operational|programming)error|mysql_fetch|unterminated quoted string at)]] },
-  { kind = "a Java stack trace", re = [[\bat [\w$.]+\([\w$]+\.java:\d+\)]] },
-  { kind = "a Python traceback", re = [[Traceback \(most recent call last\)|File "[^"\n]{1,200}", line \d+, in \w+]] },
-  { kind = "a PHP error", re = [[(?i)(fatal error|warning|notice|parse error): [^\n]{1,200} in /[^\n]{1,200} on line \d+]] },
-  { kind = "a .NET stack trace", re = [[\bat [\w.<>$]+\([^)\n]{0,200}\) in [^\n]{1,200}:line \d+]] },
-  { kind = "a framework debug page", re = [[(?i)(werkzeug debugger|whoops, looks like something went wrong|server error in '[^']{1,60}' application|django.{0,40}DEBUG = True)]] },
+  { kind = "a database error message", re = [[(?i)(you have an error in your sql syntax|ORA-\d{5}:|SQLSTATE\[(?-u:\w+)\]|unclosed quotation mark after|PG::[A-Z](?-u:\w+)Error|psycopg2\.errors\.|sqlite3?\.(operational|programming)error|mysql_fetch|unterminated quoted string at)]] },
+  { kind = "a Java stack trace", re = [[(?-u)\bat [\w$.\x80-\xFF]+\([\w$\x80-\xFF]+\.java:\d+\)]] },
+  { kind = "a Python traceback", re = [[Traceback \(most recent call last\)|File "(?:[^"\n]|(?-u:[^"\n])){1,200}", line \d+, in (?-u:[\w\x80-\xFF])]] },
+  { kind = "a PHP error", re = [[(?i)(fatal error|warning|notice|parse error): (?:[^\n]|(?-u:[^\n])){1,200} in /(?:[^\n]|(?-u:[^\n])){1,200} on line \d+]] },
+  { kind = "a .NET stack trace", re = [[(?-u)\bat [\w.<>$\x80-\xFF]+\([^)\n]{0,400}\) in [^\n]{1,400}:line \d+]] },
+  { kind = "a framework debug page", re = [[(?i)(werkzeug debugger|whoops, looks like something went wrong|server error in '(?:[^']|(?-u:[^'])){1,60}' application|django(?:.|(?-u:.)){0,40}DEBUG = True)]] },
 }
 
 t.lead{

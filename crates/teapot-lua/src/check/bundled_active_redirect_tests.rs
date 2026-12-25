@@ -426,6 +426,33 @@ fn a_user_info_part_does_not_hide_the_real_host() {
     assert_eq!(run.one().confidence, Confidence::Firm);
 }
 
+/// bn-384g9: a byte that is no UTF-8 does not end the authority.
+#[test]
+fn a_location_with_any_byte_in_its_authority_is_read_whole() {
+    let location = |of: fn(&str) -> String, utf8: bool| {
+        run(REDIRECT, move |p, _| {
+            let to = of(&text(p));
+            let bytes = if utf8 {
+                to.into_bytes()
+            } else {
+                to.chars()
+                    .map(|c| u8::try_from(c).expect("Latin-1"))
+                    .collect()
+            };
+            let mut r = answer(302, &[], "");
+            r.headers.push("Location", bytes);
+            r
+        })
+    };
+    for utf8 in [false, true] {
+        // Another host, though it begins like the one asked for.
+        let other = |to: &str| to.replace(".invalid", ".invalidé.test");
+        silent(&location(other, utf8));
+        let user = |to: &str| to.replace("://", "://café@");
+        assert_eq!(location(user, utf8).one().detail["via"], "location");
+    }
+}
+
 #[test]
 fn a_meta_refresh_to_the_payload_host_is_found() {
     let run = run(REDIRECT, |p, _| {

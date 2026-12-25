@@ -33,7 +33,7 @@
 //! | Field | What |
 //! |---|---|
 //! | `class` | `answered`, `blocked` (a challenge or `egress-blocked`: not an answer), `unknown` (written, no whole answer; never sent again) or `refused` (not sent) |
-//! | `status`, `headers` (lower-case name to value), `r:header(name)` | the response head (at most [`MAX_HEADERS`] fields, values cut at [`MAX_HEADER_VALUE`] bytes) |
+//! | `status`, `headers` (lower-case name to value), `r:header(name)`, `r:header_all(name)` | the response head: the first field of a name, or with `header_all` every one, in order (at most [`MAX_HEADERS`] fields, values cut at [`MAX_HEADER_VALUE`] bytes) |
 //! | `body`, `length`, `truncated` | the decoded body text, at most [`MAX_BODY`] bytes; the bytes the peer sent; true when cut |
 //! | `time_ms` | time to the answer, on the engine's clock |
 //! | `blocked`, `challenge` | true for `blocked`; the vendor and signature (`cloudflare/cloudflare-mitigated`) or `egress-blocked` |
@@ -328,7 +328,7 @@ pub const REFERENCE: [ApiEntry; 12] = [
         name: "ctx:send",
         availability: Availability::CheckOnly,
         signature: "local r = ctx:send(ctx.point:with(payload))",
-        summary: "Send the edit through the scan job (its request budget, the per-host lane, the stop and the window, then the session sender, the gate and the allocator; origin scan, the job's id on the flow). Returns a response object: r.class (answered, blocked, unknown, refused), r.status, r.headers (lower-case name to value), r:header(name), r.body (decoded text, at most 1 MiB), r.length, r.truncated, r.time_ms, r.blocked and r.challenge (a challenge or egress-blocked: never an answer to compare), r.flow, r.refused and r.message. A refusal that ends nothing is data and costs no unit: out-of-scope and the gate's words, host-blocked, a write the point cannot take (unwritable-bytes, read-only, ...), payload-ceiling (past the registration's payloads). A job that ended raises {reason = budget, stopped, pass-stop or refused-limit}.",
+        summary: "Send the edit through the scan job (its request budget, the per-host lane, the stop and the window, then the session sender, the gate and the allocator; origin scan, the job's id on the flow). Returns a response object: r.class (answered, blocked, unknown, refused), r.status, r.headers (lower-case name to value), r:header(name) (the first field of that name), r:header_all(name) (every one, as an array), r.body (decoded text, at most 1 MiB), r.length, r.truncated, r.time_ms, r.blocked and r.challenge (a challenge or egress-blocked: never an answer to compare), r.flow, r.refused and r.message. A refusal that ends nothing is data and costs no unit: out-of-scope and the gate's words, host-blocked, a write the point cannot take (unwritable-bytes, read-only, ...), payload-ceiling (past the registration's payloads). A job that ended raises {reason = budget, stopped, pass-stop or refused-limit}.",
     },
     ApiEntry {
         name: "ctx:baseline",
@@ -1791,6 +1791,15 @@ impl UserData for ResponseUd {
                 .get(&name)
                 .map(|v| lua.create_string(v))
                 .transpose()
+        });
+        methods.add_method("header_all", |lua, this, name: mlua::LuaString| {
+            let name = name.as_bytes();
+            let values = this.0.headers.get_all(&name);
+            lua.create_sequence_from(
+                values
+                    .map(|v| lua.create_string(v))
+                    .collect::<Result<Vec<_>, _>>()?,
+            )
         });
         methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
             let class = this.0.class.as_str();

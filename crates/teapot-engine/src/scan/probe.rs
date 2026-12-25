@@ -1009,8 +1009,8 @@ fn body_reflections(
     } else {
         (offsets.iter().map(|&a| (a, a + len)).collect(), offsets)
     };
-    let content_type = answer.headers.get(b"content-type");
-    let kind = context::body_kind(content_type, &answer.body);
+    let content_types: Vec<&[u8]> = answer.headers.get_all(b"content-type").collect();
+    let kind = context::body_kind(&content_types, &answer.body);
     let contexts = context::classify(kind, &answer.body, &openers);
     for (&at, context) in openers.iter().zip(contexts) {
         let folded = found.body.iter().any(|&(o, f)| o == at && f);

@@ -27,6 +27,7 @@
 
 local t = require("teapot")
 local complete = require("completeness")
+local media_type = require("media-type")
 
 local MAX_VALUE = 300
 -- 180 days: the usual floor for a "long enough" HSTS lifetime.
@@ -56,10 +57,7 @@ local function document(flow)
   local status = resp.status
   if not status or status < 200 or status > 299 then return nil end
   if status == 204 or status == 205 or status == 206 then return nil end
-  local ctype = resp.headers:get("content-type")
-  if not ctype then return nil end
-  local kind = ctype:lower():match("^%s*([^;%s]+)")
-  if kind ~= "text/html" and kind ~= "application/xhtml+xml" then return nil end
+  if not media_type.html(resp.headers:get_all("content-type")) then return nil end
   local disposition = resp.headers:get("content-disposition")
   if disposition and disposition:lower():find("^%s*attachment") then return nil end
   if resp.body_state == "none" then return nil end

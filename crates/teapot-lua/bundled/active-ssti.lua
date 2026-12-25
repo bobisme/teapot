@@ -58,9 +58,10 @@ local SYNTAXES = {
 local SEARCH_MAX = 262144
 
 -- Whether `product` is in `text` as a whole number (not inside a longer run
--- of digits). Linear time.
+-- of digits). Linear time. Bytes: `£` or a hard space beside it is no UTF-8 in
+-- a Latin-1 page.
 local function has_number(text, product)
-  return re.find("(?:^|[^0-9])" .. product .. "(?:[^0-9]|$)", text) ~= nil
+  return re.find("(?-u)(?:^|[^0-9])" .. product .. "(?:[^0-9]|$)", text) ~= nil
 end
 
 -- Whether a response can be judged: it was answered, whole, with a body.

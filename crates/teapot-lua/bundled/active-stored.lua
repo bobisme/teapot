@@ -58,6 +58,7 @@
 -- finding keeps its full request (`no-condition`).
 
 local t = require("teapot")
+local media_type = require("media-type")
 
 local EXPR = { text = "7*191", product = "1337" }
 
@@ -115,9 +116,10 @@ end
 -- Whether `r` shows the element `tag`, and whether it named no content type.
 local function shows_element(r, tag, marker)
   if not usable(r) then return false end
-  local ctype = (r:header("content-type") or ""):lower()
-  local unnamed = ctype == ""
-  if not unnamed and not ctype:find("html", 1, true) then return false end
+  local types = r:header_all("content-type")
+  local kind = media_type.of(types)
+  local unnamed = kind == ""
+  if not (unnamed or kind:find("html", 1, true) or media_type.html(types)) then return false end
   if not r.body:find(marker, 1, true) then return false end
   local doc = t.html.parse(r.body)
   return #doc:select(tag) > 0, unnamed

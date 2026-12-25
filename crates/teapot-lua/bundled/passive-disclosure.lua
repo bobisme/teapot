@@ -37,6 +37,7 @@
 
 local t = require("teapot")
 local complete = require("completeness")
+local media_type = require("media-type")
 local re = t.util.re
 
 local MAX_BODY = 1048576
@@ -54,15 +55,12 @@ local function clean(s, max)
   return s:sub(1, max or 200)
 end
 
-local function kind_of(resp)
-  local ctype = resp.headers:get("content-type")
-  if not ctype then return "" end
-  return ctype:lower():match("^%s*([^;%s]+)") or ""
+local function texty(kind, html)
+  return html or kind == "text/plain" or kind:find("json$") ~= nil or kind:find("xml$") ~= nil
 end
 
-local function texty(kind)
-  return kind == "text/html" or kind == "application/xhtml+xml" or kind == "text/plain"
-    or kind:find("json$") ~= nil or kind:find("xml$") ~= nil
+local function page(_, html)
+  return html
 end
 
 local function scripty(kind)
@@ -71,18 +69,19 @@ end
 
 -- The response, its body (cut to 1 MiB) and the completeness view of what
 -- this read could see (an engine cut or this cut is coverage, never a
--- finding and never a clean pass) when the body is there and `accept(kind)`
--- is true. A body that exists but is not here, or an empty one the engine
--- cut, gives no body and a view that says so (`body-unread`,
--- `body-cut-by-engine`); a response not judged at all gives nil.
+-- finding and never a clean pass) when the body is there and `accept(kind,
+-- html)` is true: what the body is, and whether a browser may render it. A
+-- body that exists but is not here, or an empty one the engine cut, gives no
+-- body and a view that says so (`body-unread`, `body-cut-by-engine`); a
+-- response not judged at all gives nil.
 local function read(flow, accept)
   local resp = flow.response
   if not resp then return nil end
   if flow.request.method == "HEAD" then return nil end
   local status = resp.status
   if not status or status == 204 or status == 304 or status < 200 then return nil end
-  local kind = kind_of(resp)
-  if not accept(kind) then return nil end
+  local types = resp.headers:get_all("content-type")
+  if not accept(media_type.of(types), media_type.html(types)) then return nil end
   local body = resp.body
   if body == nil then
     if complete.unread(resp) then return resp, nil, complete.view(resp) end
@@ -463,7 +462,7 @@ t.check.passive{
   run = function(flow)
     local resp = flow.response
     if not resp or resp.status == nil or resp.status < 200 or resp.status > 299 then return nil end
-    local kind = kind_of(resp)
+    local kind = media_type.of(resp.headers:get_all("content-type"))
     local reference
     local header = resp.headers:get("sourcemap") or resp.headers:get("x-sourcemap")
     if header and header:find("%S") then
@@ -532,21 +531,23 @@ t.check.passive{
   run = function(flow)
     local status = flow.response and flow.response.status
     if not status or status < 200 or status > 299 then return nil end
-    local _, body, view = read(flow, function(k) return k == "text/html" or k == "application/xhtml+xml" end)
+    local _, body, view = read(flow, page)
     if not body then return view and view:finish(nil) end
+    -- A directory may be named in any charset: `[^<]` is a character, and
+    -- `(?-u:[^<])` a byte that is none.
     local server
-    if re.find([[(?is)<title>\s*Index of /[^<]{0,300}</title>]], body) then
+    if re.find([[(?is)<title>\s*Index of /(?:[^<]|(?-u:[^<])){0,300}</title>]], body) then
       if re.find([[(?i)Parent Directory]], body) or re.find([=[(?i)href\s*=\s*["']\.\./?["']]=], body)
         or re.find([[(?i)Last modified]], body) then
         server = "apache-or-nginx"
       end
-    elseif re.find([[(?is)<title>\s*Directory listing for /[^<]{0,300}</title>]], body) then
+    elseif re.find([[(?is)<title>\s*Directory listing for /(?:[^<]|(?-u:[^<])){0,300}</title>]], body) then
       server = "python"
-    elseif re.find([[(?s)<title>\s*listing directory /[^<]{0,300}</title>]], body) then
+    elseif re.find([[(?s)<title>\s*listing directory /(?:[^<]|(?-u:[^<])){0,300}</title>]], body) then
       -- Node serve-index (bn-35jk): its lower case title is its own.
       server = "node-serve-index"
-    elseif re.find([[(?is)<title>\s*[A-Za-z0-9._-]{1,100}(?::[0-9]{1,5})? - /[^<]{0,300}</title>]], body)
-      and re.find([[(?is)<h1>[^<]{1,300}</h1>\s*<hr>\s*<pre>]], body) then
+    elseif re.find([[(?is)<title>\s*[A-Za-z0-9._-]{1,100}(?::[0-9]{1,5})? - /(?:[^<]|(?-u:[^<])){0,300}</title>]], body)
+      and re.find([[(?is)<h1>(?:[^<]|(?-u:[^<])){1,300}</h1>\s*<hr>\s*<pre>]], body) then
       -- IIS: "<host> - /dir/" as title and heading, the listing in <pre>.
       server = "iis"
     elseif re.find([=[\[To Parent Directory\]]=], body) then

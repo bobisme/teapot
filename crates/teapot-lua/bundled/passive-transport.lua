@@ -25,6 +25,7 @@
 
 local t = require("teapot")
 local complete = require("completeness")
+local media_type = require("media-type")
 local re = t.util.re
 
 local MAX_BODY = 1048576
@@ -38,14 +39,8 @@ local function clean(s, max)
   return s:sub(1, max or 200)
 end
 
-local function kind_of(resp)
-  local ctype = resp.headers:get("content-type")
-  if not ctype then return "" end
-  return ctype:lower():match("^%s*([^;%s]+)") or ""
-end
-
-local function is_html(kind)
-  return kind == "text/html" or kind == "application/xhtml+xml"
+local function is_html(resp)
+  return media_type.html(resp.headers:get_all("content-type"))
 end
 
 -- The response, its body (cut to 1 MiB) and the completeness view of what
@@ -61,7 +56,7 @@ local function html_page(flow)
   if not status or status < 200 or status > 299 or status == 204 or status == 205 or status == 206 then
     return nil
   end
-  if not is_html(kind_of(resp)) then return nil end
+  if not is_html(resp) then return nil end
   local body = resp.body
   if body == nil then
     if complete.unread(resp) then return resp, nil, complete.view(resp) end
@@ -336,8 +331,8 @@ t.check.passive{
   run = function(flow)
     local resp = flow.response
     if not resp or flow.request.method ~= "GET" or resp.status ~= 200 then return nil end
-    local kind = kind_of(resp)
-    if not (is_html(kind) or kind:find("json$")) then return nil end
+    local kind = media_type.of(resp.headers:get_all("content-type"))
+    if not (is_html(resp) or kind:find("json$")) then return nil end
     local view = complete.view(nil)
     local who = personal(flow.request, view)
     if not who then return view:finish(nil) end

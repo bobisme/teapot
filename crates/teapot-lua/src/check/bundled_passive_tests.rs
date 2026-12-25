@@ -580,6 +580,27 @@ fn hostile_header_bytes_never_break_a_report() {
     assert!(value.chars().all(|c| (' '..='~').contains(&c)), "{value:?}");
 }
 
+/// th-3j441l: a browser goes by the last valid type of a list, or of several
+/// fields, so the headers are judged when any of them is HTML.
+#[test]
+fn a_page_with_several_types_is_judged_when_a_browser_may_render_it() {
+    let missing = headers_only(&judge(&page(&[]))).len();
+    for (types, judged) in [
+        (&["text/plain, text/html"][..], true),
+        (&["text/plain", "application/xhtml+xml"], true),
+        (&["text/plain; note=\"a, text/html\""], false),
+        (&["text/plain", "application/json"], false),
+    ] {
+        let mut c = page(&[]);
+        c.response = types
+            .iter()
+            .map(|v| ("Content-Type", (*v).to_owned()))
+            .collect();
+        let found = headers_only(&judge(&c)).len();
+        assert_eq!(found, if judged { missing } else { 0 }, "{types:?}");
+    }
+}
+
 // ---- cookies ------------------------------------------------------------
 
 /// A response that sets `cookies`, on https or plain http.

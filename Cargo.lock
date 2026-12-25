@@ -3742,6 +3742,7 @@ dependencies = [
  "mlua",
  "proptest",
  "regex",
+ "regex-syntax",
  "serde",
  "serde_json",
  "sha1",

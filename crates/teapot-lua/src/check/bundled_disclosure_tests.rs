@@ -93,6 +93,7 @@ const CHECKS: &[(&str, &str)] = &[
 ];
 
 /// A flow to judge.
+#[derive(Clone)]
 struct Case {
     https: bool,
     host: &'static str,
@@ -1120,6 +1121,48 @@ fn a_server_generated_listing_is_found_and_an_ordinary_index_page_is_not() {
     assert!(!fires(&missing, "disclosure.directory-listing"));
 }
 
+/// bn-384g9: a directory may be named in any charset, and the limit on the name
+/// counts characters.
+#[test]
+fn a_listing_of_a_directory_named_in_any_charset_is_found() {
+    for (server, page) in [
+        (
+            "apache-or-nginx",
+            "<title>Index of /#</title><a href=\"/\">Parent Directory</a>",
+        ),
+        ("python", "<title>Directory listing for /#</title>"),
+        ("node-serve-index", "<title>listing directory /#</title>"),
+        (
+            "iis",
+            "<title>host - /#</title><h1>host - /#</h1><hr><pre></pre>",
+        ),
+    ] {
+        let named = |name: &[u8]| {
+            let parts: Vec<&[u8]> = page.split('#').map(str::as_bytes).collect();
+            reply("text/html", 200, parts.join(name))
+        };
+        // Latin-1, Shift-JIS, UTF-8.
+        for name in [
+            &b"caf\xe9"[..],
+            b"\x83t\x83@\x83C\x83\x8b",
+            "café".as_bytes(),
+        ] {
+            let reports = judge(&named(name));
+            let listing = one(&reports, "disclosure.directory-listing");
+            assert_eq!(listing["detail"]["server"], server, "{name:?}");
+        }
+        let long = |n: usize| named("é".repeat(n).as_bytes());
+        assert!(
+            fires(&long(290), "disclosure.directory-listing"),
+            "{server}"
+        );
+        assert!(
+            !fires(&long(301), "disclosure.directory-listing"),
+            "{server}"
+        );
+    }
+}
+
 // ---- secrets --------------------------------------------------------------
 
 /// Every report of the secret checks, as one text.
@@ -1472,6 +1515,43 @@ fn search_forms_https_targets_and_local_dev_servers_are_not_sensitive_forms() {
 }
 
 // ---- cacheable authenticated responses -----------------------------------
+
+/// th-3j441l: a browser goes by the last valid type of a list, or of several
+/// fields, so what is looked for in a page is looked for when any is HTML.
+#[test]
+fn a_page_with_several_types_is_read_when_a_browser_may_render_it() {
+    let listing = "<title>Index of /files</title><a href=\"../\">Parent Directory</a>";
+    let mixed = "<script src=\"http://cdn.example.net/a.js\"></script>";
+    let form = "<form action=\"http://shop.example.com/in\" method=post><input type=password name=p></form>";
+    let mut mine = account("public, max-age=86400", Some("sid=0123456789abcdef"));
+    mine.response.remove(0);
+    let bare = |body: &str| {
+        let mut c = html(body);
+        c.response.clear();
+        c
+    };
+    for (check, page) in [
+        ("disclosure.directory-listing", bare(listing)),
+        ("disclosure.stack-trace", bare(JAVA)),
+        ("disclosure.secret-aws-access-key", bare(&aws_key())),
+        ("transport.mixed-content", bare(mixed)),
+        ("transport.form-http", bare(form)),
+        ("transport.cacheable-auth", mine),
+    ] {
+        let with = |types: &[&str]| {
+            let mut c = page.clone();
+            for value in types {
+                c.response.push(("Content-Type", (*value).to_owned()));
+            }
+            fires(&c, check)
+        };
+        assert!(with(&["text/html"]), "{check}");
+        assert!(with(&["application/octet-stream, text/html"]), "{check}");
+        assert!(with(&["image/png", "text/html"]), "{check}");
+        assert!(!with(&["image/png; a=\"b, text/html\""]), "{check}");
+        assert!(!with(&["image/png", "font/woff"]), "{check}");
+    }
+}
 
 fn account(cache: &str, cookie: Option<&str>) -> Case {
     let mut c = html("<h1>Your account</h1>");

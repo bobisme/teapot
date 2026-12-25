@@ -678,12 +678,12 @@ fn the_check_state_refuses_gc_and_has_no_debug_library() {
 /// standard scan sends).
 #[test]
 fn the_bundled_active_checks_declare_their_probe_gating() {
-    use crate::loader::bundled::ALL;
+    use crate::loader::bundled::{ALL, LIBRARY};
     use crate::loader::{ScriptFile, check_setup, prepare};
     use crate::script::{Generation, ScriptId, Source};
 
     let lua = Lua::new();
-    (check_setup(&[]))(&lua).expect("setup");
+    (check_setup(LIBRARY))(&lua).expect("setup");
     let files: Vec<ScriptFile> = ALL
         .iter()
         .filter(|b| b.name.starts_with("active-"))

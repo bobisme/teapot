@@ -916,7 +916,15 @@ fn a_point_the_probe_saw_silent_or_never_probed_sends_nothing() {
 
 #[test]
 fn a_reflection_in_json_or_plain_text_is_not_markup() {
-    for ctype in ["application/json", "text/plain", "application/javascript"] {
+    for ctype in [
+        "application/json",
+        "text/plain",
+        "application/javascript",
+        // bn-384g9: a word in a parameter is no type, nor is it one behind a
+        // comma in quoted text.
+        "text/plain; note=\"text/html\"",
+        "text/plain; note=\"a, text/html\"",
+    ] {
         let page: Page = Arc::new(move |n, p| {
             answer(
                 Some(ctype),
@@ -926,6 +934,32 @@ fn a_reflection_in_json_or_plain_text_is_not_markup() {
         });
         let out = run(page, Some(probe(&["html-text"], "'\"<>")), usize::MAX);
         assert!(out.reports.is_empty(), "{ctype}: {:?}", out.reports);
+    }
+}
+
+/// th-3j441l: a browser goes by the last valid type of a list, or of several
+/// fields, so a page is judged when any of them is HTML.
+#[test]
+fn a_page_with_several_types_is_judged_when_a_browser_may_render_it() {
+    for types in [
+        &["text/plain, text/html"][..],
+        &["text/plain;charset=utf-8, text/html;charset=utf-8"],
+        &["text/html, text/plain"],
+        &["text/plain", "text/html"],
+        &["application/json", "text/plain", "application/xhtml+xml"],
+        &["text/plain; note=\"a, b\"", "Text/HTML"],
+    ] {
+        let c = context("html-text");
+        let page: Page = Arc::new(move |n, p| {
+            let mut answer = answer(None, &(c.planted)(p), 100 + n as u64);
+            for value in types {
+                answer.headers.push("Content-Type", *value);
+            }
+            answer
+        });
+        let out = run(page, Some(probe(&["html-text"], "'\"<>")), usize::MAX);
+        assert_eq!(out.reports.len(), 1, "{types:?}");
+        assert_eq!(only(&out).confidence, Confidence::Firm, "{types:?}");
     }
 }
 

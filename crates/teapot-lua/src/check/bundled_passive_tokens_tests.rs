@@ -1439,7 +1439,20 @@ fn a_post_form_with_no_token_next_to_an_uncovered_session_cookie_is_a_hint() {
     );
     // SameSite=None is no cover either.
     let c = with_cookie(html(FORM), "sid=1; Path=/; SameSite=None; Secure");
-    assert_eq!(ids(&judge(c)), ["csrf.form-no-token"]);
+    assert_eq!(ids(&judge(c.clone())), ["csrf.form-no-token"]);
+    // th-3j441l: of several types a browser takes the last valid one.
+    for (types, found) in [
+        (&["text/plain, text/html"][..], 1),
+        (&["text/plain", "text/html"], 1),
+        (&["text/plain; note=\"a, text/html\""], 0),
+    ] {
+        let mut c = c.clone();
+        c.response.retain(|(name, _)| *name != "Content-Type");
+        for value in types {
+            c.response.push(("Content-Type", (*value).to_owned()));
+        }
+        assert_eq!(judge(c).len(), found, "{types:?}");
+    }
 }
 
 #[test]

@@ -86,7 +86,9 @@ local function dotted(pattern)
 end
 
 local function binary_verify(r)
-  local ct = (r:header("content-type") or ""):lower()
+  -- What `type:` of the filter looks at, all up to the first `;`, and not the
+  -- media type alone: the rule must hold for this very answer.
+  local ct = (r:header("content-type") or ""):lower():match("^[^;]*")
   if ct ~= "" and not ct:find("html", 1, true) then
     return "status:200 not type:html"
   end
@@ -159,7 +161,7 @@ KINDS.env = {
   match = function(_, head)
     if head:find("^%s*<") then return nil end
     local names, seen, assigned, other, lines = {}, {}, 0, 0, 0
-    for m in re.gmatch([[(?m)^[^\r\n]+]], head) do
+    for m in re.gmatch([[(?m-u)^[^\r\n]+]], head) do
       lines = lines + 1
       -- Past the bound the rest is unread: never a finding from a part.
       if lines > 400 then return nil end
@@ -339,14 +341,25 @@ KINDS.listing = by_pattern{
 }
 
 -- Admin paths: a page's own shape, never the status. Weak, so "tentative".
+-- `pattern` is also the retest rule: a filter reads the page as text, and takes
+-- no pattern on bytes. `page` is the same for a page in any charset: a
+-- character, or a byte that is none.
 local ADMIN_FORMS = {
-  { format = "phpmyadmin", pattern = [[(?i)<title>[^<]{0,80}phpMyAdmin]] },
-  { format = "adminer", pattern = [[(?i)<title>[^<]{0,80}adminer]] },
-  { format = "wordpress-login", pattern = [[id="user_login"]] },
+  {
+    format = "phpmyadmin",
+    pattern = [[(?i)<title>[^<]{0,80}phpMyAdmin]],
+    page = [[(?i)<title>(?:[^<]|(?-u:[^<])){0,80}phpMyAdmin]],
+  },
+  {
+    format = "adminer",
+    pattern = [[(?i)<title>[^<]{0,80}adminer]],
+    page = [[(?i)<title>(?:[^<]|(?-u:[^<])){0,80}adminer]],
+  },
+  { format = "wordpress-login", pattern = [[id="user_login"]], page = [[id="user_login"]] },
 }
 local ADMIN_TITLE = { "admin", "login", "log in", "sign in", "console", "manager", "dashboard" }
-local PASSWORD_INPUT = [[(?i)<input[^>]{0,300}type\s*=\s*["']?password]]
-local TITLE = [[(?is)<title[^>]{0,100}>([^<]{0,200})</title>]]
+local PASSWORD_INPUT = [[(?i)<input(?:[^>]|(?-u:[^>])){0,300}type\s*=\s*["']?password]]
+local TITLE = [[(?is)<title(?:[^>]|(?-u:[^>])){0,100}>((?:[^<]|(?-u:[^<])){0,200})</title>]]
 KINDS.admin = {
   title = "Exposed administration page",
   severity = "low",
@@ -354,7 +367,7 @@ KINDS.admin = {
   text = true,
   match = function(_, head)
     for _, form in ipairs(ADMIN_FORMS) do
-      if has(form.pattern, head) then
+      if has(form.page, head) then
         return { format = form.format, pattern = form.pattern }
       end
     end

@@ -101,14 +101,15 @@ end
 -- The host a browser would go to for `url`, lower case, or nil when `url`
 -- stays on the site (a path, a query, a fragment, or no authority at all).
 -- A backslash counts as a slash, as in a browser for http(s). Only the
--- authority is read: text in a path or a query never matches.
+-- authority is read: text in a path or a query never matches. It is read by
+-- bytes: one that is no UTF-8 does not end it.
 local function authority_host(url)
   if type(url) ~= "string" then return nil end
   local s = url:sub(1, 2048):gsub("\\", "/")
-  local m = re.match([[^\s*(?:[hH][tT][tT][pP][sS]?:)?/{2,}([^/?#]*)]], s)
+  local m = re.match([[^\s*(?:[hH][tT][tT][pP][sS]?:)?/{2,}((?-u:[^/?#])*)]], s)
   if not m then return nil end
   local authority = m[1]
-  authority = re.gsub([[^.*@]], authority, "")
+  authority = re.gsub([[(?-u)^.*@]], authority, "")
   if authority:sub(1, 1) ~= "[" then
     authority = re.gsub([[:[0-9]*$]], authority, "")
   end

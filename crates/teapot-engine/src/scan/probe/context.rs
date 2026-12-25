@@ -116,15 +116,21 @@ pub(super) enum BodyKind {
     Text,
 }
 
-/// The body's kind from its `Content-Type` (`html` or `xml`: markup;
+/// The body's kind from its `Content-Type` fields (`html` or `xml`: markup;
 /// `json`: JSON), else from its first visible byte.
-pub(super) fn body_kind(content_type: Option<&[u8]>, body: &[u8]) -> BodyKind {
-    if let Some(ct) = content_type {
-        let ct = ct.to_ascii_lowercase();
-        if contains(&ct, b"html") || contains(&ct, b"xml") {
+///
+/// Every field counts: a browser goes by the last it can read, and a body read
+/// as text here is never asked about its markup (bn-384g9).
+pub(super) fn body_kind(content_types: &[&[u8]], body: &[u8]) -> BodyKind {
+    if !content_types.is_empty() {
+        let names = |word| {
+            let mut types = content_types.iter().map(|ct| ct.to_ascii_lowercase());
+            types.any(|ct| contains(&ct, word))
+        };
+        if names(b"html") || names(b"xml") {
             return BodyKind::Html;
         }
-        if contains(&ct, b"json") {
+        if names(b"json") {
             return BodyKind::Json;
         }
         return BodyKind::Text;
@@ -650,14 +656,22 @@ mod tests {
     #[test]
     fn body_kinds() {
         assert_eq!(
-            body_kind(Some(b"text/html; charset=utf-8"), b"x"),
+            body_kind(&[b"text/html; charset=utf-8"], b"x"),
             BodyKind::Html
         );
-        assert_eq!(body_kind(Some(b"application/json"), b"<"), BodyKind::Json);
-        assert_eq!(body_kind(Some(b"text/plain"), b"<p>"), BodyKind::Text);
-        assert_eq!(body_kind(None, b"  <p>"), BodyKind::Html);
-        assert_eq!(body_kind(None, b"{}"), BodyKind::Json);
-        assert_eq!(body_kind(None, b"hi"), BodyKind::Text);
+        assert_eq!(body_kind(&[b"application/json"], b"<"), BodyKind::Json);
+        assert_eq!(body_kind(&[b"text/plain"], b"<p>"), BodyKind::Text);
+        assert_eq!(body_kind(&[], b"  <p>"), BodyKind::Html);
+        assert_eq!(body_kind(&[], b"{}"), BodyKind::Json);
+        assert_eq!(body_kind(&[], b"hi"), BodyKind::Text);
+        // th-3j441l: several types, in one field or in fields of their own.
+        for types in [
+            &[&b"text/plain, text/html"[..]][..],
+            &[b"text/plain", b"Text/HTML"],
+            &[b"application/json", b"text/html"],
+        ] {
+            assert_eq!(body_kind(types, b"x"), BodyKind::Html);
+        }
     }
 
     #[test]

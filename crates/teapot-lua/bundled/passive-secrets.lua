@@ -30,6 +30,7 @@
 local t = require("teapot")
 local re = t.util.re
 local complete = require("completeness")
+local media_type = require("media-type")
 
 local MAX_BODY = 1048576
 local MAX_MATCHES = 200
@@ -41,16 +42,13 @@ local function clean(s, max)
   return s:sub(1, max or 200)
 end
 
-local function kind_of(resp)
-  local ctype = resp.headers:get("content-type")
-  if not ctype then return "" end
-  return ctype:lower():match("^%s*([^;%s]+)") or ""
-end
-
 -- Text a person could read a key in: pages, scripts, data. Not images,
 -- archives or other binary.
-local function readable(kind)
-  return kind == "" or kind:find("^text/") ~= nil or kind:find("json$") ~= nil
+local function readable(resp)
+  local types = resp.headers:get_all("content-type")
+  local kind = media_type.of(types)
+  return kind == "" or media_type.html(types)
+    or kind:find("^text/") ~= nil or kind:find("json$") ~= nil
     or kind:find("xml$") ~= nil or kind:find("javascript") ~= nil
     or kind:find("ecmascript") ~= nil or kind == "application/x-www-form-urlencoded"
 end
@@ -65,7 +63,7 @@ local function body_of(flow)
   if flow.request.method == "HEAD" then return nil end
   local status = resp.status
   if not status or status < 200 or status == 204 or status == 304 then return nil end
-  if not readable(kind_of(resp)) then return nil end
+  if not readable(resp) then return nil end
   local body = resp.body
   if body == nil then
     if complete.unread(resp) then return nil, complete.view(resp) end

@@ -485,7 +485,7 @@ t.util.jwt.parse  [both]
 
 t.util.re.find  [both]
   t.util.re.find(pattern, s, init)
-  start, stop (1-based, inclusive) of the first match, or nil; linear-time regex, size-limited
+  start, stop (1-based, inclusive) of the first match, or nil; linear-time regex, size-limited. A dot or a class like [^<] matches a character, never a byte that is not UTF-8; begin the pattern with (?-u) to match bytes, as in a page of another charset
 
 t.util.re.match  [both]
   t.util.re.match(pattern, s, init)
@@ -621,7 +621,7 @@ ctx.check  [check]
 
 ctx:send  [check]
   local r = ctx:send(ctx.point:with(payload))
-  Send the edit through the scan job (its request budget, the per-host lane, the stop and the window, then the session sender, the gate and the allocator; origin scan, the job's id on the flow). Returns a response object: r.class (answered, blocked, unknown, refused), r.status, r.headers (lower-case name to value), r:header(name), r.body (decoded text, at most 1 MiB), r.length, r.truncated, r.time_ms, r.blocked and r.challenge (a challenge or egress-blocked: never an answer to compare), r.flow, r.refused and r.message. A refusal that ends nothing is data and costs no unit: out-of-scope and the gate's words, host-blocked, a write the point cannot take (unwritable-bytes, read-only, ...), payload-ceiling (past the registration's payloads). A job that ended raises {reason = budget, stopped, pass-stop or refused-limit}.
+  Send the edit through the scan job (its request budget, the per-host lane, the stop and the window, then the session sender, the gate and the allocator; origin scan, the job's id on the flow). Returns a response object: r.class (answered, blocked, unknown, refused), r.status, r.headers (lower-case name to value), r:header(name) (the first field of that name), r:header_all(name) (every one, as an array), r.body (decoded text, at most 1 MiB), r.length, r.truncated, r.time_ms, r.blocked and r.challenge (a challenge or egress-blocked: never an answer to compare), r.flow, r.refused and r.message. A refusal that ends nothing is data and costs no unit: out-of-scope and the gate's words, host-blocked, a write the point cannot take (unwritable-bytes, read-only, ...), payload-ceiling (past the registration's payloads). A job that ended raises {reason = budget, stopped, pass-stop or refused-limit}.
 
 ctx:baseline  [check]
   local base = ctx:baseline()

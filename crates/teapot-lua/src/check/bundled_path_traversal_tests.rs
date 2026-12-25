@@ -337,6 +337,23 @@ fn the_payload_set_is_read_only_local_and_has_all_four_forms() {
     }
 }
 
+/// bn-384g9: the account's full name may be in any charset.
+#[test]
+fn a_passwd_file_in_any_charset_is_found() {
+    for name in [&b"Op\xe9rateur"[..], "Opérateur".as_bytes()] {
+        let file = [b"root:x:0:0:", name, b":/root:/bin/sh\n"].concat();
+        let outcome = run_on(Box::new(move |input| {
+            if input == PROBES[0].0 {
+                answer(200, &file, 0)
+            } else {
+                answer(404, b"no such file\n", 0)
+            }
+        }));
+        assert_eq!(outcome.reports.len(), 1, "{name:?}");
+        assert_eq!(outcome.reports[0].detail["kind"], "etc-passwd");
+    }
+}
+
 #[test]
 fn a_status_change_without_a_signature_is_silent() {
     let outcome = run_on(Box::new(|input| {

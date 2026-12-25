@@ -1460,6 +1460,88 @@ fn a_stack_trace_or_a_database_error_is_a_lead_and_prose_about_them_is_not() {
     assert!(of(&image, "lead.verbose-error").is_empty());
 }
 
+/// bn-384g9: a path, an argument or a message in any charset; a limit counts
+/// characters as before.
+#[test]
+fn an_error_with_a_name_in_any_charset_is_a_lead() {
+    for (kind, error) in [
+        (
+            "a Python traceback",
+            "File \"/srv/#/views.py\", line 42, in total",
+        ),
+        (
+            "a PHP error",
+            "Warning: no # here in /var/www/#/a.php on line 12",
+        ),
+        (
+            "a .NET stack trace",
+            "at Shop.Order.Total(String #) in C:\\src\\#\\Order.cs:line 42",
+        ),
+        ("a framework debug page", "Server Error in '/#' Application"),
+        ("a framework debug page", "Django said # and DEBUG = True"),
+    ] {
+        let with = |name: &[u8]| {
+            let parts: Vec<&[u8]> = error.split('#').map(str::as_bytes).collect();
+            let page = Case::get("/x")
+                .status(500)
+                .answer("text/plain", parts.join(name));
+            judge(&page)
+        };
+        // Latin-1, Shift-JIS, UTF-8.
+        for name in [&b"caf\xe9"[..], b"\x83t\x83@", "café".as_bytes()] {
+            let raised = with(name);
+            assert_eq!(fired(&raised), ["lead.verbose-error"], "{error}: {name:?}");
+            assert!(raised[0].1.detail.contains(kind), "{}", raised[0].1.detail);
+        }
+        if !error.contains("ango") && !error.contains("Server") {
+            assert_eq!(with("é".repeat(180).as_bytes()).len(), 1, "{error}");
+        }
+    }
+}
+
+/// th-zpaok7: a name in the code itself. (In Shift-JIS a letter may end in an
+/// ASCII byte like `@`, which no name in code has: not read.)
+#[test]
+fn an_error_with_a_name_in_its_code_in_any_charset_is_a_lead() {
+    for (kind, error) in [
+        (
+            "a Java stack trace",
+            "at shop.#Order.total#(Order#.java:42)",
+        ),
+        (
+            "a .NET stack trace",
+            "at Shop.#.Total#() in C:\\a.cs:line 42",
+        ),
+        ("a Python traceback", "File \"a.py\", line 42, in #_total"),
+    ] {
+        // Latin-1, EUC-JP, UTF-8, ASCII.
+        for name in [&b"\xe9t\xe9"[..], b"\xa5\xd5", "été".as_bytes(), b"a_1"] {
+            let parts: Vec<&[u8]> = error.split('#').map(str::as_bytes).collect();
+            let page = Case::get("/x").status(500);
+            let raised = judge(&page.answer("text/plain", parts.join(name)));
+            assert_eq!(fired(&raised), ["lead.verbose-error"], "{error}: {name:?}");
+            assert!(raised[0].1.detail.contains(kind), "{}", raised[0].1.detail);
+        }
+    }
+}
+
+/// th-3j441l: a page whose second type is HTML is a page.
+#[test]
+fn an_error_in_a_page_with_several_types_is_a_lead() {
+    let error = "Traceback (most recent call last)";
+    for (types, found) in [
+        ("image/png, text/html", 1),
+        ("image/png; a=\"b, text/html\"", 0),
+    ] {
+        let page = Case::get("/x").status(500).answer(types, error);
+        assert_eq!(judge(&page).len(), found, "{types}");
+    }
+    let mut page = Case::get("/x").status(500).answer("image/png", error);
+    let html = ("Content-Type".to_owned(), "text/html".to_owned());
+    page.response.push(html);
+    assert_eq!(fired(&judge(&page)), ["lead.verbose-error"]);
+}
+
 // ---- lead.graphql-introspection ----------------------------------------------------------
 
 #[test]

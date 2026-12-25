@@ -23,7 +23,7 @@
 //!   bound, and the payload part is within the profile's 2, 6, 15.
 
 use std::io::{Read as _, Write as _};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
@@ -127,7 +127,11 @@ impl Lab {
     /// One request through the proxy to the testbed; the stored flow's id
     /// once it can be read.
     fn base(&self, path: &str) -> FlowId {
-        let origin = self.testbed.http_addr();
+        self.base_at(self.testbed.http_addr(), path)
+    }
+
+    /// The same to another origin.
+    fn base_at(&self, origin: SocketAddr, path: &str) -> FlowId {
         let mut stream = bounded_within(
             TcpStream::connect(self.started.listener).expect("connect"),
             GUARD,
@@ -339,6 +343,57 @@ fn each_context_is_found_with_its_context_and_its_clean_twin_is_silent() {
         assert_eq!(verdict(&lab), "reproduces", "{issue}");
         lab.fix(issue);
         assert_eq!(verdict(&lab), "fixed", "{issue}");
+    }
+    lab.stop();
+}
+
+/// An origin that writes `q` into its page as it came, with `types` as the
+/// page's `Content-Type` fields.
+fn reflecting(types: &'static [&'static str]) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = bounded_within(stream.expect("a client"), GUARD);
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") && matches!(stream.read(&mut byte), Ok(1)) {
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&head).into_owned();
+            let target = head.split(' ').nth(1).unwrap_or_default();
+            let q = target.split_once("?q=").map_or("", |(_, q)| q);
+            let q = teapot_core::sniff::pretty::percent_decode(q);
+            let page = format!("<html><body><p>{q}</p></body></html>");
+            let fields: String = types
+                .iter()
+                .flat_map(|t| ["Content-Type: ", t, "\r\n"])
+                .collect();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\n{fields}Content-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                page.len()
+            );
+        }
+    });
+    addr
+}
+
+/// th-3j441l: a browser goes by the last type it can read, so a page is judged
+/// when any of its types is HTML, from the probe to the check.
+#[test]
+fn a_page_whose_second_type_is_html_is_found() {
+    let lab = Lab::start();
+    // A path each: `base_at` finds a flow by it.
+    for (path, types, found) in [
+        ("/list?q=tea", &["text/plain, text/html"][..], 1),
+        ("/fields?q=tea", &["text/plain", "text/html"], 1),
+        ("/quoted?q=tea", &["text/plain; note=\"a, text/html\""], 0),
+    ] {
+        let flow = lab.base_at(reflecting(types), path);
+        let (report, _) = lab.scan(flow, "quick");
+        assert_eq!(report["state"], "completed", "{types:?}: {report}");
+        assert_eq!(report["findings"]["reported"], found, "{types:?}: {report}");
     }
     lab.stop();
 }

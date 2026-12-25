@@ -337,6 +337,35 @@ fn the_planted_engine_is_found_in_each_syntax_and_named() {
     }
 }
 
+/// bn-384g9: a Latin-1 page has a pound sign or a hard space beside the number
+/// as one byte that is no UTF-8. Another digit there still makes it another
+/// number.
+#[test]
+fn a_number_beside_a_character_of_any_charset_is_a_whole_number() {
+    let page = |beside: &'static [u8]| -> Site {
+        let site = engine(&[0], "");
+        Box::new(move |input| {
+            let mut r = site(input);
+            let text = String::from_utf8(r.body).expect("text");
+            let (open, rest) = text.split_once("Hello, ").expect("the name");
+            let (name, close) = rest.split_once("</h1>").expect("its end");
+            r.body = [
+                open.as_bytes(),
+                beside,
+                name.as_bytes(),
+                beside,
+                close.as_bytes(),
+            ]
+            .concat();
+            r
+        })
+    };
+    for beside in [&b"\xa3"[..], b"\xa0", "£".as_bytes()] {
+        one(&run_on("", page(beside)));
+    }
+    silent(&run_on("", page(b"\xa37")));
+}
+
 #[test]
 fn the_confirmation_is_a_second_different_expression() {
     let o = run_on("<h1>Hello, tea</h1>", engine(&[0], ""));

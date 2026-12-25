@@ -23,7 +23,8 @@ local KINDS = {
   {
     name = "etc-passwd",
     match = function(body)
-      return re.find([[(?m)^root:[^:\r\n]{0,128}:0:0:[^\r\n]{0,512}$]], body) ~= nil
+      -- The full name may be in any charset: a character, or a byte that is none.
+      return re.find([[(?m)^root:[^:\r\n]{0,128}:0:0:(?:[^\r\n]|(?-u:[^\r\n])){0,512}$]], body) ~= nil
     end,
     verify = [[res.body~/(?m)^root:[^:\r\n]{0,128}:0:0:/]],
   },

@@ -644,7 +644,7 @@ pub const REFERENCE: &[ApiEntry] = &[
         name: "t.util.re.find",
         availability: Availability::Both,
         signature: "t.util.re.find(pattern, s, init)",
-        summary: "start, stop (1-based, inclusive) of the first match, or nil; linear-time regex, size-limited",
+        summary: "start, stop (1-based, inclusive) of the first match, or nil; linear-time regex, size-limited. A dot or a class like [^<] matches a character, never a byte that is not UTF-8; begin the pattern with (?-u) to match bytes, as in a page of another charset",
     },
     ApiEntry {
         name: "t.util.re.match",

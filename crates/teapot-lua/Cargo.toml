@@ -36,3 +36,6 @@ tracing.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+# bn-384g9: the guard on the patterns of the bundled scripts reads them with the
+# parser `regex` itself uses.
+regex-syntax.workspace = true

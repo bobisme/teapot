@@ -53,6 +53,7 @@
 --   anything (a marker call is a name no page defines), nothing that writes.
 
 local t = require("teapot")
+local media_type = require("media-type")
 
 local MAX_CONTEXTS = 4
 local MAX_LEX_STEPS = 400000
@@ -351,9 +352,10 @@ end
 -- content type.
 local function judge(r, plan, marker)
   if r.class ~= "answered" or type(r.body) ~= "string" or #r.body == 0 then return false end
-  local ctype = (r:header("content-type") or ""):lower()
-  local unnamed = ctype == ""
-  if not unnamed and not ctype:find("html", 1, true) then return false end
+  local types = r:header_all("content-type")
+  local kind = media_type.of(types)
+  local unnamed = kind == ""
+  if not (unnamed or kind:find("html", 1, true) or media_type.html(types)) then return false end
   if not r.body:find(marker, 1, true) then return false end
   local doc = t.html.parse(r.body)
   return proves(doc, plan.proof, marker), unnamed

@@ -39,7 +39,7 @@ const HANG: Duration = Duration::from_secs(30);
 const NONCE: &str = "qwertyuiop";
 
 /// What the read-back page makes of the stored value: its content type
-/// (none when empty) and body.
+/// (none when empty, a field for each line) and body.
 type Board = Box<dyn Fn(&str) -> (&'static str, String) + Send + Sync>;
 
 /// Answers each check op and keeps what the check did.
@@ -54,8 +54,8 @@ struct Fake {
 
 fn answer(ctype: &str, body: &[u8], flow: u64) -> CheckResponse {
     let mut headers = Headers::new();
-    if !ctype.is_empty() {
-        headers.push("Content-Type", ctype);
+    for value in ctype.lines() {
+        headers.push("Content-Type", value);
     }
     CheckResponse {
         class: ResponseClass::Answered,
@@ -401,6 +401,18 @@ fn the_marker_as_text_alone_is_silent() {
 fn a_page_that_is_not_html_is_silent_and_one_with_no_type_is_tentative() {
     silent(&run_ok("xss.stored", raw("text/plain")));
     silent(&run_ok("xss.stored", raw("application/json")));
+    // bn-384g9: a word in a parameter is no type.
+    silent(&run_ok("xss.stored", raw("text/plain; note=\"text/html\"")));
+    silent(&run_ok(
+        "xss.stored",
+        raw("text/plain; note=\"a, text/html\""),
+    ));
+    // th-3j441l: of several types a browser takes the last valid one.
+    for types in ["text/plain, text/html", "text/plain\ntext/html"] {
+        let o = run_ok("xss.stored", raw(types));
+        assert_eq!(o.reports.len(), 1, "{types}");
+        assert_eq!(one(&o).confidence, Confidence::Firm, "{types}");
+    }
     let o = run_ok("xss.stored", raw(""));
     assert_eq!(one(&o).confidence, Confidence::Tentative);
 }

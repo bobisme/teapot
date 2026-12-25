@@ -471,6 +471,72 @@ fn every_kind_is_found_by_its_shape() {
     each_is_found(cases);
 }
 
+/// `text` as a Latin-1 page has it.
+fn latin1(text: &str) -> Vec<u8> {
+    text.chars()
+        .map(|c| u8::try_from(c).expect("a Latin-1 character"))
+        .collect()
+}
+
+/// bn-384g9: a title and an attribute in any charset; lines that begin with a
+/// byte that is no UTF-8 are counted like the others.
+#[test]
+fn a_page_in_another_charset_is_judged_like_the_same_page_in_utf8() {
+    let login = "<title>Administración</title><input placeholder=\"Contraseña\" type=\"password\">";
+    let env = "# clé\nNOM=été\nÉTAT=1\nDB_HOST=db\nDB_USER=café\n";
+    let prose = "A=1\nB=2\nété un\nété deux\nété trois\n";
+    for (charset, bytes) in [
+        ("latin-1", latin1 as fn(&str) -> Vec<u8>),
+        ("utf-8", |text| text.as_bytes().to_vec()),
+    ] {
+        let page = |name, ctype, body: &str| {
+            let site = serving(vec![(name, answer(200, ctype, &bytes(body)))]);
+            run_on(site)
+        };
+        let found = page("administrator", "text/html", login);
+        assert_eq!(found.reports.len(), 1, "{charset}");
+        assert_eq!(one(&found).detail["format"], "login-page", "{charset}");
+        let found = page(".env", "text/plain", env);
+        assert_eq!(found.reports.len(), 1, "{charset}");
+        assert_eq!(one(&found).detail["kind"], "env", "{charset}");
+        silent(&page(".env", "text/plain", prose));
+        // th-zpaok7: also in the tag, and in a title that is the whole sign.
+        for (name, format, body) in [
+            (
+                "administrator",
+                "login-page",
+                "<title lang=\"café\">Admin</title><input type=\"password\">",
+            ),
+            (
+                "phpmyadmin/",
+                "phpmyadmin",
+                "<title>café phpMyAdmin</title>",
+            ),
+            (
+                "phpmyadmin/",
+                "adminer",
+                "<title>Connexion à Adminer</title>",
+            ),
+        ] {
+            let found = page(name, "text/html", body);
+            assert_eq!(found.reports.len(), 1, "{charset}: {body}");
+            assert_eq!(one(&found).detail["format"], format, "{charset}");
+            // The rule holds for the very page it was made from.
+            let verify = one(&found).detail["verify"].as_str().expect("a rule");
+            let mut snap = snapshot("GET", "/x", "");
+            let response = snap.flow.response.as_mut().expect("response");
+            response.line.as_mut().expect("line").status = 200;
+            response.headers = Headers::default();
+            response.headers.push("Content-Type", "text/html");
+            let rule = CompiledRule::parse(verify).expect("a rule");
+            assert!(
+                rule.matches(response, &bytes(body), true),
+                "{charset}: {verify}"
+            );
+        }
+    }
+}
+
 /// Each (name, answer) alone on a site: one confirmed finding for the name.
 fn each_is_found(cases: Vec<(&'static str, CheckResponse)>) {
     for (name, response) in cases {
@@ -579,6 +645,35 @@ fn the_verify_rule_holds_for_the_file_and_not_for_the_soft_page() {
             !on(200, soft.as_bytes(), "text/html"),
             "{name}: {verify} on the soft page"
         );
+    }
+}
+
+/// bn-384g9: the rule for a binary file goes by what the filter's `type:` looks
+/// at, so it holds for the very answer it was made from.
+#[test]
+fn the_rule_for_a_binary_file_reads_the_type_as_the_filter_does() {
+    for (ctype, verify) in [
+        ("application/zip", "status:200 not type:html"),
+        (
+            "application/zip; name=\"a.html.zip\"",
+            "status:200 not type:html",
+        ),
+        ("application/zip, text/html", "status:200"),
+        ("text/html; charset=utf-8", "status:200"),
+        ("", "status:200"),
+    ] {
+        let magic = b"PK\x03\x04rest";
+        let o = run_on(serving(vec![("backup.zip", answer(200, ctype, magic))]));
+        assert_eq!(one(&o).detail["verify"], verify, "{ctype}");
+        let mut snap = snapshot("GET", "/shop/backup.zip", "");
+        let response = snap.flow.response.as_mut().expect("response");
+        response.line.as_mut().expect("line").status = 200;
+        response.headers = Headers::default();
+        if !ctype.is_empty() {
+            response.headers.push("Content-Type", ctype);
+        }
+        let rule = CompiledRule::parse(verify).expect("a rule");
+        assert!(rule.matches(response, magic, true), "{ctype}");
     }
 }
 
