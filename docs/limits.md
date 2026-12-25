@@ -713,7 +713,9 @@ connecting counts as started. It can be sent until the shutdown cuts it
   out-of-band interaction service (its HTTP,
   HTTPS and DNS listeners, its API, the engine binding and the blind
   checks ship, see [Out-of-band server](oob.md)), request
-  smuggling and cache-poisoning tooling, HTTP-only Nuclei templates, and the
+  smuggling and cache-poisoning tooling, running HTTP-only Nuclei templates
+  (`teapot templates list` shows which ones will be supported; none can be run
+  yet), and the
   SAML and OAuth workbench. Further out are deeper browser exploration,
   server-side replay, and automatic certificates and SMTP for that service.
   See [Plan §11](../notes/plan.md#11-milestones).

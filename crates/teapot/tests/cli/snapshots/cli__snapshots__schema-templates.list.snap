@@ -1,0 +1,424 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "TemplatesListArgs": {
+        "description": "Arguments of `teapot templates list`.",
+        "properties": {
+          "dir": {
+            "description": "The directory: a checkout of a template collection, or a part of it.\nPayload files are looked up from it, so give the whole checkout.",
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "description": "Rows to give (default 100, at most 50000). The counts are always of\neverything.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "severity": {
+            "default": [],
+            "description": "Only templates of these severities: unknown, info, low, medium, high,\ncritical (comma-separated, repeatable).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "tags": {
+            "default": [],
+            "description": "Only templates with one of these tags (comma-separated, repeatable).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "unsupported": {
+            "default": false,
+            "description": "List the templates teapot does not support, each with the reason,\ninstead of those it does.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "dir"
+        ],
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/TemplatesListArgs"
+  },
+  "command": "templates list",
+  "destructive": 1,
+  "effect": "read-only",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that fixes it."
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "missing": {
+            "description": "For a call that left out required arguments: their names, as the\ncommand's arguments schema gives them (`key`). Absent otherwise.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "templates.list",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that acts on this advice, if any."
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "CommandLine": {
+        "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
+        "type": "string"
+      },
+      "ReasonCount": {
+        "description": "How many templates are unsupported for one reason.",
+        "properties": {
+          "count": {
+            "description": "Templates counted under it, each under its first reason only.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "meaning": {
+            "description": "What it means.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "The reason: `self-contained`, `other-protocol`, `timing`, ...",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "meaning",
+          "count"
+        ],
+        "type": "object"
+      },
+      "TemplateRow": {
+        "description": "One template. Its texts are the template's own.",
+        "properties": {
+          "check": {
+            "description": "The check ID its findings will have. Null if it is not supported.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "detail": {
+            "description": "What exactly in it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "`id`; null if the file gives none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "`info.name`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "needs": {
+            "description": "What a run will need: `methods-all` (it sends more than GET and HEAD),\n`oob` (an out-of-band server).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "path": {
+            "description": "The file, relative to DIR.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why it is not supported, as in `reasons`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requests": {
+            "description": "Requests, before payloads multiply them. Null if it is not supported.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "severity": {
+            "description": "`info.severity`; null if the file cannot be read.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tags": {
+            "description": "`info.tags`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "tags",
+          "path"
+        ],
+        "type": "object"
+      },
+      "TemplatesListed": {
+        "description": "The result of `templates list`. `supported`, `unsupported` and\n`filtered_out` add up to `files`, and the counts of `reasons` to\n`unsupported`.",
+        "properties": {
+          "files": {
+            "description": "Template files (`*.yaml`) found under DIR, links and unreadable ones too.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "filtered_out": {
+            "description": "Those that `--tags` or `--severity` leave out.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "more": {
+            "description": "More rows than `--limit` gives.",
+            "type": "boolean"
+          },
+          "reasons": {
+            "description": "Why the unsupported ones are.",
+            "items": {
+              "$ref": "#/$defs/ReasonCount"
+            },
+            "type": "array"
+          },
+          "rows": {
+            "description": "The templates, by path.",
+            "items": {
+              "$ref": "#/$defs/TemplateRow"
+            },
+            "type": "array"
+          },
+          "supported": {
+            "description": "Those teapot supports.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unsupported": {
+            "description": "Those it does not. A file that says no tags or severity, because it\ncannot be read, is counted here whatever the filters are.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "files",
+          "supported",
+          "unsupported",
+          "filtered_out",
+          "more",
+          "reasons",
+          "rows"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "templates": {
+        "$ref": "#/$defs/TemplatesListed"
+      }
+    },
+    "required": [
+      "templates",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "List the Nuclei templates of a directory, and which of them teapot supports"
+}

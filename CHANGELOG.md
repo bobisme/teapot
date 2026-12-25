@@ -5,6 +5,12 @@ x86_64 with glibc. Commands and file formats may change before 1.0.
 
 ## Unreleased
 
+### New
+
+- `teapot templates list DIR` reads the Nuclei templates of a checkout you have
+  and shows which ones teapot supports and, with `--unsupported`, why it does not
+  support the others. It cannot run them yet (bn-2c0uw).
+
 ### Changed
 
 - JSON: `body_similarity` of `flows diff` (`summary`) and of `flows replay`

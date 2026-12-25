@@ -52,6 +52,8 @@ pub const SURFACES: &[&Surface] = &[
     // M7 (plan 9.12): bn-a4rr: oob status|mint|poll|show|export
     // (`oob_binding.rs`).
     &crate::oob_binding::SURFACE,
+    // bn-2c0uw (plan 9.10): templates list (`templates.rs`).
+    &crate::templates::SURFACE,
     // M6 (notes/m6-layout.md): one surface per owning bone.
     // bn-2m4t: clearance revocation.
     CLEARANCES,
@@ -250,6 +252,7 @@ pub const M6_5_DECLARATIONS: &[(&str, &str)] = &[
         "upstream_override::UpstreamOverrideClear",
         "upstream.override.clear",
     ),
+    ("templates::TemplatesList", "templates.list"),
     ("oob::OobStatus", "oob.status"),
     ("oob::OobMint", "oob.mint"),
     ("oob::OobPoll", "oob.poll"),

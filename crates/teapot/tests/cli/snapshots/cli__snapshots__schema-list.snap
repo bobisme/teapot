@@ -1294,6 +1294,14 @@ expression: pretty(&listing)
       "summary": "Return one host from its runtime override to native"
     },
     {
+      "command": "templates list",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "templates.list",
+      "streaming": false,
+      "summary": "List the Nuclei templates of a directory, and which of them teapot supports"
+    },
+    {
       "command": "oob status",
       "destructive": 1,
       "effect": "read-only",

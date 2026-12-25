@@ -49,6 +49,7 @@ pub mod multipart;
 pub mod names;
 // bn-272e (M3, notes/m3-layout.md): noise classification.
 pub mod noise;
+pub mod nuclei;
 pub mod points;
 // bn-37b2: one list of sensitive names for the exports (teapot-store) and the
 // audit log (teapot-api).

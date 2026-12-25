@@ -392,6 +392,14 @@ const FILE: &str = "the `truncate` option of a file it opens, not a text";
 /// Crawl judgement cuts must stay data cuts; `cut_for_message` there fails
 /// open (the avoid matcher would read a mask, not the page's text).
 const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
+    // bn-2c0uw: a template's placeholders, the numbers and words of its
+    // expressions, and the steps of a JSON path; what a reason quotes goes
+    // through `cut_for_message` (`nuclei::read::quote`).
+    ("teapot-core/src/nuclei/expr.rs", "parse_in", SLICE),
+    ("teapot-core/src/nuclei/expr.rs", "number", SLICE),
+    ("teapot-core/src/nuclei/expr.rs", "word", SLICE),
+    ("teapot-core/src/nuclei/expr.rs", "flow_one", SLICE),
+    ("teapot-core/src/nuclei/read.rs", "json_path", SLICE),
     // bn-32o40: a browser visit's data: a binding call's argument cut to
     // --max-arg-bytes, and a dialog message, URL or ID the browser sent
     // bounded for the report; the clip of an error quote is recorded first.

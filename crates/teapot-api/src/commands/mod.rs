@@ -332,6 +332,8 @@ pub const ALL: &[Describe] = &[
     // bn-2zg9: upstream override list|clear.
     CommandInfo::of::<upstream_override::UpstreamOverrideList>,
     CommandInfo::of::<upstream_override::UpstreamOverrideClear>,
+    // M7 (plan 9.10): bn-2c0uw: templates list.
+    CommandInfo::of::<templates::TemplatesList>,
     // M7 (plan 9.12): bn-a4rr: oob status|mint|poll|show|export.
     CommandInfo::of::<oob::OobStatus>,
     CommandInfo::of::<oob::OobMint>,
@@ -1141,3 +1143,5 @@ pub mod proxy_qr;
 pub mod upstream_override;
 // bn-a4rr (plan 9.12): oob status|mint|poll|show|export.
 pub mod oob;
+// bn-2c0uw (plan 9.10): templates list.
+pub mod templates;

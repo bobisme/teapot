@@ -1,0 +1,35 @@
+id: lab-login
+info:
+  name: Lab - default password
+  author: teapot
+  severity: high
+  tags: lab,default-login
+variables:
+  user: admin
+flow: http(1) && http(2)
+http:
+  - raw:
+      - |
+        GET /login HTTP/1.1
+        Host: {{Hostname}}
+    extractors:
+      - type: regex
+        name: csrf
+        internal: true
+        group: 1
+        regex: ['name="csrf" value="(\w+)"']
+    matchers:
+      - type: status
+        status: [200]
+        internal: true
+  - raw:
+      - |
+        POST /login HTTP/1.1
+        Host: {{Hostname}}
+        Content-Type: application/x-www-form-urlencoded
+
+        user={{user}}&password={{user}}&csrf={{csrf}}
+    matchers:
+      - type: dsl
+        dsl:
+          - 'status_code == 302 && contains(tolower(location), "/admin")'

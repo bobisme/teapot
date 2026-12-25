@@ -77,6 +77,13 @@ timing (312). Of the 9,712, 1,720 send something other than GET, HEAD or OPTIONS
 need a payload file, and 3,790 are of severity `info`.
 
 These are upper bounds. The script looks at names of constructs, not at every value.
+`teapot templates list` (bn-2c0uw), which reads every value, supports 10,129 of the same
+collection, out-of-band ones included: 46 fewer in all. 32 of them send a request to a
+place that only a run can tell, mostly a path that an extractor took from an answer
+(`GET {{upload_path}}`, which could as well be `https://other.example/`). More name another
+host than the script saw, and nested placeholders, `http()` and `{{BaseURL}}:8080` bring a
+few back. One is `credentials-disclosure`, whose 700 patterns alone took 5 s to compile:
+that is over the budget for one template. The whole collection takes 3 s.
 
 ### What is left out, and why
 
@@ -153,7 +160,7 @@ each value from its text and not as a number: `words: [1.10]` means `1.10`. A ke
 twice, a second document and a tag make the file unsupported.
 
 **Listing** reads no file outside the given directory and opens no connection. Links are
-not followed. A payload file is found from the top of the checkout
+not followed, in the given path neither: a collection can bring the link itself. A payload file is found from the top of the checkout
 (`helpers/wordlists/…`), so with `templates run ~/nuclei-templates/http/` those 278 are
 unsupported ("payload file outside the directory"). Give the checkout itself and choose
 with a path or a tag.
@@ -164,9 +171,12 @@ with a path or a tag.
 |---|---|
 | Read a file: a payload path with `..` or absolute, a link, `# !include:` | Opened under the directory only, no links, `.teapot` refused; includes unsupported |
 | Reach another host: `@Host`, an absolute path, `Host:`, a redirect, `self-contained` | Unsupported when loaded; scope and the pass at every send and hop |
+| Reach another host with a value: `GET {{v}}`, `{{BaseURL}};@other.example` | Every value that the template gives is put in, and after the authority only `/`, `?`, `#`, a port or the end may follow; what only a run can tell is unsupported (`nuclei::place`) |
+| Add a header with a value: `v` is `ok\r\nHost: other.example` in `X-Note: {{v}}` | No value that the template gives may have a line break or control character in the head, joined to others neither, and no function that can make one may stand there (`Signs` of each in `nuclei::expr::FUNCTIONS`); the sender checks extracted values and payload files (bn-2qz61) |
 | Take what it extracted elsewhere | Same gate: a request goes to the target or not at all |
 | Flood: large lists, `clusterbomb` over several, many requests | The product is counted before the first send; over the job's budget it is refused, not cut |
 | Burn CPU with a regular expression | Rust's engine is linear in the text; 1 MiB compiled; bodies are read up to the check's 1 MiB |
+| Burn CPU with compiling them: thousands, or `(?i)[\S&&a]`, which takes 4 ms and is tiny | A budget for the patterns of a template, reckoned before each is compiled (`nuclei::pattern`), and one for the call |
 | Burn CPU or memory with expressions: `repeat`, `replace`, nested calls | **New bounds needed:** 1 MiB for a value, 64 levels, a step count for each template |
 | Change data on the target: POST, DELETE | `--methods all --yes`; the dry run shows how many |
 | Change data with a GET | Nothing detects that. The guide has to say it: read what you run |

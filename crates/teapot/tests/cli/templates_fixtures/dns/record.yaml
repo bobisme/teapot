@@ -1,0 +1,9 @@
+id: lab-dns
+info:
+  name: Lab - a DNS record
+  author: teapot
+  severity: info
+  tags: lab,dns
+dns:
+  - name: "{{FQDN}}"
+    type: TXT

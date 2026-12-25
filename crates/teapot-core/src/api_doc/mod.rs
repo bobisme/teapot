@@ -95,6 +95,8 @@ mod postman;
 mod refs;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod text_tests;
 mod tree;
 
 use serde::{Deserialize, Serialize};
@@ -590,13 +592,7 @@ pub fn digest(bytes: &[u8]) -> String {
 /// broken structure or reference.
 pub fn parse(bytes: &[u8], options: &Options) -> Result<ApiDoc, DocError> {
     let limits = &options.limits;
-    if bytes.len() > limits.max_bytes {
-        return Err(DocError::TooLarge {
-            limit: limits.max_bytes,
-        });
-    }
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    let text = std::str::from_utf8(bytes).map_err(|_| DocError::NotUtf8)?;
+    let text = document_text(bytes, limits)?;
     let first = text.trim_start().chars().next();
     // One budget for the whole reading: the tree, references, variables
     // and what the readers emit are all charged to it as they happen.
@@ -614,6 +610,28 @@ pub fn parse(bytes: &[u8], options: &Options) -> Result<ApiDoc, DocError> {
     };
     normal::finish(&mut doc, limits)?;
     Ok(doc)
+}
+
+/// Reads YAML for another reader, under the same budget: every scalar is a
+/// string, as it was written, and aliases and tags are refused.
+///
+/// # Errors
+///
+/// [`DocError`]: over a limit, or not YAML of that kind.
+pub fn yaml_text(bytes: &[u8], limits: Limits) -> Result<Value, DocError> {
+    let text = document_text(bytes, &limits)?;
+    tree::yaml_as(text, &budget::Budget::new(limits), tree::Reading::Text)
+}
+
+/// The text of a document that is not too large, without a byte-order mark.
+fn document_text<'a>(bytes: &'a [u8], limits: &Limits) -> Result<&'a str, DocError> {
+    if bytes.len() > limits.max_bytes {
+        return Err(DocError::TooLarge {
+            limit: limits.max_bytes,
+        });
+    }
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    std::str::from_utf8(bytes).map_err(|_| DocError::NotUtf8)
 }
 
 /// The format of a parsed document.

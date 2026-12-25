@@ -1124,15 +1124,18 @@ Both exist because teapot owns its HTTP stack down to the byte.
 
 ### 9.10 Nuclei templates (M7)
 
-`teapot templates run ~/nuclei-templates/http/ --tags exposure` runs community templates as active checks.
+`teapot templates run ~/nuclei-templates --tags exposure` runs community templates as active checks. DIR is the whole checkout: payload files are looked up from it, and 278 supported templates of the public collection name one in `helpers/`, beside `http/`.
 
-- Supported: the `http` protocol (path-based and raw requests), variables, payloads and attack modes, matchers (status, word, regex, size, binary, and the common expression helpers) and extractors.
-- Not supported: the other protocols (DNS, network, headless, code, file). Templates that need them, or use a helper we have not implemented, are skipped and counted, never half-run. `templates list --unsupported` says which and why.
+- Supported: the `http` protocol (path-based and raw requests), variables, payloads and attack modes, matchers (status, word, regex, size, binary, and the common expression helpers), extractors, and a `flow` that only joins requests (`http(1) && http(2)`): 922 templates for a one-line grammar.
+- Not supported: the other protocols (DNS, network, headless, code, file), a `flow` that is a script, templates that go to hosts they name themselves, and, for now, templates that judge how long an answer takes, since our rule for delays (9.2) is stricter than one slow answer. Templates that need them, or use a helper we have not implemented, are skipped and counted, never half-run. `templates list --unsupported` says which and why.
+- A run of the whole collection against one host is over 10,000 requests, the default `[jobs] max-requests`: it needs a tag, a severity or a path. Requests that are the same are sent once.
 - Out-of-band placeholders work once the interaction server (9.12) exists.
-- Template requests go through the ordinary pipeline: scope, pass, rate limits, sessions, challenge detection. Results are ordinary findings with the template ID as the check ID.
+- Template requests go through the ordinary pipeline: scope, pass, rate limits, sessions, challenge detection. Results are ordinary findings. A check ID is lower case and has a family, so `CVE-2021-44228` is `nuclei.cve-2021-44228`; the finding keeps the template's own ID too.
 - Templates are not bundled. The user points at a checkout.
 
-The template format is described here from memory, not from a fresh read of its documentation; reading the current schema is the first task of this work.
+The format, read from Nuclei's source at a named revision, the supported part with its counts, the limits and what a hostile template could try are in `notes/nuclei-templates.md`.
+
+**Done (bn-2c0uw):** `templates list DIR [--tags] [--severity] [--unsupported]`. `teapot_core::nuclei` reads a file under the budget of `api_doc` and gives the typed template, expressions and `flow` parsed, or the first reason against it. Nothing can be run yet, and the command says so.
 
 ### 9.11 API import and inference (1.1)
 

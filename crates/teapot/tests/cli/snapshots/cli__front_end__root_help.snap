@@ -55,6 +55,7 @@ Commands:
   sessions    capture, check, create, list, remove, resume, set, show, use
   sitemap     show
   stop        Halt every job and all traffic teapot originates, now
+  templates   list
   token       attack, crack, decode, edit, sign
   upstream    backend, override
   version     Show the version and build details for bug reports

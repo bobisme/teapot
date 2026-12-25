@@ -87,6 +87,8 @@ pub mod stop;
 // bn-1645: token decode (later token bones add their own files).
 pub mod token;
 // bn-1r3d: token crack.
+// bn-2c0uw: templates list.
+pub mod templates;
 pub mod token_crack;
 // bn-1hvi: token attack.
 pub mod token_attack;
@@ -348,6 +350,8 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::token_edit::TokenSign>,
     // bn-1r3d: token crack.
     Registry::register::<teapot_api::commands::token_crack::TokenCrack>,
+    // bn-2c0uw: templates list.
+    Registry::register::<teapot_api::commands::templates::TemplatesList>,
     // bn-i3c1: baselines save|list|show|export|import.
     Registry::register::<teapot_api::commands::baselines::BaselinesSave>,
     Registry::register::<teapot_api::commands::baselines::BaselinesList>,
@@ -644,6 +648,8 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::token_edit::TokenSign>,
     // bn-1r3d: token crack.
     Registry::register::<teapot_api::commands::token_crack::TokenCrack>,
+    // bn-2c0uw: templates list.
+    Registry::register::<teapot_api::commands::templates::TemplatesList>,
     // bn-1hvi: token attack.
     Registry::register::<teapot_api::commands::token_attack::TokenAttack>,
     // bn-i3c1: baselines save|list|show|export|import.

@@ -1,0 +1,13 @@
+id: lab-callback
+info:
+  name: Lab - the server fetches a URL
+  author: teapot
+  severity: high
+  tags: lab,ssrf,oob
+http:
+  - path:
+      - "{{BaseURL}}/fetch?url=http://{{interactsh-url}}/"
+    matchers:
+      - type: word
+        part: interactsh_protocol
+        words: [http]

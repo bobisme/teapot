@@ -34,6 +34,7 @@ baselines       save a finished scan as a named, redacted baseline, carry it to 
 remote          run commands and the TUI here against the engine on a jump box, through ssh
 phone           get teapot's CA onto a phone by a QR code, then point its proxy at teapot
 oob             mint a label on your own interaction server, put its URL in a payload, and copy what calls it into the project
+templates       list the templates of your own checkout, and why teapot does not support the others
 http2           filter recorded traffic by protocol, inspect stream IDs, and export HAR
 websocket       read captured messages, pause and decide live messages, and safely inject into an existing connection
 socks           SOCKS5 CONNECT with proxy-side name resolution

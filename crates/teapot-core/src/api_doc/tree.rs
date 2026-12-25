@@ -223,8 +223,19 @@ impl Frame {
     }
 }
 
+/// What a YAML file may hold and how its scalars are read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reading {
+    /// The core schema's types, aliases and tags.
+    Typed,
+    /// Every scalar as the text it was written as (`1.10` is not 1.1), so that
+    /// the reader decides what it is. Aliases and tags are refused.
+    Text,
+}
+
 /// Builds the first document of a YAML stream.
 struct Builder<'a> {
+    reading: Reading,
     budget: &'a Budget,
     stack: Vec<Frame>,
     anchors: HashMap<usize, Anchored>,
@@ -234,8 +245,14 @@ struct Builder<'a> {
 
 /// Reads YAML text, charging `budget` as it goes.
 pub(super) fn yaml(text: &str, budget: &Budget) -> Result<Value, DocError> {
+    yaml_as(text, budget, Reading::Typed)
+}
+
+/// [`yaml`], with what the file may hold.
+pub(super) fn yaml_as(text: &str, budget: &Budget, reading: Reading) -> Result<Value, DocError> {
     let max_depth = budget.limits().max_depth;
     let mut builder = Builder {
+        reading,
         budget,
         stack: Vec::new(),
         anchors: HashMap::new(),
@@ -277,6 +294,9 @@ impl Builder<'_> {
         reason = "one arm per YAML event kind, each checked against the limits"
     )]
     fn event(&mut self, event: Event<'_>) -> Result<bool, DocError> {
+        if self.reading == Reading::Text {
+            refuse_alias_and_tag(&event)?;
+        }
         match event {
             Event::Nothing | Event::StreamStart | Event::DocumentEnd => {}
             Event::StreamEnd => return Ok(true),
@@ -291,7 +311,10 @@ impl Builder<'_> {
             Event::Scalar(text, style, anchor, tag) => {
                 let start = self.budget.bytes();
                 self.budget.scalar(text.len())?;
-                let value = scalar(text, style, tag.as_deref());
+                let value = match self.reading {
+                    Reading::Typed => scalar(text, style, tag.as_deref()),
+                    Reading::Text => Value::String(text.into_owned()),
+                };
                 if anchor != 0 {
                     let size = Size {
                         nodes: 1,
@@ -438,6 +461,18 @@ impl Builder<'_> {
         }
         Ok(())
     }
+}
+
+/// For [`Reading::Text`].
+fn refuse_alias_and_tag(event: &Event<'_>) -> Result<(), DocError> {
+    let what = match event {
+        Event::Alias(_) => "alias",
+        Event::Scalar(_, _, _, Some(_))
+        | Event::SequenceStart(_, Some(_))
+        | Event::MappingStart(_, Some(_)) => "tag",
+        _ => return Ok(()),
+    };
+    Err(DocError::Malformed(format!("a YAML {what} is not taken")))
 }
 
 /// A scalar under the YAML 1.2 core schema: plain `null`, `true`, integers

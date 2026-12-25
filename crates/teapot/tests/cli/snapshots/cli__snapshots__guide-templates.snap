@@ -1,0 +1,11 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: text
+---
+Nuclei templates: what of a collection teapot supports
+
+1. Count what teapot supports of your checkout, and why it does not support the rest (it only lists them: no template can be run yet)
+   teapot templates list ./nuclei-templates
+
+2. Read which ones those are, with what exactly is not supported in each
+   teapot templates list ./nuclei-templates --unsupported

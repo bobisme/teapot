@@ -31,7 +31,8 @@ memchr.workspace = true
 publicsuffix.workspace = true
 regex.workspace = true
 # bn-3ds12: the cut rule's DFA of the redactor's patterns (redact/cut).
-regex-automata.workspace = true
+# bn-2c0uw: `meta`, the engine of `regex`, says how large a pattern got.
+regex-automata = { workspace = true, features = ["meta"] }
 regex-syntax.workspace = true
 # bn-1hm9b (M7): the SAML reader (core/token/saml); DTDs refused.
 roxmltree.workspace = true

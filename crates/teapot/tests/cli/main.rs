@@ -175,6 +175,8 @@ mod oob;
 mod oob_domain;
 // bn-a4rr: oob status|mint|poll|show|export, the engine binding.
 mod oob_binding;
+// bn-2c0uw: templates list.
+mod templates;
 // bn-283t: the blind checks end to end.
 mod oob_blind;
 // bn-gg3q: every field of an interaction, server to store to show.

@@ -2880,6 +2880,11 @@ const TRIAL: &[(&str, &str)] = &[
         "upstream.override.clear",
         "bot-protection: its other steps need Chromium; m6_5_override.rs runs `list` as printed and `clear` on an override it made",
     ),
+    // No guide topic until templates can run (bn-1cegq).
+    (
+        "templates.list",
+        "none yet: templates.rs runs it on a checkout",
+    ),
     ("oob.status", "oob"),
     ("oob.mint", "oob"),
     ("oob.poll", "oob"),

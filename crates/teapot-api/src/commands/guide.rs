@@ -1579,6 +1579,22 @@ pub const TOPICS: &[Topic] = &[
             ),
         ],
     },
+    // bn-2c0uw: templates list; bn-1cegq writes the whole recipe once they run.
+    Topic {
+        name: "templates",
+        title: "Nuclei templates: what of a collection teapot supports",
+        summary: "list the templates of your own checkout, and why teapot does not support the others",
+        steps: &[
+            step(
+                "Count what teapot supports of your checkout, and why it does not support the rest (it only lists them: no template can be run yet)",
+                "teapot templates list ./nuclei-templates",
+            ),
+            step(
+                "Read which ones those are, with what exactly is not supported in each",
+                "teapot templates list ./nuclei-templates --unsupported",
+            ),
+        ],
+    },
     // M6 (notes/m6-layout.md): one topic under its owner’s slot.
     // bn-2ytv: `http2`.
     Topic {

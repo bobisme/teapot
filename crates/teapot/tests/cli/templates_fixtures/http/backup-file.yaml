@@ -1,0 +1,18 @@
+id: lab-backup-file
+info:
+  name: Lab - backup of a configuration file
+  author: teapot
+  severity: medium
+  tags: lab,exposure
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/{{name}}.bak"
+    payloads:
+      name: helpers/names.txt
+    matchers-condition: and
+    matchers:
+      - type: word
+        words: ["[database]"]
+      - type: status
+        status: [200]
