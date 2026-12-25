@@ -80,6 +80,9 @@ mod h2_client;
 mod h2_driver;
 #[path = "lab/h2_gate_lanes.rs"]
 mod h2_gate_lanes;
+// bn-2f35r: the memory bound of an upstream connection, with two clients.
+#[path = "lab/h2_memory.rs"]
+mod h2_memory;
 #[path = "lab/h2_race.rs"]
 mod h2_race;
 #[path = "lab/h2_relay_open.rs"]

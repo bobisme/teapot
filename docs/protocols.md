@@ -54,6 +54,36 @@ not add up to that, and quiet times are not saved up for later.
 
 Resets have a limit of their own, `proxy.h2-max-resets-per-second` (100).
 
+## Slow clients on a shared HTTP/2 connection
+
+Requests to one host share an HTTP/2 connection, also those of different
+clients. teapot keeps at most 16 MiB of response DATA for one such connection,
+or one stream window if that is more. A stream's credit goes back to the server
+when teapot hands a piece on to the client; the piece counts towards the 16 MiB
+until the client has it.
+
+For proxied requests the stream window is 65535 bytes, and 100 responses that
+nobody reads stay below the bound. `proxy.h2-initial-window-bytes` applies to
+connections from clients and to replays, not to proxied requests.
+
+With larger windows, responses that are read slowly or not at all can fill the
+bound, and the server can then send nothing for the others. Two rules keep the
+others going. While the bound holds credit back, the unread bytes and the open
+window of a stream together get no larger than its share of the bound. And when
+a response has waited 10 s in which the server could not send even one frame,
+teapot ends the response with the most unread bytes. Its flow is `interrupted`,
+has the tag `h2-slow-client`, and its error says that the client read too
+slowly. A paused download that keeps nobody waiting is not ended by this rule.
+
+The requests of a race are released together, and nobody reads their responses
+before that. So the connection of a race, which nothing else uses, has room for a
+whole stream window for each request, up to 64 MiB: ten requests with windows of
+6 MiB fit. A server that answers early can fill that with a larger race. If it
+then waits for its responses to go out before it reads on, teapot ends the race
+after 1 s, releases nothing and says so. A smaller
+`proxy.h2-initial-window-bytes` avoids that. With the default window the largest
+race, 100 requests, needs at most 6.3 MiB.
+
 ## Compressed WebSocket messages
 
 A browser offers `permessage-deflate` on every WebSocket. Teapot sends that

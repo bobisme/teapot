@@ -11,13 +11,15 @@ use std::fmt;
 use std::future::{Future, pending, poll_fn};
 use std::io;
 use std::pin::{Pin, pin};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
 use asupersync::Cx;
 use asupersync::bytes::Bytes;
 use asupersync::http::h2::connection::{CLIENT_PREFACE, ReceivedFrame, RstStreamRateLimit};
-use asupersync::http::h2::frame::{ContinuationFrame, PingFrame};
+use asupersync::http::h2::frame::{ContinuationFrame, PingFrame, WindowUpdateFrame};
 use asupersync::http::h2::{
     Connection, ConnectionState, ErrorCode, Frame, H2Error, Header, Settings,
 };
@@ -598,6 +600,55 @@ impl BoundedStreaming {
     }
 }
 
+/// The least that one connection may store and have promised to its peer.
+pub(crate) const RECEIVE_BOUND: u64 = 16 * 1024 * 1024;
+/// The most that the early responses of a race may take.
+pub(crate) const RACE_BOUND: u64 = 64 * 1024 * 1024;
+/// Connection credit goes out in steps of at least this much, unless the peer
+/// has less than one frame left.
+const CREDIT_STEP: u64 = 32 * 1024;
+pub(crate) const FRAME: u64 = 16 * 1024;
+
+/// bn-2f35r: the memory bound of one connection's received DATA.
+///
+/// What consumers have not taken yet, and the connection credit the peer still
+/// has, stay together within `bound`. Below it, credit goes back when DATA
+/// arrives, so a slow stream does not stop the others; at it, only when a
+/// consumer takes DATA. The protocol core gives credit back on arrival; its
+/// connection updates are taken out of the output here and paid out as the
+/// bound allows.
+struct ReceiveBudget {
+    bound: u64,
+    /// Bytes that consumers have not taken yet, counted by the adapter.
+    stored: Arc<AtomicUsize>,
+    /// The DATA frame just read, which the adapter has not counted yet.
+    arriving: u64,
+    /// Connection credit the peer has.
+    out: u64,
+    /// Credit the core gave back that has not gone out.
+    owed: u64,
+}
+
+impl ReceiveBudget {
+    /// The credit to send now, if any.
+    fn payable(&self) -> Option<u32> {
+        let stored = self.stored.load(Ordering::SeqCst) as u64;
+        let used = stored
+            .saturating_add(self.arriving)
+            .saturating_add(self.out);
+        let credit = self.owed.min(self.bound.saturating_sub(used));
+        (credit > 0 && (credit == self.owed || credit >= CREDIT_STEP || self.out < FRAME))
+            .then(|| u32::try_from(credit).unwrap_or(u32::MAX >> 1))
+    }
+
+    fn pay(&mut self) -> Option<Frame> {
+        let credit = self.payable()?;
+        self.owed -= u64::from(credit);
+        self.out += u64::from(credit);
+        Some(Frame::WindowUpdate(WindowUpdateFrame::new(0, credit)))
+    }
+}
+
 /// One deterministic owner of an HTTP/2 connection and supplied stream.
 #[allow(
     clippy::struct_excessive_bools,
@@ -617,6 +668,7 @@ pub struct Driver<S, R = NoopRecorder, G = AllowAll> {
     header_block: Option<HeaderBuilder>,
     field_decoder: Option<FieldDecoder>,
     literal_output: Option<(u32, Bytes)>,
+    receive_budget: Option<ReceiveBudget>,
     continuations: VecDeque<Frame>,
     overhead: Overhead,
     peer_input: PeerInput,
@@ -705,6 +757,7 @@ where
             header_block: None,
             field_decoder: None,
             literal_output: None,
+            receive_budget: None,
             continuations: VecDeque::new(),
             overhead: Overhead::new(runtime_now()),
             peer_input: PeerInput::default(),
@@ -935,6 +988,73 @@ where
                 write_timeout: None,
             });
         }
+    }
+
+    /// Bounds the received DATA of this connection ([`ReceiveBudget`]).
+    /// `stored` counts what the adapter keeps. Call before the handshake.
+    pub(crate) fn bound_received_data(&mut self, stored: Arc<AtomicUsize>) {
+        self.receive_budget = Some(ReceiveBudget {
+            bound: RECEIVE_BOUND.max(u64::from(self.limits.initial_window_bytes)),
+            stored,
+            arriving: 0,
+            out: 65_535,
+            owed: 0,
+        });
+    }
+
+    /// Makes room for the early responses of a race of `requests`, which nobody
+    /// can read before its release: a whole window for each, up to
+    /// [`RACE_BOUND`].
+    ///
+    /// The bound stays like that for the rest of the connection. It is the
+    /// race's own (`Connector::negotiate_h2_race`): never pooled, and no
+    /// proxied request uses it.
+    pub(crate) fn make_room_for_race(&mut self, requests: usize) {
+        if let Some(budget) = &mut self.receive_budget {
+            // The connection's first window on top, so that credit is still out
+            // when all windows are used up: then nothing holds the peer back.
+            let room = u64::from(self.limits.initial_window_bytes)
+                .saturating_mul(requests as u64)
+                .saturating_add(65_535);
+            budget.bound = budget.bound.max(room.min(RACE_BOUND));
+        }
+    }
+
+    /// Sends connection credit that the bound held back, once consumers have
+    /// taken enough. The adapter has counted every DATA event it was given.
+    pub(crate) async fn return_connection_credit(&mut self) -> Result<(), DriverError> {
+        let Some(budget) = &mut self.receive_budget else {
+            return Ok(());
+        };
+        budget.arriving = 0;
+        if self.terminated || !self.started || budget.payable().is_none() {
+            return Ok(());
+        }
+        self.flush_with(None, None).await
+    }
+
+    /// Whether the bound holds back credit that the peer needs: it cannot send
+    /// one whole frame. With more than that out, the peer could have sent.
+    pub(crate) fn withholds_credit(&self) -> bool {
+        self.receive_budget
+            .as_ref()
+            .is_some_and(|budget| budget.owed > 0 && budget.out < FRAME)
+    }
+
+    /// The bound, while it holds back any connection credit.
+    pub(crate) fn holding_bound(&self) -> Option<u64> {
+        self.receive_budget
+            .as_ref()
+            .filter(|budget| budget.owed > 0)
+            .map(|budget| budget.bound)
+    }
+
+    /// What the peer may send on this stream, as far as the stream's own
+    /// window goes.
+    pub(crate) fn receive_window(&self, stream_id: u32) -> u64 {
+        self.connection.stream(stream_id).map_or(0, |stream| {
+            u64::from(stream.recv_window().max(0).unsigned_abs())
+        })
     }
 
     pub(crate) fn preserve_field_bytes(&mut self) {
@@ -1936,6 +2056,21 @@ where
     }
 
     fn pre_process_limits(&mut self, decoded: &DecodedFrame) -> Option<(ErrorCode, String)> {
+        if let Some(budget) = &mut self.receive_budget {
+            budget.arriving = 0;
+            if let Frame::Data(data) = &decoded.frame {
+                // The core does not know which of its credit was held back.
+                let len = u64::from(data.flow_controlled_len);
+                let Some(left) = budget.out.checked_sub(len) else {
+                    return Some((
+                        ErrorCode::FlowControlError,
+                        "data exceeds connection flow control window".to_owned(),
+                    ));
+                };
+                budget.out = left;
+                budget.arriving = data.data.len() as u64;
+            }
+        }
         if self.is_overhead(&decoded.frame) {
             let limit = self.limits.max_overhead_frames;
             if !self.overhead.count(runtime_now(), limit) {
@@ -2293,7 +2428,19 @@ where
         if let Some(frame) = self.continuations.pop_front() {
             return Some(frame);
         }
-        let mut frame = self.connection.next_frame()?;
+        let mut frame = loop {
+            let budget = &mut self.receive_budget;
+            match (self.connection.next_frame(), budget) {
+                (Some(Frame::WindowUpdate(update)), Some(budget)) if update.stream_id == 0 => {
+                    budget.owed += u64::from(update.increment);
+                    if let Some(credit) = budget.pay() {
+                        break credit;
+                    }
+                }
+                (Some(frame), _) => break frame,
+                (None, budget) => return budget.as_mut()?.pay(),
+            }
+        };
         if let Frame::Headers(head) = &mut frame
             && self
                 .literal_output

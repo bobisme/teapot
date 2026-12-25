@@ -93,6 +93,7 @@ use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
 use asupersync::Cx;
@@ -575,6 +576,10 @@ enum Cause {
     Upstream(String),
     Cancelled,
 }
+
+/// bn-2f35r: tag of a flow whose response teapot ended because its client read
+/// too slowly while others waited for the same connection to the server.
+const SLOW_CLIENT_TAG: &str = "h2-slow-client";
 
 /// After an exchange.
 enum Next {
@@ -2284,6 +2289,9 @@ where
         let (reason, tag) = match failure {
             // bn-23vf: the gate refused the connection's I/O.
             h2_wire::Failure::SandboxGate => return self.sandbox_gate_cut(fl),
+            h2_wire::Failure::SlowClient => {
+                return Self::gave_way(self.cx, self.ctx.relay.capture_give_up, fl).await;
+            }
             error @ h2_wire::Failure::Unprocessed { .. } => {
                 (error.to_string(), Some("h2-unprocessed"))
             }
@@ -2309,6 +2317,24 @@ where
         }
         fl.cause = Cause::Upstream(reason.clone());
         abort(&reason, 502, "Bad Gateway")
+    }
+
+    /// bn-2f35r: this response had to give way to others on its connection to
+    /// the server, because its client read too slowly.
+    async fn gave_way(cx: &Cx, give_up: Duration, fl: &mut Flight<D::Stream>) -> Input {
+        Self::capture(
+            cx,
+            give_up,
+            fl,
+            CaptureEvent::Tag(SLOW_CLIENT_TAG.to_owned()),
+        )
+        .await;
+        fl.cause = Cause::TimedOut(TimeoutKind::Idle);
+        abort(
+            &h2_wire::Failure::SlowClient.to_string(),
+            502,
+            "Bad Gateway",
+        )
     }
 
     async fn send_h2(
@@ -2384,7 +2410,12 @@ where
 
     fn upstream_timeout(&self, fl: &mut Flight<D::Stream>) -> Input {
         fl.cause = Cause::TimedOut(TimeoutKind::Upstream);
-        let text = if fl.resp_head_seen && fl.event_stream {
+        let now = self.cx.now();
+        let starved = fl.h2_leg.as_ref().and_then(|leg| leg.stream.starved(now));
+        let text = if let Some(starved) = starved.filter(|_| fl.resp_head_seen) {
+            // bn-2f35r: the server could not send, so do not blame it for that.
+            format!("the response got no more data in time: {starved}")
+        } else if fl.resp_head_seen && fl.event_stream {
             format!(
                 "the event stream sent nothing for {} s",
                 secs(self.ctx.streaming.event_stream_idle.unwrap_or_default())
@@ -2553,8 +2584,20 @@ where
                     }
                     let limit = self.settings().idle_timeout;
                     let now = self.cx.now();
-                    let write = self.write_client(&bytes);
-                    match asupersync::time::timeout(now, limit, write).await {
+                    let leg = fl.h2_leg.as_ref();
+                    let write = unless_gave_way(leg, self.write_client(&bytes));
+                    let write = match asupersync::time::timeout(now, limit, write).await {
+                        Ok(None) => {
+                            fl.client_failed = true;
+                            follow = Some(
+                                Self::gave_way(self.cx, self.ctx.relay.capture_give_up, fl).await,
+                            );
+                            continue;
+                        }
+                        Ok(Some(write)) => Ok(write),
+                        Err(elapsed) => Err(elapsed),
+                    };
+                    match write {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) if is_cancelled(&e) => cancelled_write(fl, &mut cut)?,
                         // bn-23vf: the gate refused the write to the
@@ -4029,6 +4072,25 @@ fn body_timeout<St>(fl: &mut Flight<St>, limit: Duration) -> Input {
         reason: format!("{text} (`idle-timeout-secs`)"),
         reply: Some(local_reply::body_timeout(&text, fl.job.is_some())),
     }
+}
+
+/// `write` to the client, or `None` when the response it belongs to had to
+/// give way first (bn-2f35r).
+async fn unless_gave_way<T>(
+    leg: Option<&upstream_h2::Leg>,
+    write: impl Future<Output = T>,
+) -> Option<T> {
+    let Some(leg) = leg else {
+        return Some(write.await);
+    };
+    let (mut write, mut gave_way) = (std::pin::pin!(write), std::pin::pin!(leg.stream.gave_way()));
+    std::future::poll_fn(|task| {
+        if let Poll::Ready(done) = write.as_mut().poll(task) {
+            return Poll::Ready(Some(done));
+        }
+        gave_way.as_mut().poll(task).map(|()| None)
+    })
+    .await
 }
 
 /// `Input::Abort` with a local reply of `status`.

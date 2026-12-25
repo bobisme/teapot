@@ -2069,7 +2069,13 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 .await
             {
                 Err(stop) => break Read::Stopped(stop),
-                Ok(Err(_)) => break Read::Unknown("HTTP/2 response timed out".to_owned()),
+                Ok(Err(_)) => {
+                    let timed_out = "HTTP/2 response timed out";
+                    break Read::Unknown(stream.starved(cx.now()).map_or_else(
+                        || timed_out.to_owned(),
+                        |starved| format!("{timed_out}: {starved}"),
+                    ));
+                }
                 Ok(Ok(event)) => event,
             };
             if matches!(event, h2::ResponseEvent::Interim(_)) {

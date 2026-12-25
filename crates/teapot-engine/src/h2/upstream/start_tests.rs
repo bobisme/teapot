@@ -223,6 +223,49 @@ async fn request(
     (sends, auth)
 }
 
+/// The gate and the budget that admit a test's requests.
+pub(super) struct Admissions {
+    gate: Gate,
+    allocator: Allocator,
+    stop: StopController,
+}
+
+impl Admissions {
+    pub(super) fn new(dir: &std::path::Path) -> Self {
+        let pass = dir.join("h2-start.pass.toml");
+        std::fs::write(&pass, PASS).expect("write");
+        std::fs::set_permissions(&pass, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let clock: SharedClock = Arc::new(Noon);
+        let gate = Gate::bound(
+            hallpass::load(&pass).expect("load"),
+            GateSettings::default(),
+            clock.clone(),
+        );
+        gate.scope().replace(only(&["/*"]));
+        let stop = StopController::new(gate.clone(), clock.clone());
+        let spender = Arc::new(StateDirSpender(hallpass::StateDir::new(dir.join("state"))));
+        let allocator = Allocator::with(&gate, &stop, &clock, spender, SpendOn::Caller);
+        Self {
+            gate,
+            allocator,
+            stop,
+        }
+    }
+
+    pub(super) async fn request(&self, cx: &Cx, path: &str) -> (Request, Authorization) {
+        request(cx, &self.gate, &self.allocator, path).await
+    }
+
+    pub(super) fn race_ticket(&self) -> Ticket {
+        let work = Work::new(WorkKind::Replay, "race");
+        self.stop.admit(work).expect("ticket")
+    }
+}
+
+pub(super) fn noon() -> SharedClock {
+    Arc::new(Noon)
+}
+
 /// What the tests drive: a connection to a script, in scope for every path.
 struct Rig {
     gate: Gate,
@@ -234,22 +277,17 @@ struct Rig {
 
 impl Rig {
     fn new(cx: &Cx, dir: &std::path::Path) -> Self {
-        let clock: SharedClock = Arc::new(Noon);
-        let gate = Gate::bound(
-            hallpass::load(&dir.join("h2-start.pass.toml")).expect("load"),
-            GateSettings::default(),
-            clock.clone(),
-        );
-        gate.scope().replace(only(&["/*"]));
-        let stop = StopController::new(gate.clone(), clock.clone());
-        let spender = Arc::new(StateDirSpender(hallpass::StateDir::new(dir.join("state"))));
-        let allocator = Allocator::with(&gate, &stop, &clock, spender, SpendOn::Caller);
+        let Admissions {
+            gate,
+            allocator,
+            stop,
+        } = Admissions::new(dir);
         let wire = Script::default();
         for settings in [SettingsFrame::new(Vec::new()), SettingsFrame::ack()] {
             let raw = crate::h2::raw::encode(&Frame::Settings(settings)).expect("SETTINGS");
             locked(&wire.0).input.extend(raw.bytes().iter());
         }
-        let conn = Connection::spawn(cx, wire.clone(), Limits::default(), clock, SHORT * 20)
+        let conn = Connection::spawn(cx, wire.clone(), Limits::default(), noon(), SHORT * 20)
             .expect("owner");
         Self {
             gate,
@@ -271,9 +309,6 @@ where
     Fut: Future<Output = ()> + Send + 'static,
 {
     let dir = tempfile::tempdir().expect("tempdir");
-    let pass = dir.path().join("h2-start.pass.toml");
-    std::fs::write(&pass, PASS).expect("write");
-    std::fs::set_permissions(&pass, std::fs::Permissions::from_mode(0o600)).expect("chmod");
     let lab = teapot_lab::driver::Lab::new("h2-start").workers(2);
     lab.run(7, move |cx| async move {
         let rig = Rig::new(&cx, dir.path());

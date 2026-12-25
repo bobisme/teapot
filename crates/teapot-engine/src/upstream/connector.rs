@@ -169,6 +169,8 @@ pub struct ConnectorSettings {
     pub pool: PoolLimits,
     /// The immutable demo-only egress boundary. Disabled for ordinary engines.
     pub demo_egress: DemoEgressPolicy,
+    /// The limits of its HTTP/2 connections.
+    pub h2: H2Limits,
 }
 
 impl Default for ConnectorSettings {
@@ -180,6 +182,7 @@ impl Default for ConnectorSettings {
             max_candidates: DEFAULT_MAX_CANDIDATES,
             pool: PoolLimits::default(),
             demo_egress: DemoEgressPolicy::default(),
+            h2: H2Limits::default(),
         }
     }
 }
@@ -1321,8 +1324,8 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
                 h2_pool: Pool::new(parts.clock.clone(), parts.settings.pool),
                 h2_dials: std::array::from_fn(|_| asupersync::sync::Semaphore::new(1)),
                 clock: parts.clock,
+                h2_limits: parts.settings.h2,
                 settings: parts.settings,
-                h2_limits: H2Limits::default(),
                 proxy: None,
             },
             choice: Arc::default(),

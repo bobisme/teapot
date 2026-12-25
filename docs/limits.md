@@ -657,6 +657,16 @@ connecting counts as started. It can be sent until the shutdown cuts it
   Deterministic labs validate their effective seed and reject interfering
   runtime overrides. See [Plan §5.4](../notes/plan.md#54-threads-and-the-async-boundary),
   [Plan §12](../notes/plan.md#12-risks) and the [lab driver](../crates/teapot-lab/src/driver.rs).
+- Requests of different clients to one host share an upstream HTTP/2
+  connection, and teapot bounds the response DATA it keeps for it
+  (`bn-2f35r`, [Slow clients](protocols.md#slow-clients-on-a-shared-http2-connection)).
+  With stream windows above about 160 KiB, clients that do not read can fill
+  that bound. A client can so delay the responses of another client by 10 s at a
+  time, again and again, and the response that is then ended can be the other
+  client's, when that one has the most unread bytes. A client that keeps
+  reading slowly can delay the others until its streams have used up their open
+  windows. The window of 65535 bytes that proxied requests use is too small for
+  any of this.
 - The HTTP/1 parser and output escaping have fuzz and regression coverage.
   Pinned asupersync and frankentui are pre-1.0 dependencies. The pinned stable
   Rust toolchain and the pinned frankentui fork avoid relying on upstream

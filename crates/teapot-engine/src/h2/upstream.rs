@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::future::{Future, poll_fn};
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
@@ -21,7 +21,7 @@ use teapot_core::codec::{body::End, event::Event as CodecEvent, framing::Framing
 use teapot_core::flow::Headers;
 
 use super::driver::{
-    AllowAll, ConnectionEnd, DeadlineKind, Driver, DriverError, Event, Evidence, Limits,
+    AllowAll, ConnectionEnd, DeadlineKind, Driver, DriverError, Event, Evidence, FRAME, Limits,
     RecordError, Recorder, StreamEnd,
 };
 use super::raw::{Direction, RawFrame};
@@ -38,10 +38,24 @@ use crate::upstream::pool::PoolKey;
 const QUEUE_CAPACITY: usize = 128;
 const MAX_QUEUED_EVENTS: usize = 16;
 const SEND_CHUNK: usize = 16 * 1024;
+/// The most DATA one [`ResponseEvent::Data`] carries.
+const RECEIVE_PIECE: usize = 64 * 1024;
+/// How long a response waits for DATA that the connection's memory bound keeps
+/// from it, before the largest unread response gives way ([`Owner::relieve`]).
+/// Well below the 60 s after which readers and writers give up by default.
+const STARVED: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const RACE_READY_MAX_FRAMES: u64 = 4_096;
 const RACE_READY_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const RACE_READY_TIMEOUT: Duration = Duration::from_secs(1);
+/// Why a staged race ends when its early responses fill the bound (bn-2f35r).
+const RACE_FILLED: &str = "the responses that came before the race was released filled the \
+     memory teapot gives one connection, and the server did not go on; a smaller \
+     proxy.h2-initial-window-bytes avoids that";
+/// Added to the reason when the PING had no answer while the bound was full.
+const RACE_FILLED_THEN: &str = "; at that time the responses that came before the release \
+     filled the memory teapot gives one connection, which a smaller \
+     proxy.h2-initial-window-bytes avoids";
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Failure {
@@ -81,6 +95,13 @@ pub(crate) enum Failure {
     Withheld(String),
     #[error("{0}")]
     Invalid(&'static str),
+    /// bn-2f35r: this response gave way to others of its connection
+    /// ([`Owner::relieve`]). Not the server's doing.
+    #[error(
+        "teapot ended this response: its client read too slowly, and its unread bytes kept other requests on the same connection to the server waiting for {} s",
+        STARVED.as_secs()
+    )]
+    SlowClient,
     /// bn-23vf: the browser's sandbox gate refused the connection's I/O
     /// (`crate::browser::gate`; the driver's [`Driver::gate_cut`]).
     #[error(
@@ -364,27 +385,138 @@ impl ResponseEvent {
     }
 }
 
+/// One response on its way from the owner to its consumer.
 #[derive(Default)]
 struct Inbox {
     events: Mutex<VecDeque<ResponseEvent>>,
     closed: AtomicBool,
+    /// Bytes the consumer took and the owner has not credited to the stream
+    /// yet. Not only when it is done with them: with a window of one piece the
+    /// server would wait for the client at each piece. The connection's bound
+    /// counts them until then (`held`).
     credit: AtomicUsize,
+    /// Bytes in `events` and in the piece the consumer works on. Changed only
+    /// with `events` locked.
+    held: AtomicUsize,
+    /// The DATA of the last event, which the consumer still works on.
+    taken: AtomicUsize,
+    memory: Memory,
+    /// The consumer asked for an event and there was none.
+    waiting: AtomicBool,
+    /// Whether the bound keeps, or kept, DATA from the waiting consumer; until
+    /// DATA comes. [`NOT_STARVED`], [`STARVED_NOW`], or when it ended. Only the
+    /// owner writes it.
+    starved: AtomicU64,
+    /// When the consumer last finished a piece, or the stream was asked for.
+    read_at: AtomicU64,
+    /// The owner ended it early ([`Owner::relieve`]).
+    cut: AtomicBool,
+    cut_signal: Notify,
+}
+
+/// Values of [`Inbox::starved`]; any other is a time in nanoseconds.
+const NOT_STARVED: u64 = 0;
+const STARVED_NOW: u64 = u64::MAX;
+
+/// The memory state that one connection's streams share (bn-2f35r).
+#[derive(Clone, Default)]
+struct Memory {
+    /// Received bytes that the consumers have not finished with: the sum of
+    /// `held` over the inboxes. The driver's bound reads it.
+    stored: Arc<AtomicUsize>,
+    /// The bound holds back credit that the peer needs. A consumer that begins
+    /// to wait then wakes the owner, which times the wait.
+    short: Arc<AtomicBool>,
 }
 
 impl Inbox {
+    fn new(memory: &Memory, now: Time) -> Arc<Self> {
+        Arc::new(Self {
+            memory: memory.clone(),
+            read_at: AtomicU64::new(now.as_nanos()),
+            ..Self::default()
+        })
+    }
+
+    /// Bytes that wait in `events`: what ending this response frees at once.
+    fn unread(&self) -> usize {
+        Self::unread_in(&self.lock())
+    }
+
+    fn unread_in(events: &VecDeque<ResponseEvent>) -> usize {
+        events
+            .iter()
+            .map(|event| match event {
+                ResponseEvent::Data(data) => data.len(),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// Drops what the consumer has not read; it gets `failure` instead.
+    fn cut(&self, failure: Failure) {
+        let mut events = self.lock();
+        let unread = Self::unread_in(&events);
+        events.clear();
+        events.push_back(ResponseEvent::End(Err(failure)));
+        self.held.fetch_sub(unread, Ordering::AcqRel);
+        self.memory.stored.fetch_sub(unread, Ordering::AcqRel);
+        drop(events);
+        self.cut.store(true, Ordering::Release);
+        self.cut_signal.notify_waiters();
+    }
+
+    /// The consumer is gone: nothing is kept for it any more.
+    fn close(&self) {
+        let mut events = self.lock();
+        self.closed.store(true, Ordering::Release);
+        events.clear();
+        let held = self.held.swap(0, Ordering::AcqRel);
+        self.memory.stored.fetch_sub(held, Ordering::AcqRel);
+        drop(events);
+    }
+
+    /// The consumer is done with `bytes` that it took before.
+    fn consumed(&self, bytes: usize, now: Time) {
+        let _events = self.lock();
+        self.read_at.store(now.as_nanos(), Ordering::Release);
+        self.held.fetch_sub(bytes, Ordering::AcqRel);
+        self.memory.stored.fetch_sub(bytes, Ordering::SeqCst);
+    }
+
+    /// The server can send again. What it could not send before is still not
+    /// its fault, so the time is kept.
+    fn not_starved_since(&self, now: Time) {
+        if self.starved.load(Ordering::Acquire) == STARVED_NOW {
+            let now = now.as_nanos().clamp(NOT_STARVED + 1, STARVED_NOW - 1);
+            self.starved.store(now, Ordering::Release);
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, VecDeque<ResponseEvent>> {
         locked(&self.events)
     }
 
     fn push(&self, event: ResponseEvent) -> bool {
         let mut events = self.lock();
-        if let ResponseEvent::Data(data) = &event
-            && let Some(ResponseEvent::Data(last)) = events.back_mut()
-        {
-            last.extend_from_slice(data);
-            return true;
-        }
-        if events.len() >= MAX_QUEUED_EVENTS && !matches!(event, ResponseEvent::End(_)) {
+        if let ResponseEvent::Data(data) = &event {
+            // Bounded by the stream's window and the connection's budget.
+            if self.closed.load(Ordering::Acquire) {
+                return true;
+            }
+            self.held.fetch_add(data.len(), Ordering::AcqRel);
+            self.memory.stored.fetch_add(data.len(), Ordering::AcqRel);
+            if !data.is_empty() {
+                self.waiting.store(false, Ordering::SeqCst);
+                self.starved.store(NOT_STARVED, Ordering::Release);
+            }
+            if let Some(ResponseEvent::Data(last)) = events.back_mut()
+                && last.len() + data.len() <= RECEIVE_PIECE
+            {
+                last.extend_from_slice(data);
+                return true;
+            }
+        } else if events.len() >= MAX_QUEUED_EVENTS && !matches!(event, ResponseEvent::End(_)) {
             return false;
         }
         events.push_back(event);
@@ -678,6 +810,8 @@ enum RacePhase {
 struct RaceSettlement {
     ready: Option<oneshot::Sender<Result<RaceReady, Failure>>>,
     streams: usize,
+    /// Requests may have gone out.
+    staged: bool,
     phase: RacePhase,
 }
 
@@ -686,6 +820,7 @@ impl RaceSettlement {
         Self {
             ready: Some(ready),
             streams,
+            staged: false,
             phase: RacePhase::BeforeRelease,
         }
     }
@@ -862,6 +997,7 @@ pub(crate) struct Connection {
 /// admitting streams, and why.
 struct Retired {
     draining: AtomicBool,
+    memory: Memory,
     /// The sandbox-gate ticket the owner runs under (bn-3a3c): an owner
     /// that ended without retiring was dropped, and with its ticket revoked
     /// that was the gate's drain (bn-23vf).
@@ -896,8 +1032,10 @@ impl Connection {
         // bn-3a3c: a connection started by a browser listener's gated task
         // stops with that task's sandbox-gate ticket.
         let ticket = crate::browser::gate::current_ticket();
+        let memory = Memory::default();
         let retired = Arc::new(Retired {
             draining: AtomicBool::new(false),
+            memory: memory.clone(),
             ticket: ticket.clone(),
             gate_cut: AtomicBool::new(false),
         });
@@ -910,6 +1048,7 @@ impl Connection {
                 };
                 let mut driver = Driver::client(io, limits, clock, recorder, AllowAll);
                 driver.enable_bounded_streaming();
+                driver.bound_received_data(memory.stored.clone());
                 driver.preserve_field_bytes();
                 driver.set_bounded_write_timeout(WRITE_TIMEOUT);
                 Box::pin(
@@ -918,6 +1057,8 @@ impl Connection {
                         receiver,
                         waiting: VecDeque::new(),
                         streams: BTreeMap::new(),
+                        finished: Vec::new(),
+                        memory,
                         uploads: VecDeque::new(),
                         retired: owner_retired,
                         idle,
@@ -964,7 +1105,7 @@ impl Connection {
         }
         #[cfg(any(test, feature = "test-hooks"))]
         open_pause::at(cx, open_pause::Phase::Send).await;
-        let inbox = Arc::new(Inbox::default());
+        let inbox = Inbox::new(&self.retired.memory, cx.now());
         let sent = SentState::default();
         let (ready, mut stream_id) = oneshot::channel();
         let (signal, events) = mpsc::channel(1);
@@ -1065,7 +1206,7 @@ impl Connection {
         let mut streams = Vec::with_capacity(requests.len());
         let mut pending = Vec::with_capacity(requests.len());
         for (request, auth) in requests {
-            let inbox = Arc::new(Inbox::default());
+            let inbox = Inbox::new(&self.retired.memory, cx.now());
             let sent = SentState::default();
             let (signal, events) = mpsc::channel(1);
             streams.push(ResponseStream {
@@ -1191,7 +1332,17 @@ impl ResponseStream {
         self.open_failure.take()
     }
 
+    /// The next event. Asking for it says that the consumer is done with the
+    /// one before, for example that the client took its bytes, so they no
+    /// longer count towards the connection's bound.
     pub async fn next(&mut self, cx: &Cx) -> ResponseEvent {
+        let taken = self.inbox.taken.swap(0, Ordering::AcqRel);
+        if taken > 0 {
+            self.inbox.consumed(taken, cx.now());
+            if self.inbox.memory.short.load(Ordering::SeqCst) {
+                let _ = self.conn.commands.try_send(Command::Wake);
+            }
+        }
         if let Some(failure) = self.take_open_failure() {
             return ResponseEvent::End(Err(failure));
         }
@@ -1199,10 +1350,18 @@ impl ResponseStream {
             let event = self.inbox.lock().pop_front();
             if let Some(event) = event {
                 if let ResponseEvent::Data(data) = &event {
+                    self.inbox.taken.store(data.len(), Ordering::Release);
                     self.inbox.credit.fetch_add(data.len(), Ordering::AcqRel);
                     let _ = self.conn.commands.try_send(Command::Wake);
                 }
                 return event;
+            }
+            // Both sides write, then read the other's flag, so either the
+            // owner sees this wait or this sees that it has to say so.
+            if !self.inbox.waiting.swap(true, Ordering::SeqCst)
+                && self.inbox.memory.short.load(Ordering::SeqCst)
+            {
+                let _ = self.conn.commands.try_send(Command::Wake);
             }
             if self.events.recv(cx).await.is_err() {
                 return ResponseEvent::End(Err(Failure::Unknown("connection closed".to_owned())));
@@ -1211,9 +1370,43 @@ impl ResponseStream {
     }
 }
 
+impl ResponseStream {
+    /// Why no DATA has come, if unread responses of the same connection held
+    /// all the memory it may use since the last of it: for an error that would
+    /// else say that the server sent nothing. If that is over, it says since
+    /// when, so the server answers for that time and no more, be it 50 s or 1.
+    pub fn starved(&self, now: Time) -> Option<String> {
+        let held = "other responses on the same connection to the server, which were read \
+                    too slowly, held all the memory teapot gives that connection";
+        match self.inbox.starved.load(Ordering::Acquire) {
+            NOT_STARVED => None,
+            STARVED_NOW => Some(held.to_owned()),
+            ended => {
+                let since = now.as_nanos().saturating_sub(ended) / 1_000_000_000;
+                Some(format!(
+                    "{held} until {since} s ago, and the server sent nothing since then"
+                ))
+            }
+        }
+    }
+
+    /// Ends when this response had to give way to others
+    /// ([`Failure::SlowClient`]), for a consumer that is busy with a piece.
+    pub async fn gave_way(&self) {
+        loop {
+            let mut signal = pin!(self.inbox.cut_signal.notified());
+            signal.as_mut().enable();
+            if self.inbox.cut.load(Ordering::Acquire) {
+                return;
+            }
+            signal.await;
+        }
+    }
+}
+
 impl Drop for ResponseStream {
     fn drop(&mut self) {
-        self.inbox.closed.store(true, Ordering::Release);
+        self.inbox.close();
         let _ = self.conn.commands.try_send(Command::Wake);
     }
 }
@@ -1226,6 +1419,8 @@ struct Active {
     upload: Option<Upload>,
     local_ended: bool,
     response: Validator,
+    /// Since when the bound has kept DATA from its waiting consumer.
+    starved_since: Option<Time>,
 }
 
 impl Active {
@@ -1241,6 +1436,10 @@ struct Owner<S> {
     receiver: mpsc::Receiver<Command>,
     waiting: VecDeque<Box<Opening>>,
     streams: BTreeMap<u32, Active>,
+    /// Responses the server is done with, whole or cut short, that are not
+    /// read to the end yet.
+    finished: Vec<Arc<Inbox>>,
+    memory: Memory,
     uploads: VecDeque<u32>,
     /// Shared with [`Connection`].
     retired: Arc<Retired>,
@@ -1311,12 +1510,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
         loop {
             self.discard_cancelled().await?;
             self.release_consumed().await?;
+            let relief = self.relieve(cx.now()).await?;
             let opened = self.open_pending(cx).await?;
             let upload_progress = self.upload_one(cx).await?;
             if self.retired.draining.load(Ordering::Acquire) && self.streams.is_empty() {
                 return Ok(());
             }
-            let input = self.input(cx, opened || upload_progress).await?;
+            let input = self.input(cx, opened || upload_progress, relief).await?;
             match input {
                 Some(Input::Command(Some(Command::Open(open)))) => {
                     if self.waiting.len() == QUEUE_CAPACITY
@@ -1350,15 +1550,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
         &mut self,
         cx: &Cx,
         upload_progress: bool,
+        relief: Option<Time>,
     ) -> Result<Option<Input>, DriverError> {
         let deadline = self
             .streams
             .is_empty()
             .then_some((self.idle, DeadlineKind::Idle));
+        let mut relief = relief.map(|at| Box::pin(asupersync::time::sleep_until(at)));
         let mut work = pin!(poll_fn(|task| {
             if let Poll::Ready(cmd) = self.receiver.poll_recv(cx, task) {
                 Poll::Ready(Some(Input::Command(cmd.ok())))
-            } else if upload_progress {
+            } else if upload_progress
+                || relief
+                    .as_mut()
+                    .is_some_and(|relief| relief.as_mut().poll(task).is_ready())
+            {
                 Poll::Ready(None)
             } else {
                 Poll::Pending
@@ -1385,14 +1591,139 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
         Ok(())
     }
 
+    /// Gives credit back for what consumers took: to the connection as far as
+    /// its bound allows, and to each stream.
+    ///
+    /// While the bound holds connection credit back, a stream gets credit only
+    /// up to its share of the bound: its unread bytes and its open window stay
+    /// within it. Without that, a server that prefers the streams of slow
+    /// clients would give them every byte that comes free, and a response that
+    /// waits would get nothing for as long as they read a little. As it is,
+    /// they use up what is left of their windows, and then the rest is for the
+    /// others.
+    ///
+    /// Credit kept back stays in the inbox, and no stream is stuck without it.
+    /// With unread bytes, the consumer's next read wakes this task. With none,
+    /// the window is open by a share, which is at least one frame.
     async fn release_consumed(&mut self) -> Result<(), DriverError> {
+        self.finished
+            .retain(|inbox| inbox.held.load(Ordering::Acquire) > 0);
+        self.driver.return_connection_credit().await?;
+        let share = self.driver.holding_bound().map(|bound| {
+            // The server is done with these; what they hold is nobody's share.
+            let finished: usize = self
+                .finished
+                .iter()
+                .map(|inbox| inbox.held.load(Ordering::Acquire))
+                .sum();
+            (bound.saturating_sub(finished as u64) / self.streams.len().max(1) as u64).max(FRAME)
+        });
         for (&id, stream) in &self.streams {
-            let consumed = stream.inbox.credit.swap(0, Ordering::AcqRel);
-            if let Ok(credit) = u32::try_from(consumed)
+            let mut credit = stream.inbox.credit.load(Ordering::Acquire);
+            if let Some(share) = share
                 && credit != 0
             {
-                self.driver.release_receive_capacity(id, credit).await?;
+                let used = stream.inbox.unread() as u64 + self.driver.receive_window(id);
+                let room = share.saturating_sub(used);
+                credit = credit.min(usize::try_from(room).unwrap_or(usize::MAX));
             }
+            if let Ok(amount) = u32::try_from(credit)
+                && amount != 0
+            {
+                stream.inbox.credit.fetch_sub(credit, Ordering::AcqRel);
+                self.driver.release_receive_capacity(id, amount).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The way out when unread responses use up the memory bound (bn-2f35r):
+    /// once a response was starved for [`STARVED`], the one with the most
+    /// unread bytes ends. Returns when to look again.
+    ///
+    /// A response is starved while its consumer waits, its own window is open,
+    /// and the bound holds back credit with less than one frame of it out, all
+    /// without a break. With more out, the server could have sent, so nothing
+    /// here keeps the response waiting. A response whose server has nothing to
+    /// say yet (an event stream, a long poll) looks the same as a starved one,
+    /// and is one: with no credit the server could not send it an event either.
+    async fn relieve(&mut self, now: Time) -> Result<Option<Time>, DriverError> {
+        let mut short = self.driver.withholds_credit();
+        let was_short = self.memory.short.swap(short, Ordering::SeqCst);
+        if short && !was_short {
+            // A consumer that finished a piece before it saw the flag did not
+            // wake this task.
+            self.driver.return_connection_credit().await?;
+            short = self.driver.withholds_credit();
+            self.memory.short.store(short, Ordering::SeqCst);
+        }
+        let mut first: Option<Time> = None;
+        for (&id, stream) in &mut self.streams {
+            if short
+                && stream.response.head_seen()
+                && stream.inbox.waiting.load(Ordering::SeqCst)
+                && self.driver.receive_window(id) > 0
+            {
+                stream.inbox.starved.store(STARVED_NOW, Ordering::Release);
+                let since = *stream.starved_since.get_or_insert(now);
+                first = Some(first.map_or(since, |first| first.min(since)));
+            } else {
+                stream.starved_since = None;
+                stream.inbox.not_starved_since(now);
+            }
+        }
+        let Some(due) = first.map(|first| first + STARVED) else {
+            return Ok(None);
+        };
+        if now < due {
+            return Ok(Some(due));
+        }
+        self.end_largest_unread().await?;
+        self.driver.return_connection_credit().await?;
+        // Everyone waits anew: what this freed may be enough.
+        let short = self.driver.withholds_credit();
+        self.memory.short.store(short, Ordering::SeqCst);
+        for stream in self.streams.values_mut() {
+            stream.starved_since = stream.starved_since.filter(|_| short).map(|_| now);
+            if !short {
+                stream.inbox.not_starved_since(now);
+            }
+        }
+        Ok(short.then(|| now + STARVED))
+    }
+
+    /// Ends the response with the most unread bytes, at a tie the one that was
+    /// read longest ago. One the server is done with only if no other frees a
+    /// frame: its client can still have all of it.
+    async fn end_largest_unread(&mut self) -> Result<(), DriverError> {
+        let rank = |inbox: &Inbox| {
+            let read_at = inbox.read_at.load(Ordering::Acquire);
+            (inbox.unread(), std::cmp::Reverse(read_at))
+        };
+        let running = self
+            .streams
+            .iter()
+            .map(|(&id, stream)| (rank(&stream.inbox), id))
+            .filter(|((unread, _), _)| *unread >= SEND_CHUNK)
+            .max();
+        if let Some(((unread, _), id)) = running {
+            tracing::info!(stream_id = id, unread, "ended a response read too slowly");
+            self.driver.reset_stream(id, ErrorCode::Cancel).await?;
+            if let Some(stream) = self.remove(id) {
+                stream.inbox.cut(Failure::SlowClient);
+                let _ = stream.signal.try_send(());
+            }
+        } else if let Some(inbox) = self
+            .finished
+            .iter()
+            .filter(|inbox| inbox.unread() > 0)
+            .max_by_key(|inbox| rank(inbox))
+        {
+            tracing::info!(
+                unread = inbox.unread(),
+                "ended a received response read too slowly"
+            );
+            inbox.cut(Failure::SlowClient);
         }
         Ok(())
     }
@@ -1531,6 +1862,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
                         upload,
                         local_ended: end,
                         response: Validator::new(method),
+                        starved_since: None,
                     },
                 );
                 if self
@@ -1649,6 +1981,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
             ),
         );
         let result = operation.await;
+        if settlement.staged {
+            // However it ended: the connection was this race's alone.
+            self.retire();
+        }
         match result {
             Err(stop) => {
                 let release_started = settlement.cancel(cx, Failure::Stopped(Box::new(stop)));
@@ -1689,6 +2025,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
             }
             Ok(Ok(Ok(()))) => Ok(()),
         }
+    }
+
+    /// Ends a staged race before its release: no request was complete.
+    async fn withdraw_race(
+        &mut self,
+        cx: &Cx,
+        ids: &[u32],
+        settlement: &mut RaceSettlement,
+        reason: String,
+    ) -> Result<(), DriverError> {
+        for id in ids {
+            if self.streams.contains_key(id) {
+                self.driver.reset_stream(*id, ErrorCode::Cancel).await?;
+                self.remove(*id);
+            }
+        }
+        self.retire();
+        settlement.send(cx, Err(Failure::Withheld(reason)));
+        Ok(())
     }
 
     #[allow(
@@ -1777,6 +2132,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
             }
         }
 
+        settlement.staged = true;
+        self.driver.make_room_for_race(n);
         let mut staged = Vec::with_capacity(n);
         let mut ids = Vec::with_capacity(n);
         let mut clearance_leases = Vec::with_capacity(n);
@@ -1834,6 +2191,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
                     upload: None,
                     local_ended: false,
                     response: Validator::new(method),
+                    starved_since: None,
                 },
             );
             ids.push(id);
@@ -1843,7 +2201,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
 
         // Bodies are complete input here. Drive peer flow-control frames if
         // a body exhausts its stream window, but never emit END_STREAM.
+        //
+        // bn-2f35r: nobody reads the responses before the release, so early
+        // ones of a large race can fill even its own bound. That alone ends nothing: flow control does
+        // not hold up WINDOW_UPDATE and PING, and a server that cannot send
+        // DATA may turn to the uploads just then. One that waits until its
+        // response is out never does, so it gets as long as for the PING.
         for (id, body, _) in &mut staged {
+            let mut filled_since = None;
             while !body.is_empty() {
                 let n = self
                     .driver
@@ -1851,7 +2216,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
                     .min(SEND_CHUNK)
                     .min(body.len());
                 if n == 0 {
-                    let event = self.driver.next_event().await?;
+                    let event = if self.driver.withholds_credit() {
+                        let since = *filled_since.get_or_insert_with(|| cx.now());
+                        let next = self.driver.next_event();
+                        let limit = since + RACE_READY_TIMEOUT;
+                        let Ok(event) = asupersync::time::timeout_at(limit, next).await else {
+                            let reason = RACE_FILLED.to_owned();
+                            return self.withdraw_race(cx, &ids, settlement, reason).await;
+                        };
+                        event?
+                    } else {
+                        self.driver.next_event().await?
+                    };
                     self.on_peer(event).await?;
                     if !self.streams.contains_key(id) {
                         settlement.send(
@@ -1866,6 +2242,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
                 }
                 let bytes = body.split_to(n);
                 self.driver.send_data(*id, bytes, false).await?;
+                filled_since = None;
             }
         }
 
@@ -1903,17 +2280,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
         let ready_deadline = cx.now() + RACE_READY_TIMEOUT;
         let readiness_ping = self.driver.send_readiness_ping().await?;
         let readiness_failure = loop {
-            let event = match asupersync::time::timeout_at(ready_deadline, self.driver.next_event())
-                .await
-            {
-                Ok(event) => event?,
-                Err(_) => {
-                    break Some(format!(
-                        "peer did not acknowledge the race readiness barrier within {} ms",
-                        RACE_READY_TIMEOUT.as_millis()
-                    ));
-                }
+            let next = self.driver.next_event();
+            let Ok(event) = asupersync::time::timeout_at(ready_deadline, next).await else {
+                // Flow control does not hold up a PING, but a server may not
+                // get to it while it cannot send: name both.
+                let filled = if self.driver.withholds_credit() {
+                    RACE_FILLED_THEN
+                } else {
+                    ""
+                };
+                break Some(format!(
+                    "peer did not acknowledge the race readiness barrier within {} ms{filled}",
+                    RACE_READY_TIMEOUT.as_millis()
+                ));
             };
+            let event = event?;
             if event.is_none() {
                 break Some("the peer closed before the race readiness barrier".to_owned());
             }
@@ -1936,15 +2317,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
             }
         };
         if let Some(reason) = readiness_failure {
-            for id in ids.iter().copied() {
-                if self.streams.contains_key(&id) {
-                    self.driver.reset_stream(id, ErrorCode::Cancel).await?;
-                    self.remove(id);
-                }
-            }
-            self.retire();
-            settlement.send(cx, Err(Failure::Withheld(reason)));
-            return Ok(());
+            return self.withdraw_race(cx, &ids, settlement, reason).await;
         }
         let stopped = ids.iter().find_map(|id| {
             self.streams
@@ -2161,7 +2534,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
     fn remove(&mut self, id: u32) -> Option<Active> {
         self.uploads.retain(|queued| *queued != id);
         self.driver.recorder_mut().by_id.remove(&id);
-        self.streams.remove(&id)
+        let stream = self.streams.remove(&id)?;
+        self.finished.push(stream.inbox.clone());
+        Some(stream)
     }
 
     async fn on_peer(&mut self, event: Option<Event>) -> Result<(), DriverError> {
@@ -2205,6 +2580,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
                 let Some(stream) = self.streams.get_mut(&id) else {
                     return Ok(());
                 };
+                if !bytes.is_empty() {
+                    stream.starved_since = None;
+                }
                 (
                     id,
                     stream
@@ -2304,6 +2682,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
     }
 }
 
+#[cfg(test)]
+mod memory_tests;
 #[cfg(test)]
 mod start_tests;
 

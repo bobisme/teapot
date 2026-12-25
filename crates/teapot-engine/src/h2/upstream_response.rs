@@ -29,6 +29,10 @@ impl Validator {
         }
     }
 
+    pub const fn head_seen(&self) -> bool {
+        self.head_seen
+    }
+
     pub fn data(&mut self, len: usize) -> Result<(), &'static str> {
         if !self.head_seen || self.trailers.is_some() {
             return Err("unexpected HTTP/2 response DATA");
