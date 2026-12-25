@@ -21,6 +21,9 @@ teapot needs that and which other ways were tried.
 - A shape may name a signature scheme twice, because Safari does. That is from
   wreq-util 3.0.0-rc.14, where every Safari profile has `rsa_pss_rsae_sha384`
   twice. We have not captured a hello of Safari.
+- The answer to Chrome's extension 4832 (server padding, an experiment of
+  BoringSSL's that no specification names) is ignored. It must have as many bytes as
+  the hello asked for, and what they are does not matter: so does BoringSSL's client.
 - Nothing in teapot sets a shape yet. `the_hello_is_the_one_of_the_published_rustls`
   (teapot-engine, `tls/client_config.rs`) holds teapot's own hello to the bytes
   recorded with rustls from crates.io.
@@ -58,6 +61,19 @@ just check-all
 never rewrite or force-push one: teapot's commits are pinned to it. A change to the
 fork is a new commit on top, then `pin`. If a commit does not apply, `move` stops
 there; resolve it as in any cherry-pick.
+
+For another commit on the same release, the release need not run again. Its results
+are kept in `~/.cache/teapot-rustls-suite/tag-0.23.49.results` (not in `/var/tmp`,
+which is cleaned after 30 days):
+
+```sh
+just rustls-fork suite ~/src/rustls /var/tmp/teapot-<bone>/fork.results
+just rustls-fork compare ~/.cache/teapot-rustls-suite/tag-0.23.49.results /var/tmp/teapot-<bone>/fork.results
+```
+
+They are from Rust 1.100.0, OpenSSL 4.1.1, Go 1.26.4 and btls-sys 0.5.6. With another
+version of one of these, or without the file, run `test`, and keep its
+`target/fork-test/release.results` there.
 
 `test` takes about 40 minutes on a busy machine. It runs the steps of rustls's CI
 that need no network, and BoringSSL's protocol tests (BoGo):

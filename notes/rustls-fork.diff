@@ -2,7 +2,7 @@ All of the difference between rustls and the fork teapot is built with.
 Made by `just rustls-fork pin`, compared with the fork by `just package-check`.
 
 rustls v/0.23.49 is b2228364e2f5165f81be82d9d1e8f871a22cf190
-the fork is 16825f14702e9c5dc8efea0b3b187711f129cacb
+the fork is e04121cf5685e76043e11cc480b889805ae3e11f
 
 diff --git a/README.md b/README.md
 index 94a7405654cb97c8d18809f3368f158651ddfc9d..364f4a7478091da62e969824137295d049a91e2b 100644
@@ -17,10 +17,10 @@ index 94a7405654cb97c8d18809f3368f158651ddfc9d..364f4a7478091da62e969824137295d0
  </p>
 diff --git a/TEAPOT.md b/TEAPOT.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..b1823d06006a80644aefc024ee792da21f60a142
+index 0000000000000000000000000000000000000000..ff2bf1f8a0db333da377c47d2d53c44bff1572ea
 --- /dev/null
 +++ b/TEAPOT.md
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,55 @@
 +# This is teapot's fork of rustls
 +
 +It is not rustls, and the rustls project has nothing to do with it. Report
@@ -46,7 +46,9 @@ index 0000000000000000000000000000000000000000..b1823d06006a80644aefc024ee792da2
 +- a shape that would break a hello is an error, and that hello is not sent;
 +- application settings (ALPS) and the record size limit (RFC 8449) work if the
 +  shape offers them. A server's settings can be read once its `Finished` is
-+  verified. They cannot be used together with early data.
++  verified. They cannot be used together with early data;
++- the answer to server padding (4832, an experiment of BoringSSL's) must have the
++  length that the shape asks for, and is otherwise ignored.
 +
 +Which browser sends what is not in here. teapot knows that.
 +
@@ -315,10 +317,10 @@ index 5f2b4df3c1f8158c874fb2866c97a74628811e1e..a48c87adc1b4b1e4f5a6931defd6d2a3
  
 diff --git a/rustls/src/client/shape.rs b/rustls/src/client/shape.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..b98006429bdeb7570d886fef0945ab7e73735551
+index 0000000000000000000000000000000000000000..552e99f8041d7fca8b377e61644ab49bb9103708
 --- /dev/null
 +++ b/rustls/src/client/shape.rs
-@@ -0,0 +1,645 @@
+@@ -0,0 +1,680 @@
 +//! teapot: a `ClientHello` whose shape the caller gives, and what follows from
 +//! offering more than rustls itself would.
 +//!
@@ -401,8 +403,9 @@ index 0000000000000000000000000000000000000000..b98006429bdeb7570d886fef0945ab7e
 +];
 +
 +/// What a server may answer in `EncryptedExtensions`. Ignored: groups, which are
-+/// for later connections, ECH retry configurations for GREASE, and the trust
-+/// anchors the server has other certificates for.
++/// for later connections, ECH retry configurations for GREASE, the trust anchors
++/// the server has other certificates for, and server padding of the right length
++/// ([`ClientConfig::check_server_padding`]).
 +pub(super) const TLS13_ENCRYPTED_EXTENSIONS: &[ExtensionType] = &[
 +    ExtensionType::ServerName,
 +    ExtensionType::EllipticCurves,
@@ -411,6 +414,7 @@ index 0000000000000000000000000000000000000000..b98006429bdeb7570d886fef0945ab7e
 +    ExtensionType::EarlyData,
 +    ExtensionType::ApplicationSettings,
 +    ExtensionType::EncryptedClientHello,
++    ExtensionType::ServerPadding,
 +    TRUST_ANCHORS,
 +];
 +
@@ -879,6 +883,39 @@ index 0000000000000000000000000000000000000000..b98006429bdeb7570d886fef0945ab7e
 +        Ok(())
 +    }
 +
++    /// Server padding: BoringSSL's experiment with larger handshakes, which Chrome
++    /// takes part in. The hello asks for a number of bytes, and a server that knows
++    /// the extension answers with as many, also with none for zero. They mean nothing.
++    /// As in BoringSSL, their number must be right and what they are does not matter.
++    pub(super) fn check_server_padding(
++        &self,
++        common: &mut CommonState,
++        answers: &ServerExtensions<'_>,
++    ) -> Result<(), Error> {
++        let (Some(shape), Some(padding)) = (&self.client_hello_shape, &answers.server_padding)
++        else {
++            return Ok(());
++        };
++        let typ = ExtensionType::ServerPadding;
++        let asked_for = shape
++            .body(typ)
++            .flatten()
++            .and_then(|body| body.try_into().ok())
++            .map(u16::from_be_bytes);
++        match asked_for {
++            Some(size) if padding.bytes().len() == usize::from(size) => Ok(()),
++            Some(_) => Err(common.send_fatal_alert(
++                AlertDescription::DecodeError,
++                PeerMisbehaved::IllegalServerPadding,
++            )),
++            // The hello asked for something else than a number.
++            None => Err(common.send_fatal_alert(
++                AlertDescription::UnsupportedExtension,
++                PeerIncompatible::UnusableOffer(Offer::Extension(typ.into())),
++            )),
++        }
++    }
++
 +    /// draft-vvv-tls-alps: the server answered with its settings, so the client
 +    /// owes it a message with its own ([`ApplicationSettings::emit`]).
 +    pub(super) fn negotiate_application_settings(
@@ -966,10 +1003,10 @@ index 0000000000000000000000000000000000000000..b98006429bdeb7570d886fef0945ab7e
 +}
 diff --git a/rustls/src/client/shape_test.rs b/rustls/src/client/shape_test.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..4ccd5613be75ab392e4b7abbbb40d9130aba94da
+index 0000000000000000000000000000000000000000..a867bce608a95a81b28c99315c922eef9c6f0780
 --- /dev/null
 +++ b/rustls/src/client/shape_test.rs
-@@ -0,0 +1,2370 @@
+@@ -0,0 +1,2480 @@
 +//! teapot: tests of [`ClientHelloShape`](super::ClientHelloShape).
 +#![cfg(any(feature = "ring", feature = "aws_lc_rs"))]
 +
@@ -998,7 +1035,8 @@ index 0000000000000000000000000000000000000000..4ccd5613be75ab392e4b7abbbb40d913
 +    use crate::crypto::cipher::MessageDecrypter;
 +    use crate::crypto::tls13::OkmBlock;
 +    use crate::enums::{
-+        CertificateCompressionAlgorithm, CipherSuite, ContentType, ProtocolVersion, SignatureScheme,
++        AlertDescription, CertificateCompressionAlgorithm, CipherSuite, ContentType,
++        ProtocolVersion, SignatureScheme,
 +    };
 +    use crate::msgs::base::{Payload, PayloadU16};
 +    use crate::msgs::codec::{Codec, Reader};
@@ -1875,6 +1913,7 @@ index 0000000000000000000000000000000000000000..4ccd5613be75ab392e4b7abbbb40d913
 +            ExtensionType::Cookie.into(),
 +            ExtensionType::ApplicationSettings.into(),
 +            ExtensionType::RecordSizeLimit.into(),
++            SERVER_PADDING,
 +        ] {
 +            let mut shape = shape();
 +            shape
@@ -1952,6 +1991,9 @@ index 0000000000000000000000000000000000000000..4ccd5613be75ab392e4b7abbbb40d913
 +                .extensions
 +                .insert(0, (typ, Some(vec![])));
 +        }
++        shape
++            .extensions
++            .insert(0, (SERVER_PADDING, Some(vec![0, 1])));
 +
 +        for (verifier, calls) in [
 +            (Verifier::refusing_certificates(), 1),
@@ -1965,6 +2007,7 @@ index 0000000000000000000000000000000000000000..4ccd5613be75ab392e4b7abbbb40d913
 +                .send(encrypted_extensions(&[
 +                    (GROUPS, &[0, 2, 0, 0x1d]),
 +                    (TRUST_ANCHORS, b"names"),
++                    (SERVER_PADDING, b"\0"),
 +                ]))
 +                .unwrap();
 +            server
@@ -2639,6 +2682,96 @@ index 0000000000000000000000000000000000000000..4ccd5613be75ab392e4b7abbbb40d913
 +        }
 +    }
 +
++    const SERVER_PADDING: u16 = 4832;
++
++    fn shape_with_server_padding(request: &[u8]) -> ClientHelloShape {
++        let mut shape = shape();
++        shape
++            .extensions
++            .insert(0, (SERVER_PADDING, Some(request.to_vec())));
++        shape
++    }
++
++    /// The hello says how many. BoringSSL's server sends zeros, its client does not
++    /// look at them.
++    #[test]
++    fn server_padding_has_the_length_that_was_asked_for() {
++        for (asked_for, answer, is_right) in [
++            (0_u16, vec![], true),
++            (1, vec![0], true),
++            (1, vec![7], true),
++            (1000, vec![0; 1000], true),
++            (16_000, vec![0; 16_000], true),
++            (0, vec![0], false),
++            (1000, vec![], false),
++            (1000, vec![0; 999], false),
++            (1000, vec![0; 1001], false),
++        ] {
++            let shape = shape_with_server_padding(&asked_for.to_be_bytes());
++            let mut server = FakeServer::new(shape, Verifier::default());
++            let hello = server.tls13_hello(&[]);
++            server.send(hello).unwrap();
++            let sent = server.send(encrypted_extensions(&[(SERVER_PADDING, &answer)]));
++            if is_right {
++                assert_eq!(sent, Ok(()));
++                assert_eq!(server.finish(), Ok(()));
++                assert_eq!(server.verifier.calls(), 2);
++                server.expect_flight(vec![]);
++            } else {
++                assert_eq!(sent, Err(PeerMisbehaved::IllegalServerPadding.into()));
++                assert_eq!(server.alert(), AlertDescription::DecodeError);
++            }
++        }
++    }
++
++    /// Nor is it an answer to a request that is not a number, or that was not made.
++    #[test]
++    fn server_padding_is_refused_in_any_other_place() {
++        let named = unusable(Offer::Extension(SERVER_PADDING));
++
++        for request in [&[][..], &[0], &[0, 0, 0]] {
++            let shape = shape_with_server_padding(request);
++            let mut server = FakeServer::new(shape, Verifier::default());
++            let hello = server.tls13_hello(&[]);
++            server.send(hello).unwrap();
++            assert_eq!(
++                server.send(encrypted_extensions(&[(SERVER_PADDING, b"")])),
++                Err(named.clone())
++            );
++            assert_eq!(server.alert(), AlertDescription::UnsupportedExtension);
++        }
++
++        let asking = shape_with_server_padding(&[0, 0]);
++        let mut server = FakeServer::new(asking.clone(), Verifier::default());
++        let hello = server.tls13_hello(&[(SERVER_PADDING, b"")]);
++        assert_eq!(server.send(hello), Err(named.clone()));
++
++        #[cfg(feature = "tls12")]
++        {
++            let mut server = FakeServer::new(asking.clone(), Verifier::default());
++            let hello = server.hello(0xc02f, &[(SERVER_PADDING, b"")]);
++            assert_eq!(server.send(hello), Err(named.clone()));
++        }
++
++        let mut server = FakeServer::before_certificate(asking, Verifier::default());
++        assert_eq!(
++            server.send(certificates(&[(SERVER_PADDING, b"")], &[])),
++            Err(named)
++        );
++
++        for answer in [&[][..], &[0]] {
++            for shape in [None, Some(shape())] {
++                let mut server = FakeServer::with(shape, Verifier::default());
++                let hello = server.tls13_hello(&[]);
++                server.send(hello).unwrap();
++                assert_eq!(
++                    server.send(encrypted_extensions(&[(SERVER_PADDING, answer)])),
++                    Err(PeerMisbehaved::UnsolicitedEncryptedExtension.into())
++                );
++            }
++        }
++    }
++
 +    const RECORD_SIZE_LIMIT: u16 = 28;
 +
 +    fn shape_with_record_size_limit(limit: u16) -> ClientHelloShape {
@@ -3111,6 +3244,20 @@ index 0000000000000000000000000000000000000000..4ccd5613be75ab392e4b7abbbb40d913
 +            assert_eq!(flight, [ours, finished(&secret, &transcript)].concat());
 +        }
 +
++        /// The alert with which the client gave up, after its keys changed.
++        fn alert(&mut self) -> AlertDescription {
++            let secret = self
++                .secrets
++                .get("CLIENT_HANDSHAKE_TRAFFIC_SECRET")
++                .unwrap();
++            let (_, body) = records_by(&mut self.client)
++                .pop()
++                .unwrap();
++            let alert = decrypt(&secret, 0, body);
++            assert_eq!((alert.len(), alert[0]), (2, 2), "one fatal alert");
++            AlertDescription::from(alert[1])
++        }
++
 +        fn send(&mut self, handshake_message: Vec<u8>) -> Result<(), Error> {
 +            self.transcript
 +                .extend_from_slice(&handshake_message);
@@ -3130,12 +3277,12 @@ index 0000000000000000000000000000000000000000..4ccd5613be75ab392e4b7abbbb40d913
 +                    .into_unencrypted_opaque()
 +                    .encode(),
 +            };
-+            self.client
-+                .read_tls(&mut sent.as_slice())
-+                .unwrap();
-+            self.client
-+                .process_new_packets()
-+                .map(|_| ())
++            let mut sent = sent.as_slice();
++            while !sent.is_empty() {
++                self.client.read_tls(&mut sent).unwrap();
++                self.client.process_new_packets()?;
++            }
++            Ok(())
 +        }
 +    }
 +
@@ -3395,7 +3542,7 @@ index d1a493ea679df545635f3ee4ee7ad1dbde962971..1ee6a9e39331fe31c1a2cf5d6f70866f
          cx.common.kx_state = KxState::Start(skxg);
          let kx = skxg.start()?;
 diff --git a/rustls/src/client/tls13.rs b/rustls/src/client/tls13.rs
-index 44d9744c1b6a845404b3ec751034980aee860270..1e34755d814da934df627b813688cc5126f12cce 100644
+index 44d9744c1b6a845404b3ec751034980aee860270..96f2a160a2c2d0ac12ca68e6ed7e35501d7b536f 100644
 --- a/rustls/src/client/tls13.rs
 +++ b/rustls/src/client/tls13.rs
 @@ -1,3 +1,5 @@
@@ -3412,7 +3559,7 @@ index 44d9744c1b6a845404b3ec751034980aee860270..1e34755d814da934df627b813688cc51
  use crate::check::inappropriate_handshake_message;
  use crate::client::common::{ClientAuthDetails, ClientHelloDetails, ServerCertDetails};
  use crate::client::ech::{self, EchState, EchStatus};
-@@ -575,6 +578,9 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
+@@ -575,7 +578,12 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
          debug!("TLS1.3 encrypted extensions: {exts:?}");
          self.transcript.add_message(&m);
  
@@ -3420,9 +3567,12 @@ index 44d9744c1b6a845404b3ec751034980aee860270..1e34755d814da934df627b813688cc51
 +        self.config
 +            .refuse_unhandled(cx.common, &self.hello, exts, handled)?;
          validate_encrypted_extensions(cx.common, &self.hello, exts)?;
++        self.config
++            .check_server_padding(cx.common, exts)?;
          hs::process_alpn_protocol(
              cx.common,
-@@ -584,6 +590,11 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
+             &self.hello.alpn_protocols,
+@@ -584,6 +592,11 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
                  .map(|protocol| protocol.as_ref()),
              self.config.check_selected_alpn,
          )?;
@@ -3434,7 +3584,7 @@ index 44d9744c1b6a845404b3ec751034980aee860270..1e34755d814da934df627b813688cc51
          hs::process_client_cert_type_extension(
              cx.common,
              &self.config,
-@@ -1081,16 +1092,19 @@ impl State<ClientConnectionData> for ExpectCompressedCertificate {
+@@ -1081,16 +1094,19 @@ impl State<ClientConnectionData> for ExpectCompressedCertificate {
              HandshakePayload::CompressedCertificate
          )?;
  
@@ -3456,7 +3606,7 @@ index 44d9744c1b6a845404b3ec751034980aee860270..1e34755d814da934df627b813688cc51
              ));
          };
  
-@@ -1189,6 +1203,9 @@ impl State<ClientConnectionData> for ExpectCertificate {
+@@ -1189,6 +1205,9 @@ impl State<ClientConnectionData> for ExpectCertificate {
              HandshakePayload::CertificateTls13
          )?;
  
@@ -3466,7 +3616,7 @@ index 44d9744c1b6a845404b3ec751034980aee860270..1e34755d814da934df627b813688cc51
          // This is only non-empty for client auth.
          if !cert_chain.context.0.is_empty() {
              return Err(cx.common.send_fatal_alert(
-@@ -1280,6 +1297,8 @@ impl State<ClientConnectionData> for ExpectCertificateVerify<'_> {
+@@ -1280,6 +1299,8 @@ impl State<ClientConnectionData> for ExpectCertificateVerify<'_> {
              })?;
  
          // 2. Verify their signature on the handshake.
@@ -3475,7 +3625,7 @@ index 44d9744c1b6a845404b3ec751034980aee860270..1e34755d814da934df627b813688cc51
          let handshake_hash = self.transcript.current_hash();
          let sig_verified = self
              .config
-@@ -1463,6 +1482,15 @@ impl State<ClientConnectionData> for ExpectFinished {
+@@ -1463,6 +1484,15 @@ impl State<ClientConnectionData> for ExpectFinished {
  
          let mut flight = HandshakeFlightTls13::new(&mut st.transcript);
  
@@ -3513,7 +3663,7 @@ index 304c6f5de661ffeb525b0f82e9c534e8fba0916e..97837ff84690fb7c9dded2c1297f1d05
          self.alpn_protocol
              .as_ref()
 diff --git a/rustls/src/error.rs b/rustls/src/error.rs
-index 5ae524954fc0b4986714cd4ee80da7a8e95caee5..6c677627f4d061122150fc896fd535e7339a68b1 100644
+index 5ae524954fc0b4986714cd4ee80da7a8e95caee5..11bc3de3a17639991ae07953ec5d8f486b774e5e 100644
 --- a/rustls/src/error.rs
 +++ b/rustls/src/error.rs
 @@ -1,3 +1,5 @@
@@ -3522,16 +3672,17 @@ index 5ae524954fc0b4986714cd4ee80da7a8e95caee5..6c677627f4d061122150fc896fd535e7
  use alloc::format;
  use alloc::string::String;
  use alloc::vec::Vec;
-@@ -312,6 +314,8 @@ pub enum PeerMisbehaved {
+@@ -312,6 +314,9 @@ pub enum PeerMisbehaved {
      TooMuchEarlyDataReceived,
      UnexpectedCleartextExtension,
      UnsolicitedCertExtension,
 +    IllegalApplicationSettings,
 +    IllegalRecordSizeLimit,
++    IllegalServerPadding,
      UnsolicitedEncryptedExtension,
      UnsolicitedSctList,
      UnsolicitedServerHelloExtension,
-@@ -357,6 +361,8 @@ pub enum PeerIncompatible {
+@@ -357,6 +362,8 @@ pub enum PeerIncompatible {
      UncompressedEcPointsRequired,
      UnsolicitedCertificateTypeExtension,
      ServerRejectedEncryptedClientHello(Option<Vec<EchConfigPayload>>),
@@ -3569,7 +3720,7 @@ index 081470b3db26a93276b16181a3f2c21122a7f8bc..bd3e9846af7de73623c494e5615e70d0
      /// Dangerous configuration that should be audited and used with extreme care.
      pub mod danger {
 diff --git a/rustls/src/msgs/enums.rs b/rustls/src/msgs/enums.rs
-index 450c4959e9ccbb3caf23fa7fd94207748cc06929..129c6843224b8a6811c97bb3d0c4889fc793c171 100644
+index 450c4959e9ccbb3caf23fa7fd94207748cc06929..ccfaea156d3d07469f9578e1d5d09134601cdef4 100644
 --- a/rustls/src/msgs/enums.rs
 +++ b/rustls/src/msgs/enums.rs
 @@ -1,3 +1,5 @@
@@ -3586,9 +3737,11 @@ index 450c4959e9ccbb3caf23fa7fd94207748cc06929..129c6843224b8a6811c97bb3d0c4889f
          SessionTicket => 0x0023,
          PreSharedKey => 0x0029,
          EarlyData => 0x002a,
-@@ -142,6 +145,7 @@ enum_builder! {
+@@ -141,7 +144,9 @@ enum_builder! {
+         KeyShare => 0x0033,
          TransportParameters => 0x0039,
          TicketRequest => 0x003a,
++        ServerPadding => 0x12e0,
          NextProtocolNegotiation => 0x3374,
 +        ApplicationSettings => 0x44cd,
          ChannelId => 0x754f,
@@ -3617,7 +3770,7 @@ index 4863677792cb1480014eccc2c25fd36537434989..099b9e85187b7a000c9965f1d15438bc
  
  /// An iterator over borrowed fragments of a payload
 diff --git a/rustls/src/msgs/handshake.rs b/rustls/src/msgs/handshake.rs
-index 63b836af7f7a6c56722726576a642469027ce730..ba8ed975978e5a8aaf429eb3410c726139964b31 100644
+index 63b836af7f7a6c56722726576a642469027ce730..0ff40a482142fd0c5ae2708f20a32b1917d9d336 100644
 --- a/rustls/src/msgs/handshake.rs
 +++ b/rustls/src/msgs/handshake.rs
 @@ -1,3 +1,5 @@
@@ -3683,7 +3836,7 @@ index 63b836af7f7a6c56722726576a642469027ce730..ba8ed975978e5a8aaf429eb3410c7261
          let order = self.used_extensions_in_encoding_order();
  
          if order.is_empty() {
-@@ -1246,6 +1275,14 @@ extension_struct! {
+@@ -1246,6 +1275,18 @@ extension_struct! {
          /// Encrypted inner client hello response (draft-ietf-tls-esni)
          ExtensionType::EncryptedClientHello =>
              pub(crate) encrypted_client_hello_ack: Option<ServerEncryptedClientHello>,
@@ -3695,28 +3848,34 @@ index 63b836af7f7a6c56722726576a642469027ce730..ba8ed975978e5a8aaf429eb3410c7261
 +        /// Application settings (draft-vvv-tls-alps)
 +        ExtensionType::ApplicationSettings =>
 +            pub(crate) application_settings: Option<Payload<'a>>,
++
++        /// Server padding (no specification: an experiment of BoringSSL's)
++        ExtensionType::ServerPadding =>
++            pub(crate) server_padding: Option<Payload<'a>>,
      } + {
          pub(crate) unknown_extensions: BTreeSet<u16>,
      }
-@@ -1271,6 +1308,8 @@ impl ServerExtensions<'_> {
+@@ -1271,6 +1312,9 @@ impl ServerExtensions<'_> {
              early_data_ack,
              ticket_request,
              encrypted_client_hello_ack,
 +            record_size_limit,
 +            application_settings,
++            server_padding,
              unknown_extensions,
          } = self;
          ServerExtensions {
-@@ -1291,6 +1330,8 @@ impl ServerExtensions<'_> {
+@@ -1291,6 +1335,9 @@ impl ServerExtensions<'_> {
              early_data_ack,
              ticket_request,
              encrypted_client_hello_ack,
 +            record_size_limit,
 +            application_settings: application_settings.map(|x| x.into_owned()),
++            server_padding: server_padding.map(|x| x.into_owned()),
              unknown_extensions,
          }
      }
-@@ -1729,6 +1770,9 @@ extension_struct! {
+@@ -1729,6 +1776,9 @@ extension_struct! {
      pub(crate) struct CertificateExtensions<'a> {
          ExtensionType::StatusRequest =>
              pub(crate) status: Option<CertificateStatus<'a>>,
@@ -3726,7 +3885,7 @@ index 63b836af7f7a6c56722726576a642469027ce730..ba8ed975978e5a8aaf429eb3410c7261
      }
  }
  
-@@ -1736,6 +1780,7 @@ impl CertificateExtensions<'_> {
+@@ -1736,6 +1786,7 @@ impl CertificateExtensions<'_> {
      fn into_owned(self) -> CertificateExtensions<'static> {
          CertificateExtensions {
              status: self.status.map(|s| s.into_owned()),
@@ -3734,7 +3893,7 @@ index 63b836af7f7a6c56722726576a642469027ce730..ba8ed975978e5a8aaf429eb3410c7261
          }
      }
  }
-@@ -1751,16 +1796,16 @@ impl<'a> Codec<'a> for CertificateExtensions<'a> {
+@@ -1751,16 +1802,16 @@ impl<'a> Codec<'a> for CertificateExtensions<'a> {
  
      fn read(r: &mut Reader<'a>) -> Result<Self, InvalidMessage> {
          let mut out = Self::default();
@@ -3755,7 +3914,7 @@ index 63b836af7f7a6c56722726576a642469027ce730..ba8ed975978e5a8aaf429eb3410c7261
      }
  }
 diff --git a/rustls/src/msgs/handshake_test.rs b/rustls/src/msgs/handshake_test.rs
-index d40d9ef1837cf36e28fe5fe94cd443b9775d875f..a6d2ff96193a9daacdf0afd1671a552a887de327 100644
+index d40d9ef1837cf36e28fe5fe94cd443b9775d875f..df89651d598c123a0da7030da35a96e22feddf3d 100644
 --- a/rustls/src/msgs/handshake_test.rs
 +++ b/rustls/src/msgs/handshake_test.rs
 @@ -1,3 +1,5 @@
@@ -3764,16 +3923,17 @@ index d40d9ef1837cf36e28fe5fe94cd443b9775d875f..a6d2ff96193a9daacdf0afd1671a552a
  use std::prelude::v1::*;
  use std::{format, println, vec};
  
-@@ -842,6 +844,8 @@ fn sample_server_hello_payload() -> ServerHelloPayload {
+@@ -842,6 +844,9 @@ fn sample_server_hello_payload() -> ServerHelloPayload {
              transport_parameters_draft: None,
              client_certificate_type: Some(CertificateType::RawPublicKey),
              server_certificate_type: Some(CertificateType::RawPublicKey),
 +            record_size_limit: Some(1234),
 +            application_settings: Some(Payload::new(vec![1, 2, 3])),
++            server_padding: Some(Payload::new(vec![0, 0])),
              unknown_extensions: Default::default(),
          }),
      }
-@@ -962,6 +966,7 @@ fn sample_certificate_payload_tls13() -> CertificatePayloadTls13<'static> {
+@@ -962,6 +967,7 @@ fn sample_certificate_payload_tls13() -> CertificatePayloadTls13<'static> {
                  status: Some(CertificateStatus {
                      ocsp_response: PayloadU24::from(Payload::new(vec![1, 2, 3])),
                  }),
