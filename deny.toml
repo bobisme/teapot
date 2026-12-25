@@ -135,4 +135,5 @@ unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # The owner's frankentui fork, pinned by rev in the root Cargo.toml
 # `[patch.crates-io]` (bn-f2qn): ftui-core 0.7.0 plus the probe fix.
-allow-git = ["https://github.com/bobisme/frankentui"]
+# Our fork of rustls, pinned the same way (bn-143a1, notes/rustls-fork.md).
+allow-git = ["https://github.com/bobisme/frankentui", "https://github.com/bobisme/rustls"]

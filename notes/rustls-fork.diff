@@ -1,0 +1,3860 @@
+All of the difference between rustls and the fork teapot is built with.
+Made by `just rustls-fork pin`, compared with the fork by `just package-check`.
+
+rustls v/0.23.49 is b2228364e2f5165f81be82d9d1e8f871a22cf190
+the fork is 16825f14702e9c5dc8efea0b3b187711f129cacb
+
+diff --git a/README.md b/README.md
+index 94a7405654cb97c8d18809f3368f158651ddfc9d..364f4a7478091da62e969824137295d049a91e2b 100644
+--- a/README.md
++++ b/README.md
+@@ -1,3 +1,6 @@
++> **This is not rustls.** It is a branch that [teapot](https://github.com/bobisme/teapot) uses:
++> see [TEAPOT.md](TEAPOT.md). Do not report problems with it to rustls.
++
+ <p align="center">
+   <img width="460" height="300" src="https://raw.githubusercontent.com/rustls/rustls/main/admin/rustls-logo-web.png">
+ </p>
+diff --git a/TEAPOT.md b/TEAPOT.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..b1823d06006a80644aefc024ee792da21f60a142
+--- /dev/null
++++ b/TEAPOT.md
+@@ -0,0 +1,53 @@
++# This is teapot's fork of rustls
++
++It is not rustls, and the rustls project has nothing to do with it. Report
++problems with this branch to [teapot](https://github.com/bobisme/teapot/issues),
++never to rustls. For rustls itself, use <https://github.com/rustls/rustls>.
++
++teapot is a debugging proxy. It sends requests on in the TLS shape of the browser
++they came from, so the client needs to send a `ClientHello` it is given. That is
++all this branch adds: `teapot-X` is rustls's release `v/X` with a few commits on
++top. See them with `git log v/X..teapot-X`.
++
++## What is added
++
++`ClientConfig::client_hello_shape`, with `ClientHelloShape`:
++
++- the cipher suites, the extensions with their order and bodies, and GREASE are
++  sent as given. rustls makes the random, the session id, the server name, the
++  key shares, cookies and tickets, and the shape has only places for them;
++- a server may choose something that was offered and that rustls cannot do. That
++  is always an error, `PeerIncompatible::UnusableOffer`, and it names the thing;
++- what was not offered is refused, also if rustls can do it, with rustls's own
++  error;
++- a shape that would break a hello is an error, and that hello is not sent;
++- application settings (ALPS) and the record size limit (RFC 8449) work if the
++  shape offers them. A server's settings can be read once its `Finished` is
++  verified. They cannot be used together with early data.
++
++Which browser sends what is not in here. teapot knows that.
++
++The rules are in `rustls/src/client/shape.rs`, their tests in `shape_test.rs`.
++Every other file that was changed says so in its first line.
++
++## Without a shape
++
++A connection is rustls's own, with every check it had. What it refused it still
++refuses, but in three cases with another error.
++
++A TLS 1.3 certificate with an extension rustls does not know is now refused one
++step after parsing:
++
++- a message with a second fault may be refused for that one;
++- if the certificate was compressed, the alert is `decode_error` instead of
++  `bad_certificate`.
++
++rustls now knows the extension `record_size_limit`:
++
++- a server that sends one nobody asked for, with a body that is not two bytes,
++  gets `decode_error` for the body instead of `unsupported_extension`.
++
++## Licence
++
++The same as rustls: Apache-2.0, ISC or MIT, at your choice, for the added parts
++too. See `LICENSE`.
+diff --git a/rustls/src/client/builder.rs b/rustls/src/client/builder.rs
+index 0e5800fdd9562ea9abfc441f82ff05d75d5f7e94..129791e3560f540f2d4676e35dd53c2aba18aeed 100644
+--- a/rustls/src/client/builder.rs
++++ b/rustls/src/client/builder.rs
+@@ -1,3 +1,5 @@
++// Changed for teapot: see TEAPOT.md.
++
+ use alloc::vec::Vec;
+ use core::marker::PhantomData;
+ 
+@@ -187,6 +189,7 @@ impl ConfigBuilder<ClientConfig, WantsClientCert> {
+             cert_decompressors: compress::default_cert_decompressors().to_vec(),
+             ech_mode: self.state.client_ech_mode,
+             send_ticket_request: None,
++            client_hello_shape: None,
+         }
+     }
+ }
+diff --git a/rustls/src/client/client_conn.rs b/rustls/src/client/client_conn.rs
+index eef7fe51e2b890a0e40f5d640f81794ae46cb2a2..3b6615ced7ce2621948c1ae06c2472d67a0d7409 100644
+--- a/rustls/src/client/client_conn.rs
++++ b/rustls/src/client/client_conn.rs
+@@ -1,3 +1,5 @@
++// Changed for teapot: see TEAPOT.md.
++
+ use alloc::vec::Vec;
+ use core::marker::PhantomData;
+ use core::ops::{Deref, DerefMut};
+@@ -298,6 +300,12 @@ pub struct ClientConfig {
+     ///
+     /// [RFC 9149]: https://datatracker.ietf.org/doc/html/rfc9149
+     pub send_ticket_request: Option<TicketRequest>,
++
++    /// teapot: sends a `ClientHello` of this shape instead of rustls's own.
++    ///
++    /// It says what is sent, not what is supported: the rest of this configuration
++    /// must be able to handle whatever a server chooses from it.
++    pub client_hello_shape: Option<Arc<super::shape::ClientHelloShape>>,
+ }
+ 
+ /// Desired session ticket counts for the RFC 9149 `ticket_request` extension.
+@@ -939,6 +947,18 @@ mod connection {
+             self.inner.core.data.ech_status
+         }
+ 
++        /// teapot: the settings the server sent for the selected protocol (ALPS).
++        ///
++        /// `None` until its `Finished` is verified: before that, anyone could have
++        /// sent them.
++        pub fn peer_application_settings(&self) -> Option<&[u8]> {
++            self.inner
++                .core
++                .data
++                .peer_application_settings
++                .as_deref()
++        }
++
+         /// Returns the number of TLS1.3 tickets that have been received.
+         pub fn tls13_tickets_received(&self) -> u32 {
+             self.inner.tls13_tickets_received
+@@ -1210,6 +1230,9 @@ impl std::error::Error for EarlyDataError {}
+ pub struct ClientConnectionData {
+     pub(super) early_data: EarlyData,
+     pub(super) ech_status: EchStatus,
++    /// teapot: not to be read before the server's `Finished` is verified.
++    pub(super) unverified_application_settings: Option<super::shape::ApplicationSettings>,
++    pub(super) peer_application_settings: Option<Vec<u8>>,
+ }
+ 
+ impl ClientConnectionData {
+@@ -1217,6 +1240,8 @@ impl ClientConnectionData {
+         Self {
+             early_data: EarlyData::new(),
+             ech_status: EchStatus::NotOffered,
++            unverified_application_settings: None,
++            peer_application_settings: None,
+         }
+     }
+ }
+diff --git a/rustls/src/client/hs.rs b/rustls/src/client/hs.rs
+index 5f2b4df3c1f8158c874fb2866c97a74628811e1e..a48c87adc1b4b1e4f5a6931defd6d2a3710ed553 100644
+--- a/rustls/src/client/hs.rs
++++ b/rustls/src/client/hs.rs
+@@ -1,3 +1,5 @@
++// Changed for teapot: see TEAPOT.md.
++
+ use alloc::borrow::ToOwned;
+ use alloc::boxed::Box;
+ use alloc::vec;
+@@ -6,6 +8,7 @@ use core::ops::Deref;
+ 
+ use pki_types::ServerName;
+ 
++use super::shape::{self, Offer};
+ #[cfg(feature = "tls12")]
+ use super::tls12;
+ use super::{ResolvesClientCert, Tls12Resumption};
+@@ -366,6 +369,19 @@ fn emit_client_hello_for_retry(
+         cipher_suites.push(CipherSuite::TLS_EMPTY_RENEGOTIATION_INFO_SCSV);
+     }
+ 
++    if let Some(shape) = &config.client_hello_shape {
++        shape.apply(
++            config,
++            &mut exts,
++            &mut cipher_suites,
++            retryreq.is_some(),
++            &mut cx.data.ech_status,
++        )?;
++        input.hello.offered_cert_compression = exts
++            .sent_extensions()
++            .contains(&ExtensionType::CompressCertificate);
++    }
++
+     let mut chp_payload = ClientHelloPayload {
+         client_version: ProtocolVersion::TLSv1_2,
+         random: input.random,
+@@ -416,7 +432,7 @@ fn emit_client_hello_for_retry(
+     }
+ 
+     // Note what extensions we sent.
+-    input.hello.sent_extensions = chp_payload.collect_used();
++    input.hello.sent_extensions = chp_payload.sent_extensions();
+     input.hello.offered_cipher_suites = chp_payload.cipher_suites.clone();
+ 
+     let mut chp = HandshakeMessagePayload(HandshakePayload::ClientHello(chp_payload));
+@@ -667,7 +683,11 @@ impl State<ClientConnectionData> for ExpectServerHello {
+ 
+         use crate::ProtocolVersion::{TLSv1_2, TLSv1_3};
+         let config = &self.input.config;
+-        let tls13_supported = config.supports_version(TLSv1_3, cx.common.protocol);
++        let supported = |version: ProtocolVersion| {
++            config.supports_version(version, cx.common.protocol)
++                && config.offered(Offer::Version(version.into())) != Some(false)
++        };
++        let (tls12_supported, tls13_supported) = (supported(TLSv1_2), supported(TLSv1_3));
+ 
+         let server_version = if server_hello.legacy_version == TLSv1_2 {
+             server_hello
+@@ -679,7 +699,7 @@ impl State<ClientConnectionData> for ExpectServerHello {
+ 
+         let version = match server_version {
+             TLSv1_3 if tls13_supported => TLSv1_3,
+-            TLSv1_2 if config.supports_version(TLSv1_2, cx.common.protocol) => {
++            TLSv1_2 if tls12_supported => {
+                 if cx.data.early_data.is_enabled() && cx.common.early_traffic {
+                     // The client must fail with a dedicated error code if the server
+                     // responds with TLS 1.2 when offering 0-RTT.
+@@ -702,9 +722,11 @@ impl State<ClientConnectionData> for ExpectServerHello {
+                     TLSv1_2 | TLSv1_3 => PeerIncompatible::ServerTlsVersionIsDisabledByOurConfig,
+                     _ => PeerIncompatible::ServerDoesNotSupportTls12Or13,
+                 };
+-                return Err(cx
+-                    .common
+-                    .send_fatal_alert(AlertDescription::ProtocolVersion, reason));
++                let offer = Offer::Version(server_version.into());
++                return Err(cx.common.send_fatal_alert(
++                    AlertDescription::ProtocolVersion,
++                    config.unusable(offer, reason),
++                ));
+             }
+         };
+ 
+@@ -717,6 +739,12 @@ impl State<ClientConnectionData> for ExpectServerHello {
+             });
+         }
+ 
++        let handled = match version {
++            TLSv1_3 => shape::TLS13_SERVER_HELLO,
++            _ => shape::TLS12_SERVER_HELLO,
++        };
++        config.refuse_unhandled(cx.common, &self.input.hello, server_hello, handled)?;
++
+         let allowed_unsolicited = [ExtensionType::RenegotiationInfo];
+         if self
+             .input
+@@ -742,6 +770,7 @@ impl State<ClientConnectionData> for ExpectServerHello {
+                     .map(|s| s.as_ref()),
+                 self.input.config.check_selected_alpn,
+             )?;
++            config.negotiate_record_size(cx.common, server_hello, version)?;
+         }
+ 
+         // If ECPointFormats extension is supplied by the server, it must contain
+@@ -764,7 +793,10 @@ impl State<ClientConnectionData> for ExpectServerHello {
+         else {
+             return Err(cx.common.send_fatal_alert(
+                 AlertDescription::HandshakeFailure,
+-                PeerMisbehaved::SelectedUnofferedCipherSuite,
++                config.unusable(
++                    Offer::CipherSuite(server_hello.cipher_suite.into()),
++                    PeerMisbehaved::SelectedUnofferedCipherSuite,
++                ),
+             ));
+         };
+ 
+@@ -915,7 +947,9 @@ impl ExpectServerHelloOrHelloRetryRequest {
+ 
+         // Or asks us to talk a protocol we didn't offer, or doesn't support HRR at all.
+         match hrr.supported_versions {
+-            Some(ProtocolVersion::TLSv1_3) => {
++            Some(version @ ProtocolVersion::TLSv1_3)
++                if config.offered(Offer::Version(version.into())) != Some(false) =>
++            {
+                 cx.common.negotiated_version = Some(ProtocolVersion::TLSv1_3);
+             }
+             _ => {
+@@ -933,7 +967,10 @@ impl ExpectServerHelloOrHelloRetryRequest {
+             return Err({
+                 cx.common.send_fatal_alert(
+                     AlertDescription::IllegalParameter,
+-                    PeerMisbehaved::IllegalHelloRetryRequestWithUnofferedCipherSuite,
++                    config.unusable(
++                        Offer::CipherSuite(hrr.cipher_suite.into()),
++                        PeerMisbehaved::IllegalHelloRetryRequestWithUnofferedCipherSuite,
++                    ),
+                 )
+             });
+         };
+@@ -987,10 +1024,17 @@ impl ExpectServerHelloOrHelloRetryRequest {
+ 
+         let key_shares = match hrr.key_share {
+             Some(group) => {
+-                let Some(skxg) = config.find_kx_group(group, ProtocolVersion::TLSv1_3) else {
++                let offer = Offer::Group(group.into());
++                let Some(skxg) = config
++                    .find_kx_group(group, ProtocolVersion::TLSv1_3)
++                    .filter(|_| config.offered(offer) != Some(false))
++                else {
+                     return Err(cx.common.send_fatal_alert(
+                         AlertDescription::IllegalParameter,
+-                        PeerMisbehaved::IllegalHelloRetryRequestWithUnofferedNamedGroup,
++                        config.unusable(
++                            offer,
++                            PeerMisbehaved::IllegalHelloRetryRequestWithUnofferedNamedGroup,
++                        ),
+                     ));
+                 };
+ 
+diff --git a/rustls/src/client/shape.rs b/rustls/src/client/shape.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b98006429bdeb7570d886fef0945ab7e73735551
+--- /dev/null
++++ b/rustls/src/client/shape.rs
+@@ -0,0 +1,645 @@
++//! teapot: a `ClientHello` whose shape the caller gives, and what follows from
++//! offering more than rustls itself would.
++//!
++//! The caller decides everything a peer can read in the hello except what only
++//! this library can make: the random, the session id, the server name, the key
++//! shares, cookies and tickets. It gives a new shape for every connection, with
++//! its random parts (order, GREASE) already drawn, so a second hello after a
++//! `HelloRetryRequest` repeats them, as RFC 8446 section 4.1.2 asks.
++//!
++//! A server may choose anything that was offered. What this library cannot do
++//! is then [`PeerIncompatible::UnusableOffer`], which names it; nothing is
++//! passed over in silence. The few answers that are read and ignored on purpose
++//! are listed here, with the reason.
++//!
++//! What was not offered is refused, also if this library could do it, with the
++//! error rustls has for that. What was offered is what the bytes sent say: a body
++//! that this depends on is read to its last byte, or the hello is not sent.
++
++use alloc::boxed::Box;
++use alloc::collections::BTreeSet;
++use alloc::format;
++use alloc::vec;
++use alloc::vec::Vec;
++use core::fmt::Display;
++
++use super::common::ClientHelloDetails;
++use super::ech::EchStatus;
++use super::{ClientConfig, Tls12Resumption};
++use crate::common_state::{CommonState, HandshakeFlightTls13};
++use crate::enums::{
++    AlertDescription, CertificateCompressionAlgorithm, CipherSuite, ProtocolVersion,
++    SignatureScheme,
++};
++use crate::error::{Error, InvalidMessage, PeerIncompatible, PeerMisbehaved};
++use crate::msgs::base::Payload;
++use crate::msgs::codec::{Codec, Reader};
++use crate::msgs::enums::{ExtensionType, NamedGroup, PskKeyExchangeMode};
++use crate::msgs::handshake::{
++    CertificatePayloadTls13, ClientExtensions, ClientSessionTicket, HandshakeMessagePayload,
++    HandshakePayload, KeyShareEntry, ProtocolName, ServerExtensions,
++};
++use crate::sync::Arc;
++
++/// What only this library can make: it has the key, the ticket or the cookie that
++/// belongs to it, or verifies the name. A shape has no body for these.
++const OWN: [ExtensionType; 6] = [
++    ExtensionType::ServerName,
++    ExtensionType::KeyShare,
++    ExtensionType::PreSharedKey,
++    ExtensionType::EarlyData,
++    ExtensionType::SessionTicket,
++    ExtensionType::Cookie,
++];
++
++/// Not a variant of its own: rustls treats unknown types with the high bit set
++/// specially in an ECH configuration, and this is one.
++const TRUST_ANCHORS: ExtensionType = ExtensionType::Unknown(0xca34);
++
++/// What a server may answer in a TLS 1.2 `ServerHello`. Ignored: signed
++/// certificate timestamps (no use is made of them) and groups, which some
++/// servers send there against the standard and browsers tolerate.
++pub(super) const TLS12_SERVER_HELLO: &[ExtensionType] = &[
++    ExtensionType::ServerName,
++    ExtensionType::StatusRequest,
++    ExtensionType::EllipticCurves,
++    ExtensionType::ECPointFormats,
++    ExtensionType::ALProtocolNegotiation,
++    ExtensionType::SCT,
++    ExtensionType::ExtendedMasterSecret,
++    ExtensionType::RecordSizeLimit,
++    ExtensionType::SessionTicket,
++    ExtensionType::RenegotiationInfo,
++];
++
++/// What a server may answer in a TLS 1.3 `ServerHello`.
++pub(super) const TLS13_SERVER_HELLO: &[ExtensionType] = &[
++    ExtensionType::PreSharedKey,
++    ExtensionType::SupportedVersions,
++    ExtensionType::KeyShare,
++];
++
++/// What a server may answer in `EncryptedExtensions`. Ignored: groups, which are
++/// for later connections, ECH retry configurations for GREASE, and the trust
++/// anchors the server has other certificates for.
++pub(super) const TLS13_ENCRYPTED_EXTENSIONS: &[ExtensionType] = &[
++    ExtensionType::ServerName,
++    ExtensionType::EllipticCurves,
++    ExtensionType::ALProtocolNegotiation,
++    ExtensionType::RecordSizeLimit,
++    ExtensionType::EarlyData,
++    ExtensionType::ApplicationSettings,
++    ExtensionType::EncryptedClientHello,
++    TRUST_ANCHORS,
++];
++
++/// What is ignored with a TLS 1.3 certificate: timestamps, and the mark that the
++/// certificate was chosen by trust anchor. The certificate is verified as ever.
++const IGNORED_WITH_CERTIFICATE: &[ExtensionType] = &[ExtensionType::SCT, TRUST_ANCHORS];
++
++/// The shape of a `ClientHello` (see [`ClientConfig::client_hello_shape`]).
++///
++/// [`ClientConfig::client_hello_shape`]: crate::ClientConfig::client_hello_shape
++#[derive(Clone, Debug, Default)]
++pub struct ClientHelloShape {
++    /// The cipher suites, as sent.
++    pub cipher_suites: Vec<u16>,
++
++    /// The extensions, in the order sent. `Some` is a body sent as it is.
++    /// `None` is a place for what this library sends there itself; nothing is
++    /// sent when it has nothing. The server name, key shares, tickets, early data
++    /// and cookies can only have a place. `pre_shared_key` must come last, the
++    /// groups must have those of the key shares, and protocols (ALPN) must be those
++    /// of the configuration. No extension comes twice.
++    pub extensions: Vec<(u16, Option<Vec<u8>>)>,
++
++    /// A GREASE entry of one byte before the key shares of the first hello.
++    pub grease_key_share: Option<u16>,
++
++    /// ALPS: the settings to send for each protocol named in that extension, in
++    /// the same order. Not with early data: a server that accepts it does not send
++    /// its settings again, and this library does not keep them.
++    pub application_settings: Vec<(Vec<u8>, Vec<u8>)>,
++}
++
++/// Something a [`ClientHelloShape`] offered, by its number.
++#[allow(missing_docs)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[non_exhaustive]
++pub enum Offer {
++    Version(u16),
++    Extension(u16),
++    CipherSuite(u16),
++    Group(u16),
++    SignatureScheme(u16),
++    CertificateCompression(u16),
++}
++
++/// ALPS was negotiated.
++#[derive(Debug)]
++pub(super) struct ApplicationSettings {
++    ours: Vec<u8>,
++    pub(super) theirs: Vec<u8>,
++}
++
++impl ClientHelloShape {
++    /// Puts this shape on a hello that is otherwise complete.
++    pub(super) fn apply(
++        self: &Arc<Self>,
++        config: &ClientConfig,
++        exts: &mut ClientExtensions<'_>,
++        cipher_suites: &mut Vec<CipherSuite>,
++        is_retry: bool,
++        ech_status: &mut EchStatus,
++    ) -> Result<(), Error> {
++        self.check(config, exts)?;
++
++        *cipher_suites = self
++            .cipher_suites
++            .iter()
++            .map(|suite| CipherSuite::from(*suite))
++            .collect();
++
++        if let (Some(group), false, Some(shares)) =
++            (self.grease_key_share, is_retry, &mut exts.key_shares)
++        {
++            shares.insert(0, KeyShareEntry::new(NamedGroup::from(group), vec![0]));
++        }
++        self.check_key_shares(exts)?;
++
++        // rustls does not ask for a ticket of TLS 1.2 when it has one of TLS 1.3.
++        // Browsers do, and what the hello offers must not depend on that.
++        let has_tls12 = exts
++            .supported_versions
++            .is_some_and(|versions| versions.tls12);
++        if has_tls12 && config.resumption.tls12_resumption == Tls12Resumption::SessionIdOrTickets {
++            exts.session_ticket
++                .get_or_insert(ClientSessionTicket::Request);
++        }
++
++        // With all that this library adds, such as a cookie of the server's.
++        let mut block = Vec::new();
++        exts.encode_as(self, &mut block);
++        if block.len() > usize::from(u16::MAX) {
++            return refuse("has more extensions than fit in a hello");
++        }
++
++        exts.shape = Some(self.clone());
++        if exts
++            .sent_extensions()
++            .contains(&ExtensionType::EncryptedClientHello)
++        {
++            *ech_status = EchStatus::Grease;
++        }
++        Ok(())
++    }
++
++    /// Refuses a shape that would make a hello other than this library believes
++    /// it has sent, or that cannot be written.
++    fn check(&self, config: &ClientConfig, exts: &ClientExtensions<'_>) -> Result<(), Error> {
++        if config.ech_mode.is_some() {
++            return refuse("cannot be used with an ECH mode");
++        }
++
++        let mut seen = BTreeSet::new();
++        for (typ, body) in &self.extensions {
++            let name = ExtensionType::from(*typ);
++            if !seen.insert(*typ) {
++                return refuse(format_args!("has {name:?} twice"));
++            }
++            let Some(body) = body else { continue };
++            if OWN.contains(&name) {
++                return refuse(format_args!("has a body for {name:?}, which is rustls's"));
++            }
++            if body.len() > usize::from(u16::MAX) {
++                return refuse("has an extension that is too long");
++            }
++            if !is_valid(name, body) {
++                return refuse(format_args!("has a wrong body for {name:?}"));
++            }
++        }
++
++        // A cookie must be repeated. Early data goes with the key that encrypts it.
++        let own = exts.collect_used();
++        for (typ, needed_for) in [
++            (ExtensionType::Cookie, ExtensionType::Cookie),
++            (ExtensionType::EarlyData, ExtensionType::EarlyData),
++            (ExtensionType::PreSharedKey, ExtensionType::EarlyData),
++        ] {
++            if own.contains(&needed_for) && self.body(typ).is_none() {
++                return refuse(format_args!("has no place for {typ:?}"));
++            }
++        }
++
++        // This library resumes only with a key share too.
++        let resumes = own.contains(&ExtensionType::PreSharedKey)
++            && self
++                .body(ExtensionType::PreSharedKey)
++                .is_some();
++        let modes = self.list::<PskKeyExchangeMode>(ExtensionType::PSKKeyExchangeModes);
++        if resumes && modes.is_some_and(|modes| !modes.contains(&PskKeyExchangeMode::PSK_DHE_KE)) {
++            return refuse("has pre_shared_key without psk_dhe_ke");
++        }
++
++        // A server's choice is checked against the protocols of the configuration.
++        let alpn = u16::from(ExtensionType::ALProtocolNegotiation);
++        let own_protocols = exts
++            .protocols
++            .as_ref()
++            .map(|protocols| protocols.get_encoding());
++        if self
++            .extensions
++            .iter()
++            .any(|(typ, body)| *typ == alpn && body.is_some() && *body != own_protocols)
++        {
++            return refuse("has other protocols than the configuration");
++        }
++
++        // A server's settings are only for a protocol that was named.
++        let named = self
++            .list::<ProtocolName>(ExtensionType::ApplicationSettings)
++            .unwrap_or_default();
++        let given = self
++            .application_settings
++            .iter()
++            .map(|(protocol, _)| protocol.as_slice());
++        if !named
++            .iter()
++            .map(|name| name.as_ref())
++            .eq(given)
++        {
++            return refuse("has settings for other protocols than it names");
++        }
++        if config.enable_early_data && !self.application_settings.is_empty() {
++            return refuse("has settings, which cannot be used with early data");
++        }
++        // They are sent after their type and length, in a list with a length of two bytes.
++        if self
++            .application_settings
++            .iter()
++            .any(|(_, settings)| 4 + settings.len() > usize::from(u16::MAX))
++        {
++            return refuse("has settings that are too long");
++        }
++
++        let psk = u16::from(ExtensionType::PreSharedKey);
++        let psk_index = self
++            .extensions
++            .iter()
++            .position(|(typ, _)| *typ == psk);
++        if psk_index.is_some_and(|index| index + 1 != self.extensions.len()) {
++            return refuse("has pre_shared_key before another extension");
++        }
++
++        if self.cipher_suites.is_empty() {
++            return refuse("has no cipher suites");
++        }
++        if self.cipher_suites.len() > usize::from(u16::MAX) / 2 {
++            return refuse("has more cipher suites than fit in a hello");
++        }
++        Ok(())
++    }
++
++    /// RFC 8446 section 4.2.8: each key share is for one of the groups, and for
++    /// another one than the others.
++    fn check_key_shares(&self, exts: &ClientExtensions<'_>) -> Result<(), Error> {
++        if !self
++            .extensions
++            .contains(&(ExtensionType::KeyShare.into(), None))
++        {
++            return Ok(()); // none of ours is sent
++        }
++        let own_groups = exts
++            .named_groups
++            .as_deref()
++            .unwrap_or(&[]);
++        let mut seen = BTreeSet::new();
++        for share in exts.key_shares.iter().flatten() {
++            if !seen.insert(u16::from(share.group)) {
++                return refuse(format_args!("has two key shares for {:?}", share.group));
++            }
++            if !self
++                .offers(Offer::Group(share.group.into()))
++                .unwrap_or_else(|| own_groups.contains(&share.group))
++            {
++                return refuse(format_args!(
++                    "has a key share for {:?}, which is not in its groups",
++                    share.group
++                ));
++            }
++        }
++        Ok(())
++    }
++
++    /// Whether a server may choose this. `None` if the shape leaves that to this
++    /// library, so that its own checks decide.
++    fn offers(&self, offer: Offer) -> Option<bool> {
++        Some(match offer {
++            Offer::CipherSuite(suite) => self.cipher_suites.contains(&suite),
++            Offer::Extension(typ) => match self.body(typ.into()) {
++                Some(None) => return None,
++                body => body.is_some(),
++            },
++            Offer::Version(version) => {
++                let versions = self.list::<ProtocolVersion>(ExtensionType::SupportedVersions)?;
++                // A hello without that list offers TLS 1.2 and older.
++                let is_old = version <= u16::from(ProtocolVersion::TLSv1_2);
++                versions.contains(&version.into()) || versions.is_empty() && is_old
++            }
++            Offer::Group(group) => self
++                .list::<NamedGroup>(ExtensionType::EllipticCurves)?
++                .contains(&group.into()),
++            Offer::SignatureScheme(scheme) => self
++                .list::<SignatureScheme>(ExtensionType::SignatureAlgorithms)?
++                .contains(&scheme.into()),
++            Offer::CertificateCompression(alg) => self
++                .list::<CertificateCompressionAlgorithm>(ExtensionType::CompressCertificate)?
++                .contains(&alg.into()),
++        })
++    }
++
++    /// The list sent in extension `typ`: empty if there is none, `None` if this
++    /// library's own is sent.
++    fn list<'a, T>(&'a self, typ: ExtensionType) -> Option<Vec<T>>
++    where
++        Vec<T>: Codec<'a>,
++    {
++        match self.body(typ) {
++            None => Some(Vec::new()),
++            Some(body) => Some(decode(body?).unwrap_or_default()), // `check` has read it
++        }
++    }
++
++    /// What is sent in extension `typ`: `Some(None)` is what this library puts there.
++    fn body(&self, typ: ExtensionType) -> Option<Option<&[u8]>> {
++        self.extensions
++            .iter()
++            .find(|(offered, _)| *offered == u16::from(typ))
++            .map(|(_, body)| body.as_deref())
++    }
++}
++
++fn refuse(why: impl Display) -> Result<(), Error> {
++    Err(Error::General(format!("client_hello_shape {why}")))
++}
++
++/// Whether this can be sent in extension `typ`. What a server may answer depends
++/// on some of them, so those must be right to the last byte.
++fn is_valid(typ: ExtensionType, body: &[u8]) -> bool {
++    match typ {
++        ExtensionType::SupportedVersions => has_no_doubles::<ProtocolVersion>(body),
++        ExtensionType::EllipticCurves => has_no_doubles::<NamedGroup>(body),
++        ExtensionType::CompressCertificate => {
++            has_no_doubles::<CertificateCompressionAlgorithm>(body)
++        }
++        ExtensionType::PSKKeyExchangeModes => has_no_doubles::<PskKeyExchangeMode>(body),
++        ExtensionType::ALProtocolNegotiation | ExtensionType::ApplicationSettings => {
++            has_no_doubles::<ProtocolName>(body)
++        }
++        // Safari sends one of them twice. It is offered all the same.
++        ExtensionType::SignatureAlgorithms => decode::<SignatureScheme>(body).is_some(),
++        ExtensionType::RecordSizeLimit => record_size_limit(body).is_some(),
++        _ => true,
++    }
++}
++
++fn has_no_doubles<'a, T: PartialEq>(body: &'a [u8]) -> bool
++where
++    Vec<T>: Codec<'a>,
++{
++    decode::<T>(body).is_some_and(|list| (0..list.len()).all(|i| !list[..i].contains(&list[i])))
++}
++
++/// The list that is all of `body`. This library allows no empty one.
++fn decode<'a, T>(body: &'a [u8]) -> Option<Vec<T>>
++where
++    Vec<T>: Codec<'a>,
++{
++    let list = Vec::<T>::read(&mut Reader::init(body)).ok()?;
++    (list.get_encoding() == body).then_some(list)
++}
++
++/// RFC 8449 section 4: at least 64, and at most what fits in a record of TLS 1.3.
++fn record_size_limit(body: &[u8]) -> Option<u16> {
++    let limit = u16::from_be_bytes(body.try_into().ok()?);
++    (64..=0x4001)
++        .contains(&limit)
++        .then_some(limit)
++}
++
++impl ClientConfig {
++    /// Whether the hello offered this. `None` without a shape, or if the shape
++    /// leaves that list to this library: then its own checks decide.
++    pub(super) fn offered(&self, offer: Offer) -> Option<bool> {
++        self.client_hello_shape
++            .as_ref()?
++            .offers(offer)
++    }
++
++    /// The error for a server's choice this library cannot use: one that names
++    /// it if the shape offered it, else rustls's own, `other`.
++    pub(super) fn unusable(&self, offer: Offer, other: impl Into<Error>) -> Error {
++        match self.offered(offer) {
++            Some(true) => PeerIncompatible::UnusableOffer(offer).into(),
++            _ => other.into(),
++        }
++    }
++
++    /// Refuses the first of `answers` that was sent in a hello with a shape and
++    /// that is not in `handled`, the answers this library handles in this message.
++    pub(super) fn refuse_unhandled(
++        &self,
++        common: &mut CommonState,
++        hello: &ClientHelloDetails,
++        answers: &ServerExtensions<'_>,
++        handled: &[ExtensionType],
++    ) -> Result<(), Error> {
++        if self.client_hello_shape.is_none() {
++            return Ok(());
++        }
++        for typ in answers.answered() {
++            if !handled.contains(&typ) && hello.sent_extensions.contains(&typ) {
++                return Err(common.send_fatal_alert(
++                    AlertDescription::UnsupportedExtension,
++                    PeerIncompatible::UnusableOffer(Offer::Extension(typ.into())),
++                ));
++            }
++        }
++        Ok(())
++    }
++
++    /// As [`Self::refuse_unhandled`], for the extensions of the certificates. Of its
++    /// own this library sends none that is answered there and unknown here.
++    pub(super) fn refuse_unhandled_with_certificate(
++        &self,
++        common: &mut CommonState,
++        certificates: &CertificatePayloadTls13<'_>,
++    ) -> Result<(), Error> {
++        // rustls does not check this one, because it always asks for it itself.
++        let status = Offer::Extension(ExtensionType::StatusRequest.into());
++        if self.offered(status) == Some(false) && certificates.has_status() {
++            return Err(common.send_fatal_alert(
++                AlertDescription::UnsupportedExtension,
++                PeerMisbehaved::UnsolicitedCertExtension,
++            ));
++        }
++        for typ in certificates.unknown_extensions() {
++            let offer = Offer::Extension(typ.into());
++            if self.offered(offer) != Some(true) {
++                return Err(common.send_fatal_alert(
++                    AlertDescription::DecodeError,
++                    InvalidMessage::UnknownCertificateExtension,
++                ));
++            }
++            if !IGNORED_WITH_CERTIFICATE.contains(&typ) {
++                return Err(common.send_fatal_alert(
++                    AlertDescription::UnsupportedExtension,
++                    PeerIncompatible::UnusableOffer(offer),
++                ));
++            }
++        }
++        Ok(())
++    }
++
++    /// Refuses a signature the shape did not offer or the verifier cannot check.
++    /// It comes before the verifier, not instead of it.
++    pub(super) fn refuse_unusable_signature(
++        &self,
++        common: &mut CommonState,
++        scheme: SignatureScheme,
++    ) -> Result<(), Error> {
++        let offer = Offer::SignatureScheme(scheme.into());
++        let verifiable = || {
++            self.verifier
++                .supported_verify_schemes()
++                .contains(&scheme)
++        };
++        let unoffered = PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme;
++        match self.offered(offer) {
++            None => Ok(()),
++            Some(true) if verifiable() => Ok(()),
++            _ => Err(common.send_fatal_alert(
++                AlertDescription::IllegalParameter,
++                self.unusable(offer, unoffered),
++            )),
++        }
++    }
++
++    /// RFC 8449: once the server answers, its limit holds for what is sent and
++    /// the shape's for what is received.
++    pub(super) fn negotiate_record_size(
++        &self,
++        common: &mut CommonState,
++        answers: &ServerExtensions<'_>,
++        version: ProtocolVersion,
++    ) -> Result<(), Error> {
++        let (Some(shape), Some(theirs)) = (&self.client_hello_shape, answers.record_size_limit)
++        else {
++            return Ok(());
++        };
++        if theirs < 64 {
++            return Err(common.send_fatal_alert(
++                AlertDescription::IllegalParameter,
++                PeerMisbehaved::IllegalRecordSizeLimit,
++            ));
++        }
++        // In TLS 1.3 the limit includes the byte for the content type.
++        let is_tls13 = version == ProtocolVersion::TLSv1_3;
++        common.limit_sent_records(usize::from(theirs) - usize::from(is_tls13));
++        if let Some(ours) = shape
++            .body(ExtensionType::RecordSizeLimit)
++            .flatten()
++            .and_then(record_size_limit)
++        {
++            common
++                .record_layer
++                .limit_received(ours.into(), is_tls13);
++        }
++        Ok(())
++    }
++
++    /// draft-vvv-tls-alps: the server answered with its settings, so the client
++    /// owes it a message with its own ([`ApplicationSettings::emit`]).
++    pub(super) fn negotiate_application_settings(
++        &self,
++        common: &mut CommonState,
++        answers: &ServerExtensions<'_>,
++    ) -> Result<Option<ApplicationSettings>, Error> {
++        let (Some(shape), Some(theirs)) = (&self.client_hello_shape, &answers.application_settings)
++        else {
++            return Ok(None);
++        };
++        // Only for the protocol that was selected, and only if it was named: `check`
++        // has compared these with the names that are sent.
++        let ours = shape
++            .application_settings
++            .iter()
++            .find(|(protocol, _)| Some(protocol.as_slice()) == common.get_alpn_protocol());
++        match ours {
++            Some((_, ours)) => Ok(Some(ApplicationSettings {
++                ours: ours.clone(),
++                theirs: theirs.bytes().to_vec(),
++            })),
++            None => Err(common.send_fatal_alert(
++                AlertDescription::IllegalParameter,
++                PeerMisbehaved::IllegalApplicationSettings,
++            )),
++        }
++    }
++}
++
++impl ApplicationSettings {
++    /// The client's `EncryptedExtensions`: after the server's `Finished`, before
++    /// the client's certificate or `Finished`.
++    pub(super) fn emit(&self, flight: &mut HandshakeFlightTls13<'_>) {
++        let ours = ServerExtensions {
++            application_settings: Some(Payload::new(self.ours.clone())),
++            ..Default::default()
++        };
++        flight.add(HandshakeMessagePayload(
++            HandshakePayload::EncryptedExtensions(Box::new(ours)),
++        ));
++    }
++}
++
++impl ServerExtensions<'_> {
++    pub(super) fn answered(&self) -> Vec<ExtensionType> {
++        let mut answered = self.collect_used();
++        let unknown = self.unknown_extensions.iter();
++        answered.extend(unknown.map(|typ| ExtensionType::from(*typ)));
++        answered
++    }
++}
++
++impl CertificatePayloadTls13<'_> {
++    fn has_status(&self) -> bool {
++        self.entries
++            .iter()
++            .any(|entry| entry.extensions.status.is_some())
++    }
++
++    pub(crate) fn unknown_extensions(&self) -> Vec<ExtensionType> {
++        self.entries
++            .iter()
++            .flat_map(|entry| &entry.extensions.unknown_extensions)
++            .map(|typ| ExtensionType::from(*typ))
++            .collect()
++    }
++}
++
++impl ClientExtensions<'_> {
++    /// The extensions that are sent.
++    pub(super) fn sent_extensions(&self) -> Vec<ExtensionType> {
++        let own = self.collect_used();
++        let Some(shape) = &self.shape else {
++            return own;
++        };
++        shape
++            .extensions
++            .iter()
++            .map(|(typ, body)| (ExtensionType::from(*typ), body))
++            .filter(|(typ, body)| body.is_some() || own.contains(typ))
++            .map(|(typ, _)| typ)
++            .collect()
++    }
++}
+diff --git a/rustls/src/client/shape_test.rs b/rustls/src/client/shape_test.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ccd5613be75ab392e4b7abbbb40d9130aba94da
+--- /dev/null
++++ b/rustls/src/client/shape_test.rs
+@@ -0,0 +1,2370 @@
++//! teapot: tests of [`ClientHelloShape`](super::ClientHelloShape).
++#![cfg(any(feature = "ring", feature = "aws_lc_rs"))]
++
++#[macro_rules_attribute::apply(test_for_each_provider)]
++mod tests {
++    use alloc::boxed::Box;
++    use alloc::format;
++    use alloc::string::{String, ToString};
++    use alloc::vec;
++    use alloc::vec::Vec;
++    use core::sync::atomic::{AtomicUsize, Ordering};
++    use std::io::Write;
++    use std::sync::Mutex;
++
++    use pki_types::pem::PemObject;
++    use pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
++
++    use crate::client::{
++        ClientConfig, ClientConnection, ClientHelloShape, Offer, Resumption, Tls12Resumption,
++    };
++    use crate::common_state::HandshakeKind;
++    use crate::compress::{
++        CertCompressor, CertDecompressor, CompressionFailed, CompressionLevel, DecompressionFailed,
++    };
++    use crate::crypto::CryptoProvider;
++    use crate::crypto::cipher::MessageDecrypter;
++    use crate::crypto::tls13::OkmBlock;
++    use crate::enums::{
++        CertificateCompressionAlgorithm, CipherSuite, ContentType, ProtocolVersion, SignatureScheme,
++    };
++    use crate::msgs::base::{Payload, PayloadU16};
++    use crate::msgs::codec::{Codec, Reader};
++    use crate::msgs::enums::{ExtensionType, NamedGroup};
++    use crate::msgs::handshake::{
++        HandshakeMessagePayload, HandshakePayload, HelloRetryRequest, HelloRetryRequestExtensions,
++        SessionId,
++    };
++    use crate::msgs::message::{
++        InboundOpaqueMessage, InboundPlainMessage, Message, MessagePayload, PlainMessage,
++    };
++    use crate::record_layer::RecordLayer;
++    use crate::server::{ServerConfig, ServerConnection, WebPkiClientVerifier};
++    use crate::sync::Arc;
++    use crate::tls13::key_schedule::{
++        derive_traffic_iv, derive_traffic_key, hkdf_expand_label_block,
++    };
++    use crate::verify::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
++    use crate::{
++        CertificateError, DigitallySignedStruct, Error, InvalidMessage, KeyLog, PeerIncompatible,
++        PeerMisbehaved, RootCertStore, SupportedProtocolVersion, Tls13CipherSuite, version,
++    };
++
++    #[cfg(feature = "aws_lc_rs")]
++    use crate::client::EchGreaseConfig;
++
++    const GREASE: u16 = 0x3a3a;
++    const NOBODY_KNOWS: u16 = 0x1234;
++
++    /// What rustls sends in this place itself.
++    fn place(typ: ExtensionType) -> (u16, Option<Vec<u8>>) {
++        (typ.into(), None)
++    }
++
++    fn body(typ: ExtensionType, body: &[u8]) -> (u16, Option<Vec<u8>>) {
++        (typ.into(), Some(body.to_vec()))
++    }
++
++    /// Unlike rustls's own hello in everything that can be unlike it.
++    fn shape() -> ClientHelloShape {
++        ClientHelloShape {
++            cipher_suites: vec![GREASE, 0x1301, 0x1302, 0x1303, 0xc02f, 0xc030, 0x0035],
++            extensions: vec![
++                (GREASE, Some(vec![])),
++                place(ExtensionType::KeyShare),
++                body(
++                    ExtensionType::SupportedVersions,
++                    &[6, 0x3a, 0x3a, 3, 4, 3, 3],
++                ),
++                place(ExtensionType::Cookie),
++                body(ExtensionType::ECPointFormats, &[1, 0]),
++                (NOBODY_KNOWS, Some(b"anything".to_vec())),
++                body(
++                    ExtensionType::SignatureAlgorithms,
++                    &[0, 6, 8, 4, 4, 1, 2, 1],
++                ),
++                place(ExtensionType::ServerName),
++                place(ExtensionType::PSKKeyExchangeModes),
++                place(ExtensionType::ExtendedMasterSecret),
++                body(
++                    ExtensionType::EllipticCurves,
++                    &[0, 8, 0x3a, 0x3a, 0, 0x1d, 0, 0x17, 0, 0x18],
++                ),
++                place(ExtensionType::SessionTicket),
++                place(ExtensionType::PreSharedKey),
++            ],
++            grease_key_share: Some(GREASE),
++            application_settings: vec![],
++        }
++    }
++
++    /// [`shape`] with this in extension `typ`, which is added if it is not there.
++    fn shape_with(typ: ExtensionType, body: Option<&[u8]>) -> ClientHelloShape {
++        let mut shape = shape();
++        let body = body.map(|body| body.to_vec());
++        match shape
++            .extensions
++            .iter_mut()
++            .find(|(found, _)| *found == u16::from(typ))
++        {
++            Some(found) => found.1 = body,
++            None => shape
++                .extensions
++                .insert(0, (typ.into(), body)),
++        }
++        shape
++    }
++
++    /// X25519 also with FIPS, so that the hellos are the same everywhere.
++    fn provider() -> CryptoProvider {
++        CryptoProvider {
++            kx_groups: vec![
++                super::provider::kx_group::X25519,
++                super::provider::kx_group::SECP256R1,
++            ],
++            ..super::provider::default_provider()
++        }
++    }
++
++    fn roots() -> RootCertStore {
++        let mut roots = RootCertStore::empty();
++        roots
++            .add(CertificateDer::from_slice(include_bytes!(
++                "../../../test-ca/rsa-2048/ca.der"
++            )))
++            .unwrap();
++        roots
++    }
++
++    fn config(versions: &[&'static SupportedProtocolVersion]) -> ClientConfig {
++        ClientConfig::builder_with_provider(provider().into())
++            .with_protocol_versions(versions)
++            .unwrap()
++            .with_root_certificates(roots())
++            .with_no_client_auth()
++    }
++
++    fn connect(
++        mut config: ClientConfig,
++        shape: ClientHelloShape,
++    ) -> Result<ClientConnection, Error> {
++        config.client_hello_shape = Some(shape.into());
++        ClientConnection::new(config.into(), ServerName::try_from("localhost").unwrap())
++    }
++
++    /// The one handshake message in what `conn` sends now.
++    fn handshake_message_by(conn: &mut ClientConnection) -> Vec<u8> {
++        let mut sent = records_by(conn);
++        sent.retain(|(typ, _)| *typ != 20); // change_cipher_spec
++        // encrypted, it would have to be decrypted record by record
++        assert!(sent[0].0 == 22 || sent.len() == 1);
++        sent.into_iter()
++            .flat_map(|(_, body)| body)
++            .collect()
++    }
++
++    /// The type and body of each record that `conn` sends now.
++    fn records_by(conn: &mut ClientConnection) -> Vec<(u8, Vec<u8>)> {
++        let mut bytes = Vec::new();
++        while conn.wants_write() {
++            conn.write_tls(&mut bytes).unwrap();
++        }
++        let mut r = Reader::init(&bytes);
++        let mut records = Vec::new();
++        while r.any_left() {
++            let typ = u8::read(&mut r).unwrap();
++            r.take(2).unwrap(); // version
++            records.push((typ, <PayloadU16>::read(&mut r).unwrap().0));
++        }
++        records
++    }
++
++    /// A hello as it was sent, read by hand.
++    #[derive(Debug, PartialEq)]
++    struct Sent {
++        random: Vec<u8>,
++        session_id: SessionId,
++        cipher_suites: Vec<u16>,
++        extensions: Vec<(u16, Vec<u8>)>,
++    }
++
++    impl Sent {
++        fn by(conn: &mut ClientConnection) -> Self {
++            Self::read(&handshake_message_by(conn))
++        }
++
++        fn read(message: &[u8]) -> Self {
++            let mut r = Reader::init(message);
++            r.take(4).unwrap(); // type and length
++            assert_eq!(r.take(2), Some(&[3, 3][..]), "version");
++            let random = r.take(32).unwrap().to_vec();
++            let session_id = SessionId::read(&mut r).unwrap();
++            let cipher_suites = numbers(<PayloadU16>::read(&mut r).unwrap());
++            assert_eq!(r.take(2), Some(&[1, 0][..]), "compression");
++            let len = u16::read(&mut r).unwrap();
++            let mut extensions = Vec::new();
++            let mut sub = r.sub(len.into()).unwrap();
++            assert!(!r.any_left());
++            while sub.any_left() {
++                let typ = u16::read(&mut sub).unwrap();
++                let body = <PayloadU16>::read(&mut sub).unwrap();
++                extensions.push((typ, body.0));
++            }
++            Self {
++                random,
++                session_id,
++                cipher_suites,
++                extensions,
++            }
++        }
++
++        fn types(&self) -> Vec<u16> {
++            self.extensions
++                .iter()
++                .map(|(typ, _)| *typ)
++                .collect()
++        }
++
++        fn body(&self, wanted: ExtensionType) -> &[u8] {
++            let found = |(typ, _): &&(u16, Vec<u8>)| *typ == u16::from(wanted);
++            &self
++                .extensions
++                .iter()
++                .find(found)
++                .unwrap()
++                .1
++        }
++
++        /// The group and the length of each key share.
++        fn key_shares(&self) -> Vec<(u16, usize)> {
++            let mut r = Reader::init(self.body(ExtensionType::KeyShare));
++            assert_eq!(usize::from(u16::read(&mut r).unwrap()), r.left());
++            let mut shares = Vec::new();
++            while r.any_left() {
++                let group = u16::read(&mut r).unwrap();
++                let share = <PayloadU16>::read(&mut r).unwrap();
++                shares.push((group, share.0.len()));
++            }
++            shares
++        }
++    }
++
++    fn numbers(list: PayloadU16) -> Vec<u16> {
++        list.0
++            .chunks(2)
++            .map(|item| u16::from_be_bytes([item[0], item[1]]))
++            .collect()
++    }
++
++    #[test]
++    fn hello_is_sent_as_the_shape_says() {
++        let shape = shape();
++        let sent = Sent::by(&mut connect(config(&[&version::TLS13]), shape.clone()).unwrap());
++
++        assert_eq!(sent.cipher_suites, shape.cipher_suites);
++        // in this order, without the places rustls has nothing for
++        let nothing = [
++            ExtensionType::Cookie,
++            ExtensionType::SessionTicket,
++            ExtensionType::PreSharedKey,
++        ]
++        .map(u16::from);
++        let expected: Vec<_> = shape
++            .extensions
++            .iter()
++            .map(|(typ, _)| *typ)
++            .filter(|typ| !nothing.contains(typ))
++            .collect();
++        assert_eq!(sent.types(), expected);
++
++        for (typ, body) in &shape.extensions {
++            if let Some(body) = body {
++                assert_eq!(sent.body(ExtensionType::from(*typ)), body);
++            }
++        }
++        assert_eq!(sent.key_shares(), [(GREASE, 1), (0x001d, 32)]);
++        assert_eq!(sent.body(ExtensionType::PSKKeyExchangeModes), [1, 1]);
++        assert_eq!(
++            sent.body(ExtensionType::ServerName),
++            b"\x00\x0c\x00\x00\x09localhost"
++        );
++    }
++
++    #[test]
++    fn second_hello_repeats_the_first() {
++        let mut conn = connect(config(&[&version::TLS13]), shape()).unwrap();
++        let first = Sent::by(&mut conn);
++        conn.read_tls(
++            &mut retry_request(
++                first.session_id,
++                CipherSuite::TLS13_AES_128_GCM_SHA256,
++                NamedGroup::secp256r1,
++                vec![7, 7],
++            )
++            .as_slice(),
++        )
++        .unwrap();
++        conn.process_new_packets().unwrap();
++        let mut second = Sent::by(&mut conn);
++
++        // only what the request asks for is new: the group, without GREASE, and the cookie
++        assert_eq!(second.key_shares(), [(0x0017, 65)]);
++        assert_eq!(second.body(ExtensionType::Cookie), [0, 2, 7, 7]);
++        assert_eq!(
++            second.extensions.remove(3).0,
++            u16::from(ExtensionType::Cookie)
++        );
++        second.extensions[1] = first.extensions[1].clone();
++        assert_eq!(second, first);
++    }
++
++    #[test]
++    fn a_shape_that_would_lie_or_break_the_hello_is_refused() {
++        let refusal = |shape| {
++            connect(config(&[&version::TLS13]), shape)
++                .err()
++                .map(|error| error.to_string())
++        };
++        assert_eq!(refusal(shape()), None);
++
++        let mut psk_is_not_last = shape();
++        psk_is_not_last
++            .extensions
++            .push((NOBODY_KNOWS + 1, Some(vec![])));
++        assert_eq!(
++            refusal(psk_is_not_last).unwrap(),
++            "unexpected error: client_hello_shape has pre_shared_key before another extension"
++        );
++
++        let mut too_long = shape();
++        too_long.extensions[0].1 = Some(vec![0; 0x1_0000]);
++        assert_eq!(
++            refusal(too_long).unwrap(),
++            "unexpected error: client_hello_shape has an extension that is too long"
++        );
++
++        // This would write the inner hello, and with it the real name, as the shape says.
++        #[cfg(feature = "aws_lc_rs")]
++        {
++            let suite = crate::crypto::aws_lc_rs::hpke::ALL_SUPPORTED_SUITES[0];
++            let (key, _) = suite.generate_key_pair().unwrap();
++            let mut with_ech = config(&[&version::TLS13]);
++            with_ech.ech_mode = Some(EchGreaseConfig::new(suite, key).into());
++            assert_eq!(
++                connect(with_ech, shape())
++                    .unwrap_err()
++                    .to_string(),
++                "unexpected error: client_hello_shape cannot be used with an ECH mode"
++            );
++        }
++
++        // rustls would accept a protocol that is only in the configuration.
++        for (protocols, expected) in [
++            (&b"\x00\x0c\x02h2\x08http/1.1"[..], None),
++            (
++                b"\x00\x03\x02h2",
++                Some("client_hello_shape has other protocols than the configuration"),
++            ),
++        ] {
++            let mut with_protocols = config(&[&version::TLS13]);
++            with_protocols.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
++            let mut shape = shape();
++            shape
++                .extensions
++                .insert(0, body(ExtensionType::ALProtocolNegotiation, protocols));
++            assert_eq!(
++                connect(with_protocols, shape.clone())
++                    .err()
++                    .map(|error| error.to_string()),
++                expected.map(|error| format!("unexpected error: {error}"))
++            );
++            // here the configuration has none
++            assert!(refusal(shape).is_some());
++        }
++
++        // RFC 8446 section 4.2.8: a key share is for one of the groups.
++        let groups = |list: &[u8]| {
++            shape_with(
++                ExtensionType::EllipticCurves,
++                Some(&[&[0, list.len() as u8], list].concat()),
++            )
++        };
++        let without_key_shares = |mut shape: ClientHelloShape| {
++            let typ = u16::from(ExtensionType::KeyShare);
++            shape
++                .extensions
++                .retain(|(found, _)| *found != typ);
++            shape
++        };
++        assert_eq!(refusal(groups(&[0, 0x1d, 0x3a, 0x3a])), None);
++        for (list, missing) in [
++            (&[0x3a, 0x3a, 0, 0x17][..], "X25519"),
++            (&[0, 0x1d, 0, 0x17], "NamedGroup(0x3a3a)"),
++        ] {
++            assert_eq!(
++                refusal(groups(list)).unwrap(),
++                format!(
++                    "unexpected error: client_hello_shape has a key share for {missing}, \
++                     which is not in its groups"
++                )
++            );
++            assert_eq!(refusal(without_key_shares(groups(list))), None);
++        }
++
++        // The lengths of the two lists have two bytes. Extensions of rustls's own count.
++        let sent = Sent::by(&mut connect(config(&[&version::TLS13]), shape()).unwrap());
++        let block = sent
++            .extensions
++            .iter()
++            .map(|(_, body)| 4 + body.len())
++            .sum::<usize>();
++        for (length, expected) in [
++            (0xffff, None),
++            (
++                0x1_0000,
++                Some("client_hello_shape has more extensions than fit in a hello"),
++            ),
++        ] {
++            let mut padded = shape();
++            padded.extensions[0].1 = Some(vec![0; length - block]);
++            let expected = expected.map(|error| format!("unexpected error: {error}"));
++            assert_eq!(refusal(padded), expected);
++        }
++        for (suites, expected) in [
++            (0, Some("client_hello_shape has no cipher suites")),
++            (32767, None),
++            (
++                32768,
++                Some("client_hello_shape has more cipher suites than fit in a hello"),
++            ),
++        ] {
++            let mut long = shape();
++            long.cipher_suites = vec![0x1301; suites];
++            let expected = expected.map(|error| format!("unexpected error: {error}"));
++            assert_eq!(refusal(long), expected);
++        }
++        // The server has a say in this one: its cookie is sent back.
++        let mut nearly_full = shape();
++        nearly_full.extensions[0].1 = Some(vec![0; 0xffff - 0x1000 - block]);
++        let mut conn = connect(config(&[&version::TLS13]), nearly_full).unwrap();
++        let first = Sent::by(&mut conn);
++        let request = retry_request(
++            first.session_id,
++            CipherSuite::TLS13_AES_128_GCM_SHA256,
++            NamedGroup::secp256r1,
++            vec![7; 0x2000],
++        );
++        let mut unread = request.as_slice();
++        while !unread.is_empty() {
++            conn.read_tls(&mut unread).unwrap();
++        }
++        assert_eq!(
++            conn.process_new_packets()
++                .unwrap_err()
++                .to_string(),
++            "unexpected error: client_hello_shape has more extensions than fit in a hello"
++        );
++
++        // A cookie must be repeated, so the second hello needs its place.
++        let mut no_cookie = shape();
++        no_cookie.extensions.remove(3);
++        let mut conn = connect(config(&[&version::TLS13]), no_cookie).unwrap();
++        let first = Sent::by(&mut conn);
++        conn.read_tls(
++            &mut retry_request(
++                first.session_id,
++                CipherSuite::TLS13_AES_128_GCM_SHA256,
++                NamedGroup::secp256r1,
++                vec![7, 7],
++            )
++            .as_slice(),
++        )
++        .unwrap();
++        assert_eq!(
++            conn.process_new_packets()
++                .unwrap_err()
++                .to_string(),
++            "unexpected error: client_hello_shape has no place for Cookie"
++        );
++    }
++
++    /// What is not offered in here could be chosen by a server all the same, if the
++    /// check of its choice read this in another way than the server.
++    #[test]
++    fn a_body_that_is_not_right_to_the_last_byte_is_refused() {
++        let refusal = |typ, body: &[u8]| {
++            let mut config = config(crate::ALL_VERSIONS);
++            config.alpn_protocols = vec![b"h2".to_vec()];
++            connect(config, shape_with(typ, Some(body)))
++                .err()
++                .map(|error| error.to_string())
++        };
++
++        // lists of numbers: the size of the length before them, and two numbers
++        let lists = [
++            (ExtensionType::SupportedVersions, 1, [[3, 4], [3, 3]]),
++            (
++                ExtensionType::EllipticCurves,
++                2,
++                [[0, 0x1d], GREASE.to_be_bytes()],
++            ),
++            (ExtensionType::SignatureAlgorithms, 2, [[8, 4], [4, 3]]),
++            (ExtensionType::CompressCertificate, 1, [[0, 2], [0, 3]]),
++        ];
++        for (typ, size, [one, other]) in lists {
++            let expected = Some(format!(
++                "unexpected error: client_hello_shape has a wrong body for {typ:?}"
++            ));
++            let two = [one, other].concat();
++            assert_eq!(refusal(typ, &vector(size, &two)), None);
++
++            let mut less_than_it_has = vector(size, &two);
++            less_than_it_has[size - 1] = 2;
++            let mut more_than_it_has = vector(size, &two);
++            more_than_it_has[size - 1] = 6;
++            for wrong in [
++                vec![],
++                vector(size, &[]),
++                [vector(size, &[]), one.to_vec()].concat(),
++                less_than_it_has,
++                more_than_it_has,
++                vector(size, &two[..3]),
++                [vector(size, &two), vec![0]].concat(),
++            ] {
++                assert_eq!(refusal(typ, &wrong), expected, "{wrong:?}");
++            }
++
++            // Safari sends a signature scheme twice.
++            let twice = refusal(typ, &vector(size, &[one, other, one].concat()));
++            match typ {
++                ExtensionType::SignatureAlgorithms => assert_eq!(twice, None),
++                _ => assert_eq!(twice, expected),
++            }
++        }
++
++        for (typ, right, wrong) in [
++            (
++                ExtensionType::RecordSizeLimit,
++                &[&[0, 64][..], &[0x40, 1]][..],
++                &[&[][..], &[64], &[0, 63], &[0x40, 2], &[0, 0x40, 1]][..],
++            ),
++            (
++                ExtensionType::PSKKeyExchangeModes,
++                &[&[1, 1], &[2, 0x0b, 1]],
++                &[&[], &[0], &[0, 1], &[1, 1, 1], &[2, 1], &[2, 1, 1]],
++            ),
++            // this is also compared with the configuration, but later
++            (
++                ExtensionType::ALProtocolNegotiation,
++                &[b"\x00\x03\x02h2"],
++                &[
++                    b"",
++                    b"\x00\x00",
++                    b"\x00\x00\x02h2",
++                    b"\x00\x01\x00",
++                    b"\x00\x06\x02h2\x02h2",
++                ],
++            ),
++            (
++                ExtensionType::ApplicationSettings,
++                &[],
++                &[
++                    b"",
++                    b"\x00\x00",
++                    b"\x00\x00\x02h2",
++                    b"\x00\x01\x00",
++                    b"\x00\x06\x02h2\x02h2",
++                ],
++            ),
++        ] {
++            for body in right {
++                assert_eq!(refusal(typ, body), None);
++            }
++            for body in wrong {
++                assert_eq!(
++                    refusal(typ, body).unwrap(),
++                    format!("unexpected error: client_hello_shape has a wrong body for {typ:?}"),
++                    "{body:?}"
++                );
++            }
++        }
++
++        // RFC 8446 section 4.2. A check would read only one of them.
++        let mut twice = shape();
++        twice
++            .extensions
++            .insert(0, body(ExtensionType::EllipticCurves, &[0, 2, 0, 0x1d]));
++        assert_eq!(
++            connect(config(crate::ALL_VERSIONS), twice)
++                .unwrap_err()
++                .to_string(),
++            "unexpected error: client_hello_shape has EllipticCurves twice"
++        );
++    }
++
++    /// The whole way with rustls's own server, and a ticket for the next time.
++    #[test]
++    fn connects_and_resumes() {
++        let versions: &[(&'static SupportedProtocolVersion, _)] = &[
++            (&version::TLS13, ProtocolVersion::TLSv1_3),
++            #[cfg(feature = "tls12")]
++            (&version::TLS12, ProtocolVersion::TLSv1_2),
++        ];
++        for (server_version, negotiated) in versions.iter().copied() {
++            let mut client_config = config(crate::ALL_VERSIONS);
++            client_config.client_hello_shape = Some(shape().into());
++            let client_config = Arc::new(client_config);
++            let mut server_config = server_config(provider(), &[server_version]);
++            server_config.ticketer = super::provider::Ticketer::new().unwrap();
++            let server_config = Arc::new(server_config);
++
++            let next_hello = || Sent::by(&mut to_testserver(&client_config));
++            let first = next_hello();
++            assert_eq!(first.body(ExtensionType::SessionTicket), b"");
++
++            for kind in [HandshakeKind::Full, HandshakeKind::Resumed] {
++                let client = connected(&client_config, &server_config);
++                assert_eq!(client.protocol_version(), Some(negotiated));
++                assert_eq!(client.handshake_kind(), Some(kind), "{negotiated:?}");
++            }
++
++            // The ticket is where it belongs, and nothing else has changed.
++            let next = next_hello();
++            let ticket = next.body(ExtensionType::SessionTicket);
++            if negotiated == ProtocolVersion::TLSv1_3 {
++                assert_eq!(ticket, b"");
++                let (last, others) = next.extensions.split_last().unwrap();
++                assert_eq!(last.0, u16::from(ExtensionType::PreSharedKey));
++                assert!(last.1.len() > 100);
++                let types = others.iter().map(|(typ, _)| *typ);
++                assert_eq!(types.collect::<Vec<_>>(), first.types());
++            } else {
++                assert!(ticket.len() > 100);
++                assert_eq!(next.types(), first.types());
++            }
++        }
++    }
++
++    /// rustls acts on what it would have sent there, also if it was not.
++    #[test]
++    fn a_shape_has_only_places_for_what_rustls_makes() {
++        for typ in [
++            ExtensionType::ServerName,
++            ExtensionType::KeyShare,
++            ExtensionType::PreSharedKey,
++            ExtensionType::EarlyData,
++            ExtensionType::SessionTicket,
++            ExtensionType::Cookie,
++        ] {
++            for body in [&[][..], &[0, 0]] {
++                let mut shape = shape();
++                shape
++                    .extensions
++                    .retain(|(found, _)| *found != u16::from(typ));
++                assert!(connect(config(crate::ALL_VERSIONS), shape.clone()).is_ok());
++                shape
++                    .extensions
++                    .push((typ.into(), Some(body.to_vec())));
++                assert_eq!(
++                    connect(config(crate::ALL_VERSIONS), shape)
++                        .unwrap_err()
++                        .to_string(),
++                    format!(
++                        "unexpected error: client_hello_shape has a body for {typ:?}, \
++                         which is rustls's"
++                    )
++                );
++            }
++        }
++
++        // RFC 8446 section 4.2.8: not two for one group
++        let mut twice = shape();
++        twice.grease_key_share = Some(0x001d);
++        assert_eq!(
++            connect(config(&[&version::TLS13]), twice)
++                .unwrap_err()
++                .to_string(),
++            "unexpected error: client_hello_shape has two key shares for X25519"
++        );
++    }
++
++    #[test]
++    fn a_ticket_is_only_offered_with_all_that_belongs_to_it() {
++        const EARLY_DATA: u16 = 42;
++        let with_early_data = || {
++            let mut shape = shape();
++            shape
++                .extensions
++                .insert(0, (EARLY_DATA, None));
++            shape
++        };
++        let without = |typ: ExtensionType| {
++            let mut shape = with_early_data();
++            shape
++                .extensions
++                .retain(|(found, _)| *found != u16::from(typ));
++            shape
++        };
++        let modes = |body: Option<&[u8]>| {
++            let mut shape = without(ExtensionType::PSKKeyExchangeModes);
++            shape.extensions.insert(
++                0,
++                (
++                    ExtensionType::PSKKeyExchangeModes.into(),
++                    body.map(|body| body.to_vec()),
++                ),
++            );
++            shape
++        };
++
++        // Without a ticket, nothing has to belong to it.
++        let no_modes = without(ExtensionType::PSKKeyExchangeModes);
++        assert!(connect(config(crate::ALL_VERSIONS), no_modes).is_ok());
++        // And no ticket is asked for that is not wanted.
++        let mut no_tickets = config(crate::ALL_VERSIONS);
++        no_tickets.resumption =
++            Resumption::default().tls12_resumption(Tls12Resumption::SessionIdOnly);
++        assert!(
++            !Sent::by(&mut connect(no_tickets, shape()).unwrap())
++                .types()
++                .contains(&ExtensionType::SessionTicket.into())
++        );
++
++        let mut client_config = config(crate::ALL_VERSIONS);
++        client_config.enable_early_data = true;
++        client_config.client_hello_shape = Some(with_early_data().into());
++        let mut server_config = server_config(provider(), &[&version::TLS13]);
++        server_config.max_early_data_size = 1000;
++        let client_config = Arc::new(client_config);
++        let server_config = Arc::new(server_config);
++
++        for (enable_early_data, shape, expected) in [
++            (true, with_early_data(), None),
++            (
++                true,
++                without(ExtensionType::EarlyData),
++                Some("has no place for EarlyData"),
++            ),
++            (
++                true,
++                without(ExtensionType::PreSharedKey),
++                Some("has no place for PreSharedKey"),
++            ),
++            (false, without(ExtensionType::EarlyData), None),
++            (false, without(ExtensionType::PreSharedKey), None),
++            // rustls always wants a key share too
++            (false, modes(None), None),
++            (false, modes(Some(&[2, 0, 1])), None),
++            (
++                false,
++                modes(Some(&[1, 0])),
++                Some("has pre_shared_key without psk_dhe_ke"),
++            ),
++            (
++                false,
++                without(ExtensionType::PSKKeyExchangeModes),
++                Some("has pre_shared_key without psk_dhe_ke"),
++            ),
++        ] {
++            connected(&client_config, &server_config); // and gets a ticket
++            let mut client_config = ClientConfig::clone(&client_config);
++            client_config.enable_early_data = enable_early_data;
++            client_config.client_hello_shape = Some(shape.clone().into());
++            let name = ServerName::try_from("testserver.com").unwrap();
++            assert_eq!(
++                ClientConnection::new(client_config.into(), name)
++                    .err()
++                    .map(|error| error.to_string()),
++                expected.map(|error| format!("unexpected error: client_hello_shape {error}")),
++                "{shape:?}"
++            );
++        }
++    }
++
++    fn server_config(
++        provider: CryptoProvider,
++        versions: &[&'static SupportedProtocolVersion],
++    ) -> ServerConfig {
++        ServerConfig::builder_with_provider(provider.into())
++            .with_protocol_versions(versions)
++            .unwrap()
++            .with_no_client_auth()
++            .with_single_cert(server_chain(), server_key())
++            .unwrap()
++    }
++
++    /// A client after its handshake with rustls's own server.
++    fn connected(
++        client_config: &Arc<ClientConfig>,
++        server_config: &Arc<ServerConfig>,
++    ) -> ClientConnection {
++        let mut client = to_testserver(client_config);
++        let mut server = ServerConnection::new(server_config.clone()).unwrap();
++        while client.is_handshaking() || server.is_handshaking() || server.wants_write() {
++            let mut bytes = Vec::new();
++            while client.wants_write() {
++                client.write_tls(&mut bytes).unwrap();
++            }
++            feed(&mut server, &bytes);
++            bytes.clear();
++            while server.wants_write() {
++                server.write_tls(&mut bytes).unwrap();
++            }
++            feed(&mut client, &bytes);
++        }
++        client
++    }
++
++    fn to_testserver(config: &Arc<ClientConfig>) -> ClientConnection {
++        let name = ServerName::try_from("testserver.com").unwrap();
++        ClientConnection::new(config.clone(), name).unwrap()
++    }
++
++    fn feed<Data>(conn: &mut crate::ConnectionCommon<Data>, mut bytes: &[u8]) {
++        while !bytes.is_empty() {
++            conn.read_tls(&mut bytes).unwrap();
++            conn.process_new_packets().unwrap();
++        }
++    }
++
++    fn server_chain() -> Vec<CertificateDer<'static>> {
++        CertificateDer::pem_slice_iter(include_bytes!("../../../test-ca/rsa-2048/end.fullchain"))
++            .map(|cert| cert.unwrap())
++            .collect()
++    }
++
++    fn server_key() -> PrivateKeyDer<'static> {
++        PrivateKeyDer::from_pem_slice(include_bytes!("../../../test-ca/rsa-2048/end.key")).unwrap()
++    }
++
++    /// The first of each pair is offered and nobody knows it. The second is not
++    /// even offered.
++    #[test]
++    fn an_answer_nobody_handles_is_refused_by_name() {
++        let named = unusable(Offer::Extension(NOBODY_KNOWS));
++
++        for (answer, expected) in [
++            (NOBODY_KNOWS, named.clone()),
++            (
++                NOBODY_KNOWS + 1,
++                PeerMisbehaved::UnsolicitedServerHelloExtension.into(),
++            ),
++        ] {
++            let mut server = FakeServer::new(shape(), Verifier::default());
++            let hello = server.tls13_hello(&[(answer, b"")]);
++            assert_eq!(server.send(hello), Err(expected.clone()));
++
++            #[cfg(feature = "tls12")]
++            {
++                let mut server = FakeServer::new(shape(), Verifier::default());
++                let hello = server.hello(0xc02f, &[(answer, b"")]);
++                assert_eq!(server.send(hello), Err(expected));
++            }
++        }
++
++        for (answer, expected) in [
++            (NOBODY_KNOWS, named.clone()),
++            (
++                NOBODY_KNOWS + 1,
++                PeerMisbehaved::UnsolicitedEncryptedExtension.into(),
++            ),
++        ] {
++            let mut server = FakeServer::new(shape(), Verifier::default());
++            let hello = server.tls13_hello(&[]);
++            server.send(hello).unwrap();
++            assert_eq!(
++                server.send(encrypted_extensions(&[(answer, b"")])),
++                Err(expected)
++            );
++        }
++
++        for (answer, expected) in [
++            (NOBODY_KNOWS, named),
++            (
++                NOBODY_KNOWS + 1,
++                InvalidMessage::UnknownCertificateExtension.into(),
++            ),
++        ] {
++            let mut server = FakeServer::before_certificate(shape(), Verifier::default());
++            assert_eq!(
++                server.send(certificates(&[], &[(answer, b"")])),
++                Err(expected)
++            );
++            assert_eq!(server.verifier.calls(), 0);
++        }
++    }
++
++    /// rustls has nothing to send there, so nothing was offered.
++    #[test]
++    fn an_answer_to_an_extension_that_was_not_sent_is_unsolicited() {
++        for typ in [
++            NOBODY_KNOWS + 1,
++            ExtensionType::SCT.into(),
++            ExtensionType::Cookie.into(),
++            ExtensionType::ApplicationSettings.into(),
++            ExtensionType::RecordSizeLimit.into(),
++        ] {
++            let mut shape = shape();
++            shape
++                .extensions
++                .retain(|(found, _)| *found != typ);
++            shape.extensions.insert(0, (typ, None));
++
++            let mut server = FakeServer::new(shape.clone(), Verifier::default());
++            assert!(
++                !Sent::read(&server.transcript)
++                    .types()
++                    .contains(&typ)
++            );
++            let hello = server.tls13_hello(&[(typ, &[0x40, 1])]);
++            assert_eq!(
++                server.send(hello),
++                Err(PeerMisbehaved::UnsolicitedServerHelloExtension.into())
++            );
++
++            let mut server = FakeServer::new(shape.clone(), Verifier::default());
++            let hello = server.tls13_hello(&[]);
++            server.send(hello).unwrap();
++            assert_eq!(
++                server.send(encrypted_extensions(&[(typ, &[0x40, 1])])),
++                Err(PeerMisbehaved::UnsolicitedEncryptedExtension.into())
++            );
++
++            let mut server = FakeServer::before_certificate(shape, Verifier::default());
++            assert_eq!(
++                server.send(certificates(&[(typ, b"")], &[])),
++                Err(InvalidMessage::UnknownCertificateExtension.into())
++            );
++        }
++    }
++
++    /// rustls always asks for a status itself, so it does not check this.
++    #[test]
++    fn a_certificate_status_that_was_not_asked_for_is_refused() {
++        const STATUS_REQUEST: u16 = 5;
++        const STATUS: &[u8] = b"\x01\x00\x00\x04ocsp";
++        let asking = |body: Option<&[u8]>| {
++            let mut shape = shape();
++            shape
++                .extensions
++                .insert(0, (STATUS_REQUEST, body.map(|body| body.to_vec())));
++            shape
++        };
++        let unsolicited = Error::from(PeerMisbehaved::UnsolicitedCertExtension);
++        for (shape, expected) in [
++            (Some(shape()), Err(unsolicited)),
++            (Some(asking(None)), Ok(())),
++            (Some(asking(Some(&[1, 0, 0, 0, 0]))), Ok(())),
++            (None, Ok(())),
++        ] {
++            for certificates in [
++                certificates(&[(STATUS_REQUEST, STATUS)], &[]),
++                certificates(&[], &[(STATUS_REQUEST, STATUS)]),
++            ] {
++                let mut server = FakeServer::with(shape.clone(), Verifier::default());
++                server.skip_to_certificate();
++                assert_eq!(server.send(certificates), expected);
++            }
++        }
++    }
++
++    /// The certificate and the signature are verified as ever.
++    #[test]
++    fn answers_ignored_on_purpose_do_not_replace_the_verifier() {
++        const TRUST_ANCHORS: u16 = 0xca34;
++        const SCT: u16 = 18;
++        const GROUPS: u16 = 10;
++        let mut shape = shape();
++        for typ in [SCT, TRUST_ANCHORS] {
++            shape
++                .extensions
++                .insert(0, (typ, Some(vec![])));
++        }
++
++        for (verifier, calls) in [
++            (Verifier::refusing_certificates(), 1),
++            (Verifier::refusing_signatures(), 2),
++        ] {
++            let expected = verifier.refusal();
++            let mut server = FakeServer::new(shape.clone(), verifier);
++            let hello = server.tls13_hello(&[]);
++            server.send(hello).unwrap();
++            server
++                .send(encrypted_extensions(&[
++                    (GROUPS, &[0, 2, 0, 0x1d]),
++                    (TRUST_ANCHORS, b"names"),
++                ]))
++                .unwrap();
++            server
++                .send(certificates(&[(SCT, b"stamps")], &[(TRUST_ANCHORS, b"")]))
++                .unwrap();
++            assert_eq!(
++                server.send(certificate_verify(SignatureScheme::RSA_PSS_SHA256)),
++                Err(expected)
++            );
++            assert_eq!(server.verifier.calls(), calls);
++        }
++
++        #[cfg(feature = "tls12")]
++        for (verifier, calls) in [
++            (Verifier::refusing_certificates(), 1),
++            (Verifier::refusing_signatures(), 2),
++        ] {
++            let expected = verifier.refusal();
++            let answers: &[(u16, &[u8])] = &[(SCT, b"stamps"), (GROUPS, &[0, 2, 0, 0x1d])];
++            let scheme = SignatureScheme::RSA_PSS_SHA256;
++            let mut server = FakeServer::new(shape.clone(), verifier);
++            assert_eq!(
++                server.tls12_key_exchange(answers, NamedGroup::X25519, scheme),
++                Err(expected)
++            );
++            assert_eq!(server.verifier.calls(), calls);
++        }
++    }
++
++    #[test]
++    fn an_unusable_signature_is_refused_before_it_is_verified() {
++        for (scheme, expected) in [
++            // the hello offers it and the verifier does not have it
++            (
++                SignatureScheme::RSA_PKCS1_SHA1,
++                unusable(Offer::SignatureScheme(0x0201)),
++            ),
++            // the other way round
++            (
++                SignatureScheme::ED25519,
++                PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme.into(),
++            ),
++        ] {
++            let mut server = FakeServer::before_certificate(shape(), Verifier::default());
++            server
++                .send(certificates(&[], &[]))
++                .unwrap();
++            assert_eq!(
++                server.send(certificate_verify(scheme)),
++                Err(expected.clone())
++            );
++            // only for the certificate, which comes first
++            assert_eq!(server.verifier.calls(), 1);
++
++            #[cfg(feature = "tls12")]
++            {
++                let mut server = FakeServer::new(shape(), Verifier::default());
++                assert_eq!(
++                    server.tls12_key_exchange(&[], NamedGroup::X25519, scheme),
++                    Err(expected)
++                );
++                assert_eq!(server.verifier.calls(), 1);
++            }
++        }
++    }
++
++    #[test]
++    fn an_unusable_cipher_suite_is_refused_by_name() {
++        // TLS_RSA_WITH_AES_256_CBC_SHA and _128_, which rustls does not have
++        for (suite, in_hello, in_retry) in [
++            (
++                0x0035,
++                unusable(Offer::CipherSuite(0x0035)),
++                unusable(Offer::CipherSuite(0x0035)),
++            ),
++            (
++                0x002f,
++                PeerMisbehaved::SelectedUnofferedCipherSuite.into(),
++                PeerMisbehaved::IllegalHelloRetryRequestWithUnofferedCipherSuite.into(),
++            ),
++        ] {
++            let mut server = FakeServer::new(shape(), Verifier::default());
++            let hello = server.hello(suite, &[]);
++            assert_eq!(server.send(hello), Err(in_hello));
++
++            let suite = CipherSuite::from(suite);
++            assert_eq!(
++                answer_to_retry(shape(), suite, NamedGroup::secp256r1),
++                Err(in_retry)
++            );
++        }
++    }
++
++    #[test]
++    fn a_version_that_was_not_offered_is_refused() {
++        // rustls and its configuration can do both
++        let disabled = Error::from(PeerIncompatible::ServerTlsVersionIsDisabledByOurConfig);
++        let versions = |list: &[u8]| shape_with(ExtensionType::SupportedVersions, Some(list));
++        let tls12_only = {
++            let mut shape = shape();
++            shape.extensions.retain(|(typ, _)| {
++                ![ExtensionType::SupportedVersions, ExtensionType::KeyShare]
++                    .contains(&ExtensionType::from(*typ))
++            });
++            shape
++        };
++
++        let mut server = FakeServer::new(versions(&[2, 3, 3]), Verifier::default());
++        let hello = server.tls13_hello(&[]);
++        assert_eq!(server.send(hello), Err(disabled.clone()));
++        assert_eq!(
++            answer_to_retry(
++                versions(&[2, 3, 3]),
++                CipherSuite::TLS13_AES_128_GCM_SHA256,
++                NamedGroup::secp256r1
++            ),
++            Err(PeerMisbehaved::IllegalHelloRetryRequestWithUnsupportedVersion.into())
++        );
++        let mut server = FakeServer::new(tls12_only.clone(), Verifier::default());
++        let hello = server.tls13_hello(&[]);
++        assert_eq!(server.send(hello), Err(disabled.clone()));
++
++        #[cfg(feature = "tls12")]
++        {
++            for (shape, expected) in [
++                (versions(&[2, 3, 4]), Err(disabled)),
++                (versions(&[4, 3, 4, 3, 3]), Ok(())),
++                (tls12_only.clone(), Ok(())),
++            ] {
++                let mut server = FakeServer::new(shape, Verifier::default());
++                server.session_id = vec![0];
++                let hello = server.hello(0xc02f, &[(23, b"")]);
++                assert_eq!(server.send(hello), expected);
++            }
++
++            // A server that can do TLS 1.3 marks its hello, to show a downgrade.
++            // This is none, because the shape did not offer TLS 1.3.
++            let mut client_config = config(crate::ALL_VERSIONS);
++            client_config.client_hello_shape = Some(tls12_only.into());
++            let client = connected(
++                &client_config.into(),
++                &server_config(provider(), crate::ALL_VERSIONS).into(),
++            );
++            assert_eq!(client.protocol_version(), Some(ProtocolVersion::TLSv1_2));
++        }
++
++        // TLS 1.1
++        let mut server = FakeServer::new(versions(&[6, 3, 4, 3, 3, 3, 2]), Verifier::default());
++        let mut hello = server.hello(0xc02f, &[]);
++        hello[5] = 2;
++        assert_eq!(server.send(hello), Err(unusable(Offer::Version(0x0302))));
++    }
++
++    #[test]
++    fn an_unusable_group_is_refused_by_name() {
++        // the provider here has neither
++        for (group, in_retry, in_key_exchange) in [
++            (
++                NamedGroup::secp384r1,
++                unusable(Offer::Group(0x0018)),
++                unusable(Offer::Group(0x0018)),
++            ),
++            (
++                NamedGroup::secp521r1,
++                PeerMisbehaved::IllegalHelloRetryRequestWithUnofferedNamedGroup.into(),
++                PeerMisbehaved::SelectedUnofferedKxGroup.into(),
++            ),
++        ] {
++            assert_eq!(
++                answer_to_retry(shape(), CipherSuite::TLS13_AES_128_GCM_SHA256, group),
++                Err(in_retry)
++            );
++
++            #[cfg(feature = "tls12")]
++            {
++                let mut server = FakeServer::new(shape(), Verifier::default());
++                let scheme = SignatureScheme::RSA_PSS_SHA256;
++                assert_eq!(
++                    server.tls12_key_exchange(&[], group, scheme),
++                    Err(in_key_exchange)
++                );
++                // after the certificate and the signature, not instead of them
++                assert_eq!(server.verifier.calls(), 2);
++            }
++            #[cfg(not(feature = "tls12"))]
++            let _: Error = in_key_exchange;
++        }
++    }
++
++    #[test]
++    fn an_unusable_certificate_compression_is_refused_by_name() {
++        const ZSTD: u8 = 3;
++        let shape = shape_with(ExtensionType::CompressCertificate, Some(&[2, 0, ZSTD]));
++        for (algorithm, expected) in [
++            (ZSTD, unusable(Offer::CertificateCompression(ZSTD.into()))),
++            (
++                ZSTD + 1,
++                PeerMisbehaved::SelectedUnofferedCertCompression.into(),
++            ),
++        ] {
++            let mut server = FakeServer::before_certificate(shape.clone(), Verifier::default());
++            let compressed = [0, algorithm, 0, 0, 1, 0, 0, 1, 0xff];
++            assert_eq!(server.send(message(25, &compressed)), Err(expected));
++            assert_eq!(server.verifier.calls(), 0);
++        }
++    }
++
++    /// Each of these works if it is offered, so only the shape can tell.
++    #[test]
++    fn a_choice_that_was_not_offered_is_refused_even_if_rustls_can_do_it() {
++        let groups = |list| shape_with(ExtensionType::EllipticCurves, Some(list));
++        let with_p256 = groups(&[0, 6, 0x3a, 0x3a, 0, 0x1d, 0, 0x17]);
++        let without_p256 = groups(&[0, 6, 0x3a, 0x3a, 0, 0x1d, 0, 0x18]);
++
++        for (shape, expected) in [
++            (with_p256.clone(), Ok(())),
++            (
++                without_p256.clone(),
++                Err(PeerMisbehaved::IllegalHelloRetryRequestWithUnofferedNamedGroup.into()),
++            ),
++        ] {
++            let suite = CipherSuite::TLS13_AES_128_GCM_SHA256;
++            assert_eq!(
++                answer_to_retry(shape, suite, NamedGroup::secp256r1),
++                expected
++            );
++        }
++
++        #[cfg(feature = "tls12")]
++        for (shape, expected) in [
++            // the key of the fake server is not one
++            (with_p256, PeerMisbehaved::InvalidKeyShare),
++            (without_p256, PeerMisbehaved::SelectedUnofferedKxGroup),
++        ] {
++            let mut server = FakeServer::new(shape, Verifier::default());
++            let scheme = SignatureScheme::RSA_PSS_SHA256;
++            assert_eq!(
++                server.tls12_key_exchange(&[], NamedGroup::secp256r1, scheme),
++                Err(expected.into())
++            );
++            // after the certificate and the signature, not instead of them
++            assert_eq!(server.verifier.calls(), 2);
++        }
++
++        for (offered, expected, calls) in [
++            (STORED, Ok(()), 1),
++            (
++                STORED + 1,
++                Err(PeerMisbehaved::SelectedUnofferedCertCompression.into()),
++                0,
++            ),
++        ] {
++            let list = [&[2][..], &offered.to_be_bytes()].concat();
++            let shape = shape_with(ExtensionType::CompressCertificate, Some(&list));
++            let stored: &'static Stored = Box::leak(Box::default());
++            let mut server = FakeServer::configured(Verifier::default(), |config| {
++                config.client_hello_shape = Some(shape.into());
++                config.cert_decompressors = vec![stored];
++            });
++            server.skip_to_certificate();
++            let certificates = certificates(&[], &[]).split_off(4);
++            let compressed = [
++                &STORED.to_be_bytes()[..],
++                &(certificates.len() as u32).to_be_bytes()[1..],
++                &vector(3, &certificates),
++            ];
++            assert_eq!(server.send(message(25, &compressed.concat())), expected);
++            assert_eq!(stored.calls.load(Ordering::SeqCst), calls);
++        }
++    }
++
++    /// `None` in a shape is rustls's own list, so rustls's own checks decide.
++    #[test]
++    fn a_list_that_is_left_to_rustls_is_checked_by_rustls() {
++        let mut own_lists = shape_with(ExtensionType::CompressCertificate, None);
++        own_lists.grease_key_share = None; // it is not in rustls's groups
++        for (typ, body) in &mut own_lists.extensions {
++            if [
++                ExtensionType::EllipticCurves,
++                ExtensionType::SignatureAlgorithms,
++            ]
++            .contains(&ExtensionType::from(*typ))
++            {
++                *body = None;
++            }
++        }
++
++        let mut with_grease = own_lists.clone();
++        with_grease.grease_key_share = Some(GREASE);
++        assert_eq!(
++            connect(config(&[&version::TLS13]), with_grease)
++                .unwrap_err()
++                .to_string(),
++            "unexpected error: client_hello_shape has a key share for NamedGroup(0x3a3a), \
++             which is not in its groups"
++        );
++
++        // It connects with a server that uses all three: it asks for another group,
++        // it compresses its certificate, and it signs.
++        let versions: &[(&'static SupportedProtocolVersion, _)] = &[
++            (&version::TLS13, HandshakeKind::FullWithHelloRetryRequest),
++            #[cfg(feature = "tls12")]
++            (&version::TLS12, HandshakeKind::Full),
++        ];
++        for (version, kind) in versions.iter().copied() {
++            let stored: &'static Stored = Box::leak(Box::default());
++            let mut client_config = config(crate::ALL_VERSIONS);
++            client_config.client_hello_shape = Some(own_lists.clone().into());
++            client_config.cert_decompressors = vec![stored];
++            let mut server_config = server_config(
++                CryptoProvider {
++                    kx_groups: vec![super::provider::kx_group::SECP256R1],
++                    ..provider()
++                },
++                &[version],
++            );
++            server_config.cert_compressors = vec![stored];
++            let client = connected(&client_config.into(), &server_config.into());
++            assert_eq!(client.handshake_kind(), Some(kind));
++            let compressed = version.version == ProtocolVersion::TLSv1_3;
++            // once by the server and once by the client
++            assert_eq!(
++                stored.calls.load(Ordering::SeqCst),
++                2 * usize::from(compressed)
++            );
++        }
++
++        // What rustls would not have offered is refused as it always was.
++        assert_eq!(
++            answer_to_retry(
++                own_lists.clone(),
++                CipherSuite::TLS13_AES_128_GCM_SHA256,
++                NamedGroup::secp384r1
++            ),
++            Err(PeerMisbehaved::IllegalHelloRetryRequestWithUnofferedNamedGroup.into())
++        );
++        let stored: &'static Stored = Box::leak(Box::default());
++        let fake_server = |verifier| {
++            FakeServer::configured(verifier, |config| {
++                config.client_hello_shape = Some(own_lists.clone().into());
++                config.cert_decompressors = vec![stored];
++            })
++        };
++        let mut server = fake_server(Verifier::default());
++        server.skip_to_certificate();
++        assert_eq!(
++            server.send(message(25, &[0, 3, 0, 0, 1, 0, 0, 1, 0xff])),
++            Err(PeerMisbehaved::SelectedUnofferedCertCompression.into())
++        );
++        // rustls leaves this to the verifier
++        let refusing = Verifier::refusing_signatures();
++        let expected = refusing.refusal();
++        let mut server = fake_server(refusing);
++        server.skip_to_certificate();
++        server
++            .send(certificates(&[], &[]))
++            .unwrap();
++        assert_eq!(
++            server.send(certificate_verify(SignatureScheme::RSA_PKCS1_SHA1)),
++            Err(expected)
++        );
++        assert_eq!(server.verifier.calls(), 2);
++        #[cfg(feature = "tls12")]
++        {
++            let mut server = fake_server(Verifier::default());
++            let scheme = SignatureScheme::RSA_PSS_SHA256;
++            assert_eq!(
++                server.tls12_key_exchange(&[], NamedGroup::secp384r1, scheme),
++                Err(PeerMisbehaved::SelectedUnofferedKxGroup.into())
++            );
++        }
++    }
++
++    /// A certificate compression that does nothing but count.
++    #[derive(Debug, Default)]
++    struct Stored {
++        calls: AtomicUsize,
++    }
++
++    const STORED: u16 = 0x4321;
++
++    impl CertCompressor for Stored {
++        fn compress(
++            &self,
++            input: Vec<u8>,
++            _: CompressionLevel,
++        ) -> Result<Vec<u8>, CompressionFailed> {
++            self.calls
++                .fetch_add(1, Ordering::SeqCst);
++            Ok(input)
++        }
++
++        fn algorithm(&self) -> CertificateCompressionAlgorithm {
++            STORED.into()
++        }
++    }
++
++    impl CertDecompressor for Stored {
++        fn decompress(&self, input: &[u8], output: &mut [u8]) -> Result<(), DecompressionFailed> {
++            self.calls
++                .fetch_add(1, Ordering::SeqCst);
++            output.copy_from_slice(input);
++            Ok(())
++        }
++
++        fn algorithm(&self) -> CertificateCompressionAlgorithm {
++            STORED.into()
++        }
++    }
++
++    const ALPS: u16 = 0x44cd;
++
++    fn shape_with_application_settings() -> ClientHelloShape {
++        let mut shape = shape();
++        for typ in [16, ALPS] {
++            let protocols = match typ {
++                ALPS => &b"\x00\x03\x02h2"[..],
++                _ => b"\x00\x0c\x02h2\x08http/1.1",
++            };
++            shape
++                .extensions
++                .insert(0, (typ, Some(protocols.to_vec())));
++        }
++        shape.application_settings = vec![(b"h2".to_vec(), b"ours".to_vec())];
++        shape
++    }
++
++    /// draft-vvv-tls-alps: the client sends its own in a message before `Finished`,
++    /// and only if the server answered.
++    #[test]
++    fn application_settings_are_exchanged() {
++        const ALPN_H2: (u16, &[u8]) = (16, b"\x00\x03\x02h2");
++        for (answers, theirs, ours) in [
++            (
++                &[ALPN_H2, (ALPS, b"theirs")][..],
++                Some(&b"theirs"[..]),
++                encrypted_extensions(&[(ALPS, b"ours")]),
++            ),
++            (
++                &[ALPN_H2, (ALPS, b"")],
++                Some(b""),
++                encrypted_extensions(&[(ALPS, b"ours")]),
++            ),
++            (&[ALPN_H2], None, vec![]),
++        ] {
++            let mut server =
++                FakeServer::new(shape_with_application_settings(), Verifier::default());
++            let hello = server.tls13_hello(&[]);
++            server.send(hello).unwrap();
++            server
++                .send(encrypted_extensions(answers))
++                .unwrap();
++            server.finish().unwrap();
++            assert!(!server.client.is_handshaking());
++            assert_eq!(
++                server
++                    .client
++                    .peer_application_settings(),
++                theirs
++            );
++            server.expect_flight(ours);
++        }
++    }
++
++    /// Only the server's `Finished` shows that they are the server's.
++    #[test]
++    fn application_settings_of_a_server_that_is_not_verified_are_not_shown() {
++        let refusing_certificates = Verifier::refusing_certificates;
++        let refusing_signatures = Verifier::refusing_signatures;
++        for (verifier, is_finished_right, expected) in [
++            (Verifier::default(), true, Ok(())),
++            (Verifier::default(), false, Err(Error::DecryptError)),
++            (
++                refusing_certificates(),
++                true,
++                Err(refusing_certificates().refusal()),
++            ),
++            (
++                refusing_signatures(),
++                true,
++                Err(refusing_signatures().refusal()),
++            ),
++        ] {
++            let mut server = FakeServer::new(shape_with_application_settings(), verifier);
++            let shown = |server: &FakeServer| {
++                server
++                    .client
++                    .peer_application_settings()
++                    .map(|settings| settings.to_vec())
++            };
++            let hello = server.tls13_hello(&[]);
++            server.send(hello).unwrap();
++            let answers = encrypted_extensions(&[(16, b"\x00\x03\x02h2"), (ALPS, b"theirs")]);
++            server.send(answers).unwrap();
++            assert_eq!(shown(&server), None);
++            server
++                .send(certificates(&[], &[]))
++                .unwrap();
++            assert_eq!(shown(&server), None);
++
++            let mut result = server.send(certificate_verify(SignatureScheme::RSA_PSS_SHA256));
++            if result.is_ok() {
++                assert_eq!(shown(&server), None);
++                let secret = server
++                    .secrets
++                    .get("SERVER_HANDSHAKE_TRAFFIC_SECRET")
++                    .unwrap();
++                let transcript = match is_finished_right {
++                    true => server.transcript.clone(),
++                    false => vec![],
++                };
++                result = server.send(finished(&secret, &transcript));
++            }
++            assert_eq!(
++                shown(&server),
++                result
++                    .is_ok()
++                    .then(|| b"theirs".to_vec())
++            );
++            assert_eq!(result, expected);
++        }
++    }
++
++    /// The server decides that they are sent, so a length that cannot be written
++    /// has to be an error before that.
++    #[test]
++    fn application_settings_that_cannot_be_sent_are_refused() {
++        const LARGEST: usize = 0xffff - 4;
++        let shape_with_settings_of = |size| {
++            let mut shape = shape_with_application_settings();
++            shape.application_settings[0].1 = vec![7; size];
++            shape
++        };
++
++        let mut server = FakeServer::new(shape_with_settings_of(LARGEST), Verifier::default());
++        let hello = server.tls13_hello(&[]);
++        server.send(hello).unwrap();
++        let answers = encrypted_extensions(&[(16, b"\x00\x03\x02h2"), (ALPS, b"theirs")]);
++        server.send(answers).unwrap();
++        server.finish().unwrap();
++        server.expect_flight(encrypted_extensions(&[(ALPS, &[7; LARGEST])]));
++
++        for size in [LARGEST + 1, 0xffff, 0x1_0000] {
++            let mut config = config(crate::ALL_VERSIONS);
++            config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
++            assert_eq!(
++                connect(config, shape_with_settings_of(size))
++                    .unwrap_err()
++                    .to_string(),
++                "unexpected error: client_hello_shape has settings that are too long"
++            );
++        }
++    }
++
++    /// draft-vvv-tls-alps section 4.2: with early data the settings are those of the
++    /// connection before, which are not kept here.
++    #[test]
++    fn application_settings_do_not_go_with_early_data() {
++        const EARLY_DATA: u16 = 42;
++        let mut shape = shape_with_application_settings();
++        shape
++            .extensions
++            .insert(0, (EARLY_DATA, None));
++        for (enable_early_data, expected) in [
++            (false, None),
++            (
++                true,
++                Some("client_hello_shape has settings, which cannot be used with early data"),
++            ),
++        ] {
++            let mut config = config(crate::ALL_VERSIONS);
++            config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
++            config.enable_early_data = enable_early_data;
++            assert_eq!(
++                connect(config, shape.clone())
++                    .err()
++                    .map(|error| error.to_string()),
++                expected.map(|error| format!("unexpected error: {error}"))
++            );
++        }
++
++        // So a server that accepts early data with them was not asked.
++        let mut server = FakeServer::new(shape, Verifier::default());
++        let hello = server.tls13_hello(&[]);
++        server.send(hello).unwrap();
++        let answers = [
++            (16, &b"\x00\x03\x02h2"[..]),
++            (EARLY_DATA, b""),
++            (ALPS, b"theirs"),
++        ];
++        assert_eq!(
++            server.send(encrypted_extensions(&answers)),
++            Err(PeerMisbehaved::UnsolicitedEncryptedExtension.into())
++        );
++    }
++
++    /// A server could answer for a protocol that has settings and was not named.
++    #[test]
++    fn application_settings_are_for_the_protocols_that_are_named() {
++        const H2: &[u8] = b"h2";
++        const HTTP11: &[u8] = b"http/1.1";
++        let both = &b"\x00\x0c\x02h2\x08http/1.1"[..];
++        for (named, given, is_right) in [
++            (Some(Some(both)), &[H2, HTTP11][..], true),
++            (Some(Some(both)), &[HTTP11, H2], false),
++            (Some(Some(both)), &[H2], false),
++            (Some(Some(both)), &[], false),
++            (Some(Some(b"\x00\x03\x02h2")), &[H2, HTTP11], false),
++            (Some(Some(b"\x00\x03\x02h2")), &[H2, H2], false),
++            // nothing is sent
++            (Some(None), &[H2], false),
++            (Some(None), &[], true),
++            (None, &[H2], false),
++        ] {
++            let mut shape = shape_with_application_settings();
++            shape.extensions.remove(0);
++            if let Some(named) = named {
++                shape
++                    .extensions
++                    .insert(0, (ALPS, named.map(|names| names.to_vec())));
++            }
++            shape.application_settings = given
++                .iter()
++                .map(|protocol| (protocol.to_vec(), vec![]))
++                .collect();
++            let mut config = config(crate::ALL_VERSIONS);
++            config.alpn_protocols = vec![H2.to_vec(), HTTP11.to_vec()];
++            assert_eq!(
++                connect(config, shape)
++                    .err()
++                    .map(|error| error.to_string()),
++                match is_right {
++                    true => None,
++                    false => Some(
++                        "unexpected error: client_hello_shape has settings for other protocols \
++                         than it names"
++                            .to_string()
++                    ),
++                },
++                "{named:?} {given:?}"
++            );
++        }
++    }
++
++    #[test]
++    fn application_settings_are_only_for_the_selected_protocol_if_it_was_named() {
++        let shape = Some(shape_with_application_settings());
++        for (shape, answers, expected) in [
++            (
++                shape.clone(),
++                &[(ALPS, &b"theirs"[..])][..],
++                PeerMisbehaved::IllegalApplicationSettings,
++            ),
++            (
++                shape,
++                &[(16, b"\x00\x09\x08http/1.1"), (ALPS, b"theirs")],
++                PeerMisbehaved::IllegalApplicationSettings,
++            ),
++            (
++                None,
++                &[(16, b"\x00\x03\x02h2"), (ALPS, b"theirs")],
++                PeerMisbehaved::UnsolicitedEncryptedExtension,
++            ),
++        ] {
++            let mut server = FakeServer::with(shape, Verifier::default());
++            let hello = server.tls13_hello(&[]);
++            server.send(hello).unwrap();
++            assert_eq!(
++                server.send(encrypted_extensions(answers)),
++                Err(expected.into())
++            );
++        }
++    }
++
++    const RECORD_SIZE_LIMIT: u16 = 28;
++
++    fn shape_with_record_size_limit(limit: u16) -> ClientHelloShape {
++        let mut shape = shape();
++        let body = limit.to_be_bytes().to_vec();
++        shape
++            .extensions
++            .insert(0, (RECORD_SIZE_LIMIT, Some(body)));
++        shape
++    }
++
++    /// RFC 8449: the limit counts the content type in TLS 1.3, not the tag.
++    #[test]
++    fn records_sent_keep_to_the_limit_of_the_server() {
++        const TAG: usize = 16;
++        const HEADER: usize = 5;
++        for (limit, own, largest) in [
++            (Some(100u16), None, 100 + TAG),
++            (None, None, 1000 + 1 + TAG),
++            // the caller's own limit stays if it is smaller; it counts the header
++            (Some(100), Some(50), 50 - HEADER + 1 + TAG),
++            (Some(100), Some(500), 100 + TAG),
++        ] {
++            let mut server = FakeServer::configured(Verifier::default(), |config| {
++                config.client_hello_shape = Some(shape_with_record_size_limit(0x4001).into());
++                config.max_fragment_size = own;
++            });
++            let hello = server.tls13_hello(&[]);
++            server.send(hello).unwrap();
++            let limit = limit.map(u16::to_be_bytes);
++            let answer = limit
++                .iter()
++                .map(|limit| (RECORD_SIZE_LIMIT, &limit[..]))
++                .collect::<Vec<_>>();
++            server
++                .send(encrypted_extensions(&answer))
++                .unwrap();
++            server.finish().unwrap();
++            records_by(&mut server.client);
++
++            server
++                .client
++                .writer()
++                .write_all(&[0; 1000])
++                .unwrap();
++            let sent = records_by(&mut server.client);
++            assert_eq!(
++                sent.iter()
++                    .map(|(_, body)| body.len())
++                    .max(),
++                Some(largest)
++            );
++        }
++    }
++
++    #[test]
++    fn a_record_larger_than_our_limit_is_refused() {
++        const LIMIT: usize = 200;
++        // without the content type
++        for (size, padding, is_accepted) in [
++            (LIMIT - 1, 0, true),
++            (LIMIT, 0, false),
++            (LIMIT - 101, 100, true),
++            (LIMIT - 100, 100, false),
++        ] {
++            let mut server = FakeServer::new(
++                shape_with_record_size_limit(LIMIT as u16),
++                Verifier::default(),
++            );
++            let hello = server.tls13_hello(&[]);
++            server.send(hello).unwrap();
++            // The server's own limit has nothing to do with it.
++            server
++                .send(encrypted_extensions(&[(RECORD_SIZE_LIMIT, &[0x40, 1])]))
++                .unwrap();
++
++            let around = certificate_of(0).len();
++            let mut record = handshake(certificate_of(size - around));
++            if padding > 0 {
++                // RFC 8446 section 5.2: zeros after the content type
++                record.typ = ContentType::from(0);
++                record.payload = Payload::new(
++                    [record.payload.bytes(), &[22], &vec![0; padding - 1][..]].concat(),
++                );
++            }
++            let result = server.send_record(record);
++            if is_accepted {
++                result.unwrap();
++                continue;
++            }
++            assert_eq!(result, Err(Error::PeerSentOversizedRecord));
++            let secret = server
++                .secrets
++                .get("CLIENT_HANDSHAKE_TRAFFIC_SECRET")
++                .unwrap();
++            let (_, alert) = records_by(&mut server.client)
++                .pop()
++                .unwrap();
++            // fatal, record_overflow
++            assert_eq!(decrypt(&secret, 0, alert), [2, 22]);
++        }
++
++        // Unless the server answers, it has not agreed to it.
++        let mut server = FakeServer::before_certificate(
++            shape_with_record_size_limit(LIMIT as u16),
++            Verifier::default(),
++        );
++        server
++            .send(certificate_of(LIMIT))
++            .unwrap();
++    }
++
++    /// In TLS 1.2 the limit is for the plaintext, whatever the cipher adds.
++    #[test]
++    fn our_limit_counts_only_the_plaintext_in_tls12() {
++        struct Drops24Bytes;
++
++        impl MessageDecrypter for Drops24Bytes {
++            fn decrypt<'a>(
++                &mut self,
++                mut message: InboundOpaqueMessage<'a>,
++                _sequence: u64,
++            ) -> Result<InboundPlainMessage<'a>, Error> {
++                let len = message.payload.len();
++                message.payload.truncate(len - 24);
++                Ok(message.into_plain_message())
++            }
++        }
++
++        let mut records = RecordLayer::new();
++        records.prepare_message_decrypter(Box::new(Drops24Bytes));
++        records.start_decrypting();
++        records.limit_received(200, false);
++        for (size, expected) in [(200, None), (201, Some(Error::PeerSentOversizedRecord))] {
++            let mut body = vec![0; size + 24];
++            let typ = ContentType::ApplicationData;
++            let record = InboundOpaqueMessage::new(typ, ProtocolVersion::TLSv1_2, &mut body);
++            assert_eq!(records.decrypt_incoming(record).err(), expected);
++        }
++    }
++
++    #[test]
++    fn a_record_size_limit_nobody_may_send_is_refused() {
++        let shape = Some(shape_with_record_size_limit(0x4001));
++        for (shape, limit, expected) in [
++            (
++                shape.clone(),
++                &[0, 63][..],
++                Some(PeerMisbehaved::IllegalRecordSizeLimit),
++            ),
++            (shape, &[0, 64], None),
++            (
++                None,
++                &[0x40, 1],
++                Some(PeerMisbehaved::UnsolicitedEncryptedExtension),
++            ),
++        ] {
++            let mut server = FakeServer::with(shape.clone(), Verifier::default());
++            let hello = server.tls13_hello(&[]);
++            server.send(hello).unwrap();
++            assert_eq!(
++                server
++                    .send(encrypted_extensions(&[(RECORD_SIZE_LIMIT, limit)]))
++                    .err(),
++                expected.clone().map(Error::from)
++            );
++
++            // in the hello of TLS 1.2
++            #[cfg(feature = "tls12")]
++            {
++                let expected = match shape {
++                    Some(_) => expected,
++                    None => Some(PeerMisbehaved::UnsolicitedServerHelloExtension),
++                };
++                let mut server = FakeServer::with(shape, Verifier::default());
++                server.session_id = vec![0];
++                let hello = server.hello(0xc02f, &[(23, b""), (RECORD_SIZE_LIMIT, limit)]);
++                assert_eq!(server.send(hello).err(), expected.map(Error::from));
++            }
++        }
++    }
++
++    /// Nobody asked for these. rustls does not look into an extension it does not
++    /// know, but it knows this one now, so a wrong length is a wrong message first.
++    #[test]
++    fn without_a_shape_a_record_size_limit_is_refused() {
++        for (limit, expected) in [
++            (
++                &[0x40, 1][..],
++                PeerMisbehaved::UnsolicitedEncryptedExtension.into(),
++            ),
++            (&[0x40], InvalidMessage::MissingData("u16").into()),
++            (
++                &[0x40, 1, 0],
++                InvalidMessage::TrailingData("ServerExtensions").into(),
++            ),
++        ] {
++            let mut server = FakeServer::with(None, Verifier::default());
++            let hello = server.tls13_hello(&[]);
++            server.send(hello).unwrap();
++            assert_eq!(
++                server.send(encrypted_extensions(&[(RECORD_SIZE_LIMIT, limit)])),
++                Err(expected)
++            );
++        }
++    }
++
++    /// Nobody asked for these, so it is the error it always was.
++    #[test]
++    fn without_a_shape_an_unknown_certificate_extension_is_an_error() {
++        let expected = Error::from(InvalidMessage::UnknownCertificateExtension);
++        for answer in [NOBODY_KNOWS, ExtensionType::SCT.into()] {
++            let mut server = FakeServer::with(None, Verifier::default());
++            let hello = server.tls13_hello(&[]);
++            server.send(hello).unwrap();
++            server
++                .send(encrypted_extensions(&[]))
++                .unwrap();
++            assert_eq!(
++                server.send(certificates(&[(answer, b"")], &[])),
++                Err(expected.clone())
++            );
++            assert_eq!(server.verifier.calls(), 0);
++        }
++    }
++
++    /// The same for a server, which has no shape.
++    #[test]
++    fn a_server_refuses_an_unknown_extension_of_a_client_certificate() {
++        let secrets = Arc::new(Secrets::default());
++        let mut client_config = config(&[&version::TLS13]);
++        client_config.key_log = secrets.clone();
++        let client_auth =
++            WebPkiClientVerifier::builder_with_provider(roots().into(), provider().into())
++                .build()
++                .unwrap();
++        let one_suite = CryptoProvider {
++            cipher_suites: vec![super::provider::cipher_suite::TLS13_AES_128_GCM_SHA256],
++            ..provider()
++        };
++        let server_config = ServerConfig::builder_with_provider(one_suite.into())
++            .with_protocol_versions(&[&version::TLS13])
++            .unwrap()
++            .with_client_cert_verifier(client_auth)
++            .with_single_cert(server_chain(), server_key())
++            .unwrap();
++        let name = ServerName::try_from("testserver.com").unwrap();
++        let mut client = ClientConnection::new(client_config.into(), name).unwrap();
++        let mut server = ServerConnection::new(server_config.into()).unwrap();
++
++        let mut bytes = Vec::new();
++        client.write_tls(&mut bytes).unwrap();
++        feed(&mut server, &bytes);
++        bytes.clear();
++        while server.wants_write() {
++            server.write_tls(&mut bytes).unwrap();
++        }
++        feed(&mut client, &bytes);
++
++        // instead of what the client would send now
++        let secret = secrets
++            .get("CLIENT_HANDSHAKE_TRAFFIC_SECRET")
++            .unwrap();
++        let certificates = certificates(&[], &[(NOBODY_KNOWS, b"")]);
++        let sent = encrypt(&secret, 0, handshake(certificates));
++        server
++            .read_tls(&mut sent.as_slice())
++            .unwrap();
++        assert_eq!(
++            server.process_new_packets().err(),
++            Some(InvalidMessage::UnknownCertificateExtension.into())
++        );
++    }
++
++    fn unusable(offer: Offer) -> Error {
++        PeerIncompatible::UnusableOffer(offer).into()
++    }
++
++    fn answer_to_retry(
++        shape: ClientHelloShape,
++        suite: CipherSuite,
++        group: NamedGroup,
++    ) -> Result<(), Error> {
++        let mut conn = connect(config(&[&version::TLS13]), shape).unwrap();
++        let first = Sent::by(&mut conn);
++        let request = retry_request(first.session_id, suite, group, vec![7, 7]);
++        conn.read_tls(&mut request.as_slice())
++            .unwrap();
++        conn.process_new_packets().map(|_| ())
++    }
++
++    // Messages are written by hand: rustls's own types cannot say what these say.
++
++    /// `body` after its length in `size` bytes.
++    fn vector(size: usize, body: &[u8]) -> Vec<u8> {
++        let mut out = body.len().to_be_bytes().to_vec();
++        out.drain(..out.len() - size);
++        out.extend_from_slice(body);
++        out
++    }
++
++    fn message(typ: u8, body: &[u8]) -> Vec<u8> {
++        [&[typ][..], &vector(3, body)].concat()
++    }
++
++    fn extensions(list: &[(u16, &[u8])]) -> Vec<u8> {
++        let list = list
++            .iter()
++            .map(|(typ, body)| [&typ.to_be_bytes()[..], &vector(2, body)].concat());
++        vector(2, &list.collect::<Vec<_>>().concat())
++    }
++
++    fn encrypted_extensions(list: &[(u16, &[u8])]) -> Vec<u8> {
++        message(8, &extensions(list))
++    }
++
++    /// Two certificates with these extensions.
++    fn certificates(first: &[(u16, &[u8])], second: &[(u16, &[u8])]) -> Vec<u8> {
++        let entry = |list| [vector(3, b"does not matter"), extensions(list)].concat();
++        let entries = [entry(first), entry(second)].concat();
++        message(11, &[vector(1, b""), vector(3, &entries)].concat())
++    }
++
++    /// One certificate of this many bytes.
++    fn certificate_of(size: usize) -> Vec<u8> {
++        let entry = [vector(3, &vec![0; size]), extensions(&[])].concat();
++        message(11, &[vector(1, b""), vector(3, &entry)].concat())
++    }
++
++    fn signature(scheme: SignatureScheme) -> Vec<u8> {
++        [
++            u16::from(scheme).to_be_bytes().to_vec(),
++            vector(2, b"does not matter"),
++        ]
++        .concat()
++    }
++
++    fn certificate_verify(scheme: SignatureScheme) -> Vec<u8> {
++        message(15, &signature(scheme))
++    }
++
++    /// A server that sends what a test says, encrypted with the client's own
++    /// secrets.
++    struct FakeServer {
++        client: ClientConnection,
++        session_id: Vec<u8>,
++        verifier: Arc<Verifier>,
++        secrets: Arc<Secrets>,
++        encrypted: u64,
++        transcript: Vec<u8>,
++    }
++
++    impl FakeServer {
++        fn new(shape: ClientHelloShape, verifier: Verifier) -> Self {
++            Self::with(Some(shape), verifier)
++        }
++
++        fn with(shape: Option<ClientHelloShape>, verifier: Verifier) -> Self {
++            Self::configured(verifier, |config| {
++                config.client_hello_shape = shape.map(Arc::new);
++            })
++        }
++
++        fn configured(verifier: Verifier, configure: impl FnOnce(&mut ClientConfig)) -> Self {
++            let verifier = Arc::new(verifier);
++            let secrets = Arc::new(Secrets::default());
++            let mut config = config(crate::ALL_VERSIONS);
++            config
++                .dangerous()
++                .set_certificate_verifier(verifier.clone());
++            config.key_log = secrets.clone();
++            config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
++            configure(&mut config);
++            let name = ServerName::try_from("localhost").unwrap();
++            let mut client = ClientConnection::new(config.into(), name).unwrap();
++            let transcript = handshake_message_by(&mut client);
++            Self {
++                session_id: Sent::read(&transcript)
++                    .session_id
++                    .get_encoding(),
++                client,
++                verifier,
++                secrets,
++                encrypted: 0,
++                transcript,
++            }
++        }
++
++        fn before_certificate(shape: ClientHelloShape, verifier: Verifier) -> Self {
++            let mut server = Self::new(shape, verifier);
++            server.skip_to_certificate();
++            server
++        }
++
++        /// Sends a `ServerHello` and empty `EncryptedExtensions`.
++        fn skip_to_certificate(&mut self) {
++            let hello = self.tls13_hello(&[]);
++            self.send(hello).unwrap();
++            self.send(encrypted_extensions(&[]))
++                .unwrap();
++        }
++
++        fn hello(&self, suite: u16, list: &[(u16, &[u8])]) -> Vec<u8> {
++            let body = [
++                &[3, 3][..],
++                &[0; 32], // random
++                &self.session_id,
++                &suite.to_be_bytes(),
++                &[0], // compression
++                &extensions(list),
++            ];
++            message(2, &body.concat())
++        }
++
++        fn tls13_hello(&self, more: &[(u16, &[u8])]) -> Vec<u8> {
++            let share = [&[0, 0x1d][..], &vector(2, &[0xaa; 32])].concat();
++            self.hello(
++                0x1301,
++                &[&[(43, &[3, 4][..]), (51, &share[..])], more].concat(),
++            )
++        }
++
++        /// The first flight of TLS 1.2.
++        #[cfg(feature = "tls12")]
++        fn tls12_key_exchange(
++            &mut self,
++            answers: &[(u16, &[u8])],
++            group: NamedGroup,
++            scheme: SignatureScheme,
++        ) -> Result<(), Error> {
++            self.session_id = vec![0]; // a session of its own, without a name
++            // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 with extended_master_secret
++            let hello = self.hello(0xc02f, &[&[(23, &[][..])], answers].concat());
++            let certificate = vector(3, &vector(3, b"does not matter"));
++            let named_curve = [&[3][..], &u16::from(group).to_be_bytes()].concat();
++            let key = vector(1, &[0xab; 32]);
++            let key_exchange = [named_curve, key, signature(scheme)].concat();
++            self.send(hello)?;
++            self.send(message(11, &certificate))?;
++            self.send(message(12, &key_exchange))?;
++            self.send(message(14, &[]))
++        }
++
++        /// The rest of the handshake, after `EncryptedExtensions`.
++        fn finish(&mut self) -> Result<(), Error> {
++            self.send(certificates(&[], &[]))?;
++            self.send(certificate_verify(SignatureScheme::RSA_PSS_SHA256))?;
++            let secret = self
++                .secrets
++                .get("SERVER_HANDSHAKE_TRAFFIC_SECRET")
++                .unwrap();
++            self.send(finished(&secret, &self.transcript))
++        }
++
++        /// The client sends `ours` and then its `Finished`.
++        fn expect_flight(&mut self, ours: Vec<u8>) {
++            let secret = self
++                .secrets
++                .get("CLIENT_HANDSHAKE_TRAFFIC_SECRET")
++                .unwrap();
++            let mut flight = Vec::new();
++            let records = records_by(&mut self.client).into_iter();
++            for (sequence, (_, body)) in records
++                .filter(|(typ, _)| *typ != 20) // change_cipher_spec
++                .enumerate()
++            {
++                flight.extend(decrypt(&secret, sequence as u64, body));
++            }
++            let transcript = [&self.transcript[..], &ours].concat();
++            assert_eq!(flight, [ours, finished(&secret, &transcript)].concat());
++        }
++
++        fn send(&mut self, handshake_message: Vec<u8>) -> Result<(), Error> {
++            self.transcript
++                .extend_from_slice(&handshake_message);
++            self.send_record(handshake(handshake_message))
++        }
++
++        fn send_record(&mut self, message: PlainMessage) -> Result<(), Error> {
++            let sent = match self
++                .secrets
++                .get("SERVER_HANDSHAKE_TRAFFIC_SECRET")
++            {
++                Some(secret) => {
++                    self.encrypted += 1;
++                    encrypt(&secret, self.encrypted - 1, message)
++                }
++                None => message
++                    .into_unencrypted_opaque()
++                    .encode(),
++            };
++            self.client
++                .read_tls(&mut sent.as_slice())
++                .unwrap();
++            self.client
++                .process_new_packets()
++                .map(|_| ())
++        }
++    }
++
++    fn handshake(message: Vec<u8>) -> PlainMessage {
++        PlainMessage {
++            typ: ContentType::Handshake,
++            version: ProtocolVersion::TLSv1_2,
++            payload: Payload::new(message),
++        }
++    }
++
++    fn encrypt(secret: &[u8], sequence: u64, message: PlainMessage) -> Vec<u8> {
++        let suite = suite();
++        let expander = suite
++            .hkdf_provider
++            .expander_for_okm(&OkmBlock::new(secret));
++        let key = derive_traffic_key(expander.as_ref(), suite.aead_alg);
++        let iv = derive_traffic_iv(expander.as_ref());
++        suite
++            .aead_alg
++            .encrypter(key, iv)
++            .encrypt(message.borrow_outbound(), sequence)
++            .unwrap()
++            .encode()
++    }
++
++    /// The plaintext of a record's body.
++    fn decrypt(secret: &[u8], sequence: u64, mut body: Vec<u8>) -> Vec<u8> {
++        let suite = suite();
++        let expander = suite
++            .hkdf_provider
++            .expander_for_okm(&OkmBlock::new(secret));
++        let key = derive_traffic_key(expander.as_ref(), suite.aead_alg);
++        let iv = derive_traffic_iv(expander.as_ref());
++        let message = InboundOpaqueMessage::new(
++            ContentType::ApplicationData,
++            ProtocolVersion::TLSv1_2,
++            &mut body,
++        );
++        suite
++            .aead_alg
++            .decrypter(key, iv)
++            .decrypt(message, sequence)
++            .unwrap()
++            .payload
++            .to_vec()
++    }
++
++    fn finished(secret: &[u8], transcript: &[u8]) -> Vec<u8> {
++        let suite = suite();
++        let expander = suite
++            .hkdf_provider
++            .expander_for_okm(&OkmBlock::new(secret));
++        let key = hkdf_expand_label_block(expander.as_ref(), b"finished", &[]);
++        let hash = suite
++            .common
++            .hash_provider
++            .hash(transcript);
++        let verify_data = suite
++            .hkdf_provider
++            .hmac_sign(&key, hash.as_ref());
++        message(20, verify_data.as_ref())
++    }
++
++    fn suite() -> &'static Tls13CipherSuite {
++        super::provider::cipher_suite::TLS13_AES_128_GCM_SHA256
++            .tls13()
++            .unwrap()
++    }
++
++    /// The secrets of the connection, by their names in `SSLKEYLOGFILE`.
++    #[derive(Debug, Default)]
++    struct Secrets(Mutex<Vec<(String, Vec<u8>)>>);
++
++    impl Secrets {
++        fn get(&self, label: &str) -> Option<Vec<u8>> {
++            self.0
++                .lock()
++                .unwrap()
++                .iter()
++                .find(|(found, _)| found == label)
++                .map(|(_, secret)| secret.clone())
++        }
++    }
++
++    impl KeyLog for Secrets {
++        fn log(&self, label: &str, _client_random: &[u8], secret: &[u8]) {
++            self.0
++                .lock()
++                .unwrap()
++                .push((label.to_string(), secret.to_vec()));
++        }
++    }
++
++    /// Accepts everything unless told not to, and counts what it is asked.
++    #[derive(Debug, Default)]
++    struct Verifier {
++        refuse_certificates: bool,
++        refuse_signatures: bool,
++        calls: AtomicUsize,
++    }
++
++    impl Verifier {
++        fn refusing_certificates() -> Self {
++            Self {
++                refuse_certificates: true,
++                ..Self::default()
++            }
++        }
++
++        fn refusing_signatures() -> Self {
++            Self {
++                refuse_signatures: true,
++                ..Self::default()
++            }
++        }
++
++        fn refusal(&self) -> Error {
++            match self.refuse_certificates {
++                true => CertificateError::UnknownIssuer.into(),
++                false => CertificateError::BadSignature.into(),
++            }
++        }
++
++        fn calls(&self) -> usize {
++            self.calls.load(Ordering::SeqCst)
++        }
++
++        fn signature(&self) -> Result<HandshakeSignatureValid, Error> {
++            self.calls
++                .fetch_add(1, Ordering::SeqCst);
++            match self.refuse_signatures {
++                true => Err(self.refusal()),
++                false => Ok(HandshakeSignatureValid::assertion()),
++            }
++        }
++    }
++
++    impl ServerCertVerifier for Verifier {
++        fn verify_server_cert(
++            &self,
++            _end_entity: &CertificateDer<'_>,
++            _intermediates: &[CertificateDer<'_>],
++            _server_name: &ServerName<'_>,
++            _ocsp_response: &[u8],
++            _now: UnixTime,
++        ) -> Result<ServerCertVerified, Error> {
++            self.calls
++                .fetch_add(1, Ordering::SeqCst);
++            match self.refuse_certificates {
++                true => Err(self.refusal()),
++                false => Ok(ServerCertVerified::assertion()),
++            }
++        }
++
++        fn verify_tls12_signature(
++            &self,
++            _message: &[u8],
++            _cert: &CertificateDer<'_>,
++            _dss: &DigitallySignedStruct,
++        ) -> Result<HandshakeSignatureValid, Error> {
++            self.signature()
++        }
++
++        fn verify_tls13_signature(
++            &self,
++            _message: &[u8],
++            _cert: &CertificateDer<'_>,
++            _dss: &DigitallySignedStruct,
++        ) -> Result<HandshakeSignatureValid, Error> {
++            self.signature()
++        }
++
++        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
++            vec![SignatureScheme::RSA_PSS_SHA256, SignatureScheme::ED25519]
++        }
++    }
++
++    /// With a cookie.
++    fn retry_request(
++        session_id: SessionId,
++        cipher_suite: CipherSuite,
++        group: NamedGroup,
++        cookie: Vec<u8>,
++    ) -> Vec<u8> {
++        Message {
++            version: ProtocolVersion::TLSv1_2,
++            payload: MessagePayload::handshake(HandshakeMessagePayload(
++                HandshakePayload::HelloRetryRequest(HelloRetryRequest {
++                    cipher_suite,
++                    legacy_version: ProtocolVersion::TLSv1_2,
++                    session_id,
++                    extensions: HelloRetryRequestExtensions {
++                        key_share: Some(group),
++                        cookie: Some(PayloadU16::new(cookie)),
++                        supported_versions: Some(ProtocolVersion::TLSv1_3),
++                        ..HelloRetryRequestExtensions::default()
++                    },
++                }),
++            )),
++        }
++        .into_wire_bytes()
++    }
++}
+diff --git a/rustls/src/client/tls12.rs b/rustls/src/client/tls12.rs
+index d1a493ea679df545635f3ee4ee7ad1dbde962971..1ee6a9e39331fe31c1a2cf5d6f70866facc965a5 100644
+--- a/rustls/src/client/tls12.rs
++++ b/rustls/src/client/tls12.rs
+@@ -1,3 +1,5 @@
++// Changed for teapot: see TEAPOT.md.
++
+ use alloc::borrow::ToOwned;
+ use alloc::boxed::Box;
+ use alloc::vec;
+@@ -9,6 +11,7 @@ use subtle::ConstantTimeEq;
+ 
+ use super::client_conn::ClientConnectionData;
+ use super::hs::ClientContext;
++use super::shape::Offer;
+ use crate::ConnectionTrafficSecrets;
+ use crate::check::{inappropriate_handshake_message, inappropriate_message};
+ use crate::client::common::{ClientAuthDetails, ServerCertDetails};
+@@ -900,6 +903,8 @@ impl State<ClientConnectionData> for ExpectServerDone<'_> {
+         let sig_verified = {
+             // Check the signature is compatible with the ciphersuite.
+             let sig = &st.server_kx.kx_sig;
++            st.config
++                .refuse_unusable_signature(cx.common, sig.scheme)?;
+             let Some(sig_alg) = sig.scheme.algorithm() else {
+                 return Err(cx.common.send_fatal_alert(
+                     AlertDescription::IllegalParameter,
+@@ -964,11 +969,21 @@ impl State<ClientConnectionData> for ExpectServerDone<'_> {
+                     .copied()
+             }
+         };
+-        let Some(skxg) = maybe_skxg else {
+-            return Err(cx.common.send_fatal_alert(
+-                AlertDescription::IllegalParameter,
+-                PeerMisbehaved::SelectedUnofferedKxGroup,
+-            ));
++        let Some(skxg) = maybe_skxg.filter(|skxg| {
++            st.config
++                .offered(Offer::Group(skxg.name().into()))
++                != Some(false)
++        }) else {
++            let error = match &kx_params {
++                ServerKeyExchangeParams::Ecdh(ecdh) => st.config.unusable(
++                    Offer::Group(ecdh.curve_params.named_group.into()),
++                    PeerMisbehaved::SelectedUnofferedKxGroup,
++                ),
++                ServerKeyExchangeParams::Dh(_) => PeerMisbehaved::SelectedUnofferedKxGroup.into(),
++            };
++            return Err(cx
++                .common
++                .send_fatal_alert(AlertDescription::IllegalParameter, error));
+         };
+         cx.common.kx_state = KxState::Start(skxg);
+         let kx = skxg.start()?;
+diff --git a/rustls/src/client/tls13.rs b/rustls/src/client/tls13.rs
+index 44d9744c1b6a845404b3ec751034980aee860270..1e34755d814da934df627b813688cc5126f12cce 100644
+--- a/rustls/src/client/tls13.rs
++++ b/rustls/src/client/tls13.rs
+@@ -1,3 +1,5 @@
++// Changed for teapot: see TEAPOT.md.
++
+ use alloc::boxed::Box;
+ use alloc::vec;
+ use alloc::vec::Vec;
+@@ -7,6 +9,7 @@ use subtle::ConstantTimeEq;
+ 
+ use super::client_conn::ClientConnectionData;
+ use super::hs::{ClientContext, ClientHelloInput, ClientSessionValue};
++use super::shape::{self, Offer};
+ use crate::check::inappropriate_handshake_message;
+ use crate::client::common::{ClientAuthDetails, ClientHelloDetails, ServerCertDetails};
+ use crate::client::ech::{self, EchState, EchStatus};
+@@ -575,6 +578,9 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
+         debug!("TLS1.3 encrypted extensions: {exts:?}");
+         self.transcript.add_message(&m);
+ 
++        let handled = shape::TLS13_ENCRYPTED_EXTENSIONS;
++        self.config
++            .refuse_unhandled(cx.common, &self.hello, exts, handled)?;
+         validate_encrypted_extensions(cx.common, &self.hello, exts)?;
+         hs::process_alpn_protocol(
+             cx.common,
+@@ -584,6 +590,11 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
+                 .map(|protocol| protocol.as_ref()),
+             self.config.check_selected_alpn,
+         )?;
++        self.config
++            .negotiate_record_size(cx.common, exts, ProtocolVersion::TLSv1_3)?;
++        cx.data.unverified_application_settings = self
++            .config
++            .negotiate_application_settings(cx.common, exts)?;
+         hs::process_client_cert_type_extension(
+             cx.common,
+             &self.config,
+@@ -1081,16 +1092,19 @@ impl State<ClientConnectionData> for ExpectCompressedCertificate {
+             HandshakePayload::CompressedCertificate
+         )?;
+ 
++        let offer = Offer::CertificateCompression(compressed_cert.alg.into());
+         let selected_decompressor = self
+             .config
+             .cert_decompressors
+             .iter()
+-            .find(|item| item.algorithm() == compressed_cert.alg);
++            .find(|item| item.algorithm() == compressed_cert.alg)
++            .filter(|_| self.config.offered(offer) != Some(false));
+ 
+         let Some(decompressor) = selected_decompressor else {
+             return Err(cx.common.send_fatal_alert(
+                 AlertDescription::BadCertificate,
+-                PeerMisbehaved::SelectedUnofferedCertCompression,
++                self.config
++                    .unusable(offer, PeerMisbehaved::SelectedUnofferedCertCompression),
+             ));
+         };
+ 
+@@ -1189,6 +1203,9 @@ impl State<ClientConnectionData> for ExpectCertificate {
+             HandshakePayload::CertificateTls13
+         )?;
+ 
++        self.config
++            .refuse_unhandled_with_certificate(cx.common, &cert_chain)?;
++
+         // This is only non-empty for client auth.
+         if !cert_chain.context.0.is_empty() {
+             return Err(cx.common.send_fatal_alert(
+@@ -1280,6 +1297,8 @@ impl State<ClientConnectionData> for ExpectCertificateVerify<'_> {
+             })?;
+ 
+         // 2. Verify their signature on the handshake.
++        self.config
++            .refuse_unusable_signature(cx.common, cert_verify.scheme)?;
+         let handshake_hash = self.transcript.current_hash();
+         let sig_verified = self
+             .config
+@@ -1463,6 +1482,15 @@ impl State<ClientConnectionData> for ExpectFinished {
+ 
+         let mut flight = HandshakeFlightTls13::new(&mut st.transcript);
+ 
++        if let Some(settings) = cx
++            .data
++            .unverified_application_settings
++            .take()
++        {
++            settings.emit(&mut flight);
++            cx.data.peer_application_settings = Some(settings.theirs);
++        }
++
+         /* Send our authentication/finished messages.  These are still encrypted
+          * with our handshake keys. */
+         if let Some(client_auth) = st.client_auth {
+diff --git a/rustls/src/common_state.rs b/rustls/src/common_state.rs
+index 304c6f5de661ffeb525b0f82e9c534e8fba0916e..97837ff84690fb7c9dded2c1297f1d05e8b3b922 100644
+--- a/rustls/src/common_state.rs
++++ b/rustls/src/common_state.rs
+@@ -1,3 +1,5 @@
++// Changed for teapot: see TEAPOT.md.
++
+ use alloc::boxed::Box;
+ use alloc::vec::Vec;
+ 
+@@ -743,6 +745,10 @@ impl CommonState {
+             .set_max_fragment_size(new)
+     }
+ 
++    pub(crate) fn limit_sent_records(&mut self, max: usize) {
++        self.message_fragmenter.limit(max);
++    }
++
+     pub(crate) fn get_alpn_protocol(&self) -> Option<&[u8]> {
+         self.alpn_protocol
+             .as_ref()
+diff --git a/rustls/src/error.rs b/rustls/src/error.rs
+index 5ae524954fc0b4986714cd4ee80da7a8e95caee5..6c677627f4d061122150fc896fd535e7339a68b1 100644
+--- a/rustls/src/error.rs
++++ b/rustls/src/error.rs
+@@ -1,3 +1,5 @@
++// Changed for teapot: see TEAPOT.md.
++
+ use alloc::format;
+ use alloc::string::String;
+ use alloc::vec::Vec;
+@@ -312,6 +314,8 @@ pub enum PeerMisbehaved {
+     TooMuchEarlyDataReceived,
+     UnexpectedCleartextExtension,
+     UnsolicitedCertExtension,
++    IllegalApplicationSettings,
++    IllegalRecordSizeLimit,
+     UnsolicitedEncryptedExtension,
+     UnsolicitedSctList,
+     UnsolicitedServerHelloExtension,
+@@ -357,6 +361,8 @@ pub enum PeerIncompatible {
+     UncompressedEcPointsRequired,
+     UnsolicitedCertificateTypeExtension,
+     ServerRejectedEncryptedClientHello(Option<Vec<EchConfigPayload>>),
++    /// teapot: the server chose something the hello's shape offers and rustls cannot do.
++    UnusableOffer(crate::client::Offer),
+ }
+ 
+ impl From<PeerIncompatible> for Error {
+diff --git a/rustls/src/lib.rs b/rustls/src/lib.rs
+index 081470b3db26a93276b16181a3f2c21122a7f8bc..bd3e9846af7de73623c494e5615e70d0495454d3 100644
+--- a/rustls/src/lib.rs
++++ b/rustls/src/lib.rs
+@@ -1,3 +1,5 @@
++// Changed for teapot: see TEAPOT.md.
++
+ //! # Rustls - a modern TLS library
+ //!
+ //! Rustls is a TLS library that aims to provide a good level of cryptographic security,
+@@ -584,6 +586,9 @@ pub mod client {
+     mod ech;
+     pub(super) mod handy;
+     mod hs;
++    mod shape;
++    #[cfg(test)]
++    mod shape_test;
+     #[cfg(test)]
+     mod test;
+     #[cfg(feature = "tls12")]
+@@ -602,6 +607,7 @@ pub mod client {
+     pub use handy::AlwaysResolvesClientRawPublicKeys;
+     #[cfg(any(feature = "std", feature = "hashbrown"))]
+     pub use handy::ClientSessionMemoryCache;
++    pub use shape::{ClientHelloShape, Offer};
+ 
+     /// Dangerous configuration that should be audited and used with extreme care.
+     pub mod danger {
+diff --git a/rustls/src/msgs/enums.rs b/rustls/src/msgs/enums.rs
+index 450c4959e9ccbb3caf23fa7fd94207748cc06929..129c6843224b8a6811c97bb3d0c4889fc793c171 100644
+--- a/rustls/src/msgs/enums.rs
++++ b/rustls/src/msgs/enums.rs
+@@ -1,3 +1,5 @@
++// Changed for teapot: see TEAPOT.md.
++
+ #![allow(clippy::upper_case_acronyms)]
+ #![allow(non_camel_case_types)]
+ use crate::crypto::{KeyExchangeAlgorithm, hash};
+@@ -127,6 +129,7 @@ enum_builder! {
+         Padding => 0x0015,
+         ExtendedMasterSecret => 0x0017,
+         CompressCertificate => 0x001b,
++        RecordSizeLimit => 0x001c,
+         SessionTicket => 0x0023,
+         PreSharedKey => 0x0029,
+         EarlyData => 0x002a,
+@@ -142,6 +145,7 @@ enum_builder! {
+         TransportParameters => 0x0039,
+         TicketRequest => 0x003a,
+         NextProtocolNegotiation => 0x3374,
++        ApplicationSettings => 0x44cd,
+         ChannelId => 0x754f,
+         RenegotiationInfo => 0xff01,
+         TransportParametersDraft => 0xffa5,
+diff --git a/rustls/src/msgs/fragmenter.rs b/rustls/src/msgs/fragmenter.rs
+index 4863677792cb1480014eccc2c25fd36537434989..099b9e85187b7a000c9965f1d15438bcda6a942f 100644
+--- a/rustls/src/msgs/fragmenter.rs
++++ b/rustls/src/msgs/fragmenter.rs
+@@ -1,3 +1,5 @@
++// Changed for teapot: see TEAPOT.md.
++
+ use crate::Error;
+ use crate::enums::{ContentType, ProtocolVersion};
+ use crate::msgs::message::{OutboundChunks, OutboundPlainMessage, PlainMessage};
+@@ -68,6 +70,11 @@ impl MessageFragmenter {
+         };
+         Ok(())
+     }
++
++    /// teapot: makes fragments of at most `max` bytes of payload, or fewer if that was set.
++    pub(crate) fn limit(&mut self, max: usize) {
++        self.max_frag = self.max_frag.min(max);
++    }
+ }
+ 
+ /// An iterator over borrowed fragments of a payload
+diff --git a/rustls/src/msgs/handshake.rs b/rustls/src/msgs/handshake.rs
+index 63b836af7f7a6c56722726576a642469027ce730..ba8ed975978e5a8aaf429eb3410c726139964b31 100644
+--- a/rustls/src/msgs/handshake.rs
++++ b/rustls/src/msgs/handshake.rs
+@@ -1,3 +1,5 @@
++// Changed for teapot: see TEAPOT.md.
++
+ use alloc::boxed::Box;
+ use alloc::collections::BTreeSet;
+ #[cfg(feature = "logging")]
+@@ -978,6 +980,9 @@ extension_struct! {
+ 
+         /// Extensions that must appear contiguously.
+         pub(crate) contiguous_extensions: Vec<ExtensionType>,
++
++        /// teapot: what to send, and in which order, if not rustls's own.
++        pub(crate) shape: Option<Arc<crate::client::ClientHelloShape>>,
+     }
+ }
+ 
+@@ -1010,6 +1015,7 @@ impl ClientExtensions<'_> {
+             encrypted_client_hello_outer,
+             order_seed,
+             contiguous_extensions,
++            shape,
+         } = self;
+         ClientExtensions {
+             server_name: server_name.map(|x| x.into_owned()),
+@@ -1038,6 +1044,7 @@ impl ClientExtensions<'_> {
+             encrypted_client_hello_outer,
+             order_seed,
+             contiguous_extensions,
++            shape,
+         }
+     }
+ 
+@@ -1095,8 +1102,30 @@ impl ClientExtensions<'_> {
+     }
+ }
+ 
++impl ClientExtensions<'_> {
++    /// teapot: the extensions as `shape` says, without the length before them all.
++    pub(crate) fn encode_as(&self, shape: &crate::client::ClientHelloShape, bytes: &mut Vec<u8>) {
++        for (typ, opaque) in &shape.extensions {
++            match opaque {
++                Some(opaque) => {
++                    typ.encode(bytes);
++                    (opaque.len() as u16).encode(bytes);
++                    bytes.extend_from_slice(opaque);
++                }
++                None => self.encode_one(ExtensionType::from(*typ), bytes),
++            }
++        }
++    }
++}
++
+ impl<'a> Codec<'a> for ClientExtensions<'a> {
+     fn encode(&self, bytes: &mut Vec<u8>) {
++        if let Some(shape) = &self.shape {
++            let body = LengthPrefixedBuffer::new(ListLength::U16, bytes);
++            self.encode_as(shape, body.buf);
++            return;
++        }
++
+         let order = self.used_extensions_in_encoding_order();
+ 
+         if order.is_empty() {
+@@ -1246,6 +1275,14 @@ extension_struct! {
+         /// Encrypted inner client hello response (draft-ietf-tls-esni)
+         ExtensionType::EncryptedClientHello =>
+             pub(crate) encrypted_client_hello_ack: Option<ServerEncryptedClientHello>,
++
++        /// Record size limit (RFC8449)
++        ExtensionType::RecordSizeLimit =>
++            pub(crate) record_size_limit: Option<u16>,
++
++        /// Application settings (draft-vvv-tls-alps)
++        ExtensionType::ApplicationSettings =>
++            pub(crate) application_settings: Option<Payload<'a>>,
+     } + {
+         pub(crate) unknown_extensions: BTreeSet<u16>,
+     }
+@@ -1271,6 +1308,8 @@ impl ServerExtensions<'_> {
+             early_data_ack,
+             ticket_request,
+             encrypted_client_hello_ack,
++            record_size_limit,
++            application_settings,
+             unknown_extensions,
+         } = self;
+         ServerExtensions {
+@@ -1291,6 +1330,8 @@ impl ServerExtensions<'_> {
+             early_data_ack,
+             ticket_request,
+             encrypted_client_hello_ack,
++            record_size_limit,
++            application_settings: application_settings.map(|x| x.into_owned()),
+             unknown_extensions,
+         }
+     }
+@@ -1729,6 +1770,9 @@ extension_struct! {
+     pub(crate) struct CertificateExtensions<'a> {
+         ExtensionType::StatusRequest =>
+             pub(crate) status: Option<CertificateStatus<'a>>,
++    } + {
++        /// teapot: kept, to be refused by name.
++        pub(crate) unknown_extensions: BTreeSet<u16>,
+     }
+ }
+ 
+@@ -1736,6 +1780,7 @@ impl CertificateExtensions<'_> {
+     fn into_owned(self) -> CertificateExtensions<'static> {
+         CertificateExtensions {
+             status: self.status.map(|s| s.into_owned()),
++            unknown_extensions: self.unknown_extensions,
+         }
+     }
+ }
+@@ -1751,16 +1796,16 @@ impl<'a> Codec<'a> for CertificateExtensions<'a> {
+ 
+     fn read(r: &mut Reader<'a>) -> Result<Self, InvalidMessage> {
+         let mut out = Self::default();
++        let mut checker = DuplicateExtensionChecker::new();
+ 
+         let len = usize::from(u16::read(r)?);
+         let mut sub = r.sub(len)?;
+ 
+         while sub.any_left() {
+-            out.read_one(&mut sub, |_unk| {
+-                Err(InvalidMessage::UnknownCertificateExtension)
+-            })?;
++            out.read_one(&mut sub, |unknown| checker.check(unknown))?;
+         }
+ 
++        out.unknown_extensions = checker.0;
+         Ok(out)
+     }
+ }
+diff --git a/rustls/src/msgs/handshake_test.rs b/rustls/src/msgs/handshake_test.rs
+index d40d9ef1837cf36e28fe5fe94cd443b9775d875f..a6d2ff96193a9daacdf0afd1671a552a887de327 100644
+--- a/rustls/src/msgs/handshake_test.rs
++++ b/rustls/src/msgs/handshake_test.rs
+@@ -1,3 +1,5 @@
++// Changed for teapot: see TEAPOT.md.
++
+ use std::prelude::v1::*;
+ use std::{format, println, vec};
+ 
+@@ -842,6 +844,8 @@ fn sample_server_hello_payload() -> ServerHelloPayload {
+             transport_parameters_draft: None,
+             client_certificate_type: Some(CertificateType::RawPublicKey),
+             server_certificate_type: Some(CertificateType::RawPublicKey),
++            record_size_limit: Some(1234),
++            application_settings: Some(Payload::new(vec![1, 2, 3])),
+             unknown_extensions: Default::default(),
+         }),
+     }
+@@ -962,6 +966,7 @@ fn sample_certificate_payload_tls13() -> CertificatePayloadTls13<'static> {
+                 status: Some(CertificateStatus {
+                     ocsp_response: PayloadU24::from(Payload::new(vec![1, 2, 3])),
+                 }),
++                unknown_extensions: Default::default(),
+             },
+         }],
+     }
+diff --git a/rustls/src/record_layer.rs b/rustls/src/record_layer.rs
+index 0106dafb9fa4f27e02fa7eb583e579efe84e5b6d..fc9ae51292a7c2a7fa5a76a13da6c9a8a5b597cb 100644
+--- a/rustls/src/record_layer.rs
++++ b/rustls/src/record_layer.rs
+@@ -1,3 +1,5 @@
++// Changed for teapot: see TEAPOT.md.
++
+ use alloc::boxed::Box;
+ use core::cmp::min;
+ 
+@@ -33,6 +35,9 @@ pub(crate) struct RecordLayer {
+     // should be swallowed by the caller.  This struct tracks the amount
+     // of message size this is allowed for.
+     trial_decryption_len: Option<usize>,
++
++    /// teapot: RFC 8449, the largest plaintext accepted, and whether this is TLS 1.3.
++    received_limit: Option<(usize, bool)>,
+ }
+ 
+ impl RecordLayer {
+@@ -48,9 +53,14 @@ impl RecordLayer {
+             encrypt_state: DirectionState::Invalid,
+             decrypt_state: DirectionState::Invalid,
+             trial_decryption_len: None,
++            received_limit: None,
+         }
+     }
+ 
++    pub(crate) fn limit_received(&mut self, limit: usize, is_tls13: bool) {
++        self.received_limit = Some((limit, is_tls13));
++    }
++
+     /// Decrypt a TLS message.
+     ///
+     /// `encr` is a decoded message allegedly received from the peer.
+@@ -83,6 +93,16 @@ impl RecordLayer {
+             .decrypt(encr, self.read_seq)
+         {
+             Ok(plaintext) => {
++                if let Some((limit, is_tls13)) = self.received_limit {
++                    // TLS 1.3 counts padding and content type; its tags are 16 bytes.
++                    let len = match is_tls13 {
++                        true => encrypted_len.saturating_sub(16),
++                        false => plaintext.payload.len(),
++                    };
++                    if len > limit {
++                        return Err(Error::PeerSentOversizedRecord);
++                    }
++                }
+                 self.read_seq += 1;
+                 if !self.has_decrypted {
+                     self.has_decrypted = true;
+diff --git a/rustls/src/server/tls13.rs b/rustls/src/server/tls13.rs
+index 956de37960082e7730e8a738cfb7ef4bf7ffd9f7..5ed53cc7244ce41428fb255a90867a503c5eb86f 100644
+--- a/rustls/src/server/tls13.rs
++++ b/rustls/src/server/tls13.rs
+@@ -1,3 +1,5 @@
++// Changed for teapot: see TEAPOT.md.
++
+ use alloc::boxed::Box;
+ use alloc::vec;
+ use alloc::vec::Vec;
+@@ -1080,6 +1082,14 @@ impl State<ServerConnectionData> for ExpectCertificate {
+             HandshakePayload::CertificateTls13
+         )?;
+ 
++        // teapot: this was an error in parsing.
++        if !certp.unknown_extensions().is_empty() {
++            return Err(cx.common.send_fatal_alert(
++                AlertDescription::DecodeError,
++                InvalidMessage::UnknownCertificateExtension,
++            ));
++        }
++
+         // RFC 8446: the certificate_request_context in the client's Certificate
+         // must match the one in our CertificateRequest, which we always send
+         // empty.  The client applies the mirror-image check to the server's

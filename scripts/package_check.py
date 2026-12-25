@@ -8,9 +8,13 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
+
+sys.dont_write_bytecode = True  # no scripts/__pycache__ in the tree
+import rustls_fork
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -238,6 +242,15 @@ def archive_documents(archive):
     return docs
 
 
+def check_rustls(crates):
+    # bn-143a1: rustls's release and the commits of ours in notes/rustls-fork.diff.
+    rustls = crate_named(crates, "rustls")
+    try:
+        rustls_fork.check_crate(rustls["source"], rustls["manifest_path"])
+    except SystemExit as error:
+        raise CheckError(error) from error
+
+
 def check_archive(archive, target, work):
     docs = archive_documents(archive)
     for name in sorted(DOCUMENTS - {"THIRD-PARTY-NOTICES"}):
@@ -254,6 +267,7 @@ def check_archive(archive, target, work):
         check_deny(tomllib.load(config)["licenses"], rider)
     notices = docs["THIRD-PARTY-NOTICES"]
     check_notices(notices, crates, rider)
+    check_rustls(crates)
 
     expected = work / "regenerated-notices"
     subprocess.run(["bash", "scripts/release-notices.sh", expected], cwd=REPO, check=True,

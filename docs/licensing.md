@@ -22,6 +22,18 @@ bn-32iq). The licence is the same rider as upstream.
 exception, which is keyed on the crate name. `scripts/package_check.py`
 accepts only that exact git source and rev for `ftui-core`.
 
+## rustls fork
+
+`rustls` comes from our fork, `https://github.com/bobisme/rustls`, pinned by rev
+in the root `[patch.crates-io]`: the release on crates.io plus the few commits
+in `notes/rustls-fork.diff` (bn-143a1, `notes/rustls-fork.md`). The licence is
+the same, Apache-2.0 OR ISC OR MIT, for the added parts too. The fork keeps
+rustls's licence files, says in `TEAPOT.md` that it is not rustls, and marks
+each changed file, as section 4(b) of the Apache licence asks. The notices say
+that it is a modified rustls. `deny.toml` lists the fork in `allow-git`, and
+`scripts/package_check.py` accepts only the pinned commit, and only if it is
+rustls's release and that diff.
+
 ## hallpass
 
 `hallpass`, the owner's own engagement-rules library, comes from crates.io at
@@ -161,6 +173,10 @@ use it.
 not on the allow-list. The rider is allowed only for the named `asupersync`,
 `asupersync-macros`, `franken-*` and `ftui-*` crates. A new crate that declares
 the rider, or any other unlisted licence, fails the check.
+
+`cargo deny` reports advisories only for crates from crates.io. For the crates that
+come from a fork, `just deny` also checks the releases the forks were made from
+(`scripts/deny_forks.py`).
 
 `just package-check` verifies archive documents, workspace licences, dependency
 coverage, the rider exceptions in `deny.toml`, and the verbatim rider, hallpass,

@@ -9,6 +9,8 @@ description = "bn-1l2l1: loopback-only spike, teapot's own TLS sends a ClientHel
 
 # Deliberately outside teapot's production workspace. `rustls/` is not in git:
 # prepare.sh makes it from the registry's rustls 0.23.49 and rustls.patch.
+# The spike keeps this copy of its own, as it was measured. teapot itself uses the
+# fork that came out of it (notes/rustls-fork.md), which refuses more.
 [workspace]
 exclude = ["rustls"]
 

@@ -240,6 +240,9 @@ it, and a new rustls release does not touch them.
 
 ## The fork
 
+This is the spike's own copy. teapot's fork was made from it in bn-143a1 and differs:
+[rustls-fork.md](rustls-fork.md).
+
 `rustls.patch` against rustls 0.23.49: 519 lines added, 13 removed. 108 of the added
 lines are comments or empty.
 

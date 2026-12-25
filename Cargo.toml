@@ -232,6 +232,11 @@ seccompiler = { version = "=0.4.0", default-features = false }
 # locked crates.io 0.7.0 package.
 [patch.crates-io]
 ftui-core = { git = "https://github.com/bobisme/frankentui", rev = "cd10b2a2983f3e6567b89c182257904a8710f2db" }
+# bn-143a1 (notes/rustls-fork.md): rustls's release plus the few commits that let us
+# say what a ClientHello looks like. notes/rustls-fork.diff is all of the difference,
+# and `just package-check` compares it with this commit. Without a shape, which
+# nothing sets yet, it is the published rustls.
+rustls = { git = "https://github.com/bobisme/rustls", rev = "16825f14702e9c5dc8efea0b3b187711f129cacb" }
 
 # bn-qky8 (notes/build-speed.md): line tables only for our crates (file and
 # line in panics and backtraces stay), no debug info for dependencies. Halves

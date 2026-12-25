@@ -316,6 +316,111 @@ mod tests {
             .is_ok()
     }
 
+    /// The next `length` bytes, where the length is `size` bytes before them.
+    fn vector<'a>(bytes: &mut &'a [u8], size: usize) -> &'a [u8] {
+        let (length, rest) = bytes.split_at(size);
+        let length = length
+            .iter()
+            .fold(0, |length, byte| (length << 8) | usize::from(*byte));
+        let (body, rest) = rest.split_at(length);
+        *bytes = rest;
+        body
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        use std::fmt::Write as _;
+        bytes.iter().fold(String::new(), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+    }
+
+    /// The hello that `tls` sends, one line for each part. Left out is what differs
+    /// each time: the random, the session id, the keys and the order of extensions.
+    fn hello(tls: &UpstreamTls, http2: bool) -> Vec<String> {
+        let (config, _) = tls.for_connection_with_http2(false, http2);
+        let name = ServerName::try_from("leaf.test").expect("server name");
+        let mut connection =
+            rustls::ClientConnection::new(Arc::new(config), name).expect("connection");
+        let mut sent = Vec::new();
+        while connection.wants_write() {
+            connection.write_tls(&mut sent).expect("write");
+        }
+        let (record, mut rest) = sent.split_at(3);
+        let mut message = vector(&mut rest, 2);
+        assert!(rest.is_empty(), "more than one record");
+        assert_eq!(message[0], 1, "not a ClientHello");
+        message = &message[1..];
+        let mut hello = vector(&mut message, 3);
+        let mut lines = vec![
+            format!("record {}", hex(record)),
+            format!("version {}", hex(&hello[..2])),
+        ];
+        hello = &hello[2 + 32..];
+        lines.push(format!("session id of {}", vector(&mut hello, 1).len()));
+        lines.push(format!("cipher suites {}", hex(vector(&mut hello, 2))));
+        lines.push(format!("compression {}", hex(vector(&mut hello, 1))));
+        let mut extensions = vector(&mut hello, 2);
+        assert_eq!(hello, b"");
+        let mut found = Vec::new();
+        while !extensions.is_empty() {
+            let kind = u16::from_be_bytes([extensions[0], extensions[1]]);
+            extensions = &extensions[2..];
+            let mut body = vector(&mut extensions, 2);
+            if kind == 51 {
+                let mut shares = vector(&mut body, 2);
+                while !shares.is_empty() {
+                    let group = hex(&shares[..2]);
+                    shares = &shares[2..];
+                    let length = vector(&mut shares, 2).len();
+                    found.push((kind, format!("key share {group} of {length}")));
+                }
+            } else {
+                found.push((kind, format!("extension {kind} {}", hex(body))));
+            }
+        }
+        found.sort_by_key(|(kind, _)| *kind);
+        lines.extend(found.into_iter().map(|(_, line)| line));
+        lines
+    }
+
+    /// The hello of rustls 0.23.49 from crates.io, recorded before the pin to our
+    /// fork (notes/rustls-fork.md): the fork must not change what teapot sends when
+    /// it asks for no shape. A new rustls may change it; then look at how.
+    #[test]
+    fn the_hello_is_the_one_of_the_published_rustls() {
+        let tls = UpstreamTls::new(
+            SystemClock::shared(),
+            &TrustSettings::only(vec![self_signed(true)]),
+        )
+        .expect("config");
+        for (http2, protocols) in [
+            (false, "0009 08687474702f312e31"),
+            (true, "000c 026832 08687474702f312e31"),
+        ] {
+            let protocols = format!("extension 16 {}", protocols.replace(' ', ""));
+            let expected = [
+                "record 160301",
+                "version 0303",
+                "session id of 32",
+                "cipher suites 130213011303c02cc02bcca9c030c02fcca800ff",
+                "compression 00",
+                "extension 0 000c0000096c6561662e74657374",
+                "extension 5 0100000000",
+                "extension 10 000811ec0018001d0017",
+                "extension 11 0100",
+                "extension 13 001a0503040306030807080608050804060105010401090409050906",
+                &protocols,
+                "extension 23 ",
+                "extension 43 0403040303",
+                "extension 45 0101",
+                "key share 11ec of 1216",
+                "key share 0018 of 97",
+            ];
+            assert_eq!(hello(&tls, http2), expected);
+        }
+    }
+
     #[test]
     fn a_non_ca_anchor_is_used_not_dropped() {
         let tls = UpstreamTls::new(

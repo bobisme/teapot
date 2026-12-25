@@ -9,7 +9,8 @@ cd "$(dirname "$0")"
 version=0.23.49
 original=$(echo "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/rustls-$version)
 [ -d "$original" ] || {
-  echo "no unpacked rustls $version: run 'cargo fetch' in teapot's workspace" >&2
+  # teapot itself uses the fork since bn-143a1 and no longer fetches this crate
+  echo "no unpacked rustls $version: run 'cargo fetch' in a checkout of teapot 299156c1d" >&2
   exit 1
 }
 
