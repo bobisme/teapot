@@ -35,6 +35,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use teapot_api::registry::{ArgClass, CommandLine};
 
+use crate::replay::{check_body, replay_head};
 use teapot_api::commands::macros_record::{
     MAX_FROM, MAX_RECORD_FLOWS, MacroRecorded, MacrosCreate, MacrosCreateArgs, MacrosRecord,
     MacrosRecordArgs, MacrosStop, MacrosStopArgs, RECORD_TIME_LIMIT_SECS, RecordedStep,
@@ -501,8 +502,9 @@ fn step_flows(
             };
             let request_body = read(MessageKind::Request, MAX_BODY_BYTES + 1)?;
             let response_body = read(MessageKind::Response, RESPONSE_BODY_MAX)?;
+            let known = check_body(&flow, &flow.request).is_ok();
             let (request_bytes, whole, decoded) =
-                request_body.map_or((Vec::new(), true, false), |b| {
+                request_body.map_or((Vec::new(), known, false), |b| {
                     let whole =
                         !b.cut && b.completeness == teapot_core::flow::Completeness::Complete;
                     let decoded =
@@ -515,7 +517,7 @@ fn step_flows(
                 http_version: flow.request_http_version(),
                 // bn-2phr: a step is sent again by every run of the macro,
                 // so it starts from the replay source.
-                request: crate::replay::replay_source(&flow),
+                request: replay_head(&flow),
                 request_body: request_bytes,
                 request_body_whole: whole,
                 request_body_decoded: decoded,
@@ -528,7 +530,7 @@ fn step_flows(
                 id: c.id,
                 destination,
                 http_version: flow.request_http_version(),
-                request: crate::replay::replay_source(&flow),
+                request: replay_head(&flow),
                 request_body: Vec::new(),
                 request_body_whole: true,
                 request_body_decoded: false,

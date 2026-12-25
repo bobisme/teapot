@@ -43,6 +43,7 @@ use crate::authz::is_safe_method;
 use crate::engine::EngineCtx;
 use crate::jobs::{JobOutcome, JobSpec, StartError};
 use crate::minimise::{Env, Judge, RunOutcome, Stop, Target, run};
+use crate::replay::{body_note, check_body, noted};
 
 /// The reason of a refusal whose own word is not kebab-case (never in
 /// practice: every send refusal has one).
@@ -69,6 +70,8 @@ fn shown(text: &str, max: usize) -> String {
 /// confirmation.
 struct Planned {
     id: FlowId,
+    /// What to say of the stored request ([`body_note`]).
+    notes: Vec<Advice>,
     target: Target,
     method: String,
     path: String,
@@ -89,6 +92,7 @@ pub(super) fn request_body(
     id: FlowId,
     flow: &Flow,
 ) -> Result<Option<Vec<u8>>, CommandError> {
+    check_body(flow, &flow.request)?;
     let Some(body) = &flow.request.body else {
         return Ok(None);
     };
@@ -175,7 +179,7 @@ async fn plan(ctx: &EngineCtx, args: &FlowsMinimiseArgs) -> Result<Planned, Comm
     let chosen = choose(ctx.sessions.sessions(), args.session.as_deref(), false)?;
     // bn-2phr: every sample and candidate is a new send from the stored
     // flow; the items are read from the request they are removed from.
-    let source = crate::replay::replay_source(&flow);
+    let source = crate::replay::replay_source(&flow)?;
     let decoded_body = body
         .as_deref()
         .map_or_else(Vec::new, |b| decoded(&source.headers, b));
@@ -210,6 +214,7 @@ async fn plan(ctx: &EngineCtx, args: &FlowsMinimiseArgs) -> Result<Planned, Comm
     let listed = format!("{} {}", shown(&method, 16), shown(&target_text, PATH_SHOWN));
     Ok(Planned {
         id,
+        notes: body_note(&flow).into_iter().collect(),
         target: Target {
             flow: id,
             request: source,
@@ -556,7 +561,7 @@ async fn minimise(
     let planned = plan(ctx, &args).await?;
     let out = base(&args, &planned);
     if args.dry_run {
-        return Ok(dry_run(out, &planned.items));
+        return Ok(noted(dry_run(out, &planned.items), &planned.notes));
     }
     let cx = Cx::current().ok_or_else(|| {
         CommandError::system(reason::INTERNAL, "flows minimise has no runtime context")
@@ -596,7 +601,8 @@ async fn minimise(
     out.end = done.end.map(|e| e.as_str().to_owned());
     let ended = end_job(job, &out, &done);
     let late = ctx.jobs.end_written(&cx, ended.id).await.advice(ended.id);
-    challenge_result(ctx, ended.id, finished(out, &planned, &done, &ended, late))
+    let reply = finished(out, &planned, &done, &ended, late).map(|r| noted(r, &planned.notes));
+    challenge_result(ctx, ended.id, reply)
 }
 
 impl Handler<EngineCtx> for FlowsMinimise {

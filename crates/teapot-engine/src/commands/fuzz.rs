@@ -50,9 +50,7 @@ use teapot_api::registry::{
     Advice, AdviceLevel, CommandError, ErrorClass, Failure as _, Handler, Reply, reason,
 };
 use teapot_core::codec_text::jwt::Refusal as JwtRefusal;
-use teapot_core::flow::{
-    BodyRef, Completeness, Destination, Flow, FlowId, Headers, Request, Scheme, Timing, WireBytes,
-};
+use teapot_core::flow::{Destination, Headers, Request, Scheme, Timing, WireBytes};
 use teapot_core::fuzz::payloads::{
     FileInput, FileOpener, MAX_PAYLOADS, Payload, PayloadError, PayloadSpec, is_project_secret_path,
 };
@@ -65,12 +63,12 @@ use teapot_store::fuzz::{self as results, Query, Sort, Totals};
 use teapot_store::jobs::{self as store, ENGINE_CRASHED, JobFilter, JobRow, JobState};
 use teapot_store::open;
 use teapot_store::project::ProjectDir;
-use teapot_store::record::MessageKind;
 use time::OffsetDateTime;
 
 use super::Offline;
 use super::flows::{open_reader, written};
-use super::flows_replay::{destination, incomplete, resolve, stored_body};
+use super::flows_minimise::request_body;
+use super::flows_replay::{destination, resolve};
 use super::jobs::{JobsCtx, challenge_advice, challenge_error, challenge_result, counters_shown};
 use super::projects::existing;
 use super::session_flag::choose;
@@ -86,7 +84,7 @@ use crate::fuzz::{
 use crate::jobs::JobCounters;
 use crate::jobs::{JobSpec, StartError};
 use crate::macros::run::StoreSecrets;
-use crate::replay::replay_source;
+use crate::replay::{body_note, replay_head, replay_source};
 use crate::stop::JobId;
 
 /// How often `--wait` and `fuzz stop` look whether the job ended.
@@ -401,25 +399,6 @@ async fn collect_lists(
         lists.push(list);
     }
     Ok(lists)
-}
-
-/// The stored body of `flow`'s request, whole, or why it is not.
-fn request_body(
-    reader: &teapot_store::query::FlowReader,
-    id: FlowId,
-    flow: &Flow,
-) -> Result<Option<Vec<u8>>, CommandError> {
-    let Some(body) = &flow.request.body else {
-        return Ok(None);
-    };
-    if body.completeness != Completeness::Complete {
-        return Err(incomplete(body.completeness)
-            .with_fix(CommandLine::with_ids("teapot flows show {}", &[&id])));
-    }
-    match &body.content {
-        BodyRef::Bytes(held) => Ok(Some(held.as_bytes().to_vec())),
-        _ => stored_body(reader, id, MessageKind::Request),
-    }
 }
 
 /// A request with nothing in it, for a template that names no flow.
@@ -792,7 +771,14 @@ async fn prepare(ctx: &EngineCtx, args: &FuzzStartArgs) -> Result<Prepared, Comm
         let reader = open_reader(ctx)?;
         let (id, flow, _) = resolve(&reader, &written, target_text)
             .map_err(|e| usage(reasons::BAD_TARGET, e.message().to_owned()))?;
-        let body = request_body(&reader, id, &flow)?;
+        // A template is the whole request: the stored body is not sent.
+        let (source, body) = if template.is_some() {
+            (replay_head(&flow), None)
+        } else {
+            notes.extend(body_note(&flow).map(|a| a.message));
+            let body = request_body(&reader, id, &flow)?;
+            (replay_source(&flow)?, body)
+        };
         drop(reader);
         let (flow_method, flow_target) = flow.request.line.as_ref().map_or_else(
             || (String::new(), String::new()),
@@ -804,9 +790,6 @@ async fn prepare(ctx: &EngineCtx, args: &FuzzStartArgs) -> Result<Prepared, Comm
             },
         );
         let destination = destination(id, &flow)?;
-        // bn-2phr: every payload is a new send from the stored flow; the
-        // points are read from the same request the sends are built from.
-        let source = replay_source(&flow);
         let positions = if let Some(template) = template {
             Positions::Template(template)
         } else {

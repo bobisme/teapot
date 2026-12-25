@@ -65,7 +65,7 @@ use crate::race::{
     ItemState, MAX_RACE, MIN_RACE, RaceEnd, RaceError, RaceResult, RaceSpec, race, race_reserved,
     require_supported_transport,
 };
-use crate::replay::{Message, Send, replay_source};
+use crate::replay::{Message, Send, body_note, noted, replay_source};
 use crate::sessions::{SendOptions, SessionRequest};
 use teapot_store::findings::Repro;
 
@@ -106,6 +106,8 @@ struct MacroPlan {
 
 /// Everything decided before a send, shared by the run and the dry run.
 struct Planned {
+    /// What to say of the stored requests ([`body_note`]).
+    notes: Vec<Advice>,
     flow: Option<FlowId>,
     with: Vec<FlowId>,
     mac: Option<MacroPlan>,
@@ -241,7 +243,8 @@ async fn plan_flows(
     let endpoint = endpoint_of(&main_destination, &main.request);
     // bn-2phr: every copy is a new send from a stored flow, so each starts
     // from its replay source.
-    let main_source = replay_source(&main);
+    let main_source = replay_source(&main)?;
+    let mut notes: Vec<Advice> = body_note(&main).into_iter().collect();
     for _ in 0..times {
         if !is_safe_method(&method) {
             state_changing += 1;
@@ -263,9 +266,10 @@ async fn plan_flows(
             state_changing += 1;
         }
         with.push(wid);
+        notes.extend(body_note(&flow));
         sends.push(send_of(
             Some(wid),
-            replay_source(&flow),
+            replay_source(&flow)?,
             body,
             dest,
             session,
@@ -275,6 +279,7 @@ async fn plan_flows(
     let units = requested as u64;
     let (units_left, within_ceiling) = ceiling(ctx, units);
     Ok(Planned {
+        notes,
         flow: Some(id),
         with,
         mac: None,
@@ -364,6 +369,7 @@ fn plan_macro(
             .map_err(|error| CommandError::from(&error))?;
     }
     Ok(Planned {
+        notes: Vec::new(),
         flow: None,
         with: Vec::new(),
         times,
@@ -950,7 +956,7 @@ async fn race_flows(
     let planned = plan(ctx, &args).await?;
     let mut out = base(&args, &planned);
     if args.dry_run {
-        return Ok(dry_run(out));
+        return Ok(noted(dry_run(out), &planned.notes));
     }
     let cx = Cx::current().ok_or_else(|| {
         CommandError::system(reason::INTERNAL, "flows race has no runtime context")
@@ -1117,7 +1123,7 @@ async fn race_flows(
     }
 
     let tight = result.release_steps_apart.is_none_or(|s| s == 0);
-    let mut advice: Vec<Advice> = Vec::new();
+    let mut advice = planned.notes.clone();
     if result
         .items
         .iter()

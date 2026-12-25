@@ -62,7 +62,7 @@ use teapot_core::session::SessionRef;
 
 use crate::job_send::{self, Answer, Ended, JobSend};
 use crate::jobs::{JobEnded, JobRef};
-use crate::replay::{Message, replay_source};
+use crate::replay::{Message, SendError, replay_source};
 use crate::sessions::{SendOptions, SessionSend};
 use crate::upstream::dial::Dial;
 use crate::upstream::resolve::Resolve;
@@ -90,20 +90,23 @@ impl Target {
     /// ([`replay_source`]: for a flow of clearance provenance, without its
     /// captured `Cookie` field and browser identity), `body` its stored body
     /// bytes, `destination` the flow's own.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// As [`replay_source`].
     pub fn of(
         flow: &Flow,
         body: Option<Vec<u8>>,
         destination: Destination,
         listed: String,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, SendError> {
+        Ok(Self {
             flow: flow.id,
-            request: replay_source(flow),
+            request: replay_source(flow)?,
             body,
             destination,
             listed,
-        }
+        })
     }
 }
 

@@ -1,0 +1,529 @@
+//! bn-16iwi: a command that sends from a stored flow sends nothing when the
+//! flow's request has a body the store does not hold: one that is still
+//! arriving, or one its head announces and that was lost when the flow broke
+//! off. An HTTP/2 flow recorded before bn-3k31k that broke off without
+//! saying whether it had a body still goes.
+//!
+//! The commands are those of `replay_source_clearance`, whose guard test
+//! asks for a case of every sender from a stored flow.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::io::{Read as _, Write as _};
+use std::net::TcpStream;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use teapot_core::flow::{Flow, FlowHttpVersion, FlowState, Provenance};
+
+use teapot_test_support::sock::bounded;
+
+use crate::exit_codes::{code, stderr, stdout};
+use crate::flows::write_flows;
+use crate::macros_run::World;
+use crate::replay_source_clearance::{CASES, CHECK, captured, flow_of, heads_since};
+
+/// A command on one flow is refused with the reason; a scan and a
+/// comparison leave the flow out of what they send.
+fn refuses_itself(name: &str) -> bool {
+    !matches!(name, "scan.start" | "authz.compare")
+}
+
+fn world() -> World {
+    World::with_scripts(&[], &[("bn2phr-source", CHECK)])
+}
+
+/// Runs `args` on `flow`, which must not be sent; the refusal says `why`.
+fn refused(world: &World, name: &str, args: &[&str], flow: &str, why: &str) {
+    let select = format!("url:\"case={name}\"");
+    let args: Vec<&str> = args
+        .iter()
+        .map(|a| match *a {
+            "FLOW" => flow,
+            a if a.starts_with("tag:") => &select,
+            a => a,
+        })
+        .collect();
+    let (exit, value) = world.json(&args);
+    if refuses_itself(name) {
+        assert_eq!(exit, 4, "{name}: {value:#}");
+        assert_eq!(value["error"]["reason"], "body-incomplete", "{name}");
+        let message = value["error"]["message"].as_str().expect("a message");
+        assert!(message.contains(why), "{name}: {message}");
+        assert!(message.contains("nothing was sent"), "{name}: {message}");
+    }
+}
+
+/// The flows as the project lists them.
+fn listed(world: &World) -> Vec<Value> {
+    let (exit, value) = world.json(&["flows", "list", "--limit", "200"]);
+    assert_eq!(exit, 0, "{value:#}");
+    value["flows"].as_array().expect("flows").clone()
+}
+
+/// Writes `flows` while the engine is stopped, then starts it again.
+fn restart(world: &World, flows: &[Flow]) {
+    let out = world.run(&["proxy", "stop", "--timeout", "10"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    write_flows(&world.project(), flows);
+    let pass = world.pass_path();
+    let (exit, started) = world.json(&[
+        "proxy",
+        "start",
+        "--detach",
+        "--listen",
+        "127.0.0.1:0",
+        "--pass",
+        &pass.to_string_lossy(),
+    ]);
+    assert_eq!(exit, 0, "{started:#}");
+}
+
+/// A `GET` with a length, so that no command refuses it for its method; its
+/// flow broke off, or is complete and lacks the body as an import may.
+#[test]
+fn a_request_without_its_announced_body_is_never_sent() {
+    for state in [FlowState::Interrupted, FlowState::Complete] {
+        announced_and_not_stored(state);
+    }
+}
+
+fn announced_and_not_stored(state: FlowState) {
+    let world = world();
+    let why = if state == FlowState::Interrupted {
+        "announces a body that is not stored (the flow broke off"
+    } else {
+        "announces a body that is not stored, so"
+    };
+    let mut names: Vec<&str> = CASES.iter().map(|(name, _, _)| *name).collect();
+    names.push("macros.create");
+    let flows: Vec<Flow> = names
+        .iter()
+        .map(|name| {
+            let mut f = captured(&world, name);
+            f.state = state;
+            f.provenance = Provenance::Originated;
+            f.request
+                .headers
+                .push(b"content-length".to_vec(), b"5".to_vec());
+            f.request_sent = None;
+            f
+        })
+        .collect();
+    restart(&world, &flows);
+    let from = world.testbed().recorder().connection_count();
+    for (name, args, _) in CASES {
+        let flow = flow_of(&world, name);
+        refused(&world, name, args, &flow, why);
+    }
+    // The exact bytes as stored too, and a macro that would send it.
+    let flow = flow_of(&world, "flows.replay");
+    let as_sent = ["flows", "replay", "FLOW", "--as-sent"];
+    if state == FlowState::Interrupted {
+        refused(&world, "flows.replay", &as_sent, &flow, why);
+    } else {
+        // These have no exact head, as an import has none.
+        let (exit, value) = world.json(&["flows", "replay", &flow, "--as-sent"]);
+        assert_eq!(exit, 1, "{value:#}");
+        assert_eq!(value["error"]["reason"], "raw-not-exact", "{value:#}");
+    }
+    let step = flow_of(&world, "macros.create");
+    let (exit, value) = world.json(&["macros", "create", "bn16iwi", "--from", &step]);
+    assert_eq!(exit, 1, "{value:#}");
+    assert_eq!(value["error"]["reason"], "body-cut", "{value:#}");
+    assert_eq!(heads_since(&world, from), Vec::<String>::new());
+
+    // With a body of the person's own there is nothing to refuse.
+    let (exit, value) = world.json(&["flows", "replay", &flow, "--body", "hello"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let heads = heads_since(&world, from);
+    assert_eq!(heads.len(), 1, "{heads:?}");
+    let template = world.root().join("template.txt");
+    let host = world.testbed().http_addr();
+    let text = format!("GET /hello?q=\u{a7}x\u{a7} HTTP/1.1\r\nHost: {host}\r\n\r\n");
+    std::fs::write(&template, text).expect("template");
+    let fuzzed = flow_of(&world, "fuzz.start");
+    let (exit, value) = world.json(&[
+        "fuzz",
+        "start",
+        &fuzzed,
+        "--raw-file",
+        &template.to_string_lossy(),
+        "--payloads",
+        "range:1-2",
+        "--wait",
+        "--yes",
+    ]);
+    assert!([0, 3].contains(&exit), "{value:#}");
+    assert!(heads_since(&world, from).len() > 1, "{value:#}");
+}
+
+/// The engine must run while the request is open (a start marks what it
+/// finds open as broken off), so these come through the proxy: the head and
+/// two of five bytes, to an origin that never answers, and the connection
+/// stays.
+#[test]
+fn a_request_still_arriving_is_never_sent_as_if_it_had_ended() {
+    let world = world();
+    let (_, status) = world.json(&["proxy", "status"]);
+    let proxy = proxy_of(&status);
+    let addr = world.authority_a();
+    let mut clients = Vec::new();
+    for (name, _, _) in CASES {
+        let mut head = format!("GET http://{addr}/hello?case={name}&page=base HTTP/1.1\r\n");
+        let mut request = captured(&world, name).request;
+        request.headers.remove_all(b"host");
+        write!(head, "Host: {addr}\r\n").expect("text");
+        for h in &request.headers {
+            let (field, value) = (
+                String::from_utf8_lossy(h.name()),
+                String::from_utf8_lossy(h.value()),
+            );
+            write!(head, "{field}: {value}\r\n").expect("text");
+        }
+        head.push_str("content-length: 5\r\n\r\nab");
+        let mut client = TcpStream::connect(&proxy).expect("the proxy");
+        client.write_all(head.as_bytes()).expect("head");
+        clients.push(client);
+    }
+    let ids = open_flows(&world);
+    for (name, args, _) in CASES {
+        refused(&world, name, args, &ids[*name].to_string(), "had not ended");
+    }
+    let flow = ids["flows.replay"].to_string();
+    let as_sent = ["flows", "replay", "FLOW", "--as-sent"];
+    refused(&world, "flows.replay", &as_sent, &flow, "had not ended");
+    // No command recorded a send, and the origin has no connection but the
+    // proxy's.
+    world.a.set_nonblocking(true).expect("nonblocking");
+    let connections = std::iter::from_fn(|| world.a.accept().ok()).count();
+    assert!(connections <= CASES.len(), "{connections}");
+    let flows = listed(&world);
+    assert_eq!(flows.len(), CASES.len(), "{flows:#?}");
+    drop(clients);
+}
+
+fn proxy_of(status: &Value) -> String {
+    fn find(value: &Value) -> Option<String> {
+        match value {
+            Value::Object(map) => map
+                .get("listener")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| map.values().find_map(find)),
+            Value::Array(list) => list.iter().find_map(find),
+            _ => None,
+        }
+    }
+    find(status).unwrap_or_else(|| panic!("no listener: {status:#}"))
+}
+
+/// The id of each case's flow, once all are stored.
+fn open_flows(world: &World) -> BTreeMap<String, u64> {
+    // A hang guard, not a performance bound.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let ids: BTreeMap<String, u64> = listed(world)
+            .iter()
+            .filter_map(|f| {
+                let text = f.to_string();
+                let (name, _, _) = CASES
+                    .iter()
+                    .find(|(name, _, _)| text.contains(&format!("case={name}&")))?;
+                Some(((*name).to_owned(), f["id"].as_u64()?))
+            })
+            .collect();
+        if ids.len() == CASES.len() {
+            return ids;
+        }
+        assert!(Instant::now() < deadline, "stored: {ids:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// An HTTP/2 `GET` of an older store that broke off: its record has no end
+/// of the request, and nothing in it announces a body.
+#[test]
+fn an_old_http2_request_that_broke_off_still_goes_and_says_so() {
+    let world = world();
+    let flows: Vec<Flow> = CASES
+        .iter()
+        .map(|(name, _, _)| {
+            let mut f = captured(&world, name);
+            f.state = FlowState::Interrupted;
+            f.http_version = Some(FlowHttpVersion::Http2);
+            f.request_sent = None;
+            f
+        })
+        .collect();
+    restart(&world, &flows);
+    // A scan leaves out a flow whose body it cannot tell, and a comparison
+    // of many flows has no note of one.
+    for (name, args, exits) in CASES.iter().filter(|(name, _, _)| refuses_itself(name)) {
+        let flow = flow_of(&world, name);
+        let args: Vec<&str> = args
+            .iter()
+            .map(|a| if *a == "FLOW" { &flow } else { *a })
+            .collect();
+        let from = world.testbed().recorder().connection_count();
+        let (exit, value) = world.json(&args);
+        if *name == "flows.race" {
+            // Its HTTP/2 race needs TLS, which the testbed's plain port has
+            // not: a later check than the body's.
+            let reason = &value["error"]["reason"];
+            assert_eq!(reason, "race-unsupported-transport", "{value:#}");
+            continue;
+        }
+        assert!(exits.contains(&exit), "{name}: exit {exit}: {value:#}");
+        assert!(!heads_since(&world, from).is_empty(), "{name}: {value:#}");
+        assert!(
+            value.to_string().contains("sent without one"),
+            "{name}: {value:#}"
+        );
+    }
+}
+
+/// The name, method and headers of a HAR entry's request, the rest of it,
+/// and whether it is sent.
+type Case<'a> = (&'a str, &'a str, Vec<(&'a str, &'a str)>, &'a Value, bool);
+
+/// A HAR entry's request, by what its path names.
+fn entry(origin: &str, name: &str, method: &str, headers: &[(&str, &str)], more: &Value) -> Value {
+    let headers: Vec<Value> = headers
+        .iter()
+        .map(|(name, value)| json!({"name": name, "value": value}))
+        .collect();
+    let mut request = json!({
+        "method": method, "url": format!("{origin}/hello?har={name}&"),
+        "httpVersion": "HTTP/1.1", "headers": headers,
+    });
+    for (key, value) in more.as_object().expect("an object") {
+        request[key] = value.clone();
+    }
+    json!({
+        "startedDateTime": "2026-12-01T10:00:00Z", "request": request,
+        "response": {"status": 200, "statusText": "OK", "httpVersion": "HTTP/1.1",
+                     "headers": [], "bodySize": 2, "content": {"size": 2, "text": "ok"}},
+    })
+}
+
+/// th-azo36g, th-3spgm5: an imported entry is a complete flow whatever it
+/// lacks. One whose head announces a body the file does not carry is not
+/// sent; one that says there was none is.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one import of every case, and what each command says of it"
+)]
+fn an_imported_request_without_its_announced_body_is_never_sent() {
+    const CL: &str = "Content-Length";
+    let world = world();
+    let origin = world.tb_origin();
+    let none = json!({});
+    let unknown = json!({"bodySize": -1});
+    let empty = json!({"bodySize": 0, "postData": {"mimeType": "text/plain", "text": ""}});
+    // (name, method, headers, the rest of the request, whether it goes)
+    let zero = json!({"bodySize": 0});
+    let no_data = json!({"postData": {}});
+    let cases: Vec<Case<'_>> = vec![
+        ("length", "POST", vec![(CL, "5")], &none, false),
+        ("size-unknown", "POST", vec![(CL, "5")], &unknown, false),
+        ("size-zero", "POST", vec![(CL, "5")], &zero, false),
+        ("no-data", "POST", vec![(CL, "5")], &no_data, false),
+        ("empty-text", "POST", vec![(CL, "5")], &empty, false),
+        (
+            "chunked",
+            "POST",
+            vec![("Transfer-Encoding", "chunked")],
+            &unknown,
+            false,
+        ),
+        (
+            "zero-five",
+            "POST",
+            vec![(CL, "0"), (CL, "5")],
+            &unknown,
+            false,
+        ),
+        (
+            "five-zero",
+            "POST",
+            vec![(CL, "5"), (CL, "0")],
+            &unknown,
+            false,
+        ),
+        ("list", "POST", vec![(CL, "0, 5")], &unknown, false),
+        (
+            "spaces",
+            "POST",
+            vec![(CL, " 0 "), (CL, "5")],
+            &unknown,
+            false,
+        ),
+        (
+            "zero-five-text",
+            "POST",
+            vec![(CL, "0"), (CL, "5")],
+            &empty,
+            false,
+        ),
+        ("get", "GET", vec![(CL, "5")], &unknown, false),
+        ("head", "HEAD", vec![(CL, "5")], &unknown, false),
+        ("plain-post", "POST", vec![], &unknown, true),
+        ("zero", "POST", vec![(CL, "0")], &unknown, true),
+        ("zeros", "POST", vec![(CL, "0"), (CL, "0")], &unknown, true),
+        // An empty chunked body the file carries is a body, and stored.
+        (
+            "chunked-empty",
+            "POST",
+            vec![("Transfer-Encoding", "chunked")],
+            &empty,
+            true,
+        ),
+    ];
+    let entries: Vec<Value> = cases
+        .iter()
+        .map(|(name, method, headers, more, _)| entry(&origin, name, method, headers, more))
+        .collect();
+    let file = world.root().join("missing.har");
+    let har = json!({"log": {"version": "1.2", "creator": {"name": "t", "version": "1"},
+                             "entries": entries}});
+    std::fs::write(&file, har.to_string()).expect("har");
+    let (exit, value) = world.json(&["flows", "import", &file.to_string_lossy()]);
+    assert_eq!(exit, 0, "{value:#}");
+    let flows = listed(&world);
+    let id = |name: &str| {
+        flows
+            .iter()
+            .find(|f| f.to_string().contains(&format!("har={name}&")))
+            .and_then(|f| f["id"].as_u64())
+            .unwrap_or_else(|| panic!("{name}: {flows:#?}"))
+            .to_string()
+    };
+    let from = world.testbed().recorder().connection_count();
+    for (name, _, _, _, goes) in &cases {
+        let flow = id(name);
+        let (exit, value) = if *goes {
+            world.json(&["flows", "replay", &flow, "--dry-run"])
+        } else {
+            world.json(&["flows", "replay", &flow])
+        };
+        let (_, shown) = world.json(&["flows", "show", &flow]);
+        let capture = &shown["flow"]["request_body_info"]["capture"];
+        if *goes {
+            assert_eq!(exit, 0, "{name}: {value:#}");
+            assert_ne!(capture, "missing", "{name}: {shown:#}");
+        } else {
+            assert_eq!(exit, 4, "{name}: {value:#}");
+            assert_eq!(value["error"]["reason"], "body-incomplete", "{name}");
+            let message = value["error"]["message"].as_str().expect("a message");
+            assert!(!message.contains("broke off"), "{name}: {message}");
+            assert!(!["none", "complete"].contains(&capture.as_str().expect("capture")));
+        }
+    }
+    let length = id("length");
+    let (_, shown) = world.json(&["flows", "show", &length]);
+    let info = &shown["flow"]["request_body_info"];
+    assert_eq!(info["capture"], "missing", "{shown:#}");
+    assert!(
+        info["omitted"].to_string().contains("not stored"),
+        "{info:#}"
+    );
+    let (exit, value) = world.json(&["macros", "create", "bn16iwi", "--from", &length]);
+    assert_eq!(exit, 1, "{value:#}");
+    assert_eq!(value["error"]["reason"], "body-cut", "{value:#}");
+    assert_eq!(heads_since(&world, from), Vec::<String>::new());
+    // The person says what the body was, none included.
+    for body in ["hello", ""] {
+        let (exit, value) = world.json(&["flows", "replay", &length, "--body", body]);
+        assert_eq!(exit, 0, "{body:?}: {value:#}");
+    }
+    assert_eq!(heads_since(&world, from).len(), 2);
+}
+
+/// A client that asks first and is refused never sends its body: the body is
+/// recorded as broken off, and the request is not sent as one without it.
+#[test]
+fn a_body_the_client_never_sent_after_expect_is_not_taken_for_none() {
+    let world = world();
+    let (_, status) = world.json(&["proxy", "status"]);
+    let addr = world.authority_a();
+    let mut client = TcpStream::connect(proxy_of(&status)).expect("the proxy");
+    write!(
+        client,
+        "POST http://{addr}/up HTTP/1.1\r\nHost: {addr}\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n"
+    )
+    .expect("head");
+    let (origin, _) = world.a.accept().expect("the proxy's connection");
+    let mut origin = bounded(origin);
+    let mut head = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        origin.read_exact(&mut byte).expect("the head");
+        head.push(byte[0]);
+    }
+    origin
+        .write_all(b"HTTP/1.1 417 No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .expect("answer");
+    drop(origin);
+    let mut answer = Vec::new();
+    let mut client = bounded(client);
+    while !answer.ends_with(b"\r\n\r\n") {
+        client.read_exact(&mut byte).expect("the answer");
+        answer.push(byte[0]);
+    }
+    drop(client);
+    // A hang guard, not a performance bound.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let id = loop {
+        let (_, value) = world.json(&["flows", "list", "status:417 not state:live"]);
+        if let Some(id) = value["flows"][0]["id"].as_u64() {
+            break id.to_string();
+        }
+        assert!(Instant::now() < deadline, "{value:#}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let (exit, value) = world.json(&["flows", "replay", &id]);
+    assert_eq!(exit, 4, "{value:#}");
+    assert_eq!(value["error"]["reason"], "body-incomplete", "{value:#}");
+}
+
+/// Two heads teapot holds whole that announce a body none of which was
+/// there: a raw send repeats its exact bytes with `--as-sent`, and is no
+/// request without a body otherwise; the same for a `CONNECT`.
+#[test]
+fn exact_bytes_without_the_announced_body_can_be_repeated_as_sent() {
+    let world = world();
+    let flows: Vec<Flow> = [("raw", "GET"), ("connect", "CONNECT")]
+        .into_iter()
+        .map(|(name, method)| {
+            let mut f = captured(&world, name);
+            f.provenance = Provenance::Originated;
+            let host = world.testbed().http_addr();
+            let line = f.request.line.as_mut().expect("line");
+            line.method = method.into();
+            let target = String::from_utf8_lossy(line.target.as_bytes()).into_owned();
+            let head =
+                format!("{method} {target} HTTP/1.1\r\nhost: {host}\r\ncontent-length: 5\r\n\r\n");
+            f.request.headers = [
+                ("host", host.to_string()),
+                ("content-length", "5".to_owned()),
+            ]
+            .iter()
+            .map(|(n, v)| (*n, v.as_bytes()))
+            .collect();
+            f.request.raw_head = head.into_bytes().into();
+            f.request_sent = None;
+            f
+        })
+        .collect();
+    restart(&world, &flows);
+    for name in ["raw", "connect"] {
+        let flow = flow_of(&world, name);
+        let (exit, value) = world.json(&["flows", "replay", &flow, "--dry-run"]);
+        assert_eq!(exit, 4, "{name}: {value:#}");
+        assert_eq!(value["error"]["reason"], "body-incomplete", "{name}");
+        let (exit, value) = world.json(&["flows", "replay", &flow, "--as-sent", "--dry-run"]);
+        assert_eq!(exit, 0, "{name}: {value:#}");
+    }
+}

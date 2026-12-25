@@ -1176,13 +1176,11 @@ fn body_view(
 /// with neither, its method is one that sends one (`POST`, `PUT`, `PATCH`).
 /// An ordinary `GET` is not, so the missing body is no finding.
 fn request_body_expected(request: &Request) -> bool {
-    let headers = &request.headers;
-    if let Some(length) = headers.get(b"content-length") {
-        let text = String::from_utf8_lossy(length);
-        return text.trim().parse::<u64>().map_or(true, |n| n > 0);
-    }
-    if headers.get(b"transfer-encoding").is_some() {
+    if request.announces_body() {
         return true;
+    }
+    if request.headers.contains(b"content-length") {
+        return false;
     }
     request.line.as_ref().is_some_and(|l| {
         [&b"POST"[..], b"PUT", b"PATCH"]
@@ -1199,6 +1197,20 @@ fn absent_body(flow: &Flow, id: FlowId, kind: MessageKind) -> BodyView {
     let side = part_word(kind);
     let response = side == "response";
     let state = flow.state.as_str();
+    // bn-16iwi: a request with a body teapot does not hold is not one
+    // without a body.
+    let request = match kind {
+        MessageKind::RequestSent => flow.request_sent.as_ref().unwrap_or(&flow.request),
+        _ => &flow.request,
+    };
+    let capture = match crate::replay::check_body(flow, request) {
+        Err(crate::replay::SendError::BodyNotKnown(gap)) if !response => match gap {
+            crate::replay::BodyGap::Open => "partial",
+            crate::replay::BodyGap::Lost => "interrupted",
+            crate::replay::BodyGap::NotStored => "missing",
+        },
+        _ => "none",
+    };
     let why = if flow.state == FlowState::Passthrough {
         format!(
             "state {state}: the connection was relayed as a tunnel without interception, so only its summary was recorded"
@@ -1226,6 +1238,8 @@ fn absent_body(flow: &Flow, id: FlowId, kind: MessageKind) -> BodyView {
             .is_some_and(|l| l.method.as_bytes().eq_ignore_ascii_case(b"HEAD"))
     {
         format!("state {state}: the response to a HEAD request has no body")
+    } else if capture == "missing" {
+        format!("state {state}: the head announces a body, and it is not stored")
     } else {
         format!("state {state}: the {side} carried no body bytes")
     };
@@ -1240,7 +1254,7 @@ fn absent_body(flow: &Flow, id: FlowId, kind: MessageKind) -> BodyView {
             captured: 0,
             observed: None,
             shown: 0,
-            capture: "none".to_owned(),
+            capture: capture.to_owned(),
             decoding: "as-stored".to_owned(),
             whole: false,
             binary: false,

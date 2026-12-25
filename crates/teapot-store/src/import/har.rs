@@ -848,12 +848,12 @@ fn request_body(request: &Value, headers: &Headers, limits: &ImportLimits) -> Op
     claim.declared = if headers.contains(b"content-encoding") {
         None
     } else {
-        declared.or_else(|| {
-            headers
-                .get(b"content-length")
-                .and_then(|v| std::str::from_utf8(v).ok())
-                .and_then(|v| v.trim().parse().ok())
-        })
+        // th-3spgm5: the most any of them says, so that no 0 hides a body
+        // the entry does not carry.
+        let lengths = (headers.get_all(b"content-length"))
+            .flat_map(|field| field.split(|&b| b == b','))
+            .filter_map(|n| std::str::from_utf8(n).ok()?.trim().parse().ok());
+        lengths.chain(declared).max()
     };
     finish(claim)
 }

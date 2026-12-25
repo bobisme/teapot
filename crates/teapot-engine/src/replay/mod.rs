@@ -95,16 +95,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use asupersync::Cx;
+use teapot_api::registry::{Advice, AdviceLevel, Reply};
 use teapot_core::codec::limits::Limits;
 use teapot_core::codec::serialize::{Message as WireMessage, NextHop, Persistence, write_buffered};
 use teapot_core::flow::{
-    Completeness, ConnectionFacts, Destination, FlowId, Origin, Request, RequestLine,
+    BodyPresence, Completeness, ConnectionFacts, Destination, FlowId, FlowState, Origin, Request,
+    RequestLine,
 };
 use teapot_store::budget::CaptureHandle;
 
 pub use outcome::{
-    Answered, Batch, Hop, OUTCOME_UNKNOWN_TAG, Outcome, Replayed, SendError, WIRE_UNKNOWN_TAG,
-    physical_emission_description, physical_sent_description,
+    Answered, Batch, BodyGap, Hop, OUTCOME_UNKNOWN_TAG, Outcome, Replayed, SendError,
+    WIRE_UNKNOWN_TAG, physical_emission_description, physical_sent_description,
 };
 pub use raw::HOST_NONCANONICAL_TAG;
 
@@ -142,8 +144,71 @@ pub fn withhold_clearance_identity(
 /// the scan-end reproductions) and the steps `macros record` writes.
 /// `source_guard_tests` refuses a by-value use of a stored flow's request
 /// anywhere else in the engine.
+///
+/// # Errors
+///
+/// [`SendError::BodyNotKnown`] when the request has, or may still get, a
+/// body the store does not hold ([`check_body`]).
+pub fn replay_source(flow: &teapot_core::flow::Flow) -> Result<Request, SendError> {
+    check_body(flow, &flow.request)?;
+    Ok(replay_head(flow))
+}
+
+/// Whether the store can say what body `request` had (bn-16iwi).
+///
+/// `request` is `flow`'s request as received or as sent. "No body recorded" is
+/// not "no body": a new send without it would be another request. That holds
+/// however the flow ended: an import is complete and may lack the body
+/// (th-azo36g). A recorded body, an empty one too, is not looked at here; one
+/// that is not whole is refused where it is read.
+///
+/// # Errors
+///
+/// [`SendError::BodyNotKnown`]: the request has not ended, or no body is
+/// recorded and its head announces one.
+pub fn check_body(flow: &teapot_core::flow::Flow, request: &Request) -> Result<(), SendError> {
+    let gap = if flow.presence_in(request) == BodyPresence::Open {
+        BodyGap::Open
+    } else if request.body.is_some() || !request.announces_body() {
+        return Ok(());
+    } else if flow.state == FlowState::Interrupted {
+        BodyGap::Lost
+    } else {
+        BodyGap::NotStored
+    };
+    Err(SendError::BodyNotKnown(gap))
+}
+
+/// What to say of a send from `flow` when it broke off, no body was kept and
+/// its head announces none: an HTTP/2 flow recorded before bn-3k31k has no
+/// end of its request. It is sent without a body.
 #[must_use]
-pub fn replay_source(flow: &teapot_core::flow::Flow) -> Request {
+pub fn body_note(flow: &teapot_core::flow::Flow) -> Option<Advice> {
+    let unsure = flow.request.body.is_none()
+        && !flow.request.announces_body()
+        && flow.request_body_presence() == BodyPresence::Lost;
+    unsure.then(|| {
+        Advice::new(
+            AdviceLevel::Info,
+            "body-not-known",
+            format!(
+                "flow {} broke off and does not say whether its request had a body; it is sent without one",
+                flow.id
+            ),
+        )
+    })
+}
+
+/// `reply` with `notes`.
+#[must_use]
+pub fn noted<T>(reply: Reply<T>, notes: &[Advice]) -> Reply<T> {
+    notes.iter().cloned().fold(reply, Reply::advise)
+}
+
+/// [`replay_source`] for a send that does not take the stored body: it has
+/// one of its own, or none.
+#[must_use]
+pub fn replay_head(flow: &teapot_core::flow::Flow) -> Request {
     let mut source = flow.request.clone();
     withhold_clearance_identity(&mut source, flow.provenance);
     source

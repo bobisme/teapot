@@ -954,7 +954,7 @@ fn clearance_provenance_replay_source_discards_stored_identity_only() {
         ..Spec::default()
     });
     tagged.provenance = Provenance::Clearance;
-    let stripped = super::super::flows_replay::replay_source(&tagged);
+    let stripped = super::super::flows_replay::replay_source(&tagged).expect("whole");
     for name in [b"cookie".as_slice(), b"user-agent", b"sec-ch-ua-platform"] {
         assert!(!stripped.headers.contains(name), "{name:?}");
     }
@@ -981,6 +981,7 @@ fn clearance_provenance_replay_source_discards_stored_identity_only() {
         .insert("clearance:app.example.test".to_owned());
     assert_eq!(
         super::super::flows_replay::replay_source(&ordinary)
+            .expect("whole")
             .headers
             .get(b"user-agent"),
         Some(&b"ordinary-agent"[..])
@@ -1011,7 +1012,7 @@ fn a_script_sees_a_stored_flows_request_as_its_replay_source() {
         crate::replay::script_snapshot(captured.clone(), BodyState::None, BodyState::NotRead, true);
     assert_eq!(
         snap.flow.request,
-        super::super::flows_replay::replay_source(&captured)
+        super::super::flows_replay::replay_source(&captured).expect("whole")
     );
     for name in [b"cookie".as_slice(), b"user-agent", b"sec-ch-ua"] {
         assert!(!snap.flow.request.headers.contains(name), "{name:?}");
@@ -1063,7 +1064,7 @@ fn clearance_replay_uses_only_the_current_manager_after_lifecycle_changes() {
         ..Spec::default()
     });
     captured.provenance = Provenance::Clearance;
-    let source = super::super::flows_replay::replay_source(&captured);
+    let source = super::super::flows_replay::replay_source(&captured).expect("whole");
     for name in [b"cookie".as_slice(), b"user-agent", b"sec-ch-ua"] {
         assert!(!source.headers.contains(name), "stale {name:?} survived");
     }

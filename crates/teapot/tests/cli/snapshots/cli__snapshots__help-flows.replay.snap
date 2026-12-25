@@ -135,19 +135,21 @@ sent and names the flows. A later copy or hop refused for another reason
 (ceiling, scope) stays exit 0 with a warning.
 
 It returns once the new flows are committed. A flow whose request body was only
-partly captured (truncated, interrupted, or an incomplete import) is refused
-rather than sent as another request. Once a byte is written a lost answer is
-never resent: the flow is tagged outcome-unknown.
+partly captured (truncated, interrupted, or an incomplete import), whose request
+had not ended, or whose body was lost is refused (body-incomplete) rather than
+sent as another request; with the whole body in --body it is sent.
 
---dry-run prints the request, the scope verdict (`would_refuse`, with the
-`scope add` fix) and the units needed against units left, and sends and counts
-nothing (the pass is checked when it is sent: teapot pass check). The global
---raw prints the output unescaped.
+Once a byte is written a lost answer is never resent: the flow is tagged
+outcome-unknown. --dry-run prints the request, the scope verdict
+(`would_refuse`, with the `scope add` fix) and the units needed against units
+left, and sends and counts nothing (the pass is checked when it is sent: teapot
+pass check).
 
---session NAME sends it as that session: its cookies, and its headers only to
-the origins it names. `--session anon` sends it with NO credentials: Cookie,
-Authorization and every extra header name any session declares are removed (use
-it to test unauthenticated access).
+The global --raw prints the output unescaped. --session NAME sends it as that
+session: its cookies, and its headers only to the origins it names.
+`--session anon` sends it with NO credentials: Cookie, Authorization and every
+extra header name any session declares are removed (use it to test
+unauthenticated access).
 
 `--session none` sends the flow as recorded, with no session. Without --session
 the project default (`teapot sessions use`) applies, and a default replaces the

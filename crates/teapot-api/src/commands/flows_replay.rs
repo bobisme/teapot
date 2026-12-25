@@ -422,8 +422,9 @@ impl Command for FlowsReplay {
              copy or hop refused for another reason (ceiling, scope) stays exit 0 \
              with a warning. It returns once the new flows are \
              committed. A flow whose request body was only partly captured \
-             (truncated, interrupted, or an incomplete import) is refused rather \
-             than sent as another request. Once a byte is written a lost answer is \
+             (truncated, interrupted, or an incomplete import), whose request had not \
+             ended, or whose body was lost is refused (body-incomplete) rather \
+             than sent as another request; with the whole body in --body it is sent. Once a byte is written a lost answer is \
              never resent: the flow is tagged outcome-unknown. --dry-run prints the \
              request, the scope verdict (`would_refuse`, with the `scope add` fix) \
              and the units needed against units left, \

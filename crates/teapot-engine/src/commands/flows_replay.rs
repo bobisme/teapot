@@ -51,10 +51,13 @@ use teapot_core::codec::raw::exact_request;
 use teapot_core::codec::serialize::{Message as WireMessage, NextHop, Persistence, write_buffered};
 use teapot_core::diff::{Change, DiffOptions, diff_flows};
 use teapot_core::edit::parse::parse_request_text;
-use teapot_core::edit::{ApplyErrorKind, ApplyOptions, EditArgs, EditList, Source, parse_edits};
+use teapot_core::edit::{
+    ApplyErrorKind, ApplyOptions, Edit, EditArgs, EditList, Source, parse_edits,
+};
 use teapot_core::flow::connection::HostEdit;
 use teapot_core::flow::{
-    BodyRef, Completeness, ConnectionFacts, Destination, Flow, FlowHttpVersion, FlowId, HttpVersion,
+    BodyPresence, BodyRef, Completeness, ConnectionFacts, Destination, Flow, FlowHttpVersion,
+    FlowId, HttpVersion,
 };
 use teapot_store::query::{BodyRead, FlowReader, MAX_BODY_READ};
 use teapot_store::record::MessageKind;
@@ -65,7 +68,9 @@ use super::flows_diff::StoreBodies;
 use super::session_flag::{Chosen, choose, csrf_used, withheld_advice, withheld_headers};
 use crate::allocator::UnitSource;
 use crate::engine::EngineCtx;
-use crate::replay::{Batch, Hop, Message, Outcome, Send as ReplaySend, SendError};
+use crate::replay::{
+    Batch, Hop, Message, Outcome, Send as ReplaySend, SendError, body_note, check_body, replay_head,
+};
 use crate::sessions::history_refresh as refresh;
 use teapot_api::commands::sessions::{SessionSource, SessionUsed};
 
@@ -267,6 +272,13 @@ fn raw_stored(reader: &FlowReader, id: FlowId, flow: &Flow) -> Result<Built, Com
         .map_or((&flow.request, MessageKind::Request), |sent| {
             (sent, MessageKind::RequestSent)
         });
+    // A complete flow with its exact head is one teapot read or wrote itself,
+    // so without a recorded body none went by, whatever the head announces
+    // (`requests send --raw-file`): those bytes can be repeated. An import
+    // has no exact head and is refused below.
+    if flow.presence_in(request) != BodyPresence::Absent {
+        check_body(flow, request)?;
+    }
     let mut source_body = None;
     let body = match &request.body {
         None => None,
@@ -385,7 +397,14 @@ fn edited(
     // record to overwrite them. Strip first, then let explicit command edits
     // add ordinary values and let SessionSend re-resolve live session and
     // clearance state immediately before every hop.
-    let source = replay_source(flow);
+    // bn-16iwi: with a body, or a whole request, of the person's own the
+    // stored one is not sent.
+    let own = (list.iter()).any(|e| matches!(e, Edit::Body { .. } | Edit::Request { .. }));
+    let source = if own {
+        replay_head(flow)
+    } else {
+        replay_source(flow)?
+    };
     let edited = list
         .apply(&source, stored.as_deref(), &ApplyOptions::default())
         .map_err(|e| match &e.kind {
@@ -406,7 +425,10 @@ fn edited(
             &edited.request,
             edited.body(),
         );
-    let notes = edited.notes.iter().map(ToString::to_string).collect();
+    let mut notes: Vec<String> = edited.notes.iter().map(ToString::to_string).collect();
+    if !own {
+        notes.extend(body_note(flow).map(|a| a.message));
+    }
     let destination = Destination::edited(
         &destination(id, flow)?,
         &source,

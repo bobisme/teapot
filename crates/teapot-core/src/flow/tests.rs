@@ -341,6 +341,17 @@ fn a_request_has_no_body_when_http1_says_so_or_its_end_is_recorded() {
             with(state, "POST", h1, &[("Transfer-Encoding", "chunked")]),
             declared
         );
+        // th-3spgm5: every field and list member counts.
+        for (fields, expected) in [
+            (&["0", "5"][..], declared),
+            (&["5", "0"], declared),
+            (&["0, 5"], declared),
+            (&["0", " 0 "], Absent),
+            (&["0, 0"], Absent),
+        ] {
+            let fields: Vec<_> = fields.iter().map(|v| ("Content-Length", *v)).collect();
+            assert_eq!(with(state, "POST", h1, &fields), expected, "{fields:?}");
+        }
         for method in ["GET", "HEAD", "OPTIONS", "DELETE", "TRACE", "POST"] {
             assert_eq!(with(state, method, h2, &[]), declared, "{method}");
             let zero = [("Content-Length", "0")];

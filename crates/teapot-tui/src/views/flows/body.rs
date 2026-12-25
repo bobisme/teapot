@@ -133,6 +133,10 @@ fn completeness(info: &BodyInfo) -> Vec<Pieces> {
             "LIVE: {} bytes so far, still arriving: not the whole body",
             grouped(info.observed.unwrap_or(info.captured).max(info.captured))
         ))),
+        // bn-16iwi: an import without it.
+        "missing" => out.push(warning(
+            "MISSING: the head announces a body that is not stored".to_owned(),
+        )),
         "complete" | "none" => {}
         other => out.push(warning(format!(
             "capture {}: maybe not the whole body",

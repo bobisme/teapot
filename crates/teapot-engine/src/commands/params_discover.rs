@@ -75,6 +75,7 @@ use crate::jobs::{JobOutcome, JobSpec, StartError};
 use crate::params_discover::plan::{self, Outcome, Reason};
 use crate::params_discover::probe::{self, Slot};
 use crate::params_discover::{ClassPlan, Env, RunOutcome, Stop, Target, build, run};
+use crate::replay::{body_note, noted};
 
 /// Most characters of the path shown.
 const PATH_SHOWN: usize = 200;
@@ -111,6 +112,8 @@ struct PlannedClass {
 /// Everything decided before a send, shared by the run and the dry run.
 struct Planned {
     id: FlowId,
+    /// What to say of the stored request ([`body_note`]).
+    notes: Vec<Advice>,
     target: Target,
     method: String,
     path: String,
@@ -573,7 +576,7 @@ async fn plan(ctx: &EngineCtx, args: &ParamsDiscoverArgs) -> Result<Planned, Com
     };
     let marker = plan::marker(seed);
     let listed = format!("{} {}", shown(&method, 16), shown(&target_text, PATH_SHOWN));
-    let target = Target::of(&flow, body, destination, listed);
+    let target = Target::of(&flow, body, destination, listed)?;
     let body = readable_body(&target);
     let inputs = ClassInputs {
         ctx,
@@ -594,6 +597,7 @@ async fn plan(ctx: &EngineCtx, args: &ParamsDiscoverArgs) -> Result<Planned, Com
     let units_left = ctx.jobs.plan(estimate, Some(estimate)).ceiling_left;
     Ok(Planned {
         id,
+        notes: body_note(&flow).into_iter().collect(),
         path: shown(&target_text, PATH_SHOWN),
         method,
         target,
@@ -1101,7 +1105,7 @@ async fn discover(
     let planned = plan(ctx, &args).await?;
     let out = base(&planned);
     if args.dry_run {
-        return Ok(dry_run(out));
+        return Ok(noted(dry_run(out), &planned.notes));
     }
     let cx = Cx::current().ok_or_else(|| {
         CommandError::system(reason::INTERNAL, "params discover has no runtime context")
@@ -1155,7 +1159,10 @@ async fn discover(
     challenge_result(
         ctx,
         ended.id,
-        Ok(finished(out, &done, &ended, late, raised.failed.as_deref())),
+        Ok(noted(
+            finished(out, &done, &ended, late, raised.failed.as_deref()),
+            &planned.notes,
+        )),
     )
 }
 

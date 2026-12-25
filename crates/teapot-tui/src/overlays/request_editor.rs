@@ -151,7 +151,18 @@ pub enum NotEditable {
         "flow {0}'s request body is binary, so it cannot be edited as text: use `teapot flows replay {0} --set ...` or `--raw-file`"
     )]
     Binary(u64),
-    /// Only part of the body is known or included.
+    /// The body was not kept whole, or not at all: no replay sends it as
+    /// stored either (bn-16iwi).
+    #[error(
+        "flow {id}'s request body was not kept whole ({why}), so editing it would send another request: give the whole body with `teapot flows replay {id} --body ...`, or send a new request with `teapot requests send`"
+    )]
+    NotKept {
+        /// The flow.
+        id: u64,
+        /// What `flows show` said about it.
+        why: String,
+    },
+    /// Only part of the kept body is included.
     #[error(
         "flow {id}'s request body is not whole ({why}), so editing it would send another request: use `teapot flows replay {id} --set ...`"
     )]
@@ -196,14 +207,16 @@ pub fn request_text(detail: &FlowDetail) -> Result<String, NotEditable> {
         Some(info)
             if info.captured == 0
                 && info.observed.unwrap_or(0) == 0
-                && (info.whole || info.kind == "none") =>
+                && (info.whole || (info.kind == "none" && info.capture == "none")) =>
         {
             ""
         }
         Some(info) if !info.whole => {
-            return Err(NotEditable::Partial {
-                id,
-                why: format!("capture {}, {}", info.capture, info.decoding),
+            let why = format!("capture {}, {}", info.capture, info.decoding);
+            return Err(if info.capture == "complete" {
+                NotEditable::Partial { id, why }
+            } else {
+                NotEditable::NotKept { id, why }
             });
         }
         Some(info) => {
@@ -1931,7 +1944,21 @@ mod tests {
             None,
             Some(&info("truncated", "as-stored", false, false)),
         );
+        let refused = request_text(&d).expect_err("cut").to_string();
+        assert!(refused.contains("flows replay 7 --body"), "{refused}");
+        // Kept whole and too long to show: a replay can still edit it.
+        let long = info("complete", "as-stored", false, false);
+        let d = detail("POST / HTTP/1.1", None, Some(&long));
         assert!(matches!(request_text(&d), Err(NotEditable::Partial { .. })));
+        // bn-16iwi: no body stored; it has none, or one that is not known.
+        for (capture, opens) in [("none", true), ("partial", false), ("interrupted", false)] {
+            let mut none = info(capture, "as-stored", false, false);
+            none["kind"] = json!("none");
+            none["captured"] = json!(0);
+            none["observed"] = json!(null);
+            let d = detail("POST / HTTP/1.1", None, Some(&none));
+            assert_eq!(request_text(&d).is_ok(), opens, "{capture}");
+        }
         let d = detail(
             "POST / HTTP/1.1",
             None,

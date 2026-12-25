@@ -240,7 +240,8 @@ impl ActiveTarget {
         // bn-2phr: every probe is a new send from the stored flow, so it
         // starts from the replay source (a clearance flow's captured
         // identity is not sent again).
-        let request = crate::replay::replay_source(&flow.flow);
+        let request =
+            crate::replay::replay_source(&flow.flow).map_err(|_| TargetError::BodyNotKept)?;
         let endpoint = endpoint_of(&destination, &request).ok_or(TargetError::NoShape)?;
         let points: Arc<[Point]> = points::points(&request, &body, options).into();
         let parent = Some(flow.flow.id);

@@ -60,7 +60,7 @@ use crate::authz::is_safe_method;
 use crate::engine::EngineCtx;
 use crate::findings::{CheckInfo, CheckReport};
 use crate::jobs::{JobOutcome, JobSpec, StartError};
-use crate::replay::{Message, replay_source};
+use crate::replay::{Message, body_note, noted, replay_source};
 use crate::token_attack::{Env, Plan, PlannedCase, RunOutcome, Target, Verdict, run, url_in_scope};
 
 /// Most characters of the path shown.
@@ -292,6 +292,8 @@ fn endpoint_of(destination: &Destination, request: &Request, token: &str) -> Opt
 
 /// Everything decided before a send.
 struct Planned {
+    /// What to say of the stored request ([`body_note`]).
+    notes: Vec<Advice>,
     target: Target,
     plan: Plan,
     endpoint: Option<Endpoint>,
@@ -489,7 +491,7 @@ async fn plan(ctx: &EngineCtx, args: &TokenAttackArgs) -> Result<Planned, Comman
         )
         .with_fix(CommandLine::with_ids("teapot token decode --from {}", &[&id])));
     }
-    let request = replay_source(&flow);
+    let request = replay_source(&flow)?;
     let copies = attack::place(&request, text, text).count;
     if copies == 0 {
         return Err(usage(
@@ -624,6 +626,7 @@ async fn plan(ctx: &EngineCtx, args: &TokenAttackArgs) -> Result<Planned, Comman
         estimate
     );
     Ok(Planned {
+        notes: body_note(&flow).into_iter().collect(),
         target: Target {
             flow: id,
             destination,
@@ -1056,7 +1059,7 @@ async fn attack_flow(
 ) -> Result<Reply<TokenAttacked>, CommandError> {
     let planned = plan(ctx, &args).await?;
     if args.plan {
-        return Ok(planned_reply(planned.out));
+        return Ok(noted(planned_reply(planned.out), &planned.notes));
     }
     let cx = Cx::current().ok_or_else(|| {
         CommandError::system(reason::INTERNAL, "token attack has no runtime context")
@@ -1091,7 +1094,10 @@ async fn attack_flow(
     challenge_result(
         ctx,
         ended.id,
-        Ok(finished(out, &done, &ended, late, &failures)),
+        Ok(noted(
+            finished(out, &done, &ended, late, &failures),
+            &planned.notes,
+        )),
     )
 }
 

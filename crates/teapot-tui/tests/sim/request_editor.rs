@@ -1165,5 +1165,5 @@ fn an_edited_flow_with_missing_sent_capture_cannot_open_the_old_body() {
     sim.key(Key::char('e'));
     let screen = sim.screen(LARGE.0, LARGE.1);
     assert!(screen.contains("Cannot edit:"), "{}", screen.text());
-    assert!(screen.contains("not whole"), "{}", screen.text());
+    assert!(screen.contains("not kept whole"), "{}", screen.text());
 }

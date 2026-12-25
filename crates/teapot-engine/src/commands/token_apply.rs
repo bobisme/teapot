@@ -49,7 +49,7 @@ use super::token_attack::{
 use super::token_edit::{Making, make_error, reply};
 use crate::engine::EngineCtx;
 use crate::jobs::{JobOutcome, JobSpec};
-use crate::replay::{Message, replay_source};
+use crate::replay::{Message, body_note, noted, replay_source};
 use crate::token_apply::{Applied, Apply, ApplyOutcome, run};
 use crate::token_attack::{Env, Target, url_in_scope};
 
@@ -221,7 +221,7 @@ async fn plan(ctx: &EngineCtx, making: Making<'_>) -> Result<Planned, CommandErr
         )
         .with_fix(CommandLine::with_ids("teapot token decode --from {}", &[&id])));
     }
-    let request = replay_source(&flow);
+    let request = replay_source(&flow)?;
     let copies = attack::place(&request, text, text).count;
     if copies == 0 {
         return Err(usage(
@@ -331,7 +331,7 @@ async fn plan(ctx: &EngineCtx, making: Making<'_>) -> Result<Planned, CommandErr
             withheld,
         },
         occurrence,
-        reply: out,
+        reply: noted(out, body_note(&flow).as_slice()),
     })
 }
 

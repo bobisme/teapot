@@ -296,16 +296,18 @@ impl Flow {
     /// What this record can say of the request's body ([`BodyPresence`]).
     #[must_use]
     pub fn request_body_presence(&self) -> BodyPresence {
-        let request = &self.request;
+        self.presence_in(&self.request)
+    }
+
+    /// [`Self::request_body_presence`] for `request`, the flow's request as
+    /// received or as sent.
+    #[must_use]
+    pub fn presence_in(&self, request: &Request) -> BodyPresence {
         // An HTTP/1 head that announces no body rules one out. An HTTP/2
         // stream may carry one whatever its head and its method say: only its
         // recorded end shows that none came.
         let bodiless = self.request_http_version() != Some(FlowHttpVersion::Http2)
-            && !request.headers.contains(b"transfer-encoding")
-            && request
-                .headers
-                .get(b"content-length")
-                .is_none_or(|n| n.trim_ascii() == b"0");
+            && !request.announces_body();
         self.presence(request.body.as_ref(), &request.timing, bodiless)
     }
 

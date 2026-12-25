@@ -250,7 +250,7 @@ fn pages_of(reader: &FlowReader, origin: &OriginKey, avoid: &Avoid) -> Known {
         }
         out.pages.push(Page {
             target,
-            request: crate::replay::replay_source(&flow),
+            request: crate::replay::replay_head(&flow),
         });
     }
     out

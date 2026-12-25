@@ -266,6 +266,23 @@ pub struct Batch {
     pub ended_by: Option<SendError>,
 }
 
+/// Why the body of a stored request is not known (bn-16iwi).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum BodyGap {
+    /// The request is still arriving.
+    #[error("the source request had not ended: its body, or the rest of it, may still come")]
+    Open,
+    /// The head announces a body, and the flow broke off before it was kept.
+    #[error(
+        "the source request's head announces a body that is not stored (the flow broke off before it was kept)"
+    )]
+    Lost,
+    /// The head announces a body the store does not hold: an import without
+    /// it, or a request teapot sent as given, without one.
+    #[error("the source request's head announces a body that is not stored")]
+    NotStored,
+}
+
 /// Nothing (more) was written: a check refused, or the request could not be
 /// sent at all.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -276,6 +293,10 @@ pub enum SendError {
         "the source request body is {0}: only part of it was captured, so a replay would send a different request; nothing was sent"
     )]
     BodyIncomplete(Completeness),
+    /// bn-16iwi: the source flow holds no body, and its request has one or
+    /// may still get one.
+    #[error("{0}, so a replay would send a different request; nothing was sent")]
+    BodyNotKnown(BodyGap),
     /// The request cannot be written as one unambiguous HTTP/1 message.
     #[error("the request cannot be sent: {0}; nothing was sent")]
     Unsendable(String),
@@ -513,6 +534,15 @@ impl From<&SendError> for CommandError {
                 .with_advice(Advice::next(
                     "edit the request (--set-body) or send a new one with teapot requests send",
                 )),
+            SendError::BodyNotKnown(gap) => Self::refused("body-incomplete", error.to_string())
+                .with_advice(Advice::next(match gap {
+                    BodyGap::Open => {
+                        "run it again once the flow has ended (teapot flows show), or give flows replay the whole body with --body"
+                    }
+                    BodyGap::Lost | BodyGap::NotStored => {
+                        "give flows replay the whole body with --body, or send a new request with teapot requests send"
+                    }
+                })),
             SendError::Unsendable(_) => Self::usage("request-unsendable", error.to_string()),
             SendError::Hook(refusal) => Self::refused(refusal.code, refusal.message.clone()),
             SendError::Destination(_) => Self::usage("destination-unusable", error.to_string()),

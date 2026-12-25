@@ -85,7 +85,11 @@ A refused send, a challenge or an answer that did not come whole stops the run
 HEAD is refused (state-changing) unless --methods all: every candidate repeats
 the action, so that is level 2 (off a terminal it needs --yes).
 
-A flow whose request body was only partly captured is refused (body-incomplete).
+A flow whose request body was only partly captured or was lost, or whose request
+had not ended, is refused (body-incomplete): wait until it has ended, or send it
+with its whole body (teapot flows replay ID --body BODY) and minimise the new
+flow.
+
 Original answers that do not agree, or a challenge, stop it before anything is
 removed (exit 3). Needs a running engine.
 

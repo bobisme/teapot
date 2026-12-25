@@ -27,7 +27,7 @@
 //! | Reason | When | Exit |
 //! |---|---|---|
 //! | `state-changing` | the method is not GET or HEAD and `--methods all` was not given | 1 |
-//! | `body-incomplete` | the flow's request body was only partly captured (plan 6.6) | 4 |
+//! | `body-incomplete` | the flow's request body was only partly captured (plan 6.6) or was lost, or the request had not ended | 4 |
 //! | `budget-too-small` | `--max-requests` leaves no candidate after the samples | 1 |
 //! | `original-blocked` | an answer to the original was a challenge | 3 |
 //! | `original-unstable` | the original's answers did not agree (statuses, body kinds) | 3 |
@@ -232,7 +232,8 @@ impl Command for FlowsMinimise {
          a challenge or an answer that did not come whole stops the run (exit 4 or 2) and is never taken as not the same. \
          A request that is not GET or HEAD is refused (state-changing) unless --methods all: every candidate repeats \
          the action, so that is level 2 (off a terminal it needs --yes). A flow whose request body was only partly \
-         captured is refused (body-incomplete). Original answers that do not agree, or a challenge, stop it before \
+         captured or was lost, or whose request had not ended, is refused (body-incomplete): wait until it has ended, or \
+         send it with its whole body (teapot flows replay ID --body BODY) and minimise the new flow. Original answers that do not agree, or a challenge, stop it before \
          anything is removed (exit 3). Needs a running engine.",
     )
     .mutating()

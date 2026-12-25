@@ -125,7 +125,7 @@
 //! | `bad-class` | `--class` names no class, or `path` or `ambient` | 1 |
 //! | `bad-batch-size`, `bad-max-depth`, `bad-max-candidates` | out of range | 1 |
 //! | `state-changing` | the method is not GET or HEAD and `--methods all` was not given | 1 |
-//! | `body-incomplete` | the request body was only partly captured | 4 |
+//! | `body-incomplete` | the request body was only partly captured or was lost, or the request had not ended | 4 |
 //! | `no-body`, `unsupported-body`, `json-not-object` | `body` on a request without a urlencoded or JSON object body | 1 |
 //! | `uneditable-body` | `body` on a coded body that does not decode, or not whole (a limit cuts it), or that a probe cannot be built on | 1 |
 //! | `unbuildable` | a probe of another class cannot be built | 1 |

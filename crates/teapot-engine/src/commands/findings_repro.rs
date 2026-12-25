@@ -984,7 +984,8 @@ async fn repro(
     let id = loaded.row.id;
     if args.verify {
         let done = verify(ctx, &args, &loaded).await?;
-        reply = verified_reply(reply, done);
+        let notes = crate::replay::body_note(&loaded.flow);
+        reply = crate::replay::noted(verified_reply(reply, done), notes.as_slice());
         return Ok(reply.next(teapot_api::registry::CommandLine::with_ids(
             "teapot findings show {}",
             &[&id],

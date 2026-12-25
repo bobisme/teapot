@@ -27,7 +27,7 @@ pub const HINT: &str = "\"bn2phr-captured-hint\";v=\"1\"";
 pub const PLATFORM: &str = "\"bn2phr-captured-platform\"";
 
 /// A user check for `scan start`: one probe at the query point.
-const CHECK: &str = r#"local t = require("teapot")
+pub const CHECK: &str = r#"local t = require("teapot")
 t.check.active{
   id = "bn2phr.source", title = "bn-2phr replay source", severity = "info", payloads = 1,
   points = { "query" },
@@ -43,7 +43,7 @@ t.check.active{
 /// The commands that build sends from one stored flow, each with its own
 /// flow (`case`) and the exits it may end in. A sending command that takes
 /// a stored flow belongs here.
-const CASES: &[(&str, &[&str], &[i32])] = &[
+pub const CASES: &[(&str, &[&str], &[i32])] = &[
     ("flows.replay", &["flows", "replay", "FLOW"], &[0]),
     (
         "flows.race",

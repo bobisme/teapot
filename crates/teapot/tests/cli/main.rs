@@ -89,6 +89,7 @@ mod replay;
 mod replay_csrf;
 mod replay_macro;
 mod replay_source_clearance;
+mod replay_unknown_body;
 mod requests;
 mod requests_accounting;
 mod requests_ref;

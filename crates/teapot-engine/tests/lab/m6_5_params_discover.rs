@@ -1223,7 +1223,8 @@ fn a_clearance_flows_captured_identity_is_never_sent_again() {
         None,
         flow.destination.clone().expect("destination"),
         "GET /app/hidden/report".to_owned(),
-    );
+    )
+    .expect("a whole request");
     let classes = vec![class_plan(PointClass::Query, &t, names("debug"))];
     let plans = classes.clone();
     let ran = run(37, CEILING, move |cx, ctl| async move {
