@@ -83,6 +83,15 @@ x86_64 with glibc. Commands and file formats may change before 1.0.
 - The TUI no longer freezes or loses its borders and colours while the engine
   is slow to answer. Opening a few views was enough: with 12 reads waiting it
   drew plain text, with 16 nothing at all (bn-280fe).
+- `oob poll` counts and lists only the interactions of the server it asked.
+  Those of another server took places in the list of 1,000 (bn-2hja8).
+- The fields that a GraphQL request asks for through fragments are seen
+  (bn-1m7hp).
+- `token decode` and the other token commands say `token-masked`, and how to go
+  on, for a flow whose token teapot masked. Before, they said that it holds no
+  token (bn-1yp7x).
+- `token attack --methods all` is refused for what is wrong with it (the plan,
+  the scope, a full engine) before it asks for `--yes` (bn-2tajq).
 
 ## 0.2.1
 

@@ -65,6 +65,9 @@ pub mod reasons {
     pub const TOKEN_TOO_LARGE: &str = "token-too-large";
     /// The flow holds no JWT.
     pub const NO_TOKEN: &str = "no-token";
+    /// The flow holds no JWT that can be read, but the mask teapot stores in
+    /// place of a secret, such as a token `token attack` or `--apply` used.
+    pub const TOKEN_MASKED: &str = "token-masked";
     /// The flow holds several different tokens and no `--occurrence`.
     pub const AMBIGUOUS_TOKEN: &str = "ambiguous-token";
     /// Not every token of the flow could be checked (too many, a body not

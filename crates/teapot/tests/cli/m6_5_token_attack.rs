@@ -216,6 +216,26 @@ fn nothing_fetched_or_followed() {
     }
 }
 
+/// bn-2tajq: `flow`, a POST with the token `t`, is asked about unless its host is out of
+/// scope, and `both`, with the token in its body too, never.
+fn only_what_could_be_sent_is_to_be_confirmed(w: &World, flow: u64, both: u64, t: &str) {
+    let all = ["--accept-status", "200", "--methods", "all"];
+    for yes in [&[][..], &["--yes"]] {
+        let (exit, value) = attack(w, both, &[&all[..], yes].concat());
+        assert_eq!((exit, reason(&value)), (1, "token-in-body"), "{value:#}");
+    }
+    let (exit, value) = attack(w, flow, &all);
+    let asked = (1, "confirmation-required");
+    assert_eq!((exit, reason(&value)), asked, "{value:#}");
+    for (change, expected) in [("remove", (4, "out-of-scope")), ("add", asked)] {
+        let (exit, value) = w.json(&["scope", change, "127.0.0.1"]);
+        assert_eq!(exit, 0, "{value:#}");
+        let (exit, value) = attack(w, flow, &all);
+        assert_eq!((exit, reason(&value)), expected, "{value:#}");
+        assert!(!value.to_string().contains(t), "{value:#}");
+    }
+}
+
 #[test]
 fn the_checks_before_a_send_refuse_with_reasons_and_send_nothing() {
     let w = World::new(&[]);
@@ -278,6 +298,9 @@ fn the_checks_before_a_send_refuse_with_reasons_and_send_nothing() {
     ] {
         let (exit, value) = attack(&w, flow, extra);
         assert_eq!((exit, reason(&value)), (1, want), "{extra:?}: {value:#}");
+        // bn-2tajq: the same before --yes is asked for.
+        let (exit, value) = attack(&w, flow, &[extra, &["--methods", "all"]].concat());
+        assert_eq!((exit, reason(&value)), (1, want), "{extra:?}: {value:#}");
         assert!(
             value["error"]["fix"].is_string() || want != "no-oracle",
             "{value:#}"
@@ -303,12 +326,7 @@ fn the_checks_before_a_send_refuse_with_reasons_and_send_nothing() {
             .is_some_and(|f| f.starts_with(&fix)),
         "{value:#}"
     );
-    let (exit, value) = attack(
-        &w,
-        both,
-        &["--accept-status", "200", "--methods", "all", "--yes"],
-    );
-    assert_eq!((exit, reason(&value)), (1, "token-in-body"), "{value:#}");
+    only_what_could_be_sent_is_to_be_confirmed(&w, post, both, &t);
 
     // The token only in the answer.
     let (exit, value) = attack(&w, answered, &["--accept-status", "200"]);

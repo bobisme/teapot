@@ -43,7 +43,7 @@ use teapot_api::registry::{
 use teapot_core::findings::{
     Confidence, Endpoint, Evidence, EvidenceRole, FindingSource, Severity,
 };
-use teapot_core::flow::{Destination, FlowId, Request};
+use teapot_core::flow::{ConnectionFacts, Destination, FlowId, Request};
 use teapot_core::redact::literal::{self, LiteralError};
 use teapot_core::scope::Scope;
 use teapot_core::shape::{Input, Shape};
@@ -59,6 +59,7 @@ use super::token_edit::make_error;
 use crate::authz::is_safe_method;
 use crate::engine::EngineCtx;
 use crate::findings::{CheckInfo, CheckReport};
+use crate::gate::scope::dry_check;
 use crate::jobs::{JobOutcome, JobSpec, StartError};
 use crate::replay::{Message, body_note, noted, replay_source};
 use crate::token_attack::{Env, Plan, PlannedCase, RunOutcome, Target, Verdict, run, url_in_scope};
@@ -288,6 +289,21 @@ fn endpoint_of(destination: &Destination, request: &Request, known: &Withheld) -
         method: known.text(shape.method()),
         template: known.text(shape.template()),
     })
+}
+
+/// What would refuse `message` to `target` once the call is confirmed, as far as that can
+/// be told without sending: the scope, and whether a job may start.
+pub(crate) fn may_send(
+    ctx: &EngineCtx,
+    message: &Message,
+    target: &Target,
+) -> Result<(), CommandError> {
+    if let Message::Request { request, .. } = message {
+        let (scope, facts) = (ctx.scope.current(), ConnectionFacts::default());
+        dry_check(&scope, request, &facts, &target.destination)
+            .map_err(|refusal| CommandError::from(&refusal))?;
+    }
+    ctx.jobs.may_start().map_err(|e| start_error(&e))
 }
 
 /// Everything decided before a send.
@@ -1173,6 +1189,15 @@ impl Handler<EngineCtx> for TokenAttack {
         args: TokenAttackArgs,
     ) -> impl Future<Output = Result<Reply<TokenAttacked>, CommandError>> + Send {
         attack_flow(ctx, args)
+    }
+
+    async fn confirm_check(
+        ctx: &EngineCtx,
+        args: &TokenAttackArgs,
+        known: &mut Withheld,
+    ) -> Result<(), CommandError> {
+        let planned = plan(ctx, args, known).await?;
+        may_send(ctx, &planned.plan.valid, &planned.target)
     }
 
     fn confirm_detail(_ctx: &EngineCtx, args: &TokenAttackArgs) -> Option<String> {

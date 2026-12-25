@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use base64::Engine as _;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use teapot_test_support::pipe::{LineReader, read_all};
 use time::OffsetDateTime;
@@ -1364,6 +1364,71 @@ fn polls_changed(
         held,
         "{args:?}: the stored row changed"
     );
+}
+
+/// Stores `count` interactions of `label`, all older than any callback here, and first
+/// the label itself when it is of another `server`.
+fn store_old(project: &Project, label: &str, server: Option<&str>, count: usize) {
+    use teapot_store::oob;
+
+    let dir = teapot_store::project::ProjectDir::new(project.project());
+    let conn = teapot_store::annotate::Connection::open(dir.db_path()).expect("open");
+    conn.busy_timeout(GUARD).expect("busy");
+    // A writer from the start: a read that becomes one does not wait for the engine.
+    let immediate = rusqlite::TransactionBehavior::Immediate;
+    let tx = rusqlite::Transaction::new_unchecked(&conn, immediate).expect("transaction");
+    if let Some(server) = server {
+        let known = "SELECT label FROM oob_labels LIMIT 1";
+        let known: String = tx.query_row(known, [], |r| r.get(0)).expect("a label");
+        let mut row = oob::label(&tx, &known).expect("read").expect("there");
+        label.clone_into(&mut row.label);
+        server.clone_into(&mut row.server);
+        oob::insert_label(&tx, &row).expect("label");
+    }
+    let held = "SELECT id FROM oob_interactions LIMIT 1";
+    let held: String = tx.query_row(held, [], |r| r.get(0)).expect("one");
+    let mut row = oob::interaction(&tx, &held).expect("read").expect("there");
+    label.clone_into(&mut row.label);
+    for n in 0..count {
+        row.id = teapot_oob::ulid::Ulid::new(1).expect("random").to_string();
+        row.received_ns = i64::try_from(n).expect("small");
+        assert!(oob::insert_interaction(&tx, &row).expect("insert"));
+    }
+    tx.commit().expect("commit");
+}
+
+/// bn-2hja8: 1000 old interactions of another server hid this one's. The limit is for
+/// this server's own, and what it cuts is said.
+#[test]
+fn a_poll_lists_this_servers_interactions_whatever_else_the_project_holds() {
+    let api = FakeApi::start(mint_only());
+    let (project, [first, _], id, raw) = holding_one(&api);
+    let elsewhere = "zyxwvutsrqponmlkjihgfedcba";
+    store_old(&project, elsewhere, Some("https://127.0.0.1:1"), 1000);
+
+    let (exit, polled, out) = project.json(&["oob", "poll"]);
+    assert_eq!(exit, 0, "{polled:#}");
+    assert_eq!(polled["matched"], 1, "{polled:#}");
+    assert_eq!(polled["interactions"][0]["id"].as_str(), Some(&*id));
+    assert!(!stdout(&out).contains("oob-listed-cut"), "{}", stdout(&out));
+    assert!(!stdout(&out).contains(elsewhere), "{}", stdout(&out));
+
+    // The same number of its own, and one that this poll copies: older ones are listed
+    // first, so the new one is not, and the reply says so.
+    store_old(&project, &first, None, 1000);
+    let new = fresh_id();
+    let page = [&id, &new].map(|id| listed(id, &first, &raw)).to_vec();
+    api.set(handler(page, vec![(new, raw)]));
+    let (exit, polled, out) = project.json(&["oob", "poll"]);
+    assert_eq!(exit, 0, "{polled:#}");
+    assert_eq!(
+        (&polled["matched"], &polled["copied"]),
+        (&json!(1002), &json!(1))
+    );
+    assert_eq!(polled["interactions"].as_array().map(Vec::len), Some(1000));
+    let cut =
+        "1002 interactions match; the oldest 1000 are listed, without 1 that this poll copied";
+    assert!(stdout(&out).contains(cut), "{}", stdout(&out));
 }
 
 /// bn-gg3q, review th-1nz0xr: a server from before `source_verified` (its

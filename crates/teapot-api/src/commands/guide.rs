@@ -1404,7 +1404,7 @@ pub const TOPICS: &[Topic] = &[
             ),
             // bn-2r2w: token --apply step.
             step(
-                "Send the edited or signed token once, in place of the flow's token, to that flow's own endpoint. --plan names the destination, the token's place and the changed fields and sends nothing; nothing is sent without --yes. The answer's status is shown, not judged: blocked exits 4 and inconclusive 3",
+                "Send the edited or signed token once, in place of the flow's token, to that flow's own endpoint. --plan names the destination, the token's place and the changed fields and sends nothing; nothing is sent without --yes. The answer's status is shown, not judged: blocked exits 4 and inconclusive 3. A token that this or token attack used is masked in every flow stored after it, until the engine stops (token-masked): give the token's text instead, or take it from a flow stored before",
                 "teapot token sign --apply @last --set '/role=\"admin\"' --key @secret.txt --plan --json",
             ),
         ],

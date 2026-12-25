@@ -40,7 +40,7 @@ use teapot_api::commands::token_edit::{
 use teapot_api::registry::{
     Advice, AdviceLevel, CommandError, CommandLine, ErrorClass, Reply, Withheld, reason,
 };
-use teapot_core::flow::{ConnectionFacts, FlowId};
+use teapot_core::flow::FlowId;
 use teapot_core::token::attack;
 use teapot_core::token::select;
 use teapot_core::token::sign;
@@ -52,12 +52,11 @@ use super::flows_replay::{destination, resolve};
 use super::jobs::challenge_result;
 use super::token::{Origin as TokenOrigin, RequestView, take};
 use super::token_attack::{
-    Caller, Secrets, check_hold, hold, inherited_off_scope, is_pem, know, refuse_left, shown,
-    start_error, token_secrets,
+    Caller, Secrets, check_hold, hold, inherited_off_scope, is_pem, know, may_send, refuse_left,
+    shown, start_error, token_secrets,
 };
 use super::token_edit::{Making, make_error, reply, write_failed, write_token};
 use crate::engine::EngineCtx;
-use crate::gate::scope::dry_check;
 use crate::jobs::{JobOutcome, JobSpec};
 use crate::replay::{Message, body_note, noted, replay_source};
 use crate::token_apply::{Applied, Apply, ApplyOutcome, run};
@@ -580,12 +579,7 @@ pub(crate) async fn check(
 ) -> Result<(), CommandError> {
     let planned = plan(ctx, making, known).await?;
     check_output(&planned)?;
-    if let Message::Request { request, .. } = &planned.apply.message {
-        let (scope, facts) = (ctx.scope.current(), ConnectionFacts::default());
-        dry_check(&scope, request, &facts, &planned.target.destination)
-            .map_err(|refusal| CommandError::from(&refusal))?;
-    }
-    ctx.jobs.may_start().map_err(|e| start_error(&e))
+    may_send(ctx, &planned.apply.message, &planned.target)
 }
 
 /// `token edit|sign --apply FLOW` (module doc). Whatever it answers shows no token and

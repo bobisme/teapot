@@ -164,7 +164,13 @@ fn gaps(found: &Found) -> Vec<String> {
     found.gaps().iter().map(|g| g.describe()).collect()
 }
 
-fn select_error(error: SelectError, id: FlowId, found: &Found) -> CommandError {
+/// `masked`: where a mask of the store is, looked for when no token was found.
+fn select_error(
+    error: SelectError,
+    id: FlowId,
+    found: &Found,
+    masked: Option<&str>,
+) -> CommandError {
     // A flow whose only token is one the decoder refuses is that refusal,
     // not "no token" or "incomplete".
     if matches!(
@@ -173,6 +179,23 @@ fn select_error(error: SelectError, id: FlowId, found: &Found) -> CommandError {
     ) && let Some(refused) = refusal(found, id)
     {
         return refused;
+    }
+    if let Some(at) = masked {
+        let unchecked = if found.complete() {
+            String::new()
+        } else {
+            format!(
+                " (not every part could be checked: {})",
+                gaps(found).join("; ")
+            )
+        };
+        return CommandError::usage(
+            reasons::TOKEN_MASKED,
+            format!(
+                "flow {id} holds no JWT that can be read, but its {at} is masked: teapot stores [REDACTED---] in place of a secret it used itself, such as a token of token attack or --apply, in every flow after that until the engine stops. If it was a token, give its text instead (TOKEN, - or @FILE), or use a flow stored before it was used{unchecked}"
+            ),
+        )
+        .with_fix("teapot guide tokens");
     }
     let pick_first =
         || CommandLine::with_ids("teapot token decode --from {} --occurrence 1", &[&id]);
@@ -365,7 +388,11 @@ async fn from_flow(
     let (id, flow) = (loaded.id, &loaded.flow);
     let (request, response) = loaded.messages();
     let found = select::find(request, response);
-    let picked = select::pick(&found, occurrence).map_err(|e| select_error(e, id, &found))?;
+    let picked = select::pick(&found, occurrence).map_err(|e| {
+        let is_none = found.occurrences.is_empty();
+        let masked = is_none.then(|| select::masked_at(request, response));
+        select_error(e, id, &found, masked.flatten().as_deref())
+    })?;
     // Every other token of the flow is withheld from the output, the ones
     // the decoder refused as well: each is a credential.
     let others = found.other_texts(picked.text());
@@ -740,7 +767,10 @@ async fn decode(
             }
             Ok(reply)
         }
-        Err(e) if e.reason() == reasons::NO_TOKEN && !search.candidates.is_empty() => {
+        Err(e)
+            if [reasons::NO_TOKEN, reasons::TOKEN_MASKED].contains(&e.reason())
+                && !search.candidates.is_empty() =>
+        {
             saml_reply(loaded.id, &search, args.occurrence)
         }
         Err(e) => Err(e),
@@ -776,6 +806,57 @@ mod tests {
         let args: TokenDecodeArgs =
             serde_json::from_value(json!({"from": from.to_string()})).expect("args");
         block_on(decode(&p.offline(), args))
+    }
+
+    /// bn-1yp7x: a flow whose token the store masked is not one without a token.
+    #[test]
+    fn a_masked_token_is_told_from_none() {
+        let p = Project::new();
+        let mask = |len: usize| {
+            let mut mask = vec![b'x'; len];
+            teapot_core::redact::literal::fill(&mut mask);
+            String::from_utf8(mask).expect("ASCII")
+        };
+        let refused = |change: &dyn Fn(&mut teapot_core::flow::Flow)| {
+            let mut flow = plain("/", 200);
+            change(&mut flow);
+            let e = run(&p, p.store(&flow)).expect_err("no token");
+            (e.reason().to_owned(), e.message().to_owned())
+        };
+        let header = |value: String| {
+            refused(&|flow| {
+                let name = b"Authorization".to_vec();
+                flow.request.headers.push(name, value.clone().into_bytes());
+            })
+        };
+
+        let (reason, message) = header(format!("Bearer {}", mask(180)));
+        assert_eq!(reason, reasons::TOKEN_MASKED, "{message}");
+        assert!(
+            message.contains("its request header authorization is masked"),
+            "{message}"
+        );
+        assert!(message.contains("@FILE"), "{message}");
+        // Its claims alone, in a token signed again.
+        let part = format!("Bearer eyJhbGciOiJIUzI1NiJ9.{}.c2lnbmF0dXJl", mask(40));
+        let (reason, message) = header(part);
+        assert_eq!(reason, reasons::TOKEN_MASKED, "{message}");
+        assert!(
+            !message.contains("eyJ") && !message.contains("c2ln"),
+            "{message}"
+        );
+        let (reason, message) = refused(&|flow| {
+            let body = format!("{{\"token\":\"{}\"}}", mask(180));
+            let response = flow.response.as_mut().expect("a response");
+            response.body = Some(Body::complete_bytes(body.into_bytes()));
+        });
+        assert_eq!(reason, reasons::TOKEN_MASKED, "{message}");
+        assert!(message.contains("its response body is masked"), "{message}");
+        // An export's mask, and nothing.
+        for value in ["Bearer [REDACTED]", "Basic YTpi"] {
+            let (reason, message) = header(value.to_owned());
+            assert_eq!(reason, reasons::NO_TOKEN, "{message}");
+        }
     }
 
     /// Review cr-2k9x6g round 2 (th-17uwuf): a flow whose response head is

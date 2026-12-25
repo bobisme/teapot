@@ -438,6 +438,51 @@ fn every_refusal_before_a_send_sends_nothing() {
     assert!(w.jobs().iter().all(|j| j.kind != "token-apply"));
 }
 
+/// bn-1yp7x: the flow a send stores has its token masked, and every token command says so
+/// and how to go on; the token given as text, or the flow it is from, still works.
+#[test]
+fn a_flow_whose_token_was_masked_says_so() {
+    let w = World::new(&[]);
+    let key = key_file(&w);
+    let t = user_token("kim-1yp7x");
+    let id = reference(&w, "no-sig-control", "whoami", &t).to_string();
+    let edit_args = ["token", "edit", "--apply", &id, "--set", ADMIN, "--yes"];
+    let (exit, sent) = w.checked(&edit_args);
+    assert_eq!(exit, 0, "{sent:#}");
+    let sent = sent["token"]["applied"]["sent_flow"].as_u64();
+    let sent = sent.expect("the flow sent").to_string();
+    w.secret_file("words", "a-word\n");
+    let words = w.root().join("words").display().to_string();
+    let edited = made(&t, &[ADMIN], None);
+    let status = ["--accept-status", "200"];
+    for args in [
+        &["token", "decode", "--from", &sent][..],
+        &["token", "decode", "--from", &sent, "--occurrence", "1"],
+        &["token", "edit", "--from", &sent, "--set", ADMIN],
+        &["token", "sign", "--apply", &sent, "--key", &key],
+        &["token", "crack", "--from", &sent, "--wordlist", &words],
+        &["token", "attack", &sent, status[0], status[1]],
+    ] {
+        let (exit, value) = w.checked(args);
+        assert_eq!((exit, reason(&value)), (1, "token-masked"), "{value:#}");
+        let said = value.to_string();
+        assert!(
+            said.contains("request header authorization is masked"),
+            "{said}"
+        );
+        for part in edited.split('.').chain(t.split('.')) {
+            assert!(!said.contains(part), "{part}: {said}");
+        }
+    }
+    for args in [
+        &["token", "decode", &edited][..],
+        &["token", "decode", "--from", &id],
+    ] {
+        let (exit, value) = w.checked(args);
+        assert_eq!(exit, 0, "{value:#}");
+    }
+}
+
 /// cr-3b3odd th-257iur: what a call only looks at is not masked from then on. The mask is
 /// for the life of the engine and has room for 4096 values, so a call that sends nothing
 /// must leave it alone; one that sends holds every token of it, and the key.
@@ -749,12 +794,13 @@ fn a_scope_refusal_shows_no_token_that_stands_in_the_destination() {
         let sign = [
             "token", "sign", "--apply", id, "--alg", "HS256", "--key", &key,
         ];
-        // What a plan or an attack says of it is no refusal of the scope.
+        // Of these only the attack that is still to be confirmed is refused for the scope.
         let attack = ["token", "attack", id, "--accept-status", "200"];
         for args in [
             [&edit[..], &["--plan"]].concat(),
             [&sign[..], &["--plan"]].concat(),
             [&attack[..], &["--plan"]].concat(),
+            [&attack[..], &["--methods", "all"]].concat(),
             attack.to_vec(),
         ] {
             for json in [&[][..], &["--json"]] {

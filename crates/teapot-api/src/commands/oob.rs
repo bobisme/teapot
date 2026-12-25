@@ -368,7 +368,8 @@ pub struct OobPolled {
     /// Listed under labels this project did not mint (the client is shared
     /// with another project): never copied, never shown.
     pub foreign: u64,
-    /// Interactions the project holds that match, in all.
+    /// Interactions of this server's labels that the project holds and that
+    /// match, in all.
     pub matched: u64,
     /// The first of them, oldest first (at most 1000).
     pub interactions: Vec<OobInteraction>,

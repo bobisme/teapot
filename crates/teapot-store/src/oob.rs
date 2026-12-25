@@ -181,6 +181,9 @@ pub struct DnsRow {
 /// Which stored interactions to read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Filter {
+    /// Only those of labels minted on this server with this pin (API origin and pin, as
+    /// [`labels_on`] takes them).
+    pub on: Option<(String, String)>,
     /// Only this label's.
     pub label: Option<String>,
     /// Received at or after (Unix nanos).
@@ -519,6 +522,13 @@ pub fn interactions(
 ) -> Result<(Vec<InteractionRow>, u64)> {
     let mut clauses = vec!["1 = 1".to_owned()];
     let mut values: Vec<rusqlite::types::Value> = Vec::new();
+    if let Some((server, pin)) = &filter.on {
+        values.push(server.clone().into());
+        values.push(pin.clone().into());
+        clauses.push(
+            "label IN (SELECT label FROM oob_labels WHERE server = ?1 AND pin = ?2)".to_owned(),
+        );
+    }
     if let Some(label) = &filter.label {
         values.push(label.clone().into());
         clauses.push(format!("label = ?{}", values.len()));
@@ -1402,6 +1412,42 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    /// bn-2hja8: another server's rows neither count nor take a place in the limit.
+    #[test]
+    fn a_limit_counts_only_the_interactions_of_the_server_asked_for() {
+        let conn = db();
+        let mut other_server = label_row(L2);
+        other_server.server = "https://127.0.0.1:9".to_owned();
+        insert_label(&conn, &label_row(L1)).expect("label");
+        insert_label(&conn, &other_server).expect("label");
+        for n in 0..5_u8 {
+            let id = format!("01JFZ0000000000000000000B{n}");
+            let row = interaction_row(&id, L2, &[n], i64::from(n));
+            insert_interaction(&conn, &row).expect("theirs");
+        }
+        insert_interaction(&conn, &interaction_row(ID1, L1, b"ours", 100)).expect("ours");
+
+        let ids = |server: &str, pin: &str, label: Option<&str>| {
+            let filter = Filter {
+                on: Some((server.to_owned(), pin.to_owned())),
+                label: label.map(str::to_owned),
+                since_ns: Some(0),
+                ..Filter::default()
+            };
+            let (rows, matched) = interactions(&conn, &filter, 2).expect("list");
+            let ids: Vec<String> = rows.into_iter().map(|row| row.id).collect();
+            (ids, matched)
+        };
+        let ours = label_row(L1);
+        let one = (vec![ID1.to_owned()], 1);
+        assert_eq!(ids(&ours.server, &ours.pin, None), one);
+        assert_eq!(ids(&ours.server, &ours.pin, Some(L1)), one);
+        assert_eq!(ids(&ours.server, &ours.pin, Some(L2)), (Vec::new(), 0));
+        assert_eq!(ids(&ours.server, "sha256:other", None), (Vec::new(), 0));
+        let (theirs, matched) = ids(&other_server.server, &other_server.pin, None);
+        assert_eq!((theirs.len(), matched), (2, 5), "a limit still says so");
     }
 
     /// bn-a4rr review th-2btivc: a stored id is held only when its label,

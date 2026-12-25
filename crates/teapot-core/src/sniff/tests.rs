@@ -662,6 +662,102 @@ mod php_cases {
     }
 }
 
+/// bn-1m7hp: a field selected only through a fragment is selected.
+#[test]
+fn graphql_root_fields_are_read_through_fragments() {
+    use super::graphql_root_fields as fields;
+    for (document, expected) in [
+        // Defined before or after, more than one step away, in the place of the
+        // spread; with an alias, a directive and a field of its own.
+        (
+            "query Q { first ...A last } \
+             fragment A on Query { me: user(id: 1) { ...B name } ...B } \
+             fragment B on Query @x(y: {z: 1}) { health { ok } }",
+            &["query first", "query user", "query health", "query last"][..],
+        ),
+        (
+            "fragment A on Mutation { logout } mutation { ...A @include(if: $x) login }",
+            &["mutation logout", "mutation login"],
+        ),
+        // Inline ones: with a type, a directive or nothing, in each other.
+        (
+            "{ a ... on Query { b ... @skip(if: false) { c { no } ...F } d } ... { e } f }
+             fragment F on Query { g }",
+            &[
+                "query a", "query b", "query c", "query g", "query d", "query e", "query f",
+            ],
+        ),
+        // Only what the operation reaches: not a fragment of another field, one that
+        // is not spread, another operation's, or a name that nothing defines.
+        (
+            "query A { a { ...F } ...Nobody } fragment F on T { no } \
+             fragment G on Query { no } query B { ...G }",
+            &["query a"],
+        ),
+        // `on` and `fragment` can be fields.
+        (
+            "{ on fragment ...F } fragment F on Query { query }",
+            &["query on", "query fragment", "query query"],
+        ),
+        // A circle, itself, and a name defined twice.
+        (
+            "{ ...A } fragment A on Q { a ...B ...A } fragment B on Q { b ...A } \
+             fragment B on Q { no }",
+            &["query a", "query b"],
+        ),
+        ("{ a } }", &[]),
+        ("{ ... on", &[]),
+        ("{ a ...", &["query a"]),
+    ] {
+        let json = serde_json::json!({ "query": document }).to_string();
+        assert_eq!(fields(json.as_bytes()), expected, "{document}");
+        // On its own, one that begins with a brace is read as JSON.
+        if !document.starts_with('{') {
+            assert_eq!(fields(document.as_bytes()), expected, "{document}");
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1024))]
+
+    /// Whatever the document, each field read is a word of it, once.
+    #[test]
+    fn graphql_root_fields_are_words_of_the_document(
+        parts in proptest::collection::vec(
+            proptest::sample::select(vec![
+                "{", "}", "...", "on ", "a ", "b: ", "F ", "G ", "fragment ", "query ", "mutation ",
+                "@d ", "(", ")", "\"", "\"\"\"", "#", "\n", "é", ".", "$",
+            ]),
+            0..80,
+        ),
+    ) {
+        let document = format!("query {{ {}", parts.concat());
+        let fields = super::graphql_root_fields(document.as_bytes());
+        let mut seen = std::collections::BTreeSet::new();
+        for field in &fields {
+            let name = field.strip_prefix("query ").expect("the first operation");
+            prop_assert!(document.contains(name), "{name}: {document}");
+            prop_assert!(seen.insert(name), "{name} twice: {document}");
+        }
+    }
+}
+
+/// Each fragment spreads the next one twice: followed each time, that is 2^1500 steps.
+#[test]
+fn graphql_fragments_are_followed_once_each() {
+    use std::fmt::Write as _;
+
+    let mut document = String::from("query { ...F0 }");
+    for n in 0..1500 {
+        let _ = write!(document, "fragment F{n} on Q{{...F{0} ...F{0}}}", n + 1);
+    }
+    document.push_str("fragment F1500 on Q { deep }");
+    assert!(document.len() < super::SNIFF_WINDOW);
+    let fields = super::graphql_root_fields(document.as_bytes());
+    assert_eq!(fields, ["query deep"]);
+}
+
 #[test]
 fn graphql_root_fields_are_the_selected_fields_not_the_operation_name() {
     use super::graphql_root_fields as fields;
@@ -676,7 +772,7 @@ fn graphql_root_fields_are_the_selected_fields_not_the_operation_name() {
         fields(
             br#"{"query":"{ me: user(id: \"}\", where: {a: 1}) @include(if: true) { name friends { id } } ...F ... on Query { hidden } health }"}"#
         ),
-        ["query user", "query health"]
+        ["query user", "query hidden", "query health"]
     );
     assert_eq!(
         fields(b"mutation M($a: Int!) { login(a: $a) { ok } logout }"),

@@ -259,21 +259,12 @@ fn counts(ctx: &EngineCtx, origin: &str, pin: &str) -> (u64, u64) {
         return (0, 0);
     };
     let labels = store::labels_on(&conn, origin, pin).unwrap_or_default();
-    let names: Vec<String> = labels.iter().map(|l| l.label.clone()).collect();
-    let interactions = names
-        .iter()
-        .map(|l| {
-            store::interactions(
-                &conn,
-                &Filter {
-                    label: Some(l.clone()),
-                    ..Filter::default()
-                },
-                0,
-            )
-            .map_or(0, |(_, n)| n)
-        })
-        .sum();
+    let on = Some((origin.to_owned(), pin.to_owned()));
+    let filter = Filter {
+        on,
+        ..Filter::default()
+    };
+    let interactions = store::interactions(&conn, &filter, 0).map_or(0, |(_, n)| n);
     (labels.len() as u64, interactions)
 }
 
@@ -1289,10 +1280,15 @@ fn poll_advice(mut reply: Reply<OobPolled>, none: bool, tally: &Tally) -> Reply<
         ));
     }
     if matched > MAX_LISTED as u64 {
+        let new = reply.value.interactions.iter().filter(|i| i.new).count();
+        let hidden = match tally.new_ids.len().saturating_sub(new) {
+            0 => String::new(),
+            n => format!(", without {n} that this poll copied"),
+        };
         reply = reply.advise(Advice::new(
             AdviceLevel::Info,
             "oob-listed-cut",
-            format!("{matched} interactions match; the first 1000 are listed. Narrow with --label, --since or --until"),
+            format!("{matched} interactions match; the oldest 1000 are listed{hidden}. Narrow with --label, --since or --until"),
         ));
     }
     reply
@@ -1355,7 +1351,10 @@ async fn poll(ctx: &EngineCtx, args: OobPollArgs) -> Result<Reply<OobPolled>, Co
     let blind =
         crate::oob_blind::settle(&cx, &api, teapot_store::oob::Jobs::Ended, true, decide).await?;
     let conn = reader(ctx)?;
+    // Only this server's labels: another server's are not this poll's, and must not
+    // take a place in the limit (bn-2hja8).
     let filter = Filter {
+        on: Some((origin, pin)),
         label,
         since_ns: since.map(nanos),
         until_ns: until.map(nanos),
@@ -1363,11 +1362,6 @@ async fn poll(ctx: &EngineCtx, args: OobPollArgs) -> Result<Reply<OobPolled>, Co
     };
     let (rows, matched) =
         store::interactions(&conn, &filter, MAX_LISTED).map_err(|e| store_error(&e))?;
-    // Only this server's labels: another server's are not this poll's.
-    let rows: Vec<InteractionRow> = rows
-        .into_iter()
-        .filter(|r| ours.contains(&r.label))
-        .collect();
     let interactions: Vec<OobInteraction> = rows
         .iter()
         .map(|r| interaction_view(r, tally.new_ids.contains(&r.id)))

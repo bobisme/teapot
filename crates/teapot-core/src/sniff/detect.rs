@@ -1012,10 +1012,11 @@ const MAX_ROOT_FIELDS: usize = 64;
 ///
 /// The body is a JSON request (the first of a batch) or a bare GraphQL
 /// document. With several operations in the document, the one `operationName`
-/// names is read; with no name, the first. Aliases give the field's own name;
-/// fragment spreads at the root are not followed. Empty when the body is not
-/// a GraphQL request, the operation is not found or a persisted query sends
-/// no text.
+/// names is read; with no name, the first. Aliases give the field's own name.
+/// Fragments at the root are followed, inline ones and those spread by name,
+/// also from one to the next (bn-1m7hp); a name that is not defined adds
+/// nothing. Empty when the body is not a GraphQL request, the operation is not
+/// found or a persisted query sends no text. At most 64 are read.
 #[must_use]
 pub fn graphql_root_fields(body: &[u8]) -> Vec<String> {
     if body.len() > SNIFF_WINDOW {
@@ -1056,39 +1057,98 @@ pub fn graphql_root_fields(body: &[u8]) -> Vec<String> {
     root_fields(trimmed, None)
 }
 
+/// What a selection set holds at its own level.
+enum Selected<'a> {
+    Field(&'a str),
+    /// `...Name`.
+    Spread(&'a str),
+}
+
+/// An operation, or a fragment (no kind), of a GraphQL document.
+#[derive(Default)]
+struct Definition<'a> {
+    /// `query`, `mutation` or `subscription`.
+    kind: Option<&'static str>,
+    name: Option<&'a str>,
+    /// At its root, and in the inline fragments there.
+    selected: Vec<Selected<'a>>,
+}
+
 /// The root fields of one operation of `doc`: the one called `want`, or the
 /// first when `want` is `None`.
+///
+/// Whoever sends the document may have its fragments name each other in a
+/// circle, or each the next one twice. Each is followed once, as it adds
+/// nothing the second time, so the work is bounded by the document's length.
+fn root_fields(doc: &str, want: Option<&str>) -> Vec<String> {
+    let definitions = definitions(doc);
+    let mut fragments = std::collections::HashMap::new();
+    for definition in definitions.iter().filter(|d| d.kind.is_none()) {
+        fragments.entry(definition.name).or_insert(definition);
+    }
+    let operation = definitions
+        .iter()
+        .find(|d| d.kind.is_some() && (want.is_none() || d.name == want));
+    let Some((kind, operation)) = operation.and_then(|o| Some((o.kind?, o))) else {
+        return Vec::new();
+    };
+    let mut fields: Vec<String> = Vec::new();
+    let mut open = vec![operation.selected.iter()];
+    while let Some(selected) = open.last_mut() {
+        match selected.next() {
+            None => {
+                open.pop();
+            }
+            Some(Selected::Field(name)) => {
+                let field = format!("{kind} {name}");
+                if fields.len() < MAX_ROOT_FIELDS && !fields.contains(&field) {
+                    fields.push(field);
+                }
+            }
+            Some(Selected::Spread(name)) => {
+                if let Some(fragment) = fragments.remove(&Some(*name)) {
+                    open.push(fragment.selected.iter());
+                }
+            }
+        }
+    }
+    fields
+}
+
+/// The operations and fragments of `doc`, in order; none when a brace closes
+/// that was not open.
 #[allow(
     clippy::too_many_lines,
     reason = "one token scan of a GraphQL document; its state is shared by every arm"
 )]
-fn root_fields(doc: &str, want: Option<&str>) -> Vec<String> {
-    struct Op {
-        kind: &'static str,
-        name: Option<String>,
-        fields: Vec<String>,
+fn definitions(doc: &str) -> Vec<Definition<'_>> {
+    /// What `...` before this began.
+    #[derive(PartialEq)]
+    enum Dots {
+        No,
+        /// Next: a fragment's name, `on`, or an inline fragment's braces.
+        Read,
+        /// `on` and a type. Next: the braces.
+        On,
+    }
+    fn end_field<'a>(out: &mut [Definition<'a>], pending: &mut Option<&'a str>) {
+        if let (Some(field), Some(last)) = (pending.take(), out.last_mut()) {
+            last.selected.push(Selected::Field(field));
+        }
     }
     let bytes = doc.as_bytes();
-    let mut ops: Vec<Op> = Vec::new();
+    let mut out: Vec<Definition<'_>> = Vec::new();
+    // The words of a definition before its braces.
+    let mut head: Option<Definition<'_>> = None;
     let mut at = 0usize;
-    let mut depth = 0usize;
+    // The braces open: of the definition and of inline fragments at its root,
+    // then of a field and all in it.
+    let mut roots = 0usize;
+    let mut nested = 0usize;
     let mut parens = 0usize;
-    // A definition at depth 0: the operation's type word, its name, and
-    // whether it is a fragment definition (read for nothing).
-    let mut header: Option<&'static str> = None;
-    let mut header_name: Option<String> = None;
-    let mut fragment = false;
     let mut after_at = false;
-    let mut spread = 0u8;
-    let mut pending: Option<String> = None;
-    let commit = |ops: &mut Vec<Op>, pending: &mut Option<String>| {
-        if let (Some(field), Some(op)) = (pending.take(), ops.last_mut()) {
-            let entry = format!("{} {field}", op.kind);
-            if op.fields.len() < MAX_ROOT_FIELDS && !op.fields.contains(&entry) {
-                op.fields.push(entry);
-            }
-        }
-    };
+    let mut dots = Dots::No;
+    let mut pending: Option<&str> = None;
     while at < bytes.len() {
         match bytes[at] {
             b'#' => {
@@ -1113,31 +1173,33 @@ fn root_fields(doc: &str, want: Option<&str>) -> Vec<String> {
             }
             _ if parens > 0 => at += 1,
             b'{' => {
-                if depth == 0 && !fragment {
-                    ops.push(Op {
-                        kind: header.unwrap_or("query"),
-                        name: header_name.take(),
-                        fields: Vec::new(),
-                    });
+                if nested > 0 {
+                    nested += 1;
+                } else if roots == 0 {
+                    // Braces alone are an anonymous query.
+                    out.push(head.take().unwrap_or_else(|| Definition {
+                        kind: Some("query"),
+                        ..Definition::default()
+                    }));
+                    roots = 1;
+                } else if dots == Dots::No {
+                    end_field(&mut out, &mut pending);
+                    nested = 1;
+                } else {
+                    dots = Dots::No;
+                    roots += 1;
                 }
-                if depth == 1 {
-                    commit(&mut ops, &mut pending);
-                }
-                depth += 1;
                 at += 1;
             }
             b'}' => {
-                if depth == 1 {
-                    commit(&mut ops, &mut pending);
-                }
-                let Some(left) = depth.checked_sub(1) else {
+                if nested > 0 {
+                    nested -= 1;
+                } else if roots > 0 {
+                    end_field(&mut out, &mut pending);
+                    dots = Dots::No;
+                    roots -= 1;
+                } else {
                     return Vec::new();
-                };
-                depth = left;
-                if depth == 0 {
-                    header = None;
-                    header_name = None;
-                    fragment = false;
                 }
                 at += 1;
             }
@@ -1150,14 +1212,12 @@ fn root_fields(doc: &str, want: Option<&str>) -> Vec<String> {
                 after_at = true;
                 at += 1;
             }
-            b'.' => {
-                if bytes[at..].starts_with(b"...") {
-                    commit(&mut ops, &mut pending);
-                    spread = 1;
-                    at += 3;
-                } else {
-                    at += 1;
+            b'.' if bytes[at..].starts_with(b"...") => {
+                if nested == 0 && roots > 0 {
+                    end_field(&mut out, &mut pending);
+                    dots = Dots::Read;
                 }
+                at += 3;
             }
             b'_' | b'a'..=b'z' | b'A'..=b'Z' => {
                 let end = bytes[at..]
@@ -1168,35 +1228,40 @@ fn root_fields(doc: &str, want: Option<&str>) -> Vec<String> {
                 at = end;
                 if after_at {
                     after_at = false;
-                } else if depth == 0 {
-                    match (header, word) {
-                        (_, "fragment") if header.is_none() => fragment = true,
-                        (None, "query") => header = Some("query"),
-                        (None, "mutation") => header = Some("mutation"),
-                        (None, "subscription") => header = Some("subscription"),
-                        (Some(_), _) if header_name.is_none() => {
-                            header_name = clean_name(word);
+                } else if roots == 0 {
+                    let kind = ["query", "mutation", "subscription"];
+                    let kind = kind.into_iter().find(|kind| *kind == word);
+                    match &mut head {
+                        None if kind.is_some() || word == "fragment" => {
+                            head = Some(Definition {
+                                kind,
+                                ..Definition::default()
+                            });
                         }
+                        Some(head) if head.name.is_none() => head.name = Some(word),
                         _ => {}
                     }
-                } else if depth == 1 && !fragment {
-                    if spread > 0 {
-                        // `...Name`, or `... on Type`: not a field.
-                        spread = if spread == 1 && word == "on" { 2 } else { 0 };
-                    } else {
-                        commit(&mut ops, &mut pending);
-                        pending = Some(word.to_owned()).filter(|w| w.len() <= MAX_OPERATION_NAME);
+                } else if nested == 0 {
+                    match dots {
+                        Dots::Read if word == "on" => dots = Dots::On,
+                        Dots::Read => {
+                            if let Some(last) = out.last_mut() {
+                                last.selected.push(Selected::Spread(word));
+                            }
+                            dots = Dots::No;
+                        }
+                        Dots::On => {}
+                        Dots::No => {
+                            end_field(&mut out, &mut pending);
+                            pending = Some(word).filter(|w| w.len() <= MAX_OPERATION_NAME);
+                        }
                     }
                 }
             }
             _ => at += 1,
         }
     }
-    let chosen = match want {
-        Some(name) => ops.into_iter().find(|o| o.name.as_deref() == Some(name)),
-        None => ops.into_iter().next(),
-    };
-    chosen.map_or_default(|o| o.fields)
+    out
 }
 
 // ---- markup -------------------------------------------------------------------

@@ -147,7 +147,6 @@ pub fn is_registered(value: &[u8]) -> bool {
 /// (all `-` when `out` is too short for the brackets, which a registered
 /// value never is).
 pub fn fill(out: &mut [u8]) {
-    const OPEN: &[u8] = b"[REDACTED";
     out.fill(b'-');
     if out.len() > OPEN.len() {
         out[..OPEN.len()].copy_from_slice(OPEN);
@@ -155,6 +154,27 @@ pub fn fill(out: &mut [u8]) {
             *last = b']';
         }
     }
+}
+
+/// What a mask begins with.
+const OPEN: &[u8] = b"[REDACTED";
+
+/// Whether `bytes` hold what [`mask`] leaves in the place of a value.
+///
+/// That is [`fill`] over at least [`MIN_LEN`] bytes, so not the `[REDACTED]` of an
+/// export. Anyone can write the same: it tells that a value may have been there, not
+/// which.
+#[must_use]
+pub fn holds_mask(bytes: &[u8]) -> bool {
+    memmem::find_iter(bytes, OPEN).any(|at| {
+        let rest = &bytes[at + OPEN.len()..];
+        let dashes = rest
+            .iter()
+            .take(MAX_LEN)
+            .take_while(|b| **b == b'-')
+            .count();
+        OPEN.len() + dashes + 1 >= MIN_LEN && rest.get(dashes) == Some(&b']')
+    })
 }
 
 /// Masks every registered value in `bytes`, in place. True when one was
@@ -285,6 +305,34 @@ mod tests {
         assert_eq!(other, b"nothing here");
         // Twice is once.
         register(value).expect("again");
+    }
+
+    /// bn-1yp7x: every mask is recognised, whatever is beside it, and little else.
+    #[test]
+    fn a_mask_is_known_by_its_shape() {
+        for len in [MIN_LEN, MIN_LEN + 1, 100, MAX_LEN] {
+            let mut masked = vec![b'x'; len];
+            fill(&mut masked);
+            assert!(holds_mask(&masked), "{len}");
+            let twice = [b"Bearer ", &masked[..], &masked, b"; a"].concat();
+            assert!(holds_mask(&twice), "{len}");
+            assert!(!holds_mask(&masked[..len - 1]), "{len} without its end");
+        }
+        let mut short = vec![b'x'; MIN_LEN - 1];
+        fill(&mut short);
+        for other in [
+            &short[..],
+            b"[REDACTED]",
+            b"[REDACTED",
+            b"",
+            b"[REDACTED------ ]",
+        ] {
+            assert!(!holds_mask(other), "{}", String::from_utf8_lossy(other));
+        }
+        assert!(
+            holds_mask(b"[REDACTED [REDACTED------]"),
+            "the second one is whole"
+        );
     }
 
     /// bn-1hvi review cr-1z5my4: a value registered before a longer one

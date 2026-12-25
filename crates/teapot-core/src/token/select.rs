@@ -850,6 +850,26 @@ pub fn find(request: Message<'_>, response: Option<Message<'_>>) -> Found {
     found
 }
 
+/// Where the first mask of the store is ([`crate::redact::literal`]).
+///
+/// A token that `token attack` or `--apply` used is stored so from then on (bn-1yp7x).
+/// The place is named as an [`Occurrence::at`] is, with no byte of what was there.
+#[must_use]
+pub fn masked_at(request: Message<'_>, response: Option<Message<'_>>) -> Option<String> {
+    let mut at = None;
+    for (side, message) in [("request", Some(request)), ("response", response)] {
+        let Some(message) = message else { continue };
+        let mut look = |place: &str, bytes: &[u8]| {
+            if at.is_none() && crate::redact::literal::holds_mask(bytes) {
+                at = Some(place.to_owned());
+            }
+        };
+        places(side, &message, |place, bytes, _| look(place, bytes));
+        look(&format!("{side} body"), message.body.unwrap_or_default());
+    }
+    at
+}
+
 /// Why a request may still carry a token after its copies were replaced
 /// ([`left_in`]).
 #[derive(Debug, Clone, PartialEq, Eq)]

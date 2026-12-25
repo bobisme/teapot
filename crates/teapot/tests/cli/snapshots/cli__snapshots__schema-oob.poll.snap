@@ -685,7 +685,7 @@ expression: pretty(schema)
             "type": "integer"
           },
           "matched": {
-            "description": "Interactions the project holds that match, in all.",
+            "description": "Interactions of this server's labels that the project holds and that\nmatch, in all.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
