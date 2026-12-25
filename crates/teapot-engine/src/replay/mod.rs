@@ -97,7 +97,9 @@ use std::time::Duration;
 use asupersync::Cx;
 use teapot_api::registry::{Advice, AdviceLevel, Reply};
 use teapot_core::codec::limits::Limits;
-use teapot_core::codec::serialize::{Message as WireMessage, NextHop, Persistence, write_buffered};
+use teapot_core::codec::serialize::{
+    BodyWriter, Forwarding, Message as WireMessage, NextHop, OutFraming, Persistence, write_head,
+};
 use teapot_core::flow::{
     BodyGap, BodyPresence, Completeness, ConnectionFacts, Destination, FlowId, Origin, Request,
     RequestLine,
@@ -233,6 +235,12 @@ pub fn script_snapshot(
     in_scope: bool,
 ) -> teapot_lua::handoff::FlowSnapshot {
     withhold_clearance_identity(&mut flow.request, flow.provenance);
+    // Of trailers a script only reads; a send from the flow refuses these.
+    if flow.provenance.is_clearance()
+        && let Some(trailers) = &mut flow.request.trailers
+    {
+        teapot_core::session::strip_clearance_identity(trailers);
+    }
     flow.request_sent = None;
     teapot_lua::handoff::FlowSnapshot {
         flow,
@@ -539,6 +547,11 @@ pub trait HopSession: std::marker::Send + Sync {
         let _ = body;
         self.apply(request, destination)?;
         Ok(HopEdits::default())
+    }
+    /// bn-347dj: the header names [`Self::apply_hop`] takes out of a request
+    /// or sets in it. A trailer with one of them is refused.
+    fn credential_fields(&self) -> Vec<String> {
+        Vec::new()
     }
     /// Revalidates identity-bound edits immediately before connector
     /// dispatch. The default refuses because it has no independently
@@ -896,13 +909,30 @@ pub(crate) struct Prepared {
     method: Vec<u8>,
     /// Raw bytes (checked with `permit_raw`, never followed).
     raw: bool,
+    /// Where the body's own bytes are in `bytes`: not a chunk's framing.
+    body: std::ops::Range<usize>,
+    /// bn-347dj: the trailers as they are sent, whatever the protocol.
+    trailers: teapot_core::flow::Headers,
+    /// bn-347dj: the same request as HTTP/1 writes it, chunked, when it has
+    /// trailers; HTTP/2 needs no other framing for them.
+    chunked: Option<Box<Self>>,
 }
 
 impl Prepared {
-    /// bn-1x3zm: the head an alternate backend checks. The HTTP/1 writer
-    /// sends no trailers, so a given request's non-empty trailers stay on
-    /// it: the impersonate backend then refuses the request before it dials
-    /// instead of sending it without them.
+    /// The request as an HTTP/1 connection writes it.
+    pub(crate) fn http1(&self) -> &Self {
+        self.chunked.as_deref().unwrap_or(self)
+    }
+
+    /// The bytes an HTTP/1 connection writes.
+    pub(crate) fn http1_bytes(&self) -> &[u8] {
+        &self.http1().bytes
+    }
+
+    /// bn-1x3zm: the head an alternate backend checks. A given request's
+    /// non-empty trailers are on it: the impersonate backend cannot carry
+    /// them, and refuses the request before it dials instead of sending it
+    /// without them.
     pub(crate) fn alternate_head(&self) -> std::borrow::Cow<'_, Request> {
         self.given
             .trailers
@@ -1364,7 +1394,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                     "raw bytes are never a read-back; nothing was sent",
                 )));
             }
-            crate::scan::readback::is_plain_get(&wire.sent, wire.given_body.as_deref())
+            crate::scan::readback::is_plain_get(&wire.http1().sent, wire.given_body.as_deref())
                 .map_err(SendError::Hook)?;
         }
         Ok(applied)
@@ -1387,7 +1417,9 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                     .0
                     .apply_hop(&mut request, &mut body, destination)
                     .map_err(SendError::Hook)?;
-                let prepared = prepare_request(&request, body.as_deref(), self.clock.now_utc())?;
+                let names = hook.0.credential_fields();
+                let now = self.clock.now_utc();
+                let prepared = prepare_for(&request, body.as_deref(), &names, now)?;
                 Ok((prepared, edits))
             }
             _ => Ok((prepared.clone(), HopEdits::default())),
@@ -1503,6 +1535,9 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                     bytes: bytes.clone(),
                     head_len: record.head_len,
                     raw: true,
+                    body: record.head_len.min(bytes.len())..bytes.len(),
+                    trailers: teapot_core::flow::Headers::new(),
+                    chunked: None,
                 })
             }
             Message::Request { request, body } => {
@@ -1853,17 +1888,69 @@ pub(crate) fn prepare_request(
     body: Option<&[u8]>,
     now: time::OffsetDateTime,
 ) -> Result<Prepared, SendError> {
+    prepare_for(request, body, &[], now)
+}
+
+/// [`prepare_request`], where sessions send the header names `session`.
+fn prepare_for(
+    request: &Request,
+    body: Option<&[u8]>,
+    session: &[String],
+    now: time::OffsetDateTime,
+) -> Result<Prepared, SendError> {
+    let mut prepared = prepare_framed(request, body, None, now)?;
+    if let Some(trailers) = &request.trailers {
+        prepared.trailers =
+            teapot_core::http2_translate::request_trailers(&[&request.headers], trailers, session)
+                .map_err(|reason| SendError::Unsendable(reason.to_owned()))?;
+    }
+    if !prepared.trailers.is_empty() {
+        let chunked = prepare_framed(request, body, Some(&prepared.trailers), now)?;
+        prepared.chunked = Some(Box::new(chunked));
+    }
+    Ok(prepared)
+}
+
+/// [`prepare_request`] with `Content-Length` framing, or chunked with
+/// `trailers`.
+fn prepare_framed(
+    request: &Request,
+    body: Option<&[u8]>,
+    trailers: Option<&teapot_core::flow::Headers>,
+    now: time::OffsetDateTime,
+) -> Result<Prepared, SendError> {
     let message = WireMessage::of_request(request).map_err(|e| SendError::unsendable(&e))?;
     let mut bytes = Vec::new();
-    let written = write_buffered(
-        &message,
-        body,
-        NextHop::Origin,
-        Persistence::KeepAlive,
-        &mut bytes,
-    )
-    .map_err(|e| SendError::unsendable(&e))?;
-    let head_len = written.bytes - body.map_or(0, <[u8]>::len);
+    let data = body.unwrap_or_default();
+    let framing = match (body, trailers) {
+        (_, Some(_)) => OutFraming::Chunked,
+        (Some(data), None) => OutFraming::Length(data.len() as u64),
+        (None, None) => OutFraming::NoBody {
+            advertised_length: None,
+        },
+    };
+    let forwarding = Forwarding {
+        next_hop: NextHop::Origin,
+        persistence: Persistence::KeepAlive,
+        framing,
+    };
+    let written =
+        write_head(&message, &forwarding, &mut bytes).map_err(|e| SendError::unsendable(&e))?;
+    let head_len = bytes.len();
+    let mut writer = BodyWriter::new(framing);
+    writer
+        .write(data, &mut bytes)
+        .map_err(|e| SendError::Unsendable(e.to_string()))?;
+    // A chunk's data ends before its CRLF.
+    let crlf = if trailers.is_some() && !data.is_empty() {
+        2
+    } else {
+        0
+    };
+    let body_end = bytes.len() - crlf;
+    writer
+        .finish(trailers, &mut bytes)
+        .map_err(|e| SendError::Unsendable(e.to_string()))?;
     let line = request.line.as_ref().map(|line| RequestLine {
         method: line.method.clone(),
         target: written
@@ -1879,7 +1966,7 @@ pub(crate) fn prepare_request(
         line,
         headers: written.headers,
         body: None,
-        trailers: None,
+        trailers: trailers.cloned(),
         raw_head: teapot_core::flow::WireBytes(bytes[..head_len].to_vec()),
         anomalies: Vec::new(),
         timing: teapot_core::flow::Timing {
@@ -1898,6 +1985,9 @@ pub(crate) fn prepare_request(
         head_len,
         method,
         raw: false,
+        body: body_end - data.len()..body_end,
+        trailers: teapot_core::flow::Headers::new(),
+        chunked: None,
     })
 }
 

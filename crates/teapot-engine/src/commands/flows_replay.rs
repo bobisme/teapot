@@ -48,7 +48,6 @@ use teapot_api::commands::flows_replay::{
 };
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, ErrorClass, Handler, Reply, reason};
 use teapot_core::codec::raw::exact_request;
-use teapot_core::codec::serialize::{Message as WireMessage, NextHop, Persistence, write_buffered};
 use teapot_core::diff::{Change, DiffOptions, diff_flows};
 use teapot_core::edit::parse::parse_request_text;
 use teapot_core::edit::{
@@ -710,20 +709,10 @@ fn wire_bytes(message: &Message) -> Result<Vec<u8>, CommandError> {
     match message {
         Message::Raw(bytes) => Ok(bytes.clone()),
         Message::Request { request, body } => {
-            let unsendable = |e: &dyn std::fmt::Display| {
-                CommandError::from(&SendError::Unsendable(e.to_string()))
-            };
-            let wire = WireMessage::of_request(request).map_err(|e| unsendable(&e))?;
-            let mut bytes = Vec::new();
-            write_buffered(
-                &wire,
-                body.as_deref(),
-                NextHop::Origin,
-                Persistence::KeepAlive,
-                &mut bytes,
-            )
-            .map_err(|e| unsendable(&e))?;
-            Ok(bytes)
+            let prepared =
+                crate::replay::prepare_request(request, body.as_deref(), request.timing.start)
+                    .map_err(|e| CommandError::from(&e))?;
+            Ok(prepared.http1_bytes().to_vec())
         }
     }
 }

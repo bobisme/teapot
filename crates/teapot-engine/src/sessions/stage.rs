@@ -154,6 +154,12 @@ impl Stage for SessionStage {
         "sessions"
     }
 
+    fn credential_fields(&self, facts: &teapot_core::flow::ConnectionFacts) -> Vec<String> {
+        self.binding(facts.listener_addr)
+            .filter(|(_, binding)| binding.use_ != ListenerUse::LearnOnly)
+            .map_or_else(Vec::new, |(sessions, _)| sessions.anon_strips())
+    }
+
     fn request_headers(&self, edit: &mut RequestEdit<'_>) -> StageOutcome {
         let Some((sessions, binding)) = self.binding(edit.facts().listener_addr) else {
             return StageOutcome::Continue;

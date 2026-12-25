@@ -1375,10 +1375,11 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     ("teapot-engine/src/commands/requests.rs", "parse_url", SLICE),
     ("teapot-engine/src/approval.rs", "modify", FILE),
-    ("teapot-engine/src/replay/mod.rs", "prepare_request", SLICE),
+    ("teapot-engine/src/replay/mod.rs", "prepare_framed", SLICE),
     ("teapot-engine/src/replay/raw.rs", "record_of", SLICE),
     ("teapot-engine/src/replay/send.rs", "take", SLICE),
     ("teapot-engine/src/replay/send.rs", "exchange_http1", SLICE),
+    ("teapot-engine/src/replay/send.rs", "record_outbound", SLICE),
     ("teapot-engine/src/replay/send.rs", "read_response", SLICE),
     (
         "teapot-engine/src/replay/send.rs",

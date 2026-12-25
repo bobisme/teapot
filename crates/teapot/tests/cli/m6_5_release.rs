@@ -1549,15 +1549,11 @@ fn the_1_1_senders_stop_at_the_pass_ceiling_and_then_send_nothing() {
         SMALL,
         "the senders spent the whole ceiling"
     );
-    // Spent: each is refused and sends nothing. A crawl with `--wait` that
-    // the pass stopped answers 0 with the state in its result (crawl.rs,
-    // "Exit codes of `start`").
+    // Spent: each is refused, or says that the pass cut it short, and sends
+    // nothing.
     for args in &senders {
         let (exit, value) = w.json(args);
-        assert!(
-            exit != 0 || value["crawl"]["state"] == "pass-stop",
-            "{args:?} after the ceiling: {value:#}"
-        );
+        assert_ne!(exit, 0, "{args:?} after the ceiling: {value:#}");
         assert_eq!(
             w.testbed.recorder().request_count(),
             SMALL,

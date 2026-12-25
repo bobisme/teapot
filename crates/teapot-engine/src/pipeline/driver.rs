@@ -462,6 +462,7 @@ pub struct Exchange {
     /// bn-16w2u: why the request was refused for it.
     backend_refusal: Option<&'static str>,
     sent_request: Option<Request>,
+    sent_trailers: Option<Headers>,
     client_asked_close: bool,
     // Response.
     received_response: Option<Response>,
@@ -535,6 +536,7 @@ impl Exchange {
             body_not_rebuildable: None,
             backend_refusal: None,
             sent_request: None,
+            sent_trailers: None,
             client_asked_close: false,
             received_response: None,
             working_response: None,
@@ -593,7 +595,9 @@ impl Exchange {
     /// How the HTTP/1 adapter will write the working request head.
     pub(crate) fn upstream_forwarding(&self, request: &Request) -> Forwarding {
         let framing = match &self.phase {
-            Phase::AwaitConnect(OnConnect::SendBuffered) => self.buffered_request_framing(request),
+            Phase::AwaitConnect(OnConnect::SendBuffered) => {
+                self.buffered_request_framing(request.trailers.as_ref())
+            }
             _ => self.stream_request_framing(),
         };
         Forwarding {
@@ -603,8 +607,8 @@ impl Exchange {
         }
     }
 
-    fn buffered_request_framing(&self, request: &Request) -> OutFraming {
-        if self.h2_stream.is_some() && request.trailers.as_ref().is_some_and(|t| !t.is_empty()) {
+    fn buffered_request_framing(&self, trailers: Option<&Headers>) -> OutFraming {
+        if trailers.is_some_and(|t| !t.is_empty()) {
             return OutFraming::Chunked;
         }
         self.working_body.as_ref().map_or(
@@ -1813,11 +1817,12 @@ impl Exchange {
         match next {
             OnConnect::SendBuffered => {
                 let body = self.working_body.clone();
-                let trailers = match self.upstream_trailers(working.trailers.as_ref(), true) {
+                let trailers = match self.upstream_trailers(working.trailers.as_ref()) {
                     Ok(fields) => fields,
                     Err(reason) => return self.unsendable_request(reason),
                 };
-                let framing = self.buffered_request_framing(&working);
+                self.sent_trailers.clone_from(&trailers);
+                let framing = self.buffered_request_framing(trailers.as_ref());
                 let forwarding = Forwarding {
                     next_hop: self.parts.next_hop,
                     persistence,
@@ -1978,7 +1983,7 @@ impl Exchange {
                 }
                 let mut bytes = Vec::new();
                 let received = end.trailers.as_ref().map(|t| &t.headers);
-                let sent = match self.upstream_trailers(received, false) {
+                let sent = match self.upstream_trailers(received) {
                     Ok(fields) => fields,
                     Err(reason) => {
                         self.close_streamed_request(Completeness::Interrupted, received, None);
@@ -2029,18 +2034,33 @@ impl Exchange {
         }
     }
 
+    /// The received trailers as they go upstream
+    /// ([`teapot_core::http2_translate::request_trailers`]).
     fn upstream_trailers(
         &self,
         trailers: Option<&Headers>,
-        buffered: bool,
     ) -> Result<Option<Headers>, &'static str> {
+        use teapot_core::http2_translate::{http1_fields, request_trailers};
+        let Some(fields) = trailers else {
+            return Ok(None);
+        };
+        let heads: Vec<&Headers> = [&self.received, &self.working]
+            .into_iter()
+            .flatten()
+            .map(|request| &request.headers)
+            .collect();
+        let session = self.parts.stages.credential_fields(&self.parts.facts);
+        let kept = request_trailers(&heads, fields, &session)?;
         if self.h2_stream.is_none() {
-            return Ok(if buffered { None } else { trailers.cloned() });
+            return Ok(Some(kept));
         }
-        trailers
-            .map(|fields| teapot_core::http2_translate::http1_fields(fields, true))
-            .transpose()
-            .map(|fields| fields.filter(|fields| !fields.is_empty()))
+        http1_fields(&kept, true).map(|fields| Some(fields).filter(|f| !f.is_empty()))
+    }
+
+    /// The trailers of a request sent whole, as [`Self::upstream_trailers`]
+    /// gave them.
+    pub(crate) const fn sent_trailers(&self) -> Option<&Headers> {
+        self.sent_trailers.as_ref()
     }
 
     fn close_streamed_request(

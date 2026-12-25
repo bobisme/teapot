@@ -682,6 +682,109 @@ fn an_empty_chunked_message_is_empty_and_not_missing() {
     }
 }
 
+/// bn-347dj: the trailers of a request reach the origin through the proxy and
+/// again with `flows replay`, whose dry run shows the bytes it sends.
+#[test]
+fn request_trailers_reach_the_origin_through_the_proxy_and_in_a_replay() {
+    let world = world();
+    let (_, status) = world.json(&["proxy", "status"]);
+    let addr = world.authority_a();
+    let end = "\r\n\r\n3\r\nabc\r\n0\r\nX-Sum: 1\r\n\r\n";
+    let origin = world.a.try_clone().expect("origin");
+    let served = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (stream, _) = origin.accept().expect("a connection");
+            let mut stream = bounded(stream);
+            read_until(&mut stream, end.as_bytes());
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .expect("answer");
+        }
+    });
+    let mut client = TcpStream::connect(proxy_of(&status)).expect("the proxy");
+    write!(
+        client,
+        "POST http://{addr}/sum HTTP/1.1\r\nHost: {addr}\r\nTransfer-Encoding: chunked{end}"
+    )
+    .expect("request");
+    read_until(&mut bounded(client), b"\r\n\r\n");
+    // A hang guard, not a performance bound.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let id = loop {
+        let (_, value) = world.json(&["flows", "list", "path:/sum not state:live"]);
+        if let Some(id) = value["flows"][0]["id"].as_u64() {
+            break id.to_string();
+        }
+        assert!(Instant::now() < deadline, "{value:#}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let (exit, dry) = world.json(&["flows", "replay", &id, "--dry-run"]);
+    assert_eq!(exit, 0, "{dry:#}");
+    assert!(dry.to_string().contains("X-Sum: 1"), "{dry:#}");
+    let (exit, value) = world.json(&["flows", "replay", &id]);
+    assert_eq!(exit, 0, "{value:#}");
+    served.join().expect("the origin read both whole");
+}
+
+/// bn-347dj (review cr-1ag8l5, th-1cth1f): a trailer with a clearance's old
+/// cookie, and one with the name of a header a session sends, go out in no
+/// replay, and `flows diff` does not show the cookie.
+#[test]
+fn a_credential_in_a_stored_trailer_is_never_sent_again() {
+    let world = world();
+    let cases = [
+        ("cookie", "Cookie", "cf_clearance=old-clearance-value"),
+        ("agent", "User-Agent", "cleared"),
+        ("tenant", "X-Tenant", "of-alice"),
+    ];
+    let flows: Vec<Flow> = cases
+        .iter()
+        .map(|(name, field, value)| {
+            let mut f = captured(&world, name);
+            f.request.headers.remove_all(b"cookie");
+            f.request.headers.remove_all(b"user-agent");
+            f.provenance = if *name == "tenant" {
+                Provenance::Originated
+            } else {
+                Provenance::Clearance
+            };
+            f.request.body = Some(teapot_core::flow::Body::complete_bytes(b"abc".to_vec()));
+            f.request.trailers = Some(std::iter::once((*field, value.as_bytes())).collect());
+            f.request_sent = None;
+            f
+        })
+        .collect();
+    restart(&world, &flows);
+    let origin = world.tb_origin();
+    let (exit, made) = world.json(&[
+        "sessions",
+        "create",
+        "tess",
+        "--origin",
+        &origin,
+        "--header",
+        "X-Tenant: of-alice",
+    ]);
+    assert_eq!(exit, 0, "{made:#}");
+    let from = world.testbed().recorder().connection_count();
+    for (name, _, _) in cases {
+        let flow = flow_of(&world, name);
+        for session in ["anon", "tess"] {
+            let (exit, value) = world.json(&["flows", "replay", &flow, "--session", session]);
+            assert_eq!(exit, 1, "{name} {session}: {value:#}");
+            assert_eq!(value["error"]["reason"], "request-unsendable", "{value:#}");
+        }
+    }
+    assert_eq!(heads_since(&world, from), Vec::<String>::new());
+    let (a, b) = (flow_of(&world, "cookie"), flow_of(&world, "tenant"));
+    let (exit, diff) = world.json(&["flows", "diff", &a, &b]);
+    assert_eq!(exit, 0, "{diff:#}");
+    assert!(
+        !diff.to_string().contains("old-clearance-value"),
+        "{diff:#}"
+    );
+}
+
 fn read_until(from: &mut impl std::io::Read, end: &[u8]) {
     let mut got = Vec::new();
     let mut byte = [0_u8; 1];

@@ -73,7 +73,7 @@ Options:
           else none.
       --wait
           Wait for the crawl to end and print its result (Ctrl-C stops the
-          crawl).
+          crawl). Exit 3 when the pass, a stop or a failure cut it short.
   -h, --help
           Print help
 

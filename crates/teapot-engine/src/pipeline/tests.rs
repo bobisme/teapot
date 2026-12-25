@@ -374,6 +374,9 @@ impl Stage for Act {
     fn name(&self) -> &'static str {
         "act"
     }
+    fn credential_fields(&self, _: &ConnectionFacts) -> Vec<String> {
+        vec!["x-tenant".to_owned()]
+    }
     fn wants_request_body(&self) -> bool {
         self.body
     }
@@ -1128,6 +1131,99 @@ fn the_request_as_received_and_as_sent_are_both_captured() {
     // Response as received and as sent.
     assert!(run.head(MessageKind::Response).is_some());
     assert!(run.head(MessageKind::ResponseSent).is_some());
+}
+
+/// bn-347dj: a request's trailers go out as they came, whether its body is
+/// streamed or held for a stage, and are on the record of what was sent.
+#[test]
+fn request_trailers_are_sent_on_the_streamed_and_the_buffered_path() {
+    for buffered in [false, true] {
+        for body in ["", "3\r\nabc\r\n"] {
+            let stages = one(Act {
+                body: buffered,
+                act: |_| StageOutcome::Continue,
+            });
+            let mut ex = exchange_with(stages, Arc::new(AllowAll), relayed());
+            let wire = format!(
+                "POST /p HTTP/1.1\r\nHost: h.test\r\nTrailer: X-Sum\r\nTransfer-Encoding: chunked\r\n\r\n{body}0\r\nX-Sum: 1\r\nx-sum: 2\r\n\r\n"
+            );
+            let run = drive(&mut ex, wire.as_bytes(), OK);
+            assert_eq!(
+                String::from_utf8_lossy(&run.upstream()),
+                wire,
+                "buffered: {buffered}"
+            );
+            let sent = run.body(MessageKind::RequestSent).expect("sent body");
+            let trailers = sent.trailers.as_ref().expect("its trailers");
+            assert_eq!(trailers.get_all(b"x-sum").count(), 2, "{buffered}");
+            assert_eq!(run.end_state(), Some(FlowState::Complete));
+        }
+    }
+}
+
+/// bn-347dj: a trailer the client's `Connection` names ends at teapot, as a
+/// header it names does.
+#[test]
+fn a_trailer_for_this_connection_only_goes_no_further() {
+    for buffered in [false, true] {
+        let stages = one(Act {
+            body: buffered,
+            act: |_| StageOutcome::Continue,
+        });
+        let mut ex = exchange_with(stages, Arc::new(AllowAll), relayed());
+        let run = drive(
+            &mut ex,
+            b"POST /p HTTP/1.1\r\nHost: h.test\r\nConnection: X-Hop\r\nX-Hop: 1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Hop: 2\r\nX-Sum: 1\r\n\r\n",
+            OK,
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run.upstream()),
+            "POST /p HTTP/1.1\r\nHost: h.test\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Sum: 1\r\n\r\n",
+            "buffered: {buffered}"
+        );
+    }
+}
+
+/// bn-347dj: a trailer that a server could take for framing, routing or a
+/// connection field ends the request: the client is told, and the server
+/// never reads its end.
+#[test]
+fn a_forbidden_request_trailer_is_refused_and_not_dropped() {
+    for field in [
+        "Content-Length: 5",
+        "transfer-encoding: chunked",
+        "Host: other.test",
+        "Connection: close",
+        "Trailer: X-A",
+        "Proxy-Authorization: Basic eA==",
+        "Cookie: cf_clearance=old",
+        "authorization: Bearer x",
+        "User-Agent: other",
+        "Sec-CH-UA-Platform: x",
+        "X-In-Head: 2",
+        "X-Tenant: of a session",
+    ] {
+        for buffered in [false, true] {
+            let stages = one(Act {
+                body: buffered,
+                act: |_| StageOutcome::Continue,
+            });
+            let mut ex = exchange_with(stages, Arc::new(AllowAll), relayed());
+            let wire = format!(
+                "POST /p HTTP/1.1\r\nHost: h.test\r\nX-In-Head: 1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX-Ok: 1\r\n{field}\r\n\r\n"
+            );
+            let run = drive(&mut ex, wire.as_bytes(), OK);
+            let sent = String::from_utf8_lossy(&run.upstream()).into_owned();
+            assert!(!sent.contains("0\r\n"), "{field} ({buffered}): {sent}");
+            assert!(!buffered || sent.is_empty(), "{field}: {sent}");
+            assert!(!run.client().starts_with("HTTP/1.1 200"), "{field}");
+            let said = run.captures().iter().any(|c| {
+                matches!(c, CaptureEvent::End(end)
+                    if end.error.as_ref().is_some_and(|e| e.contains("not allowed in trailers")))
+            });
+            assert!(said, "{field} ({buffered}): {:?}", run.captures());
+        }
+    }
 }
 
 #[test]

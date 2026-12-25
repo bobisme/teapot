@@ -1391,6 +1391,11 @@ async fn start(ctx: &EngineCtx, args: CrawlStartArgs) -> Result<Reply<CrawlRepor
     for note in notes {
         reply = reply.advise(note);
     }
+    if args.wait
+        && let Some(message) = cut_short(id, &report)
+    {
+        reply = reply.fail_gate(teapot_api::commands::crawl::INCOMPLETE, message);
+    }
     challenge_result(
         ctx,
         id,
@@ -1400,6 +1405,24 @@ async fn start(ctx: &EngineCtx, args: CrawlStartArgs) -> Result<Reply<CrawlRepor
             reply.next(CommandLine::with_ids("teapot crawl status {}", &[&id]))
         }),
     )
+}
+
+/// bn-1ee6v: what a waited crawl says that did not end by itself: the pass,
+/// a stop, the refusals or a failure cut it short, so its report is not of
+/// the whole site. A budget of its own is an end it was given.
+fn cut_short(id: u64, report: &CrawlReport) -> Option<String> {
+    let state = report.state.as_str();
+    if ["completed", "budget", "planned", "running", "ending"].contains(&state) {
+        return None;
+    }
+    let why = report
+        .reason
+        .as_deref()
+        .map_or_else(String::new, |why| format!(": {}", clip(why)));
+    Some(format!(
+        "crawl {id} is incomplete ({state}{why}); {} page(s) were read, and what it found so far is kept",
+        report.pages
+    ))
 }
 
 fn waited_failure(id: u64, report: &CrawlReport) -> Option<CommandError> {

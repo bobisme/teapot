@@ -31,7 +31,7 @@ use teapot_lab::pki::{LabPki, Variant};
 use teapot_store::blob::BlobConfig;
 use teapot_store::project::ProjectDir;
 use teapot_store::query::FlowReader;
-use teapot_store::record::{FlowEnd, FlowStart, MessageHead, MessageKind, Record};
+use teapot_store::record::{BodyEnd, FlowEnd, FlowStart, MessageHead, MessageKind, Record};
 use teapot_store::writer::{Writer, WriterConfig};
 use teapot_test_support::sock::{Bounded, bounded_within};
 
@@ -227,6 +227,10 @@ fn stored_h2(port: u16) -> Flow {
 }
 
 fn seed_project(root: &Path, port: u16) -> PathBuf {
+    seed_flow(root, &stored_h2(port))
+}
+
+fn seed_flow(root: &Path, flow: &Flow) -> PathBuf {
     let project = root.join("p");
     std::fs::create_dir_all(project.join(".teapot")).expect("project directory");
     std::fs::write(
@@ -247,9 +251,8 @@ fn seed_project(root: &Path, port: u16) -> PathBuf {
     )
     .expect("store writer");
     let tx = writer.sender();
-    let flow = stored_h2(port);
     let id = tx
-        .start_flow_blocking(FlowStart::from_flow(&flow))
+        .start_flow_blocking(FlowStart::from_flow(flow))
         .expect("start stored flow");
     tx.send_blocking(Record::Head(Box::new(MessageHead::from_request(
         id,
@@ -257,6 +260,12 @@ fn seed_project(root: &Path, port: u16) -> PathBuf {
         &flow.request,
     ))))
     .expect("request head");
+    if let Some(body) = &flow.request.body {
+        let trailers = flow.request.trailers.clone();
+        let end = BodyEnd::from_body(id, MessageKind::Request, body, None, trailers);
+        tx.send_blocking(Record::Body(Box::new(end.expect("a body"))))
+            .expect("request body");
+    }
     tx.send_blocking(Record::Head(Box::new(MessageHead::from_response(
         id,
         MessageKind::Response,
@@ -459,4 +468,78 @@ fn a_replay_names_the_setting_for_too_many_header_bytes() {
     ] {
         assert!(error.contains(part), "{error}\n{reply:?}");
     }
+}
+
+/// Answers one HTTP/2 request once it has ended: its header blocks, the
+/// trailers last.
+fn serve_h2_whole(stream: TcpStream, config: Arc<ServerConfig>) -> Vec<Vec<(String, String)>> {
+    let mut stream = tls(stream, config);
+    let mut preface = [0_u8; CLIENT_PREFACE.len()];
+    stream.read_exact(&mut preface).expect("client preface");
+    write_frame(
+        &mut stream,
+        &Frame::Settings(SettingsFrame::new(Vec::new())),
+    );
+    let mut decoder = veilway_hpack::Decoder::new();
+    let mut blocks = Vec::new();
+    let stream_id = loop {
+        let (kind, flags, stream_id, payload) = read_frame(&mut stream);
+        if kind == 0x4 && flags & 0x1 == 0 {
+            write_frame(&mut stream, &Frame::Settings(SettingsFrame::ack()));
+        }
+        if kind == 0x1 {
+            let fields = decoder.decode(&payload).expect("a header block");
+            let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
+            blocks.push(
+                fields
+                    .into_iter()
+                    .map(|(n, v)| (text(n), text(v)))
+                    .collect(),
+            );
+        }
+        if matches!(kind, 0x0 | 0x1) && flags & 0x1 != 0 {
+            break stream_id;
+        }
+    };
+    let mut encoder = veilway_hpack::Encoder::new();
+    let block = encoder.encode([
+        (b":status".as_slice(), b"200".as_slice()),
+        (b"content-length".as_slice(), b"0".as_slice()),
+    ]);
+    write_frame(
+        &mut stream,
+        &Frame::Headers(HeadersFrame::new(stream_id, Bytes::from(block), true, true)),
+    );
+    blocks
+}
+
+/// bn-347dj (review cr-1ag8l5, th-eoqvc3): the reviewer's case. A trailer the
+/// stored head names in `Connection` does not reach an origin over HTTP/2.
+#[test]
+fn a_replay_over_h2_sends_no_trailer_that_connection_names() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind TLS peer");
+    let port = listener.local_addr().expect("peer address").port();
+    let pki = LabPki::new(90, SystemClock::shared()).expect("lab PKI");
+    let mut config = pki
+        .server_config("127.0.0.1", Variant::Valid)
+        .expect("server TLS");
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let served = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("one connection");
+        serve_h2_whole(stream, Arc::new(config))
+    });
+    let mut flow = stored_h2(port);
+    flow.request.headers.push("Connection", "X-Local-Token");
+    flow.request.body = Some(teapot_core::flow::Body::complete_bytes(b"abc".to_vec()));
+    let trailers = [("X-Local-Token", &b"secret"[..]), ("X-Sum", b"1")];
+    flow.request.trailers = Some(trailers.into_iter().collect());
+    let tmp = tempfile::tempdir().expect("fixture");
+    let project = seed_flow(tmp.path(), &flow);
+    let engine = Running::start(tmp.path(), &project, port);
+    let sent = engine.replay(false).expect("HTTP/2 replay");
+    assert_eq!(sent["status"], 200, "{sent}");
+    let blocks = served.join().expect("peer");
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+    assert_eq!(blocks[1], [("x-sum".to_owned(), "1".to_owned())]);
+    engine.stop();
 }

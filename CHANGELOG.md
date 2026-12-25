@@ -25,6 +25,20 @@ x86_64 with glibc. Commands and file formats may change before 1.0.
 - While a command writes to a project with no engine (an import, a backup), other
   commands and `proxy start` fail with the reason `project-busy` and name it.
   Before, they said that an engine was running (bn-292ew).
+- Exit code: `crawl start --wait` exits 3 (reason `incomplete`), with its
+  report, when the pass, a stop, too many refusals or a failure cut the crawl
+  short. Before, it exited 0. A crawl that ends on its own budget still exits
+  0 (bn-1ee6v).
+- `proxy setup` refuses an address the proxy has no address for: an IPv6 one
+  while the proxy listens on `0.0.0.0`. Before, the page and `proxy qr` told
+  the phone to use `0.0.0.0` (bn-2l728).
+- Request trailers are sent on when teapot holds the body for a stage, and by
+  `flows replay` over HTTP/1. Before, they were dropped. A request is
+  refused when a trailer has the name of a framing, routing, connection or
+  credential field, of `User-Agent` or a `Sec-CH-UA` field, of a session's own
+  header, or of a field in the head. A trailer that `Connection` names is left
+  out, over HTTP/2 too, and a redirect to another origin takes none along
+  (bn-347dj).
 
 ## 0.2.1
 

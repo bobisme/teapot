@@ -124,6 +124,18 @@ pub enum SetupError {
         "{0} is every address of this machine, not one; name the one address the device can reach"
     )]
     Unspecified(IpAddr),
+    /// bn-2l728: the proxy listens on every address of the other IP family
+    /// only, so the page has no proxy address to give a device that reaches
+    /// it here.
+    #[error(
+        "the proxy listens on {proxy}, which {setup} cannot stand for: a device that opens the setup page there would get no address for its proxy; name an address of the proxy's IP family (nothing was bound)"
+    )]
+    OtherFamily {
+        /// The proxy listener.
+        proxy: SocketAddr,
+        /// The address asked for.
+        setup: IpAddr,
+    },
     /// A multicast address cannot be listened on.
     #[error("{0} is a multicast address, not an address of this machine")]
     Multicast(IpAddr),
@@ -289,17 +301,32 @@ fn listen(addr: SocketAddr) -> Result<TcpListener, SetupError> {
 /// `setup` (bn-2id7).
 ///
 /// It is the proxy listener as bound, except that a proxy on every
-/// interface of the setup address's family is named by the setup address
-/// with the proxy's port: of the two, that is the address the device is
-/// known to reach.
+/// interface is named by the setup address with the proxy's port: of the
+/// two, that is the address the device is known to reach. `[::]` takes IPv4
+/// too where the system makes such sockets `dual_stack`. `None` when the
+/// proxy takes nothing at the setup address's family (bn-2l728).
 #[must_use]
-pub const fn device_proxy(proxy: SocketAddr, setup: SocketAddr) -> SocketAddr {
+pub const fn device_proxy(
+    proxy: SocketAddr,
+    setup: SocketAddr,
+    dual_stack: bool,
+) -> Option<SocketAddr> {
     let ip = proxy.ip().to_canonical();
-    if ip.is_unspecified() && ip.is_ipv4() == setup.ip().is_ipv4() {
-        SocketAddr::new(setup.ip(), proxy.port())
-    } else {
-        SocketAddr::new(ip, proxy.port())
+    if !ip.is_unspecified() {
+        return Some(SocketAddr::new(ip, proxy.port()));
     }
+    if ip.is_ipv4() == setup.ip().is_ipv4() || (ip.is_ipv6() && dual_stack) {
+        return Some(SocketAddr::new(setup.ip(), proxy.port()));
+    }
+    None
+}
+
+/// Whether an IPv6 socket takes IPv4 too unless told otherwise, as the proxy
+/// listener's is not.
+fn dual_stack() -> bool {
+    Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))
+        .and_then(|socket| socket.only_v6())
+        .is_ok_and(|only| !only)
 }
 
 /// The URL of a session: `http://ADDR:PORT/<secret>/`, IPv6 in brackets.
@@ -379,6 +406,12 @@ impl SetupListener {
             return Err(SetupError::Enforced);
         }
         let wanted = one_address(request.addr)?;
+        let proxy = device_proxy(self.env.proxy, wanted, dual_stack()).ok_or_else(|| {
+            SetupError::OtherFamily {
+                proxy: self.env.proxy,
+                setup: wanted.ip(),
+            }
+        })?;
         let mut state = locked(&self.state);
         let now = self.env.clock.monotonic();
         if let Some(open) = state.session.as_ref().filter(|s| now < s.deadline) {
@@ -396,7 +429,6 @@ impl SetupListener {
             source,
         })?;
         let url = Secret::new(url_of(addr, secret.expose_secret()));
-        let proxy = device_proxy(self.env.proxy, addr);
         let expires_at = self.env.clock.now_utc() + request.ttl;
         let deadline = now + request.ttl;
         let stop = Arc::new(ShutdownController::new());
@@ -857,18 +889,24 @@ mod tests {
 
     #[test]
     fn the_device_proxy_is_the_bound_proxy_unless_it_is_every_interface() {
-        let at = |proxy: &str, setup: &str| {
-            device_proxy(proxy.parse().expect("proxy"), setup.parse().expect("setup")).to_string()
+        let on = |proxy: &str, setup: &str, dual_stack: bool| {
+            let (proxy, setup) = (proxy.parse().expect("proxy"), setup.parse().expect("setup"));
+            device_proxy(proxy, setup, dual_stack).map(|at| at.to_string())
         };
+        let at = |proxy: &str, setup: &str| on(proxy, setup, true).expect("an address");
         assert_eq!(at("10.0.0.2:8080", "10.0.0.2:41234"), "10.0.0.2:8080");
         assert_eq!(at("127.0.0.1:8080", "10.0.0.2:41234"), "127.0.0.1:8080");
         assert_eq!(at("[::ffff:10.0.0.3]:8080", "10.0.0.2:1"), "10.0.0.3:8080");
         // Every interface: the address the device reached, the proxy's port.
         assert_eq!(at("0.0.0.0:8080", "10.0.0.2:41234"), "10.0.0.2:8080");
         assert_eq!(at("[::]:8080", "[fd77::1]:41234"), "[fd77::1]:8080");
-        // Another family is not known to reach it: named as bound.
-        assert_eq!(at("0.0.0.0:8080", "[fd77::1]:41234"), "0.0.0.0:8080");
-        assert_eq!(at("[::]:8080", "10.0.0.2:41234"), "[::]:8080");
+        // bn-2l728: `[::]` takes IPv4 too, unless the system says otherwise;
+        // `0.0.0.0` never takes IPv6. An unspecified address is never named.
+        assert_eq!(at("[::]:8080", "10.0.0.2:41234"), "10.0.0.2:8080");
+        assert_eq!(on("[::]:8080", "10.0.0.2:41234", false), None);
+        for dual_stack in [true, false] {
+            assert_eq!(on("0.0.0.0:8080", "[fd77::1]:41234", dual_stack), None);
+        }
     }
 
     #[test]

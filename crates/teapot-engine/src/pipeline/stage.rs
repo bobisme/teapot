@@ -130,6 +130,12 @@ pub trait Stage: Send + Sync {
     /// Name for logs and the flow's error text.
     fn name(&self) -> &str;
 
+    /// bn-347dj: the header names this stage takes out of, or sets in, a
+    /// request because of who sends it. A trailer with one of them is refused.
+    fn credential_fields(&self, _: &ConnectionFacts) -> Vec<String> {
+        Vec::new()
+    }
+
     /// True when this stage needs the whole request body; then the request
     /// is buffered (within the buffer limit) instead of streamed.
     fn wants_request_body(&self) -> bool {
@@ -280,6 +286,13 @@ impl Stages {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.request.is_empty()
+    }
+
+    /// Every stage's [`Stage::credential_fields`].
+    pub(crate) fn credential_fields(&self, facts: &ConnectionFacts) -> Vec<String> {
+        (self.request.iter())
+            .flat_map(|r| r.stage.credential_fields(facts))
+            .collect()
     }
 
     /// True when some stage needs the whole request body.

@@ -865,6 +865,13 @@ impl Applied {
 }
 
 impl HopSession for Applied {
+    fn credential_fields(&self) -> Vec<String> {
+        match self.who {
+            Who::None => Vec::new(),
+            Who::Anon { .. } | Who::Named(_) => self.sessions.anon_strips(),
+        }
+    }
+
     fn apply(&self, request: &mut Request, destination: &Destination) -> Result<(), HookRefusal> {
         self.apply_session(request, destination);
         self.apply_clearance(request, destination)?;

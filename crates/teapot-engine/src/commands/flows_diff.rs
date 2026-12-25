@@ -85,12 +85,14 @@ fn compared(flow: &Flow, original: bool) -> (Flow, bool) {
         // RequestSent after hook application, while job-listener captures
         // mark only RequestSent. Ordinary received User-Agent stays evidence.
         let redactor = teapot_store::export::Redactor::standard();
-        if clearance {
-            redactor
-                .with_clearance_identity()
-                .headers(&mut out.request.headers);
+        let redactor = if clearance {
+            redactor.with_clearance_identity()
         } else {
-            redactor.headers(&mut out.request.headers);
+            redactor
+        };
+        redactor.headers(&mut out.request.headers);
+        if let Some(trailers) = &mut out.request.trailers {
+            redactor.headers(trailers);
         }
     }
     (out, sent)

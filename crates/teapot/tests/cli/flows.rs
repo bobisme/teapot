@@ -152,7 +152,14 @@ fn put(tx: &Sender, flow: &Flow) {
         ))),
     );
     if let Some(body) = flow.request.body.as_ref() {
-        let end = BodyEnd::from_body(id, MessageKind::Request, body, None, None).expect("body");
+        let end = BodyEnd::from_body(
+            id,
+            MessageKind::Request,
+            body,
+            None,
+            flow.request.trailers.clone(),
+        )
+        .expect("body");
         send(tx, Record::Body(Box::new(end)));
     } else if let Some(done_at) = flow.request.timing.body_done {
         // Its end, with no body recorded.

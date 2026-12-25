@@ -214,3 +214,41 @@ fn authorities_are_one_up_to_case_and_the_default_port() {
     assert!(same("a b", "A B", Http));
     assert!(!same("a b", "shop.example", Http));
 }
+
+/// bn-347dj (review cr-1ag8l5): the one rule for a request's trailers.
+#[test]
+fn a_trailer_a_rule_for_the_head_could_be_about_is_refused() {
+    let fields = |list: &[(&str, &str)]| -> Headers {
+        list.iter().map(|(n, v)| (*n, v.as_bytes())).collect()
+    };
+    let received = fields(&[("Host", "a.test"), ("Connection", "X-Hop, cookie")]);
+    let sent = fields(&[("Host", "a.test"), ("X-Set", "by a session or an edit")]);
+    let session = ["x-tenant".to_owned()];
+    let judged = |name: &str| {
+        let trailers = fields(&[("X-Sum", "1"), (name, "v")]);
+        request_trailers(&[&received, &sent], &trailers, &session)
+    };
+    for name in [
+        "Content-Length",
+        "transfer-encoding",
+        "Host",
+        "Connection",
+        "Trailer",
+        "TE",
+        "Upgrade",
+        // Named by `Connection` too, but never merely left out.
+        "Cookie",
+        "AUTHORIZATION",
+        "Proxy-Authorization",
+        "User-Agent",
+        "Sec-CH-UA",
+        "sec-ch-ua-platform",
+        "X-Tenant",
+        "x-set",
+    ] {
+        assert!(judged(name).is_err(), "{name}");
+    }
+    assert_eq!(judged("X-Hop"), Ok(fields(&[("X-Sum", "1")])));
+    let both = fields(&[("X-Sum", "1"), ("X-Sum", "v")]);
+    assert_eq!(judged("X-Sum"), Ok(both));
+}

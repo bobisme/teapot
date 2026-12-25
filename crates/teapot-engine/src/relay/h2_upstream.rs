@@ -30,7 +30,8 @@ const EVENTS_AT_A_TIME: u32 = 16;
 pub(super) struct Plan {
     pub fields: wire::RequestFields,
     pub upload: bool,
-    pub buffered_end: Option<Headers>,
+    /// The request goes whole, its end with its body.
+    pub buffered: bool,
 }
 
 impl Plan {
@@ -44,10 +45,8 @@ impl Plan {
             http2_translate::prepare_request(request, forwarding)?,
             scheme,
         );
-        let buffered_end = buffered.then(|| request.trailers.clone().unwrap_or_default());
-        let upload = buffered_end
-            .as_ref()
-            .is_some_and(|trailers| !trailers.is_empty())
+        let trailers = request.trailers.as_ref().filter(|_| buffered);
+        let upload = trailers.is_some_and(|trailers| !trailers.is_empty())
             || !matches!(
                 forwarding.framing,
                 OutFraming::Length(0) | OutFraming::NoBody { .. }
@@ -55,7 +54,7 @@ impl Plan {
         Ok(Self {
             fields,
             upload,
-            buffered_end,
+            buffered,
         })
     }
 
@@ -67,7 +66,8 @@ impl Plan {
 pub(super) struct Leg {
     pub stream: ResponseStream,
     pub lease: Arc<Lease>,
-    pub buffered_end: Option<Headers>,
+    /// The request goes whole, its end with its body.
+    pub buffered: bool,
     pub sent_headers: Headers,
     pub sent_target: WireBytes,
     pub captured_body: usize,

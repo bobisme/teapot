@@ -1935,7 +1935,7 @@ where
         fl.h2_leg = Some(upstream_h2::Leg {
             stream,
             lease,
-            buffered_end: plan.buffered_end,
+            buffered: plan.buffered,
             sent_headers,
             sent_target,
             captured_body: 0,
@@ -2356,10 +2356,7 @@ where
         let end = trailers.is_some();
         let trailers = match trailers
             .as_ref()
-            .map(|trailers| {
-                let request = fl.ex.working_request().expect("prepared stream request");
-                teapot_core::http2_translate::http1_trailers(&request.headers, trailers)
-            })
+            .map(|trailers| teapot_core::http2_translate::http1_fields(trailers, true))
             .transpose()
         {
             Ok(fields) => fields,
@@ -2523,7 +2520,8 @@ where
                 Action::Dial(dial) => fl.dial = Some(*dial),
                 Action::WriteUpstream { bytes, body } => {
                     if let Some(leg) = &fl.h2_leg {
-                        let trailers = leg.buffered_end.clone();
+                        let trailers = (leg.buffered)
+                            .then(|| fl.ex.sent_trailers().cloned().unwrap_or_default());
                         if follow.is_none() {
                             follow =
                                 Box::pin(self.send_h2(fl, bytes[body].to_vec(), trailers)).await?;

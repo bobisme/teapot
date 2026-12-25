@@ -1488,14 +1488,8 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         let prepared = leg.prepared;
         let headers = h2::request_headers(&prepared.sent, target.scheme)
             .map_err(|reason| SendError::Unsendable(reason.to_owned()))?;
-        let trailers = prepared
-            .given
-            .trailers
-            .as_ref()
-            .map(h2::request_trailers)
-            .transpose()
-            .map_err(|reason| SendError::Unsendable(reason.to_owned()))?
-            .unwrap_or_default();
+        let trailers = h2::request_trailers(&prepared.trailers)
+            .map_err(|reason| SendError::Unsendable(reason.to_owned()))?;
         if let Some(slot) = leg.h2_race {
             let unit = units.as_mut().ok_or(AllocError::Exhausted)?.split(1);
             let request = h2::Request {
@@ -1742,6 +1736,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         (permit, units): (&Permit, &mut Option<Units>),
     ) -> Result<Exchanged, SendError> {
         let Leg { prepared, hold, .. } = *leg;
+        let prepared = prepared.http1();
         // bn-inr9: what this connection's hello offered; every lease check
         // before a credential-bearing write compares it with the record.
         let wire = connected.alpn_offer();
@@ -2014,9 +2009,14 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             headers_done: (written >= head_len).then_some(sent_at),
             body_done: (written == prepared.bytes.len()).then_some(sent_at),
         };
+        if written < prepared.bytes.len() {
+            sent.trailers = None;
+        }
         let outbound = Outbound {
             sent,
-            sent_body_len: written.saturating_sub(head_len),
+            sent_body_len: written
+                .saturating_sub(prepared.body.start)
+                .min(prepared.body.len()),
             written: written as u64,
             sent_complete: written == prepared.bytes.len(),
             wire_unknown,
@@ -2144,7 +2144,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         .await;
         let head_len = prepared.head_len.min(prepared.bytes.len());
         let has_body = prepared.bytes.len() > head_len || prepared.given_body.is_some();
-        let sent_body = &prepared.bytes[head_len..head_len + outbound.sent_body_len];
+        let sent_body = &prepared.bytes[prepared.body.start..][..outbound.sent_body_len];
         rec.body(
             cx,
             MessageKind::RequestSent,
@@ -2512,8 +2512,10 @@ fn next_hop(
     };
     let mut headers = current.given.headers.clone();
     let mut body = current.given_body.clone();
+    let mut trailers = current.given.trailers.clone();
     if to_get {
         body = None;
+        trailers = None;
         for name in [
             &b"content-length"[..],
             b"transfer-encoding",
@@ -2526,6 +2528,8 @@ fn next_hop(
     if (next.scheme, &next.host, next.port)
         != (destination.scheme, &destination.host, destination.port)
     {
+        // A credential may have any name (cr-i875vl).
+        trailers = None;
         for name in [&b"authorization"[..], b"cookie", b"proxy-authorization"] {
             headers.remove_all(name);
         }
@@ -2555,7 +2559,7 @@ fn next_hop(
         }),
         headers,
         body: None,
-        trailers: None,
+        trailers,
         raw_head: WireBytes::from(""),
         anomalies: Vec::new(),
         timing: Timing::starting(now),
@@ -2904,6 +2908,97 @@ mod tests {
         assert_eq!(authority_of(&dest(Scheme::Http, "h", 80)), "h");
         assert_eq!(authority_of(&dest(Scheme::Https, "h", 80)), "h:80");
         assert_eq!(authority_of(&dest(Scheme::Https, "::1", 443)), "[::1]");
+    }
+
+    fn with_trailers(fields: &[(&str, &str)], body: Option<&[u8]>) -> Result<Prepared, SendError> {
+        let mut request = redirect_source().given;
+        request.line.as_mut().expect("line").method = "POST".into();
+        request.headers.push("Content-Length", "9");
+        request.trailers = Some(fields.iter().map(|(n, v)| (*n, v.as_bytes())).collect());
+        prepare_request(&request, body, TEST_TIME)
+    }
+
+    /// bn-347dj: HTTP/1 sends a request's trailers after a chunked body, and
+    /// nothing in its head; HTTP/2 has the same head and body without that
+    /// framing. The body recorded as sent is the body.
+    #[test]
+    fn http1_sends_the_trailers_of_a_replayed_request() {
+        for body in [Some(&b"hello"[..]), Some(b""), None] {
+            let prepared = with_trailers(&[("X-Sum", "1")], body).expect("prepared");
+            let wire = String::from_utf8(prepared.http1_bytes().to_vec()).expect("text");
+            let (head, rest) = wire.split_once("\r\n\r\n").expect("a head");
+            assert!(head.contains("\r\nTransfer-Encoding: chunked"), "{head}");
+            assert!(!head.contains("Content-Length"), "{head}");
+            assert!(!head.contains("X-Sum"), "{head}");
+            let data = body.unwrap_or_default();
+            let chunk = if data.is_empty() {
+                ""
+            } else {
+                "5\r\nhello\r\n"
+            };
+            assert_eq!(rest, format!("{chunk}0\r\nX-Sum: 1\r\n\r\n"));
+            let http1 = prepared.http1();
+            assert_eq!(&http1.bytes[http1.body.clone()], data);
+            // Held for a race, the request is not whole before its last write.
+            assert!(stage_point(http1) < http1.head_len);
+
+            assert_eq!(&prepared.bytes[prepared.head_len..], data);
+            assert_eq!(&prepared.bytes[prepared.body.clone()], data);
+            assert!(!prepared.sent.headers.contains(b"transfer-encoding"));
+        }
+        for name in [
+            "Content-Length",
+            "transfer-encoding",
+            "Host",
+            "Cookie",
+            "Authorization",
+            "User-Agent",
+            "Sec-CH-UA",
+            "Accept",
+        ] {
+            let refused = with_trailers(&[("X-Sum", "1"), (name, "5")], Some(b"hello"));
+            let error = refused.expect_err("a forbidden trailer").to_string();
+            assert!(error.contains("not allowed in trailers"), "{error}");
+        }
+    }
+
+    /// bn-347dj (review cr-1ag8l5, th-eoqvc3): a trailer for the first
+    /// connection only is left out for every protocol.
+    #[test]
+    fn a_trailer_the_head_names_in_connection_is_left_out_of_every_send() {
+        let mut request = redirect_source().given;
+        request.headers.push("Connection", "X-Local-Token");
+        request.trailers = Some(
+            [("X-Local-Token", &b"secret"[..]), ("X-Sum", b"1")]
+                .into_iter()
+                .collect(),
+        );
+        let prepared = prepare_request(&request, Some(b"a"), TEST_TIME).expect("prepared");
+        let h2 = h2::request_trailers(&prepared.trailers).expect("HTTP/2 trailers");
+        assert_eq!((h2.len(), h2.get(b"x-sum")), (1, Some(&b"1"[..])));
+        assert!(!String::from_utf8_lossy(prepared.http1_bytes()).contains("secret"));
+    }
+
+    /// bn-347dj: a redirect that keeps the body keeps its trailers, but not to
+    /// another origin (cr-i875vl); one that turns to `GET` has neither.
+    #[test]
+    fn a_redirect_keeps_the_trailers_with_the_body() {
+        let sent = with_trailers(&[("X-Api-Key", "k")], Some(b"hello"));
+        let current = sent.expect("prepared");
+        let here = dest(Scheme::Https, "app.example.test", 443);
+        let trailers = |status, to: &str| {
+            let next = next_hop(status, to, &current, &here, false, TEST_TIME).expect("a hop");
+            let wire = next.prepared.http1();
+            wire.sent.trailers.as_ref().map_or(0, Headers::len)
+        };
+        assert_eq!(trailers(307, "/same"), 1);
+        for other in [
+            "https://other.example.test/",
+            "http://app.example.test:443/",
+        ] {
+            assert_eq!(trailers(308, other), 0);
+        }
+        assert_eq!(trailers(303, "/same"), 0);
     }
 
     #[test]

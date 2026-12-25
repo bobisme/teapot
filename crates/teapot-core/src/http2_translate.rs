@@ -266,6 +266,67 @@ pub fn http1_trailers(head: &Headers, trailers: &Headers) -> Result<Headers, &'s
     http1_fields(&trailers, true)
 }
 
+/// A request's trailers as they are sent on: the one rule for every path, in
+/// HTTP/1 and HTTP/2, relayed or sent by teapot (bn-347dj).
+///
+/// A trailer gets no say that a head field of its name would not have. The
+/// rules for the head (who may get a credential, which identity a clearance
+/// brings, what a session or an edit replaces) judge the head alone, and a
+/// server may merge trailers into it. So a trailer they could be about is
+/// refused, and nothing needs to be taken out of trailers later.
+///
+/// `heads` are the request's heads, as received and as sent on; a field their
+/// `Connection` names is for that connection only and is left out, as it is
+/// from the head. `session` are the header names sessions send.
+///
+/// # Errors
+///
+/// What to say of the refused request: a trailer has the name of a framing,
+/// routing, connection or credential field, of a clearance's identity, of a
+/// session's own header, or of a field the head has.
+pub fn request_trailers(
+    heads: &[&Headers],
+    trailers: &Headers,
+    session: &[String],
+) -> Result<Headers, &'static str> {
+    let refused = |name: &[u8]| {
+        connection_field(name)
+            || matches!(
+                name,
+                b"content-length"
+                    | b"host"
+                    | b"te"
+                    | b"trailer"
+                    | b"cookie"
+                    | b"authorization"
+                    | b"proxy-authorization"
+                    | b"proxy-authenticate"
+                    | b"proxy-authentication-info"
+            )
+            || crate::session::is_clearance_identity_header(name)
+            || session
+                .iter()
+                .any(|own| own.as_bytes().eq_ignore_ascii_case(name))
+    };
+    let mut kept = Headers::with_capacity(trailers.len());
+    for field in trailers {
+        if refused(&field.name().to_ascii_lowercase()) {
+            return Err(REFUSED_TRAILER);
+        }
+        let nominated = |head: &&Headers| connection_names(head).iter().any(|name| field.is(name));
+        if heads.iter().any(nominated) {
+            continue;
+        }
+        if heads.iter().any(|head| head.contains(field.name())) {
+            return Err(REFUSED_TRAILER);
+        }
+        kept.push(field.name(), field.value());
+    }
+    Ok(kept)
+}
+
+const REFUSED_TRAILER: &str = "a request trailer has the name of a framing, routing, connection, credential or browser identity field, or of a field in the head, which is not allowed in trailers";
+
 /// Checks a regular field permitted in an HTTP/2 trailer section.
 #[must_use]
 pub fn valid_trailer(name: &[u8], value: &[u8]) -> bool {

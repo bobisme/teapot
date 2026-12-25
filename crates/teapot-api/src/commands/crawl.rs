@@ -27,7 +27,9 @@
 //!
 //! With `--wait`, a crawl that ends because its session logged out
 //! (`session-logged-out`) answers exit 2 with the evidence; a crawl that
-//! ends on a budget or a stop answers 0 with the state in the result. A
+//! ends on its own budget answers 0 with the state in the result. One that
+//! the pass, a stop, too many refusals or a failure cut short answers its
+//! result and exit 3 ([`INCOMPLETE`], bn-1ee6v), as `scan start` does. A
 //! browser crawl whose browser runs without its sandbox ends `failed` with
 //! `browser-sandbox-off` (or `browser-sandbox-unavailable`) and the sandbox
 //! report; it is never run another way.
@@ -287,7 +289,7 @@ pub struct CrawlStartArgs {
     #[serde(default)]
     pub include_destructive: bool,
     /// Wait for the crawl to end and print its result (Ctrl-C stops the
-    /// crawl).
+    /// crawl). Exit 3 when the pass, a stop or a failure cut it short.
     #[serde(default)]
     pub wait: bool,
     /// Show the seeds, the settings, the units and the state-changing sends
@@ -461,6 +463,10 @@ pub struct CrawlSettings {
     #[serde(default)]
     pub include_destructive: bool,
 }
+
+/// The gate a waited crawl fails (exit 3) when something other than its own
+/// budget cut it short.
+pub const INCOMPLETE: &str = "incomplete";
 
 /// A crawl: what `crawl start`, `crawl status` and `crawl stop` answer, and
 /// the job's stored result.

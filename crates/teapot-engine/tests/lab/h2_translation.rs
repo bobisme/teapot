@@ -170,15 +170,7 @@ fn http2_to_http1_relays_continue_and_promotes_no_connection_fields() {
             .await
             .expect("request body");
         client
-            .send_trailers(
-                id,
-                vec![
-                    Header::new("proxy-authorization", "hop-local"),
-                    Header::new("proxy-authenticate", "hop-local"),
-                    Header::new("proxy-authentication-info", "hop-local"),
-                    Header::new("x-finish", "sent"),
-                ],
-            )
+            .send_trailers(id, vec![Header::new("x-finish", "sent")])
             .await
             .expect("request trailers");
         let mut body = Vec::new();
@@ -470,4 +462,82 @@ fn http10_zero_and_unknown_lengths_wait_for_a_valid_end_within_the_buffer_limit(
             .observed_len,
         Some(6)
     );
+}
+
+/// bn-347dj (review cr-1ag8l5): a credential in a trailer is refused on its way
+/// from HTTP/1 to HTTP/2, streamed or held whole: the origin never gets the
+/// request's end.
+#[test]
+fn http1_to_h2_refuses_a_credential_in_a_trailer() {
+    for (field, body) in [
+        ("Cookie: cf_clearance=old", "2\r\nOK\r\n"),
+        ("Authorization: Bearer x", ""),
+        ("User-Agent: cleared", "2\r\nOK\r\n"),
+        ("Content-Length: 2", "2\r\nOK\r\n"),
+    ] {
+        let origin = run_with_versions(
+            true,
+            None,
+            true,
+            true,
+            move |mut client, _, _| async move {
+                client.write_all(format!(
+                "PUT /refused HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n{body}0\r\nX-Sum: 1\r\n{field}\r\n\r\n"
+            ).as_bytes()).await.expect("upload");
+                let mut answer = Vec::new();
+                let _ = client.read_to_end(&mut answer).await;
+                assert!(!answer.starts_with(b"HTTP/1.1 200 "), "{field}");
+            },
+        );
+        assert!(
+            origin.uploads.lock().expect("uploads").is_empty(),
+            "{field}"
+        );
+        assert!(
+            origin.h2_trailers.lock().expect("trailers").is_empty(),
+            "{field}"
+        );
+    }
+}
+
+/// bn-347dj (review cr-1ag8l5): the same from an HTTP/2 client.
+#[test]
+fn http2_to_http1_refuses_a_credential_in_a_trailer() {
+    for field in [
+        "cookie",
+        "authorization",
+        "proxy-authorization",
+        "user-agent",
+    ] {
+        let origin = run(true, None, move |client, _, _| async move {
+            let mut client = h2(client);
+            client.handshake().await.expect("client SETTINGS");
+            let id = client
+                .open_stream(headers("PUT", "/refused"), false)
+                .await
+                .expect("HTTP/2 request");
+            client
+                .send_data(id, Bytes::from_static(b"HELLO"), false)
+                .await
+                .expect("request body");
+            let trailers = vec![Header::new("x-finish", "sent"), Header::new(field, "x")];
+            client.send_trailers(id, trailers).await.expect("trailers");
+            while let Ok(Some(event)) = client.next_event().await {
+                match event {
+                    Event::Head { headers, .. } => assert!(
+                        !headers
+                            .iter()
+                            .any(|h| h.name == ":status" && h.value == "200"),
+                        "{field}: {headers:?}"
+                    ),
+                    Event::End { .. } => break,
+                    _ => {}
+                }
+            }
+        });
+        assert!(
+            origin.uploads.lock().expect("uploads").is_empty(),
+            "{field}"
+        );
+    }
 }

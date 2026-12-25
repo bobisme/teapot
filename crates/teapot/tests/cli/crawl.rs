@@ -168,7 +168,7 @@ impl World {
         let mut all = args.to_vec();
         all.push("--json");
         let out = self.run(&all);
-        let text = if code(&out) == 0 {
+        let text = if matches!(code(&out), 0 | 3) {
             stdout(&out)
         } else {
             stderr(&out)
@@ -897,6 +897,35 @@ fn a_dry_run_under_a_pass_ceiling_shows_what_the_pass_lets_it_spend() {
     assert_eq!(dry["crawl"]["units"], 40, "{dry:#}");
     assert!(over(&dry).is_none(), "{dry:#}");
     assert_eq!(w.flows(), 0, "a dry run sends nothing");
+}
+
+/// bn-1ee6v: a waited crawl that the pass's ceiling stopped is not a finished
+/// one: exit 3, why, and the report. One that ends on its own budget is.
+#[test]
+fn a_waited_crawl_the_pass_stopped_exits_3_with_its_report() {
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let w = World::with_ceiling(testbed.http_addr(), hostile_origin(), Some(4));
+    let (exit, value) = w.json(&["scope", "add", "127.0.0.1"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let seed = w.url("/app/account");
+    let own = ["--mode", "http", "--max-requests", "1", "--wait"];
+    let ended = w.crawl("start", &[&[seed.as_str()], &own[..]].concat(), 0);
+    assert_eq!(ended["crawl"]["state"], "budget", "{ended:#}");
+
+    let out = w.run(&[
+        "crawl", "start", &seed, "--mode", "http", "--wait", "--json",
+    ]);
+    assert_eq!(code(&out), 3, "{}{}", stdout(&out), stderr(&out));
+    let value: Value = serde_json::from_str(stdout(&out).trim()).expect("JSON");
+    let crawl = &value["crawl"];
+    assert_eq!(crawl["state"], "pass-stop", "{value:#}");
+    assert!(crawl["pages"].as_u64().is_some_and(|n| n > 0), "{value:#}");
+    let gate = value.to_string();
+    assert!(gate.contains("gate-failed"), "{value:#}");
+    assert!(
+        gate.contains("incomplete: crawl 2 is incomplete (pass-stop: ceiling-reached)"),
+        "{value:#}"
+    );
 }
 
 /// bn-2ixs: the crawl skips links that look state-changing (logout, delete,
@@ -1652,7 +1681,7 @@ fn the_http_crawl_stops_on_a_page_it_cannot_judge_in_full() {
             "none",
             "--wait",
         ]);
-        assert_eq!(exit, 0, "{kind}: {ended:#}");
+        assert_eq!(exit, if kind == "er" { 0 } else { 3 }, "{kind}: {ended:#}");
         if kind == "er" {
             // The tail from where the parser stopped is judged in full: the
             // link is refused, nothing to stop for.
@@ -1751,7 +1780,7 @@ fn the_http_crawl_stops_when_the_judging_of_a_pages_links_is_cut() {
         "none",
         "--wait",
     ]);
-    assert_eq!(exit, 0, "{ended:#}");
+    assert_eq!(exit, 3, "{ended:#}");
     assert_eq!(ended["crawl"]["state"], "failed", "{ended:#}");
     assert_eq!(
         ended["crawl"]["reason"], "link-evidence-incomplete",

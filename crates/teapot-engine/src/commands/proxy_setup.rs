@@ -100,6 +100,9 @@ fn setup_error(error: &SetupError) -> CommandError {
             CommandError::usage("invalid-address", message)
                 .with_fix("teapot proxy setup --address 192.168.1.20")
         }
+        SetupError::OtherFamily { .. } => {
+            CommandError::usage("invalid-address", message).with_fix("ip -br addr")
+        }
         SetupError::InUse(_) => CommandError::system("address-in-use", message)
             .with_fix("teapot proxy setup --address 192.168.1.20"),
         SetupError::Bind { .. } => {

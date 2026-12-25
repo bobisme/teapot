@@ -246,6 +246,25 @@ fn without_a_terminal_and_without_yes_it_is_refused_and_binds_nothing() {
     w.stop();
 }
 
+/// bn-2l728: a proxy on every IPv4 address has none to give a device that
+/// opens the setup page over IPv6, so no page is served there.
+#[test]
+fn a_setup_address_the_proxy_has_no_address_for_is_refused_and_binds_nothing() {
+    let world = World::listening(tempfile::tempdir().expect("tempdir"), None, "0.0.0.0:0");
+    let (exit, error) = world.json(&["proxy", "setup", "--address", "::1", "--yes"]);
+    assert_eq!(exit, 1, "{error:#}");
+    assert_eq!(error["error"]["reason"], "invalid-address", "{error:#}");
+    let message = error["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("IP family"), "{message}");
+    assert_eq!(world.status()["setup"]["active"], false);
+    let (exit, value) = world.json(&["proxy", "setup", "--address", "127.0.0.1", "--yes"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let (exit, qr) = world.json(&["proxy", "qr"]);
+    assert_eq!(exit, 0, "{qr:#}");
+    assert!(qr.to_string().contains("\"proxy\":\"127.0.0.1:"), "{qr:#}");
+    world.stop();
+}
+
 #[test]
 fn at_a_terminal_no_binds_nothing_and_yes_serves() {
     let w = World::new();
