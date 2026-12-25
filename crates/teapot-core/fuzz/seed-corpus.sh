@@ -96,4 +96,11 @@ for file in "$src/points"/*.bin; do
     cp "$file" "$out/points/points-regress-$(basename "$file")"
     count=$((count + 1))
 done
+# Whole inputs the fuzzer found for the correlate target, copied as they are.
+for file in "$src/correlate"/*.bin; do
+    [ -f "$file" ] || continue
+    mkdir -p "$out/correlate"
+    cp "$file" "$out/correlate/correlate-regress-$(basename "$file")"
+    count=$((count + 1))
+done
 echo "seeded $count corpus files into $out"

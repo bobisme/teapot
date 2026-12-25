@@ -14,7 +14,7 @@
 
 #![no_main]
 
-use teapot_core::correlate::{Exchange, Reply, correlate, extract_value};
+use teapot_core::correlate::{Exchange, Reply, correlate, extract_value, headers};
 use teapot_core::flow::Headers;
 use teapot_core::macros::Reference;
 use teapot_core::shape::{Input, params};
@@ -75,8 +75,13 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         let rule = &c.steps[e.source_step].extract[e.rule];
         let reply = exchanges[e.source_step].response.expect("a response");
         let got = extract_value(rule, &reply).expect("the rule reads a value");
-        let p = params(&exchanges[e.step].request)
+        // A header `core::shape` does not list is read by correlation's own
+        // reader (bn-3k6uw); no header is in both.
+        let request = &exchanges[e.step].request;
+        let wide = request.headers.map(|h| headers::params(h).0);
+        let p = params(request)
             .into_iter()
+            .chain(wide.unwrap_or_default())
             .find(|p| p.location == e.location && p.name == e.name && p.occurrence == e.occurrence)
             .expect("the parameter");
         assert!(p.value == got || p.value.ends_with(&format!(" {got}")));
