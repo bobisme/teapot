@@ -409,11 +409,31 @@ fn wait_queue(world: &World) -> Value {
         std::thread::sleep(Duration::from_millis(25));
     }
 }
+/// The messages of `flow`, once there are `minimum`.
 fn wait_history(world: &World, flow: &str, minimum: usize) -> Value {
+    let args = ["flows", "ws", "list", flow, "--json"];
     let began = Instant::now();
     loop {
-        let value = world.json(&["flows", "ws", "list", flow], 0);
-        if value["messages"]
+        let out = world.run(&args);
+        let text = if code(&out) == 0 {
+            stdout(&out)
+        } else {
+            stderr(&out)
+        };
+        let value: Value = text
+            .lines()
+            .rev()
+            .find(|line| line.starts_with('{'))
+            .and_then(|line| serde_json::from_str(line).ok())
+            .unwrap_or_else(|| panic!("no JSON: {text}"));
+        if code(&out) != 0 {
+            // Right after the 101 the flow may not be stored yet, or not marked.
+            let reason = &value["error"]["reason"];
+            assert!(
+                reason == "not-websocket" || reason == "no-such-flow",
+                "{text}"
+            );
+        } else if value["messages"]
             .as_array()
             .is_some_and(|rows| rows.len() >= minimum)
         {
