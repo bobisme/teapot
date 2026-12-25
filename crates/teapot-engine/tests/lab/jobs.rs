@@ -252,11 +252,13 @@ fn a_job_outside_the_window_does_not_start() {
         let path = dir.path().to_owned();
         let run = Lab::new("jobs window").run(1, move |cx| async move {
             let w = world(&path, &pass_text(until, None), JobLimits::default(), false);
+            let asked = w.jobs.may_start().expect_err("refused").to_string();
             let refused = w
                 .jobs
                 .start(&cx, JobSpec::new("crawl", json!({})))
                 .await
                 .expect_err("refused");
+            assert_eq!(asked, refused.to_string());
             let started = w.jobs.status().started;
             (
                 refused.to_string(),

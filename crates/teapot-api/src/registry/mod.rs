@@ -59,7 +59,9 @@ pub use envelope::{
     Advice, AdviceLevel, CommandLine, Envelope, EnvelopeError, GateFailed, Reply, default_command,
     from_wire, reading_wire,
 };
-pub use error::{CommandError, ErrorBody, ErrorClass, Exit, Failure, RegistryError, reason};
+pub use error::{
+    CommandError, ErrorBody, ErrorClass, Exit, Failure, RegistryError, Withheld, reason,
+};
 pub use in_flight::InFlight;
 pub use middleware::{Invocation, Middleware, Outcome, Prepare, Prepared, Replacement};
 pub use paths::resolve_paths;
@@ -241,6 +243,11 @@ pub fn resolved_call_text(replaced: &[Replacement]) -> Result<String, serde_json
 /// not say is never assumed to have sent none.
 pub const REQUESTS_SENT: &str = "requests-sent";
 
+/// bn-2tajq: what refuses a call before it is to be confirmed
+/// (`Handler::confirm_check`).
+type CheckFn<C> = for<'a> fn(&'a C, &'a Parsed, &'a mut Withheld) -> CheckFuture<'a>;
+type CheckFuture<'a> = Pin<Box<dyn Future<Output = Result<(), CommandError>> + Send + 'a>>;
+
 /// bn-1ocx: what a command adds to its confirmation (`Handler::confirm_detail`).
 type DetailFn<C> = fn(&C, &Parsed) -> Option<String>;
 
@@ -254,6 +261,7 @@ struct Entry<C> {
     info: CommandInfo,
     parse: ParseFn,
     run: RunFn<C>,
+    check: CheckFn<C>,
     detail: DetailFn<C>,
     level: LevelFn<C>,
     requires: RequiresFn<C>,
@@ -341,6 +349,7 @@ impl<C: Sync + 'static> Registry<C> {
             info,
             parse: parse::<K>,
             run: run::<C, K>,
+            check: check::<C, K>,
             detail: detail::<C, K>,
             level: level::<C, K>,
             requires: requires::<C, K>,
@@ -359,6 +368,7 @@ impl<C: Sync + 'static> Registry<C> {
             info,
             parse: parse::<K>,
             run: run_streaming::<C, K>,
+            check: |_, _, _| no_check(),
             detail: |_, _| None,
             level: |_, _, declared| declared,
             requires: |_, _| Vec::new(),
@@ -387,6 +397,7 @@ impl<C: Sync + 'static> Registry<C> {
             info,
             parse: parse::<K>,
             run: refuse::<C, K>,
+            check: |_, _, _| no_check(),
             detail: |_, _| None,
             level: |_, _, declared| declared,
             requires: |_, _| Vec::new(),
@@ -408,6 +419,7 @@ impl<C: Sync + 'static> Registry<C> {
             info,
             parse: parse::<K>,
             run: refuse::<C, K>,
+            check: |_, _, _| no_check(),
             detail: |_, _| None,
             level: |_, _, declared| declared,
             requires: |_, _| Vec::new(),
@@ -624,10 +636,17 @@ impl<C: Sync + 'static> Registry<C> {
         let mut unfinished = Unfinished::new(&self.middleware, invocation);
         let result = match before.and_then(|()| confirm(&entry.info, destructive, request)) {
             Ok(()) => (entry.run)(ctx, parsed, request, items).await,
-            Err(e) if e.reason() == reason::CONFIRMATION_REQUIRED => Err(explain(
-                with_requirements(e, &(entry.requires)(ctx, &parsed)),
-                (entry.detail)(ctx, &parsed),
-            )),
+            Err(e) if e.reason() == reason::CONFIRMATION_REQUIRED => {
+                let mut known = Withheld::default();
+                let check = (entry.check)(ctx, &parsed, &mut known);
+                Err(match check.await {
+                    Ok(()) => explain(
+                        with_requirements(e, &(entry.requires)(ctx, &parsed)),
+                        (entry.detail)(ctx, &parsed),
+                    ),
+                    Err(refused) => refused.withhold(&known),
+                })
+            }
             Err(e) => Err(e),
         };
         // bn-2vhz: a failure's fix that reruns this command keeps what the
@@ -833,7 +852,13 @@ pub(crate) fn recorded_line(
 ) -> (String, bool, bool) {
     let printed = info.for_line(args);
     let line = command_line(info, &printed, preview);
-    let redacted = line != command_line(info, args, preview);
+    // bn-2tajq: a secret argument is never on the line, which then lacks it.
+    let mut secrets = info.args().iter().filter(|arg| arg.secret);
+    let lacks = secrets.any(|arg| {
+        let given = args.get(&arg.name);
+        given.is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|v| !v.is_empty()))
+    });
+    let redacted = lacks || line != command_line(info, args, preview);
     // Held when the line shows text the record keeps as a size. A value equal
     // to its declared default is not on the line, so it is compared as it is.
     let mut record = info.for_record_known(args, known);
@@ -1061,6 +1086,21 @@ fn explain(error: CommandError, detail: Option<String>) -> CommandError {
         out = out.with_fix(crate::registry::CommandLine::from_call_clean(fix));
     }
     out
+}
+
+fn check<'a, C: Sync + 'static, K: Handler<C>>(
+    ctx: &'a C,
+    parsed: &'a Parsed,
+    known: &'a mut Withheld,
+) -> CheckFuture<'a> {
+    match parsed.downcast_ref::<K::Args>() {
+        Some(args) => Box::pin(K::confirm_check(ctx, args, known)),
+        None => no_check(),
+    }
+}
+
+fn no_check<'a>() -> CheckFuture<'a> {
+    Box::pin(std::future::ready(Ok(())))
 }
 
 fn detail<C: Sync + 'static, K: Handler<C>>(ctx: &C, parsed: &Parsed) -> Option<String> {

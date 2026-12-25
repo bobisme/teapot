@@ -217,9 +217,9 @@ fn engine_commands_validate_against_their_schemas() {
     // Off a terminal a level 2 chunk needs --yes: the refusal names it.
     let error = lab.valid(&["lua", "eval", "return 1"], 1);
     assert!(
-        error["error"]["fix"]
+        error["error"]["message"]
             .as_str()
-            .is_some_and(|f| f.contains("--yes")),
+            .is_some_and(|m| m.contains("--yes")),
         "{error}"
     );
     let listed = lab.valid(&["commands", "list"], 0);

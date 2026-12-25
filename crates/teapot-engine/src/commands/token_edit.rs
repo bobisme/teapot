@@ -16,7 +16,7 @@
 //! `--apply FLOW` (bn-2r2w) is [`super::token_apply`], on the engine only;
 //! the offline handlers refuse it (exit 2).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use teapot_api::commands::token::TokenInput;
 use teapot_api::commands::token::reasons as token_reasons;
@@ -25,7 +25,7 @@ use teapot_api::commands::token_edit::{
     TokenSign, TokenSignArgs, UNCHANGED, reasons,
 };
 use teapot_api::registry::{
-    Advice, AdviceLevel, CommandError, Handler, Reply, clipped_for_record,
+    Advice, AdviceLevel, CommandError, Handler, Reply, Withheld, clipped_for_record,
     reason as registry_reason,
 };
 use teapot_core::token::select;
@@ -104,7 +104,7 @@ fn output_path(
     arg: &str,
     fix: &'static str,
 ) -> Result<PathBuf, CommandError> {
-    let path = std::path::Path::new(arg);
+    let path = Path::new(arg);
     if path.is_absolute() {
         return Ok(path.to_owned());
     }
@@ -183,14 +183,37 @@ fn from_flow(out: &mut MadeToken, advice: &mut Vec<Advice>, origin: Origin) {
     }
 }
 
-/// The reply for a made token; with `path`, the token goes to that file
-/// alone.
-pub(crate) fn reply(
-    taken: Taken,
-    made: &Made,
-    changes: &[Change<'_>],
-    path: Option<PathBuf>,
+pub(crate) fn write_failed(path: &Path, error: &std::io::Error) -> CommandError {
+    CommandError::system(
+        reasons::WRITE_FAILED,
+        format!("cannot write {}: {error}", path.display()),
+    )
+}
+
+/// Writes `token`, the one of `reply`, to the file at `path` alone.
+pub(crate) fn write_token(
+    mut reply: Reply<MadeToken>,
+    token: &str,
+    path: &Path,
 ) -> Result<Reply<MadeToken>, CommandError> {
+    write_private_file(path, format!("{token}\n").as_bytes())
+        .map_err(|e| write_failed(path, &e))?;
+    // The token is in the file and nowhere else: not in this reply.
+    reply.value.token = None;
+    reply.value.path = Some(path.display().to_string());
+    reply.value.mode = Some("0600".to_owned());
+    Ok(reply.advise(Advice::new(
+        AdviceLevel::Info,
+        "written",
+        format!(
+            "the token is in {}, mode 0600, and not in this reply",
+            path.display()
+        ),
+    )))
+}
+
+/// The reply for a made token. Writes nothing ([`write_token`]).
+pub(crate) fn reply(taken: Taken, made: &Made, changes: &[Change<'_>]) -> Reply<MadeToken> {
     let others: Vec<&str> = taken.others.iter().map(String::as_str).collect();
     let t = &made.token;
     let listed = listed(changes, made.alg_set);
@@ -225,33 +248,11 @@ pub(crate) fn reply(
     };
     let mut advice = vec![Advice::new(AdviceLevel::Warn, kind, trust)];
     from_flow(&mut out, &mut advice, taken.origin);
-    if let Some(path) = path {
-        let mut bytes = made.text.clone().into_bytes();
-        bytes.push(b'\n');
-        write_private_file(&path, &bytes).map_err(|e| {
-            CommandError::system(
-                reasons::WRITE_FAILED,
-                format!("cannot write {}: {e}", path.display()),
-            )
-        })?;
-        // The token is in the file and nowhere else: not in this reply.
-        out.token = None;
-        out.path = Some(path.display().to_string());
-        out.mode = Some("0600".to_owned());
-        advice.push(Advice::new(
-            AdviceLevel::Info,
-            "written",
-            format!(
-                "the token is in {}, mode 0600, and not in this reply",
-                path.display()
-            ),
-        ));
-    }
     let mut reply = Reply::new(out);
     for a in advice {
         reply = reply.advise(a);
     }
-    Ok(reply)
+    reply
 }
 
 /// One `token edit` or `token sign` call, its flags read: what a plain call
@@ -346,7 +347,11 @@ async fn made(
     let taken = take(ctx, making.input).await?;
     let made = sign::make(&taken.text, &making.changes, making.signing)
         .map_err(|e| make_error(&e, making.fix))?;
-    reply(taken, &made, &making.changes, making.path)
+    let reply = reply(taken, &made, &making.changes);
+    match &making.path {
+        Some(path) => write_token(reply, &made.text, path),
+        None => Ok(reply),
+    }
 }
 
 /// Offline: `--apply` sends, and only the engine sends.
@@ -381,17 +386,43 @@ impl Handler<Offline> for TokenEdit {
     async fn run(ctx: &Offline, args: TokenEditArgs) -> Result<Reply<MadeToken>, CommandError> {
         offline(ctx, edit_making(ctx, &args)).await
     }
+
+    /// Only `--apply` is confirmed, and it needs an engine.
+    async fn confirm_check(
+        ctx: &Offline,
+        args: &TokenEditArgs,
+        _: &mut Withheld,
+    ) -> Result<(), CommandError> {
+        offline(ctx, edit_making(ctx, args)).await.map(drop)
+    }
 }
 
 impl Handler<Offline> for TokenSign {
     async fn run(ctx: &Offline, args: TokenSignArgs) -> Result<Reply<MadeToken>, CommandError> {
         offline(ctx, sign_making(ctx, &args)).await
     }
+
+    /// As `token edit`'s.
+    async fn confirm_check(
+        ctx: &Offline,
+        args: &TokenSignArgs,
+        _: &mut Withheld,
+    ) -> Result<(), CommandError> {
+        offline(ctx, sign_making(ctx, args)).await.map(drop)
+    }
 }
 
 impl Handler<EngineCtx> for TokenEdit {
     async fn run(ctx: &EngineCtx, args: TokenEditArgs) -> Result<Reply<MadeToken>, CommandError> {
         engine(ctx, edit_making(ctx, &args)).await
+    }
+
+    async fn confirm_check(
+        ctx: &EngineCtx,
+        args: &TokenEditArgs,
+        known: &mut Withheld,
+    ) -> Result<(), CommandError> {
+        super::token_apply::check(ctx, edit_making(ctx, args)?, known).await
     }
 
     fn confirm_detail(_ctx: &EngineCtx, args: &TokenEditArgs) -> Option<String> {
@@ -402,6 +433,14 @@ impl Handler<EngineCtx> for TokenEdit {
 impl Handler<EngineCtx> for TokenSign {
     async fn run(ctx: &EngineCtx, args: TokenSignArgs) -> Result<Reply<MadeToken>, CommandError> {
         engine(ctx, sign_making(ctx, &args)).await
+    }
+
+    async fn confirm_check(
+        ctx: &EngineCtx,
+        args: &TokenSignArgs,
+        known: &mut Withheld,
+    ) -> Result<(), CommandError> {
+        super::token_apply::check(ctx, sign_making(ctx, args)?, known).await
     }
 
     fn confirm_detail(_ctx: &EngineCtx, args: &TokenSignArgs) -> Option<String> {

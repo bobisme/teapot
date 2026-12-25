@@ -93,10 +93,10 @@ an encrypted key or a file of two keys is refused.
 EdDSA are not signed here. The output says SIGNED WITH YOUR KEY: the signature
 is valid for your key, which proves nothing about what a server accepts.
 
-The token goes to standard output alone, or with --output to a file, mode 0600,
-and not into the reply. The key is used for this call only: never stored,
-logged, audited or put in an error; a key on the command line stays in your
-shell history, so prefer @FILE.
+The token goes to standard output alone, with no line break after it in a pipe
+or file, or with --output to a file, mode 0600, and not into the reply. The key
+is used for this call only: never stored, logged, audited or put in an error; a
+key on the command line stays in your shell history, so prefer @FILE.
 
 Without --apply nothing is sent and no flow changes: read-only, and a supplied
 token needs no project. --apply FLOW sends FLOW's request once with the made
@@ -112,8 +112,8 @@ read whole (token-unchecked-part), a jku or x5u of the made token not in scope
 the edit put it there).
 
 So the request sent is the flow's with that one byte range changed. --plan shows
-the destination, the occurrence and the changes and sends nothing; otherwise
---yes is needed.
+the destination, the occurrence and the changes and sends nothing and writes no
+--output; otherwise --yes is needed.
 
 The send is one job (kind token-apply, a budget of one request): scope, the
 pass, the window and stop decide, a unit is spent, it goes as recorded (no

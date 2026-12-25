@@ -343,7 +343,8 @@ fn summary_rest(
 /// Writes the result of a command that makes a document (`flows export`'s
 /// `content`, bn-30v): the document alone on `out`, as a file would hold
 /// it, and the advice on `err`, so `> file` keeps only the document. To a
-/// terminal the document is escaped in block mode unless `--raw`; to a pipe
+/// terminal the document is escaped in block mode unless `--raw`, and ends its
+/// last line, so the advice starts on a new one (bn-313yr); to a pipe
 /// or file it is written as it is, because it is a file's contents. A
 /// result without the document (it went to `--output`) is printed as a
 /// record on `out`, its advice still on `err`.
@@ -388,11 +389,11 @@ fn document(
 ) -> io::Result<()> {
     if terminal && !style.raw {
         out.write_all(escape::escape_str(doc, escape::Mode::Block).as_bytes())?;
-        if !doc.ends_with('\n') {
-            out.write_all(b"\n")?;
-        }
     } else {
         out.write_all(doc.as_bytes())?;
+    }
+    if terminal && !doc.ends_with('\n') {
+        out.write_all(b"\n")?;
     }
     out.flush()?;
     let advice = Envelope {
@@ -672,6 +673,35 @@ mod tests {
             ..style(Format::Text)
         };
         assert_eq!(write(&raw, true), hostile, "--raw is the explicit opt-out");
+    }
+
+    /// bn-313yr: a value of one line (`token edit`, `encode`) leaves the cursor of a
+    /// terminal on a new line, with `--raw` too. A pipe or file gets the value alone.
+    #[test]
+    fn a_document_ends_its_line_at_a_terminal_only() {
+        let env = Envelope {
+            key: Cow::Borrowed("token"),
+            value: json!({"token": "aaa.bbb.ccc"}),
+            advice: vec![Advice::new(
+                teapot_api::registry::AdviceLevel::Warn,
+                "unsigned",
+                "not signed",
+            )],
+            exit: Exit::Success,
+        };
+        for raw in [false, true] {
+            let style = Style {
+                raw,
+                ..style(Format::Text)
+            };
+            for (terminal, printed) in [(true, "aaa.bbb.ccc\n"), (false, "aaa.bbb.ccc")] {
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                write_document(&mut out, &mut err, &env, "token", &style, terminal)
+                    .expect("writes");
+                assert_eq!(out, printed.as_bytes(), "raw {raw}, terminal {terminal}");
+                assert_eq!(err, b"Warn: not signed\n");
+            }
+        }
     }
 
     /// bn-2nmj: a `lead` item of `flows tail` prints nothing in text (and is

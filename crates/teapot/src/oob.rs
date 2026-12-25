@@ -359,6 +359,11 @@ pub fn wanted(args: &[OsString]) -> bool {
 
 /// Runs `teapot oob ...`; the exit code.
 pub fn run(args: &[OsString], env: &Env, stdout: &mut dyn Write, stderr: &mut dyn Write) -> Exit {
+    if let Some(help) = globals::help_asked(parser(), args) {
+        let _ = write!(stdout, "{help}");
+        let _ = stdout.flush();
+        return Exit::Success;
+    }
     let style = globals::prescan(args, env);
     let matches = match parser().try_get_matches_from(args) {
         Ok(m) => m,
@@ -800,6 +805,61 @@ mod tests {
             "99999999999999999999GiB",
         ] {
             assert!(parse_size(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// bn-1lnmj: `serve`, `client` and `unmatched` refuse most global flags, but not
+    /// when only their help is asked for. Nothing runs that did not run without it.
+    #[test]
+    fn help_works_whatever_global_flags_are_given() {
+        let run = |words: &[&str]| {
+            let args: Vec<OsString> = [&["teapot"], words]
+                .concat()
+                .iter()
+                .map(OsString::from)
+                .collect();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let exit = run(&args, &Env::default(), &mut out, &mut err);
+            (exit, String::from_utf8(out).expect("UTF-8"), err.is_empty())
+        };
+        for verb in [
+            &["serve"][..],
+            &["client"],
+            &["client", "add"],
+            &["unmatched"],
+        ] {
+            let plain = run(&[&["oob"], verb, &["--help"]].concat());
+            assert!(
+                plain.0 == Exit::Success && plain.1.contains("Usage:"),
+                "{plain:?}"
+            );
+            for flag in argv::GLOBALS {
+                let long = format!("--{}", flag.long);
+                let given = match (flag.long, flag.takes_value) {
+                    ("format", _) => vec!["--format", "json"],
+                    (_, true) => vec![long.as_str(), "serve"],
+                    (_, false) => vec![long.as_str()],
+                };
+                assert_eq!(
+                    run(&[&given[..], &["oob"], verb, &["--help"]].concat()),
+                    plain
+                );
+                assert_eq!(run(&[&["oob"], verb, &given, &["--help"]].concat()), plain);
+            }
+            let short = [&["--project=x", "oob"], verb, &["-h"]].concat();
+            assert_eq!(run(&short).0, Exit::Success);
+        }
+
+        for not_help in [
+            &["--project", "x", "oob", "client", "list"][..],
+            &["oob", "client", "list", "--project", "--help"],
+        ] {
+            let (exit, out, no_error) = run(not_help);
+            assert_eq!(
+                (exit, out.as_str(), no_error),
+                (Exit::Usage, "", false),
+                "{not_help:?}"
+            );
         }
     }
 

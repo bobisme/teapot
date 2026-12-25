@@ -54,7 +54,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use super::envelope::Reply;
-use super::error::CommandError;
+use super::error::{CommandError, Withheld};
 
 /// A named command: its argument type, its result type and its declaration.
 ///
@@ -131,6 +131,26 @@ pub trait Handler<C>: Command {
         _request: &'a super::Request,
     ) -> impl Future<Output = Result<Reply<Self::Output>, CommandError>> + Send + 'a {
         Self::run(ctx, args)
+    }
+
+    /// bn-2tajq: whatever would refuse this call, once confirmed, before it
+    /// does anything. Asked, as [`Handler::confirm_detail`] is, only when a
+    /// call arrives without the `--yes` it needs: an error is the answer in
+    /// place of `confirmation-required`, so nobody is asked to confirm, or
+    /// told to run again, a call that cannot work. Changes nothing, and that
+    /// includes what the process keeps (the mask of stored secrets). What it
+    /// checks can change until the call is confirmed, so `run` checks again.
+    ///
+    /// Every secret it comes to know, such as a token taken from a flow or a
+    /// key it was given, goes into `known` at once: the registry withholds
+    /// them from the error.
+    fn confirm_check(
+        ctx: &C,
+        args: &Self::Args,
+        known: &mut Withheld,
+    ) -> impl Future<Output = Result<(), CommandError>> + Send {
+        let _ = (ctx, args, known);
+        std::future::ready(Ok(()))
     }
 
     /// What the confirmation of these arguments should tell the person
@@ -832,7 +852,8 @@ pub struct CommandSpec {
     /// The result field that is a document (bn-30v: `flows export`'s
     /// `content`). When the result has it as a string, text and pretty
     /// output print it alone on stdout, as a file would hold it (escaped at a
-    /// terminal), and the advice on stderr. JSON is not affected.
+    /// terminal, where a line break ends it if it has none), and the advice on
+    /// stderr. JSON is not affected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub document: Option<&'static str>,
     /// bn-1s43: what the CLI shows a person before it asks them to confirm

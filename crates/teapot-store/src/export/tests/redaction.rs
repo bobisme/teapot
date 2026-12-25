@@ -7,8 +7,8 @@ use teapot_core::flow::{Body, Flow, Scheme};
 use super::super::msg::View;
 use super::super::redact::{MASK, Redactor};
 use super::super::{
-    Bodies, BodyPolicy, ExportBody, ExportItem, ExportOptions, Format, RawPart, render,
-    write_private_file,
+    Bodies, BodyPolicy, ExportBody, ExportItem, ExportOptions, Format, RawPart, check_private_file,
+    render, write_private_file,
 };
 use super::fixtures::{make_flow as mk, request, response};
 use super::har_spec::validate;
@@ -3056,5 +3056,74 @@ fn the_ordinary_rules_keep_what_the_raw_payload_tag_masks() {
         let kept = out.iter().any(|(_, bytes)| contains(bytes, RAW_M));
         // A raw `;` in a form is masked by the ordinary rules as well.
         assert_eq!(kept, name != "form", "{name}");
+    }
+}
+
+/// cr-3b3odd th-28smmf: a file of another user in `/tmp` cannot be replaced.
+#[test]
+fn a_file_that_only_another_user_may_replace_is_told_by_its_owners() {
+    use super::super::is_kept_by_its_owner as is_kept;
+
+    const ROOT: u32 = 0;
+    const US: u32 = 1000;
+    const OTHER: u32 = 1001;
+    let sticky = |owner| (owner, 0o41777);
+    assert!(is_kept(US, OTHER, sticky(ROOT)));
+    assert!(is_kept(US, ROOT, sticky(OTHER)));
+    for (euid, file, directory) in [
+        (US, US, sticky(ROOT)),
+        (US, OTHER, sticky(US)),
+        (ROOT, OTHER, sticky(OTHER)),
+        (US, OTHER, (ROOT, 0o40777)),
+    ] {
+        assert!(
+            !is_kept(euid, file, directory),
+            "{euid} {file} {directory:?}"
+        );
+    }
+}
+
+/// bn-2tajq, cr-3b3odd th-28smmf: the check refuses what the write refuses, changes
+/// nothing, and passes what the write can do.
+#[test]
+fn a_private_file_that_could_not_be_written_is_refused_by_the_check() {
+    let dir = tempfile::tempdir().expect("dir");
+    let at = |name: &str| dir.path().join(name);
+    std::fs::write(at("there"), b"old").expect("write");
+    std::os::unix::fs::symlink(at("there"), at("link")).expect("link");
+    std::fs::create_dir(at("folder")).expect("folder");
+    let list = || {
+        let entries = std::fs::read_dir(dir.path()).expect("list");
+        entries.count()
+    };
+    let before = list();
+    for (name, is_possible) in [
+        ("new", true),
+        ("there", true),
+        ("link", false),
+        ("folder", false),
+        ("folder/", false),
+        ("nowhere/", false),
+        ("nowhere/.", false),
+        ("nowhere/new", false),
+        ("there/new", false),
+        ("..", false),
+    ] {
+        let checked = check_private_file(&at(name));
+        assert_eq!(checked.is_ok(), is_possible, "{name}: {checked:?}");
+        assert_eq!(list(), before, "{name}");
+        assert_eq!(std::fs::read(at("there")).expect("read"), b"old");
+    }
+    for name in [
+        "link",
+        "folder",
+        "folder/",
+        "nowhere/",
+        "nowhere/.",
+        "nowhere/new",
+        "..",
+    ] {
+        write_private_file(&at(name), b"new").expect_err(name);
+        assert_eq!(list(), before, "{name}");
     }
 }

@@ -322,10 +322,14 @@ fn off_a_terminal_it_needs_yes() {
     w.start(&[]);
     let (exit, v) = w.json(&["lua", "eval", "return 1"]);
     assert_eq!(exit, 1, "{v:#}");
+    assert_eq!(v["error"]["reason"], "confirmation-required", "{v:#}");
+    // bn-2tajq: the line lacks the code, so it would not run: the message has it, with
+    // a note, and it is no fix.
+    assert!(v["error"]["fix"].is_null(), "{v:#}");
     assert!(
-        v["error"]["fix"]
+        v["error"]["message"]
             .as_str()
-            .is_some_and(|f| f.contains("--yes")),
+            .is_some_and(|m| m.contains("confirm it with --yes") && m.contains("as you gave them")),
         "{v:#}"
     );
 }

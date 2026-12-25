@@ -9,20 +9,27 @@
 //!    send starts from it (`replay_source`). `--from`, if given, names the
 //!    same flow; a TOKEN given as text is refused.
 //! 2. The token, as `token decode --from FLOW --occurrence N` takes it
-//!    (`super::token::take`). At once, before any output: the token, its
-//!    claims and signature on their own, and the key are registered with
-//!    the literal masker (`super::token_attack::hold`).
-//! 3. The token made (`teapot_core::token::sign::make`), registered too.
+//!    (`super::token::take`). No answer shows it from here on, nor the key
+//!    ([`Withheld`]).
+//! 3. The token made (`teapot_core::token::sign::make`), nor this one.
 //! 4. Its exact text in one header value or the target, once
 //!    (`attack::place`); once that range is replaced, the same search over
 //!    the request finds no other copy in any view and reads every part
 //!    whole (`super::token_attack::refuse_left`).
 //! 5. Every `jku` and `x5u` of the made token in scope. `--plan` stops
 //!    here.
-//! 6. A job of kind `token-apply` with a budget of one request runs
-//!    [`crate::token_apply::run`]; the command waits for the store.
+//!    A call without `--yes` is asked for it only once these checks, and
+//!    those of [`check`], have passed (bn-2tajq).
+//! 6. Both tokens, their claims and signatures on their own, and the key are
+//!    registered with the literal masker (`super::token_attack::hold`): only
+//!    now, as they stay there (cr-3b3odd). Then `--output` is written, which
+//!    no plan does. A job of kind `token-apply` with
+//!    a budget of one request runs [`crate::token_apply::run`]; the command
+//!    waits for the store.
 //!
 //! Engine-only: it sends.
+
+use std::path::PathBuf;
 
 use asupersync::Cx;
 use serde_json::{Value, json};
@@ -31,12 +38,13 @@ use teapot_api::commands::token_edit::{
     Applying, JOB_KIND, MadeToken, TokenApplied, outcomes, reasons,
 };
 use teapot_api::registry::{
-    Advice, AdviceLevel, CommandError, CommandLine, ErrorClass, Reply, reason,
+    Advice, AdviceLevel, CommandError, CommandLine, ErrorClass, Reply, Withheld, reason,
 };
-use teapot_core::flow::FlowId;
+use teapot_core::flow::{ConnectionFacts, FlowId};
 use teapot_core::token::attack;
 use teapot_core::token::select;
 use teapot_core::token::sign;
+use teapot_store::export::check_private_file;
 
 use super::flows::{open_reader, written};
 use super::flows_minimise::request_body;
@@ -44,10 +52,12 @@ use super::flows_replay::{destination, resolve};
 use super::jobs::challenge_result;
 use super::token::{Origin as TokenOrigin, RequestView, take};
 use super::token_attack::{
-    Caller, Secrets, hold, inherited_off_scope, is_pem, refuse_left, shown, start_error,
+    Caller, Secrets, check_hold, hold, inherited_off_scope, is_pem, know, refuse_left, shown,
+    start_error, token_secrets,
 };
-use super::token_edit::{Making, make_error, reply};
+use super::token_edit::{Making, make_error, reply, write_failed, write_token};
 use crate::engine::EngineCtx;
+use crate::gate::scope::dry_check;
 use crate::jobs::{JobOutcome, JobSpec};
 use crate::replay::{Message, body_note, noted, replay_source};
 use crate::token_apply::{Applied, Apply, ApplyOutcome, run};
@@ -102,6 +112,10 @@ fn check_input(input: &TokenInput<'_>, fix: &'static str) -> Result<(), CommandE
 
 /// Everything decided before the send.
 struct Planned {
+    /// What [`hold`] registers before the send, and who asks.
+    held: (Secrets, Caller),
+    /// `--output`, and the token for it: written once the secrets are held.
+    output: Option<(PathBuf, String)>,
     target: Target,
     apply: Apply,
     occurrence: u32,
@@ -145,8 +159,16 @@ fn key_urls(
 }
 
 #[allow(clippy::too_many_lines, reason = "the checks of one plan, in order")]
-async fn plan(ctx: &EngineCtx, making: Making<'_>) -> Result<Planned, CommandError> {
+async fn plan(
+    ctx: &EngineCtx,
+    making: Making<'_>,
+    known: &mut Withheld,
+) -> Result<Planned, CommandError> {
     let fix = making.fix;
+    let given = making.signing.as_ref().map(|signing| signing.key);
+    let given = given.map(|key| ("--key".to_owned(), key.to_owned(), is_pem(key)));
+    let mut key: Secrets = given.into_iter().collect();
+    know(known, &key);
     check_input(&making.input, fix)?;
     let given = making.applying.flow.unwrap_or_default();
     let written = written(ctx).await?;
@@ -178,27 +200,18 @@ async fn plan(ctx: &EngineCtx, making: Making<'_>) -> Result<Planned, CommandErr
     )
     .await?;
     let text = taken.text.as_str();
-    // Before any output (a refusal, the plan): the token, its claims and
-    // signature on their own, and the key.
-    let mut held: Secrets = attack::token_masks(text)
-        .into_iter()
-        .map(|t| ("the token".to_owned(), t.to_owned(), false))
-        .collect();
-    if let Some(signing) = &making.signing {
-        held.push((
-            "--key".to_owned(),
-            signing.key.to_owned(),
-            is_pem(signing.key),
-        ));
-    }
-    hold(&held, caller(fix))?;
+    // Held before the send: the token, its claims and signature on their
+    // own, and the key.
+    let mut held = token_secrets("the token", text);
+    know(known, &held);
+    held.append(&mut key);
+    check_hold(&held, caller(fix))?;
     let made =
         sign::make(text, &making.changes, making.signing).map_err(|e| make_error(&e, fix))?;
-    let made_masks: Secrets = attack::token_masks(&made.text)
-        .into_iter()
-        .map(|t| ("the made token".to_owned(), t.to_owned(), false))
-        .collect();
-    hold(&made_masks, caller(fix))?;
+    let mut made_secrets = token_secrets("the made token", &made.text);
+    know(known, &made_secrets);
+    held.append(&mut made_secrets);
+    check_hold(&held, caller(fix))?;
 
     let TokenOrigin::Flow {
         occurrence,
@@ -211,7 +224,7 @@ async fn plan(ctx: &EngineCtx, making: Making<'_>) -> Result<Planned, CommandErr
             "the token was not taken from the flow",
         ));
     };
-    let (occurrence, location) = (*occurrence, select::withhold_text(location, &[text]));
+    let (occurrence, location) = (*occurrence, known.text(location));
     if !location.starts_with("request ") {
         return Err(CommandError::usage(
             reasons::TOKEN_NOT_IN_REQUEST,
@@ -260,7 +273,7 @@ async fn plan(ctx: &EngineCtx, making: Making<'_>) -> Result<Planned, CommandErr
             text,
         ),
         caller(fix),
-        text,
+        known,
     )?;
     let scope = ctx.scope.current();
     let (urls, inherited) = key_urls(id, &scope, text, &made.text, fix)?;
@@ -274,8 +287,8 @@ async fn plan(ctx: &EngineCtx, making: Making<'_>) -> Result<Planned, CommandErr
             )
         },
     );
-    let path = shown(&target_text, PATH_SHOWN, text);
-    let listed = format!("{} {path}", shown(&method, 16, text));
+    let path = shown(&target_text, PATH_SHOWN, known);
+    let listed = format!("{} {path}", shown(&method, 16, known));
     let units_left = ctx.jobs.plan(1, Some(1)).ceiling_left;
     let applied = TokenApplied {
         outcome: outcomes::PLANNED.to_owned(),
@@ -291,13 +304,13 @@ async fn plan(ctx: &EngineCtx, making: Making<'_>) -> Result<Planned, CommandErr
                 destination.port
             ),
             PATH_SHOWN,
-            text,
+            known,
         ),
-        method: shown(&method, 16, text),
+        method: shown(&method, 16, known),
         path,
         occurrence,
         location,
-        key_urls: urls.iter().map(|u| shown(u, PATH_SHOWN, text)).collect(),
+        key_urls: urls.iter().map(|u| shown(u, PATH_SHOWN, known)).collect(),
         estimate: 1,
         units_left,
         within_ceiling: units_left.map(|left| left >= 1),
@@ -310,7 +323,7 @@ async fn plan(ctx: &EngineCtx, making: Making<'_>) -> Result<Planned, CommandErr
         body,
     };
     let withheld = vec![text.to_owned(), made.text.clone()];
-    let mut out = reply(taken, &made, &making.changes, making.path)?;
+    let mut out = reply(taken, &made, &making.changes);
     let shown = &mut out.value;
     // No token form in the reply of a send: not the token, its header or
     // its claims.
@@ -319,6 +332,8 @@ async fn plan(ctx: &EngineCtx, making: Making<'_>) -> Result<Planned, CommandErr
     shown.claims = Value::Null;
     shown.applied = Some(applied);
     Ok(Planned {
+        held: (held, caller(fix)),
+        output: making.path.map(|path| (path, made.text.clone())),
         target: Target {
             flow: id,
             destination,
@@ -347,13 +362,13 @@ fn changed(out: &MadeToken) -> String {
         .join(", ")
 }
 
-fn planned_reply(reply: Reply<MadeToken>) -> Reply<MadeToken> {
+fn planned_reply(reply: Reply<MadeToken>, output: Option<(PathBuf, String)>) -> Reply<MadeToken> {
     let out = &reply.value;
     let Some(a) = &out.applied else {
         return reply;
     };
     let words = format!(
-        "nothing was sent: --apply would send flow {}'s request ({} {}) once to {} with token {} ({}) replaced by the made token ({}); {} units left of the pass ceiling",
+        "nothing was sent: --apply would send flow {}'s request ({} {}) once to {} with token {} ({}) replaced by the made token ({}){}; {} units left of the pass ceiling",
         a.flow,
         a.method,
         a.path,
@@ -361,6 +376,9 @@ fn planned_reply(reply: Reply<MadeToken>) -> Reply<MadeToken> {
         a.occurrence,
         a.location,
         changed(out),
+        output.map_or_else(String::new, |(path, _)| {
+            format!(" and write it to {}", path.display())
+        }),
         a.units_left
             .map_or_else(|| "unmetered".to_owned(), |n| n.to_string()),
     );
@@ -420,7 +438,12 @@ fn fill(out: &mut MadeToken, done: &ApplyOutcome) {
 }
 
 /// Runs the plan in a job of its own and answers.
-async fn send(ctx: &EngineCtx, planned: Planned) -> Result<Reply<MadeToken>, CommandError> {
+async fn send(ctx: &EngineCtx, mut planned: Planned) -> Result<Reply<MadeToken>, CommandError> {
+    hold(&planned.held.0, planned.held.1)?;
+    // Not before: a token in a file but not held would be stored when it is used.
+    if let Some((path, token)) = &planned.output {
+        planned.reply = write_token(planned.reply, token, path)?;
+    }
     let cx = Cx::current().ok_or_else(|| {
         CommandError::system(reason::INTERNAL, "token --apply has no runtime context")
     })?;
@@ -540,15 +563,52 @@ fn answer(
     }
 }
 
-/// `token edit|sign --apply FLOW` (module doc).
+/// Whether `--output` could be written. Writes nothing.
+fn check_output(planned: &Planned) -> Result<(), CommandError> {
+    planned.output.as_ref().map_or(Ok(()), |(path, _)| {
+        check_private_file(path).map_err(|e| write_failed(path, &e))
+    })
+}
+
+/// What would refuse the confirmed call before it sends, as far as that can be told
+/// now: the plan, the file of `--output`, the scope, and whether a job may start. What
+/// the pass allows is asked only for the send itself: it needs the address.
+pub(crate) async fn check(
+    ctx: &EngineCtx,
+    making: Making<'_>,
+    known: &mut Withheld,
+) -> Result<(), CommandError> {
+    let planned = plan(ctx, making, known).await?;
+    check_output(&planned)?;
+    if let Message::Request { request, .. } = &planned.apply.message {
+        let (scope, facts) = (ctx.scope.current(), ConnectionFacts::default());
+        dry_check(&scope, request, &facts, &planned.target.destination)
+            .map_err(|refusal| CommandError::from(&refusal))?;
+    }
+    ctx.jobs.may_start().map_err(|e| start_error(&e))
+}
+
+/// `token edit|sign --apply FLOW` (module doc). Whatever it answers shows no token and
+/// no key of it.
 pub(crate) async fn apply(
     ctx: &EngineCtx,
     making: Making<'_>,
 ) -> Result<Reply<MadeToken>, CommandError> {
+    let mut known = Withheld::default();
+    let answer = apply_knowing(ctx, making, &mut known).await;
+    known.answer(answer)
+}
+
+async fn apply_knowing(
+    ctx: &EngineCtx,
+    making: Making<'_>,
+    known: &mut Withheld,
+) -> Result<Reply<MadeToken>, CommandError> {
     let plan_only = making.applying.plan;
-    let planned = plan(ctx, making).await?;
+    let planned = plan(ctx, making, known).await?;
     if plan_only {
-        return Ok(planned_reply(planned.reply));
+        check_output(&planned)?;
+        return Ok(planned_reply(planned.reply, planned.output));
     }
     send(ctx, planned).await
 }

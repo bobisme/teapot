@@ -1117,6 +1117,21 @@ impl Jobs {
         )
     }
 
+    /// Whether a job could start now: what [`Jobs::start`] refuses any job for (the
+    /// record, the window, the stop latch). Nothing is started.
+    ///
+    /// # Errors
+    ///
+    /// [`StartError`], as `start` gives it.
+    pub fn may_start(&self) -> Result<(), StartError> {
+        let parts = &self.inner.parts;
+        parts.records.ready().map_err(StartError::NotRecorded)?;
+        let work = Work::new(WorkKind::Job, "whether a job may start");
+        let needed = parts.window.per_request().needed();
+        parts.window.admit(work, needed)?;
+        Ok(())
+    }
+
     /// Starts a job (module docs): the window and the stop latch are
     /// checked for one request, the id is taken, the region opened, the
     /// row written (`running`, with the scope, settings, pass, budgets).

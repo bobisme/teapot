@@ -402,6 +402,73 @@ pub fn load_bodies(reader: &FlowReader, flow: &Flow) -> Result<Bodies, QueryErro
     })
 }
 
+/// Whether [`write_private_file`] could write at `path` now, without writing: its
+/// refusals, and that its directory is there and may be written to. The disk may still
+/// be full.
+///
+/// # Errors
+///
+/// The I/O error the write would give.
+pub fn check_private_file(path: &Path) -> std::io::Result<()> {
+    use rustix::fs::Access;
+
+    file_name_of(path)?;
+    Ok(rustix::fs::access(
+        directory_of(path),
+        Access::WRITE_OK | Access::EXEC_OK,
+    )?)
+}
+
+fn directory_of(path: &Path) -> &Path {
+    path.parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Whether `euid` may not replace a file of user `file` in a directory of this owner and
+/// mode: in a sticky one only the owner of the file, that of the directory and root may.
+const fn is_kept_by_its_owner(euid: u32, file: u32, (owner, mode): (u32, u32)) -> bool {
+    mode & 0o1000 != 0 && euid != 0 && euid != file && euid != owner
+}
+
+/// The name of the file at `path`. Refused: a path that ends in none (`new/` and `new/.`
+/// can only be a directory), and a symlink, anything but a regular file, or another user's
+/// file that only they may replace, that is there.
+fn file_name_of(path: &Path) -> std::io::Result<&std::ffi::OsStr> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::MetadataExt as _;
+
+    // `Path` reads past a `/` or `/.` at the end.
+    let ends_with = |name: &&std::ffi::OsStr| {
+        let (path, name) = (path.as_os_str(), name.as_encoded_bytes());
+        path.as_encoded_bytes().ends_with(name)
+    };
+    let name = path
+        .file_name()
+        .filter(ends_with)
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "the path names no file"))?;
+    match path.symlink_metadata() {
+        Ok(meta) if !meta.file_type().is_file() => Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("{} exists and is not a regular file", path.display()),
+        )),
+        Ok(meta) => {
+            let dir = directory_of(path).metadata()?;
+            let euid = rustix::process::geteuid().as_raw();
+            if is_kept_by_its_owner(euid, meta.uid(), (dir.uid(), dir.mode())) {
+                let why = format!(
+                    "{} is another user's, in a directory where only its owner may replace it",
+                    path.display()
+                );
+                return Err(Error::new(ErrorKind::PermissionDenied, why));
+            }
+            Ok(name)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(name),
+        Err(e) => Err(e),
+    }
+}
+
 /// Writes `bytes` to `path` with mode 0600, whatever the umask.
 ///
 /// An existing file is replaced by a new one with mode 0600. A symlink, or
@@ -417,29 +484,12 @@ pub fn load_bodies(reader: &FlowReader, flow: &Flow) -> Result<Bodies, QueryErro
 ///
 /// The I/O error.
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::{Error, ErrorKind};
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
-    match path.symlink_metadata() {
-        Ok(meta) if !meta.file_type().is_file() => {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                format!("{} exists and is not a regular file", path.display()),
-            ));
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    let name = path
-        .file_name()
-        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "the path names no file"))?;
-    let dir = path
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let name = file_name_of(path)?;
+    let dir = directory_of(path);
     let mut random = [0_u8; 16];
-    getrandom::fill(&mut random).map_err(|e| Error::other(e.to_string()))?;
+    getrandom::fill(&mut random).map_err(|e| std::io::Error::other(e.to_string()))?;
     let mut temp_name = std::ffi::OsString::from(".");
     temp_name.push(name);
     temp_name.push(".tmp-");

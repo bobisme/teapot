@@ -180,6 +180,30 @@ impl Handler<Ctx> for ItemsDelete {
         ctx.runs.fetch_add(1, Ordering::SeqCst);
         Ok(args.ids.into())
     }
+
+    async fn confirm_check(
+        _: &Ctx,
+        args: &DeleteArgs,
+        known: &mut Withheld,
+    ) -> Result<(), CommandError> {
+        known.add(TOKEN);
+        if args.ids.contains(&405) {
+            let why = format!("no item at {SIGNATURE}.test or {TOKEN}");
+            let line = CommandLine::with_classed(
+                "teapot items list {}",
+                &[(ArgClass::Filter, &SIGNATURE)],
+            );
+            return Err(CommandError::usage("no-such-item", why)
+                .with_fix(line.clone())
+                .with_advice(Advice::next(line.clone()))
+                .with_advice(Advice::new(AdviceLevel::Info, "seen", SIGNATURE).with_command(line))
+                .with_advice(Advice::next("teapot items list")));
+        }
+        if args.ids.contains(&404) {
+            return Err(CommandError::usage("no-such-item", "there is no item 404"));
+        }
+        Ok(())
+    }
 }
 
 /// Arguments of `teapot ca export`.
@@ -605,6 +629,107 @@ fn destructive_levels_need_their_confirmation() {
         (4, reason::HUMAN_CONFIRMATION_REQUIRED)
     );
     assert!(invoke(&r, &key.confirmed(Confirmation::Typed)).is_ok());
+}
+
+/// bn-2tajq: nobody is told to confirm what cannot work. A confirmed call goes to its
+/// handler, which checks for itself.
+#[test]
+fn a_call_that_cannot_work_is_refused_before_it_is_to_be_confirmed() {
+    let r = registry();
+    let ctx = Ctx::default();
+    let req = request("items.delete", json!({"ids": [1, 404]}));
+    let err = block_on(r.invoke(&ctx, &req, &mut NoItems)).expect_err("no item 404");
+    assert_eq!((err.reason(), err.fix()), ("no-such-item", None));
+    assert_eq!(ctx.runs.load(Ordering::SeqCst), 0);
+    let yes = req.confirmed(Confirmation::Yes);
+    assert!(block_on(r.invoke(&ctx, &yes, &mut NoItems)).is_ok());
+}
+
+const SIGNATURE: &str = "aaaaaaaaaaaaaaaa";
+const TOKEN: &str = "e30.e30.aaaaaaaaaaaaaaaa";
+
+/// cr-3b3odd th-1zizpl: the registry withholds what the check came to know, also a
+/// token's signature on its own, which looks like nothing. A command that held it is
+/// gone, and the rest of the refusal stays.
+#[test]
+fn a_refusal_before_the_confirmation_shows_no_secret_the_check_came_to_know() {
+    let r = registry();
+    let req = request("items.delete", json!({"ids": [405]}));
+    let err = block_on(r.invoke(&Ctx::default(), &req, &mut NoItems)).expect_err("no item 405");
+    let shown = err.to_envelope().to_value();
+    assert!(!shown.to_string().contains(SIGNATURE), "{shown:#}");
+    assert!(err.message().starts_with("no item at "), "{shown:#}");
+    assert_eq!(err.fix(), None);
+    let advice: Vec<_> = err
+        .advice()
+        .iter()
+        .map(|a| (&*a.kind, a.command.as_deref()))
+        .collect();
+    assert_eq!(
+        advice,
+        [("seen", None), ("next", Some("teapot items list"))]
+    );
+}
+
+/// cr-3b3odd: what a command answers has no secret that was added, in a value at any depth,
+/// an advice or a command, and is otherwise the same.
+#[test]
+fn an_answer_shows_no_secret_that_the_call_knows() {
+    const LINE: &str = "MIGHAgEAMBMGByqG";
+    let mut known = Withheld::default();
+    known.add(TOKEN);
+    known.add(LINE);
+    let answer = |path: &str, note: &str| {
+        let filter: &[(ArgClass, &dyn std::fmt::Display)] = &[(ArgClass::Filter, &path)];
+        let line = CommandLine::with_classed("teapot items list {}", filter);
+        let value = json!({"path": path, "rows": [{"note": note}], "count": 3, "end": null});
+        let seen = Advice::new(AdviceLevel::Info, "seen", note).with_command(line.clone());
+        Reply::new(value)
+            .advise(seen)
+            .next(line)
+            .next("teapot items list")
+    };
+
+    let plain = answer("/orders/7", "nothing of note");
+    assert_eq!(known.answer(Ok(plain.clone())), Ok(plain));
+    let quoted = format!("the key has {LINE} in it");
+    let shown = known
+        .answer(Ok(answer(SIGNATURE, &quoted)))
+        .expect("a reply");
+    let text = format!("{shown:?}");
+    assert!(!text.contains(SIGNATURE) && !text.contains(LINE), "{text}");
+    assert_eq!(shown.value["count"], 3);
+    let advice: Vec<_> = shown
+        .advice
+        .iter()
+        .map(|a| (&*a.kind, a.command.as_deref()))
+        .collect();
+    assert_eq!(
+        advice,
+        [("seen", None), ("next", Some("teapot items list"))]
+    );
+
+    let refused = CommandError::usage("no-such-item", quoted).with_fix("teapot items list");
+    let refused = known.answer::<Value>(Err(refused)).expect_err("a refusal");
+    assert!(!refused.message().contains(LINE), "{refused}");
+    assert_eq!(refused.fix(), Some("teapot items list"));
+}
+
+/// bn-2tajq: the line without its secret argument is not the call as typed.
+#[test]
+fn a_line_that_lacks_a_secret_argument_is_marked() {
+    let info = CommandInfo::of::<SessionsCreate>().expect("info");
+    for (args, lacks) in [
+        (json!({"name": "admin"}), false),
+        (json!({"name": "admin", "cookie": null}), false),
+        (json!({"name": "admin", "cookie": "sid=abc"}), true),
+    ] {
+        let (line, redacted, _) = recorded_line(&info, &args, false, &Known::EMPTY);
+        assert_eq!(
+            (line.as_str(), redacted),
+            ("teapot sessions create admin", lacks)
+        );
+    }
 }
 
 // ---- A context lowers a level, never raises it (bn-29js) ------------------------
@@ -1346,17 +1471,9 @@ fn every_registered_commands_printed_line_parses_back_to_its_arguments() {
                 continue;
             };
             let (line, redacted, _) = recorded_line(first.info, &first.args, false, &Known::EMPTY);
-            // A line recording changed is marked and never offered to run.
+            // A line recording changed, or that lacks a secret argument, is marked
+            // and never offered to run.
             if redacted {
-                continue;
-            }
-            // A secret argument is left out of a printed line by design.
-            let left_out = first
-                .info
-                .args()
-                .iter()
-                .any(|a| a.secret && first.args.get(&a.name).is_some_and(|v| !v.is_null()));
-            if left_out {
                 continue;
             }
             let text2 = line.strip_prefix("teapot ").expect("a teapot line");

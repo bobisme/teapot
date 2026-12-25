@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use super::envelope::{Advice, CommandLine, Envelope, from_wire};
+use super::envelope::{Advice, CommandLine, Envelope, Reply, from_wire};
 use super::redaction::message_for_record;
 
 /// A teapot process exit code.
@@ -246,6 +246,93 @@ struct Extra {
     missing: Vec<String>,
 }
 
+/// Secrets a call knows: a key it was given, a token it took from a flow, one it made.
+/// What it answers shows none of them ([`Withheld::answer`]).
+///
+/// Only a whole secret is found, so each is added in every part that may stand alone, and
+/// text is cut after [`Withheld::text`], never before.
+#[derive(Default)]
+pub struct Withheld(Vec<String>);
+
+impl Withheld {
+    /// Adds a secret. A token's signature on its own goes with the token.
+    pub fn add(&mut self, secret: impl Into<String>) {
+        self.0.push(secret.into());
+    }
+
+    /// `text` with each part of it that holds one of them, in any view the token search
+    /// reads, or any other token, replaced (`token::select::withhold_text`).
+    #[must_use]
+    pub fn text(&self, text: &str) -> String {
+        let known: Vec<&str> = self.0.iter().map(String::as_str).collect();
+        teapot_core::token::select::withhold_text(text, &known)
+    }
+
+    /// What a command answers, without them: every text of the reply's value and its
+    /// advice, or the error. The value may hold no [`CommandLine`]: it is read back from
+    /// JSON when a text of it changed.
+    ///
+    /// # Errors
+    ///
+    /// The error given, or that the changed value does not read back.
+    pub fn answer<T>(
+        &self,
+        answer: Result<Reply<T>, CommandError>,
+    ) -> Result<Reply<T>, CommandError>
+    where
+        T: Serialize + serde::de::DeserializeOwned,
+    {
+        let mut reply = answer.map_err(|e| e.withhold(self))?;
+        let unread = |e: serde_json::Error| {
+            let kind = e.classify();
+            CommandError::system(
+                reason::INTERNAL,
+                format!("the result is not shown: {kind:?}"),
+            )
+        };
+        let mut value = serde_json::to_value(&reply.value).map_err(unread)?;
+        if self.clean_value(&mut value) {
+            reply.value = from_wire(value).map_err(unread)?;
+        }
+        self.clean_advice(&mut reply.advice);
+        Ok(reply)
+    }
+
+    /// Whether a text of `value` changed.
+    fn clean_value(&self, value: &mut Value) -> bool {
+        match value {
+            Value::String(text) => {
+                let clean = self.text(text);
+                let changed = clean != *text;
+                *text = clean;
+                changed
+            }
+            Value::Array(items) => items.iter_mut().fold(false, |c, v| self.clean_value(v) | c),
+            Value::Object(map) => map.values_mut().fold(false, |c, v| self.clean_value(v) | c),
+            _ => false,
+        }
+    }
+
+    /// A command that holds a secret is left out, and a `next` is its command.
+    fn clean_advice(&self, advice: &mut Vec<Advice>) {
+        advice.retain(|a| a.kind != "next" || a.command.as_ref().is_none_or(|c| self.lets(c)));
+        for one in advice {
+            one.message = message_for_record(&self.text(&one.message));
+            one.command = one.command.take().filter(|c| self.lets(c));
+        }
+    }
+
+    fn lets(&self, line: &CommandLine) -> bool {
+        self.text(line.as_str()) == line.as_str()
+    }
+}
+
+impl std::fmt::Debug for Withheld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Withheld({})", self.0.len())
+    }
+}
+
 impl CommandError {
     /// An error of the given class. `reason` should be kebab-case; this is
     /// checked in debug builds.
@@ -345,6 +432,18 @@ impl CommandError {
     #[must_use]
     pub fn with_note(mut self, note: &str) -> Self {
         let _ = write!(self.message, "; {}", message_for_record(note));
+        self
+    }
+
+    /// The error without `known`, in any view the token search reads: the parts of its
+    /// texts that hold one are replaced, and a command that holds one is left out.
+    #[must_use]
+    pub fn withhold(mut self, known: &Withheld) -> Self {
+        self.message = message_for_record(&known.text(&self.message));
+        self.fix = self.fix.filter(|line| known.lets(line));
+        if let Some(extra) = &mut self.extra {
+            known.clean_advice(&mut extra.advice);
+        }
         self
     }
 

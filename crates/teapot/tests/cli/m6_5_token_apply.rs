@@ -23,7 +23,7 @@ use teapot_testbed::endpoints::app::state;
 
 use crate::exit_codes::{code, stderr, stdout};
 use crate::m6_5_token::{assert_not_stored, files_under, token};
-use crate::m6_5_token_attack::{import, reference, seen, tb};
+use crate::m6_5_token_attack::{import, key_arg, reference, seen, tb};
 use crate::macros_run::World;
 
 const ADMIN: &str = r#"/role="admin""#;
@@ -174,6 +174,17 @@ fn one_send_judged_by_the_row_and_no_secret_is_written_anywhere() {
     let (exit, refused) = call(&w, &mut outputs, &sign_args);
     assert_eq!(exit, 1, "{refused:#}");
     assert_eq!(reason(&refused), "confirmation-required", "{refused:#}");
+    // A line that lacks only the key is not offered as one to run (bn-2tajq).
+    let only_key = ["token", "sign", "--apply", &id, "--key", &key];
+    let (exit, refused) = call(&w, &mut outputs, &only_key);
+    assert_eq!(exit, 1, "{refused:#}");
+    let error = &refused["error"];
+    assert!(error["fix"].is_null(), "{refused:#}");
+    let message = error["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("` (credentials and secret values are redacted"),
+        "{message}"
+    );
     assert_eq!(seen(&w, &prefix), 0);
     assert!(w.jobs().iter().all(|j| j.kind != "token-apply"));
 
@@ -392,12 +403,17 @@ fn every_refusal_before_a_send_sends_nothing() {
         if !all.contains(&"--set-header") {
             all.extend(set);
         }
+        // bn-2tajq: the same answer before `--yes` is asked for.
+        let (exit, unconfirmed) = w.checked(&all);
+        assert_eq!(exit, 1, "{all:?}: {unconfirmed:#}");
         all.push("--yes");
         let (exit, value) = w.checked(&all);
         assert_eq!(exit, 1, "{all:?}: {value:#}");
         assert_eq!(reason(&value), want, "{all:?}: {value:#}");
+        assert_eq!(unconfirmed, value, "{all:?}");
         assert!(!value.to_string().contains(&t), "{value:#}");
     }
+    a_confirmation_is_asked_for_a_call_that_can_work(&w, &p);
     // And the plan of a good one, against the second token of a flow.
     let (exit, value) = w.checked(&[
         "token",
@@ -422,6 +438,378 @@ fn every_refusal_before_a_send_sends_nothing() {
     assert!(w.jobs().iter().all(|j| j.kind != "token-apply"));
 }
 
+/// cr-3b3odd th-257iur: what a call only looks at is not masked from then on. The mask is
+/// for the life of the engine and has room for 4096 values, so a call that sends nothing
+/// must leave it alone; one that sends holds every token of it, and the key.
+#[test]
+fn only_a_send_holds_the_tokens_and_the_key() {
+    let w = World::new(&[]);
+    let key = key_file(&w);
+    let t = user_token("frank-2tajq");
+    let id = reference(&w, "no-sig-control", "whoami", &t).to_string();
+    let edit_args = ["token", "edit", "--apply", &id, "--set", ADMIN];
+    let sign_args = [&["token", "sign"], &edit_args[2..], &["--key", &key]].concat();
+    let attack = ["token", "attack", &id, "--accept-status", "200", "--plan"];
+    for (args, exit) in [
+        (edit_args.to_vec(), 1),
+        (sign_args.clone(), 1),
+        ([&edit_args[..], &["--plan"]].concat(), 0),
+        ([&sign_args[..], &["--plan"]].concat(), 0),
+        (attack.to_vec(), 0),
+    ] {
+        let (got, value) = w.checked(&args);
+        assert_eq!(got, exit, "{args:?}: {value:#}");
+    }
+
+    let edited = made(&t, &[ADMIN], None);
+    let signed = made(&t, &[ADMIN], Some(PUBLIC_TEST_STRONG_SECRET));
+    // Whether a flow stored now shows `value`, a header of it.
+    let is_shown = |value: &str| {
+        let url = tb(&w, "/app/jwt/no-sig-control/whoami");
+        let flow = import(&w, "GET", &url, &[("X-Value", value)], None, "{}");
+        stored(&w, flow).to_string().contains(value)
+    };
+    let all = [&t, &edited, &signed, PUBLIC_TEST_STRONG_SECRET];
+    for value in all {
+        assert!(is_shown(value), "held after a look: {value}");
+    }
+    let (exit, value) = w.checked(&[&sign_args[..], &["--yes"]].concat());
+    assert_eq!(exit, 0, "{value:#}");
+    for value in [&t, &signed, PUBLIC_TEST_STRONG_SECRET] {
+        assert!(!is_shown(value), "not held by a send: {value}");
+    }
+}
+
+/// cr-3b3odd: the claims or the signature of a token on their own, and a key or a line of
+/// it, look like nothing, so only the command that knows them can leave them out. They
+/// stand in the flow's path here, whole or across the place where the path is cut to be
+/// shown. No plan and no result has the start of one.
+#[test]
+fn no_answer_shows_a_token_or_a_key_in_part() {
+    use teapot_core::token::attack::invalid_control;
+
+    let w = World::new(&[]);
+    let key = key_file(&w);
+    let own_key = key_arg("p256-pkcs8.pem");
+    let pem = std::fs::read_to_string(&own_key[1..]).expect("the key");
+    let t = user_token("grace-2tajq");
+    let part = |token: &str, n: usize| token.split('.').nth(n).expect("a part").to_owned();
+    let edited = made(&t, &[ADMIN], None);
+    let signed = made(&t, &[ADMIN], Some(PUBLIC_TEST_STRONG_SECRET));
+    let invalid = invalid_control(&t).expect("a control");
+
+    let jku = tb(&w, "/app/jwt/keys");
+    let given = [
+        "--accept-status",
+        "200",
+        "--key",
+        &key,
+        "--own-key",
+        &own_key,
+        "--jku",
+        &jku,
+    ];
+    let command = |name: &str, id: &str| {
+        let words: Vec<&str> = match name {
+            "attack" => [&["token", "attack", id], &given[..]].concat(),
+            "edit" => vec!["token", "edit", "--apply", id, "--set", ADMIN],
+            _ => vec![
+                "token", "sign", "--apply", id, "--set", ADMIN, "--key", &key,
+            ],
+        };
+        words.into_iter().map(str::to_owned).collect::<Vec<_>>()
+    };
+    let bearer = format!("Bearer {t}");
+    let mut flows = Vec::new();
+    for (secret, known_to) in [
+        (part(&t, 1), &["edit", "sign", "attack"][..]),
+        (part(&edited, 1), &["edit", "sign"]),
+        (part(&signed, 2), &["sign"]),
+        (part(&invalid, 2), &["attack"]),
+        (PUBLIC_TEST_STRONG_SECRET.to_owned(), &["sign", "attack"]),
+        (pem.lines().nth(1).expect("a line").to_owned(), &["attack"]),
+    ] {
+        // The second begins 14 characters before the cut at 200.
+        for before in ["x".to_owned(), "x".repeat(154)] {
+            let url = tb(
+                &w,
+                &format!("/app/jwt/no-sig-control/whoami/{before}/{secret}"),
+            );
+            let headers = [("Authorization", bearer.as_str())];
+            let id = import(&w, "GET", &url, &headers, None, "{}").to_string();
+            assert!(
+                stored(&w, id.parse().expect("id"))
+                    .to_string()
+                    .contains(&secret)
+            );
+            flows.push((id, secret[..12].to_owned(), known_to));
+        }
+    }
+    // The plans first: a send registers the secrets, a plan must do without.
+    // Each send of an attack takes a while; the first flow of one has them all.
+    let attacked = flows
+        .iter()
+        .position(|(_, _, known_to)| !known_to.contains(&"edit"));
+    let to_send = attacked.map_or(flows.len(), |at| at + 1);
+    for (send, chosen) in [(false, &flows[..]), (true, &flows[..to_send])] {
+        for (id, start, known_to) in chosen {
+            for name in *known_to {
+                for json in [false, true] {
+                    let mut args = command(name, id);
+                    let more = match (send, *name) {
+                        (false, _) => &["--plan"][..],
+                        (true, "attack") => &[],
+                        (true, _) => &["--yes"],
+                    };
+                    args.extend(more.iter().map(|&word| word.to_owned()));
+                    if json {
+                        args.push("--json".to_owned());
+                    }
+                    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                    let out = w.run(&args);
+                    let said = format!("{}{}", stdout(&out), stderr(&out));
+                    assert!(matches!(code(&out), 0 | 3), "{args:?}: {said}");
+                    // An attack has the path only in its JSON.
+                    let has_path = json || *name != "attack";
+                    assert_eq!(said.contains("whoami/x"), has_path, "{args:?}: {said}");
+                    assert!(!said.contains(start), "{start}: {args:?}: {said}");
+                }
+            }
+        }
+    }
+}
+
+/// cr-3b3odd th-trlur6: with no room left in the mask a send is refused, and by then it has
+/// not written `--output`: the token in it would be stored as it is wherever it is used.
+/// A call that sends nothing needs no room.
+#[test]
+fn a_full_mask_refuses_a_send_before_the_output_is_written() {
+    let w = World::new(&[]);
+    let key = key_file(&w);
+    let t = user_token("ivan-2tajq");
+    let id = reference(&w, "no-sig-control", "whoami", &t).to_string();
+    let sign = |key: &str, more: &[&str]| {
+        let args = [
+            "token", "sign", "--apply", &id, "--set", ADMIN, "--key", key,
+        ];
+        w.checked(&[&args[..], more].concat())
+    };
+    // The mask holds a value in pieces of at most 240 bytes, and 4096 of them.
+    let is_full = (0..40).any(|n| {
+        let long = (0..3000).fold(String::new(), |mut long, i| {
+            let _ = write!(long, "{n:02}-fill-{i:04}-of-the-mask");
+            long
+        });
+        let name = format!("fill-{n}");
+        w.secret_file(&name, &long[..60_000]);
+        let long_key = format!("@{}", w.root().join(&name).display());
+        let (exit, value) = sign(&long_key, &["--yes"]);
+        assert!(exit == 0 || reason(&value) == "mask-full", "{value:#}");
+        exit != 0
+    });
+    assert!(is_full, "the mask did not fill");
+
+    let made = w.root().join("made.txt");
+    let new = w.root().join("new.txt");
+    std::fs::write(&made, "the old text").expect("write");
+    let files = || std::fs::read_dir(w.root()).expect("list").count();
+    let (before, sent) = (files(), w.testbed_targets().len());
+    for file in [&made, &new] {
+        let before = std::fs::read(file).ok();
+        let is_as_before = || std::fs::read(file).ok() == before;
+        let file = file.display().to_string();
+        let edit_args = [
+            "token", "edit", "--apply", &id, "--set", "/x=1", "--output", &file,
+        ];
+        for (exit, value) in [
+            sign(&key, &["--output", &file, "--yes"]),
+            w.checked(&[&edit_args[..], &["--yes"]].concat()),
+        ] {
+            assert_eq!((exit, reason(&value)), (2, "mask-full"), "{value:#}");
+            assert!(is_as_before(), "a refused send wrote {file}");
+        }
+        // The plan says what it would write, and writes nothing.
+        let (exit, value) = w.checked(&[&edit_args[..], &["--plan"]].concat());
+        assert_eq!(exit, 0, "{value:#}");
+        assert!(is_as_before(), "a plan wrote {file}");
+        assert!(value["token"]["path"].is_null(), "{value:#}");
+        assert!(value["advice"].to_string().contains(&file), "{value:#}");
+    }
+    let attack = ["token", "attack", &id, "--accept-status", "200"];
+    let (exit, value) = w.checked(&attack);
+    assert_eq!((exit, reason(&value)), (2, "mask-full"), "{value:#}");
+    assert_eq!((files(), w.testbed_targets().len()), (before, sent));
+
+    // Without --apply nothing is held, as nothing is sent.
+    let file = made.display().to_string();
+    let (exit, value) = w.checked(&["token", "sign", "--from", &id, "--key", &key, "-o", &file]);
+    assert_eq!(exit, 0, "{value:#}");
+    assert_eq!(value["token"]["path"].as_str(), Some(&*file), "{value:#}");
+    let written = std::fs::read_to_string(&made).expect("read");
+    assert_eq!(
+        written,
+        format!("{}\n", self::made(&t, &[], Some(PUBLIC_TEST_STRONG_SECRET)))
+    );
+}
+
+/// cr-3b3odd: what is typed can hold one too: the key where the flow belongs, which the
+/// refusal repeats, and a part of the token in a path of `--set`, which the plan lists.
+#[test]
+fn an_answer_does_not_repeat_a_secret_that_was_typed_in_the_wrong_place() {
+    let w = World::new(&[]);
+    let key = key_file(&w);
+    let secret = PUBLIC_TEST_STRONG_SECRET;
+    let t = user_token("heidi-2tajq");
+    let id = reference(&w, "no-sig-control", "whoami", &t).to_string();
+    let signature = t.rsplit('.').next().expect("a signature");
+    let set = format!("/{signature}=1");
+    let attack = [
+        "token",
+        "attack",
+        secret,
+        "--accept-status",
+        "200",
+        "--key",
+        &key,
+    ];
+    let sign = ["token", "sign", "--apply", secret, "--key", &key];
+    // Longer than what a refusal repeats of it.
+    let long = "a-long-secret-of-many-words-".repeat(6);
+    w.secret_file("long-secret", &long);
+    let long_key = format!("@{}", w.root().join("long-secret").display());
+    let long_flow = [
+        "token",
+        "attack",
+        &long,
+        "--accept-status",
+        "200",
+        "--key",
+        &long_key,
+    ];
+    let long_status = [
+        "token",
+        "attack",
+        &id,
+        "--accept-status",
+        &long,
+        "--key",
+        &long_key,
+    ];
+    let long_apply = ["token", "sign", "--apply", &long, "--key", &long_key];
+    for (args, exit, hidden) in [
+        (long_flow.to_vec(), 1, &long[..12]),
+        (long_status.to_vec(), 1, &long[..12]),
+        (long_apply.to_vec(), 1, &long[..12]),
+        (attack.to_vec(), 1, secret),
+        ([&attack[..], &["--plan"]].concat(), 1, secret),
+        (sign.to_vec(), 1, secret),
+        ([&sign[..], &["--plan"]].concat(), 1, secret),
+        ([&sign[..], &["--yes"]].concat(), 1, secret),
+        (
+            vec!["token", "edit", "--apply", &id, "--set", &set, "--plan"],
+            0,
+            signature,
+        ),
+    ] {
+        for json in [&[][..], &["--json"]] {
+            let args = [&args[..], json].concat();
+            let out = w.run(&args);
+            let said = format!("{}{}", stdout(&out), stderr(&out));
+            assert_eq!(code(&out), exit, "{args:?}: {said}");
+            assert!(!said.contains(hidden), "{args:?}: {said}");
+            let marks = ["(withheld", "(token)", "[REDACTED]"];
+            let is_marked = marks.iter().any(|mark| said.contains(mark));
+            assert!(is_marked, "{args:?}: {said}");
+        }
+    }
+}
+
+/// cr-3b3odd th-1zizpl: the token, or its signature alone, is the host that the refusal
+/// names. It is in no error, no fix and no audit row, confirmed or not.
+#[test]
+fn a_scope_refusal_shows_no_token_that_stands_in_the_destination() {
+    let w = World::new(&[]);
+    let key = key_file(&w);
+    // `{}`, `{}` and a signature: valid, and a host name as well.
+    let signature = "aaaaaaaaaaaaaaaa";
+    let token = format!("e30.e30.{signature}");
+    let bearer = format!("Bearer {token}");
+    let in_host = [("Host", token.as_str())];
+    let in_header = [("Authorization", bearer.as_str())];
+    let flows = [
+        (token.as_str(), &in_host),
+        (&token, &in_header),
+        (signature, &in_header),
+    ]
+    .map(|(host, headers)| {
+        import(&w, "GET", &format!("http://{host}/"), headers, None, "{}").to_string()
+    });
+    for id in &flows {
+        let edit = ["token", "edit", "--apply", id, "--set-header", "/x=1"];
+        let sign = [
+            "token", "sign", "--apply", id, "--alg", "HS256", "--key", &key,
+        ];
+        // What a plan or an attack says of it is no refusal of the scope.
+        let attack = ["token", "attack", id, "--accept-status", "200"];
+        for args in [
+            [&edit[..], &["--plan"]].concat(),
+            [&sign[..], &["--plan"]].concat(),
+            [&attack[..], &["--plan"]].concat(),
+            attack.to_vec(),
+        ] {
+            for json in [&[][..], &["--json"]] {
+                let args = [&args[..], json].concat();
+                let out = w.run(&args);
+                let said = format!("{}{}", stdout(&out), stderr(&out));
+                assert!(!said.contains(signature), "{args:?}: {said}");
+                assert!(
+                    said.contains("token") && code(&out) != 2,
+                    "{args:?}: {said}"
+                );
+            }
+        }
+        for args in [&edit[..], &sign] {
+            for more in [&[][..], &["--json"], &["--yes"], &["--yes", "--json"]] {
+                let args = [args, more].concat();
+                let out = w.run(&args);
+                let said = format!("{}{}", stdout(&out), stderr(&out));
+                assert_eq!(code(&out), 4, "{args:?}: {said}");
+                assert!(!said.contains(signature), "{args:?}: {said}");
+                if !more.contains(&"--yes") {
+                    assert!(said.contains("out-of-scope"), "{args:?}: {said}");
+                }
+            }
+        }
+    }
+    for command in ["token.edit", "token.sign"] {
+        let rows = format!("{:?}", w.audited(command, 18));
+        assert!(!rows.contains(signature), "{rows}");
+    }
+}
+
+/// bn-2tajq: the file of `--output` is checked and not written before the yes.
+fn a_confirmation_is_asked_for_a_call_that_can_work(w: &World, flow: &str) {
+    let made = w.root().join("made.txt");
+    let nowhere = w.root().join("nowhere/made.txt");
+    // cr-3b3odd th-28smmf: a file cannot have a name that ends in a slash.
+    let no_file = w.root().join("nowhere/");
+    let with = |file: &std::path::Path| {
+        let file = file.display().to_string();
+        w.checked(&[
+            "token", "edit", "--apply", flow, "--set", ADMIN, "--output", &file,
+        ])
+    };
+    for file in [&nowhere, &no_file] {
+        let (exit, value) = with(file);
+        assert_eq!(exit, 2, "{value:#}");
+        assert_eq!(reason(&value), "token-write-failed", "{value:#}");
+    }
+    let (exit, value) = with(&made);
+    assert_eq!(exit, 1, "{value:#}");
+    assert_eq!(reason(&value), "confirmation-required", "{value:#}");
+    assert!(!made.exists());
+}
+
 #[test]
 fn a_redirect_an_off_scope_target_and_no_engine_send_nothing_further() {
     let w = World::new(&[]);
@@ -429,12 +817,14 @@ fn a_redirect_an_off_scope_target_and_no_engine_send_nothing_further() {
     let t = user_token("erin-2r2w");
     let redirect = reference(&w, "no-sig-control", "redirect", &t);
     let admin = reference(&w, "no-sig-control", "admin", &t);
-    let apply = |flow: u64| {
+    let call = |flow: u64, yes: &[&str]| {
         let flow = flow.to_string();
-        w.checked(&[
-            "token", "sign", "--apply", &flow, "--set", ADMIN, "--key", &key, "--yes",
-        ])
+        let args = [
+            "token", "sign", "--apply", &flow, "--set", ADMIN, "--key", &key,
+        ];
+        w.checked(&[&args, yes].concat())
     };
+    let apply = |flow| call(flow, &["--yes"]);
     // A redirect: its 302, and the landing page never asked.
     let (exit, value) = apply(redirect);
     assert_eq!(exit, 0, "{value:#}");
@@ -442,9 +832,13 @@ fn a_redirect_an_off_scope_target_and_no_engine_send_nothing_further() {
     assert_eq!(state::counter("jwt_landing"), 0);
     assert_eq!(w.testbed_targets().len(), 1, "{:?}", w.testbed_targets());
 
-    // The target out of scope: blocked, nothing written.
+    // The target out of scope: blocked, nothing written. Not to be confirmed either.
     let (exit, value) = w.json(&["scope", "remove", "127.0.0.1"]);
     assert_eq!(exit, 0, "{value:#}");
+    let (exit, value) = call(admin, &[]);
+    assert_eq!(exit, 4, "{value:#}");
+    assert_eq!(reason(&value), "out-of-scope", "{value:#}");
+    assert!(!value.to_string().contains(&t), "{value:#}");
     let (exit, value) = apply(admin);
     assert_eq!(exit, 4, "{value:#}");
     assert!(
@@ -463,9 +857,11 @@ fn a_redirect_an_off_scope_target_and_no_engine_send_nothing_further() {
     // `a_stop_or_a_spent_pass_sends_nothing`; `teapot stop` is one-shot.)
     let out = w.run(&["proxy", "stop", "--timeout", "10"]);
     assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
-    let (exit, value) = apply(admin);
-    assert_eq!(exit, 2, "{value:#}");
-    assert_eq!(reason(&value), "engine-not-running", "{value:#}");
+    for yes in [&[][..], &["--yes"]] {
+        let (exit, value) = call(admin, yes);
+        assert_eq!(exit, 2, "{value:#}");
+        assert_eq!(reason(&value), "engine-not-running", "{value:#}");
+    }
     // Without --apply the same edit still works offline.
     let (exit, value) = w.json(&[
         "token",

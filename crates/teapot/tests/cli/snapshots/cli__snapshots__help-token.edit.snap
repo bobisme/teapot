@@ -87,9 +87,10 @@ implemented), given or made by an edit; a header or claims with a key twice
 (parsers disagree on which wins), nesting past 32 levels, more than 64 changes,
 more than 16 KiB of new values, a part over 16 KiB or a token over 64 KiB.
 
-The token goes to standard output alone (the notes to standard error), or with
---output to a file, mode 0600, and not into the reply. The token is kept out of
-the audit log, every log line and every error.
+The token goes to standard output alone (the notes to standard error), with no
+line break after it in a pipe or file, or with --output to a file, mode 0600,
+and not into the reply. The token is kept out of the audit log, every log line
+and every error.
 
 Without --apply nothing is sent and no flow changes: read-only, a supplied token
 needs no project, and --from works with no engine running. --apply FLOW sends
@@ -105,8 +106,8 @@ read whole (token-unchecked-part), a jku or x5u of the made token not in scope
 the edit put it there).
 
 So the request sent is the flow's with that one byte range changed. --plan shows
-the destination, the occurrence and the changes and sends nothing; otherwise
---yes is needed.
+the destination, the occurrence and the changes and sends nothing and writes no
+--output; otherwise --yes is needed.
 
 The send is one job (kind token-apply, a budget of one request): scope, the
 pass, the window and stop decide, a unit is spent, it goes as recorded (no

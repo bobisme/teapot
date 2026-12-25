@@ -42,9 +42,9 @@
 //! taken from it. Without `--apply` nothing is sent. The token is FLOW's,
 //! chosen as `token decode --from FLOW` chooses it (`--occurrence N` when
 //! it holds several); `--from`, if given, must name the same flow, and a
-//! TOKEN given as text is refused. Before any output (a refusal and
-//! `--plan` too) the token taken, the made token and the key are registered
-//! with the literal masker, as `token attack` registers its own.
+//! TOKEN given as text is refused. No output shows the token taken, the made
+//! token or the key (a refusal and `--plan` too). Before the send they are
+//! registered with the literal masker, as `token attack` registers its own.
 //!
 //! The checks before a send are `token attack`'s, with its reason words:
 //! the token must be in the request (`token-not-in-request`), as its exact
@@ -60,8 +60,10 @@
 //! the send.
 //!
 //! `--plan` shows the destination, the occurrence and the changes (field
-//! names, never a token) and sends nothing. Without `--plan` the call needs
-//! `--yes` (or a yes at the terminal). The send is one job of kind
+//! names, never a token), sends nothing and writes no `--output`. Without `--plan` the call needs
+//! `--yes` (or a yes at the terminal), and is asked for it only when
+//! nothing above, the scope of the destination, the file of `--output` or
+//! a stop refuses it: that refusal is the answer then. The send is one job of kind
 //! [`JOB_KIND`] with a budget of one request: admitted by the job (scope,
 //! the pass, the window, stop), sent as recorded (no session) to the flow's
 //! own destination through the session sender, with origin `replay`, the
@@ -556,7 +558,7 @@ impl Command for TokenEdit {
          a header or claims with a key twice (parsers disagree on which wins), nesting past 32 \
          levels, more than 64 changes, more than 16 KiB of new values, a part over 16 KiB or a \
          token over 64 KiB. The token goes to standard output alone (the notes to standard \
-         error), or with --output to a file, mode 0600, and not into the reply. The token is \
+         error), with no line break after it in a pipe or file, or with --output to a file, mode 0600, and not into the reply. The token is \
          kept out of the audit log, every log line and every error. Without --apply nothing is \
          sent and no flow changes: read-only, a supplied token needs no project, and --from \
          works with no engine running. --apply FLOW sends FLOW's request once with the made token in place of \
@@ -569,7 +571,7 @@ impl Command for TokenEdit {
          (inherited-key-url-off-scope when kept from the token, key-url-off-scope when the \
          edit put it there). So the request sent is the flow's with that one byte range \
          changed. --plan shows the destination, the occurrence and the changes and sends \
-         nothing; otherwise --yes is needed. The send is one job (kind token-apply, a budget of \
+         nothing and writes no --output; otherwise --yes is needed. The send is one job (kind token-apply, a budget of \
          one request): scope, the pass, the window and stop decide, a unit is spent, it goes as \
          recorded (no session) to the flow's own destination, follows no redirect, and the \
          flow written is a child of FLOW (tag token-apply); FLOW is not changed. The token \
@@ -665,8 +667,8 @@ impl Command for TokenSign {
          refused. `none` is refused: a token with no signature is not signed. ES512, ES256K \
          and EdDSA are not signed here. The output says SIGNED WITH YOUR KEY: the signature is \
          valid for your key, which proves nothing about what a server accepts. The token goes \
-         to standard output alone, or with --output to a file, mode 0600, and not into the \
-         reply. The key is used for this call only: never stored, logged, audited or put in \
+         to standard output alone, with no line break after it in a pipe or file, or with \
+         --output to a file, mode 0600, and not into the reply. The key is used for this call only: never stored, logged, audited or put in \
          an error; a key on the command line stays in your shell history, so prefer @FILE. \
          Without --apply nothing is sent and no flow changes: read-only, and a supplied token \
          needs no project. --apply FLOW sends FLOW's request once with the made token in place of \
@@ -679,7 +681,7 @@ impl Command for TokenSign {
          (inherited-key-url-off-scope when kept from the token, key-url-off-scope when the \
          edit put it there). So the request sent is the flow's with that one byte range \
          changed. --plan shows the destination, the occurrence and the changes and sends \
-         nothing; otherwise --yes is needed. The send is one job (kind token-apply, a budget of \
+         nothing and writes no --output; otherwise --yes is needed. The send is one job (kind token-apply, a budget of \
          one request): scope, the pass, the window and stop decide, a unit is spent, it goes as \
          recorded (no session) to the flow's own destination, follows no redirect, and the \
          flow written is a child of FLOW (tag token-apply); FLOW is not changed. The token \

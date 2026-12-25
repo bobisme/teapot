@@ -205,6 +205,11 @@ pub fn run(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Exit {
+    if let Some(help) = globals::help_asked(parser(), args) {
+        let _ = write!(stdout, "{help}");
+        let _ = stdout.flush();
+        return Exit::Success;
+    }
     let style = globals::prescan(args, env);
     let matches = match parser().try_get_matches_from(args) {
         Ok(m) => m,
@@ -695,6 +700,23 @@ mod tests {
         assert!(!wanted(&args(&["flows", "list", "engine"])));
         assert!(!wanted(&args(&["help", "engine"])));
         assert!(!wanted(&args(&[])));
+    }
+
+    /// bn-1lnmj: and a flag the pipe does not take is still refused without it.
+    #[test]
+    fn help_works_whatever_global_flags_are_given() {
+        for (words, want) in [
+            (&["--quiet", "engine", "pipe", "--help"][..], Exit::Success),
+            (&["engine", "pipe", "--remote", "x", "-h"], Exit::Success),
+            (&["--quiet", "engine", "pipe"], Exit::Usage),
+        ] {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let env = Env::default();
+            let exit = run(&args(words), &env, std::io::empty(), &mut out, &mut err);
+            assert_eq!(exit, want, "{words:?}");
+            let is_help = want == Exit::Success;
+            assert_eq!((out.is_empty(), err.is_empty()), (!is_help, is_help));
+        }
     }
 
     #[test]

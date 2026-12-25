@@ -163,6 +163,36 @@ pub fn add(root: Command) -> Command {
     )
 }
 
+/// The help `args` ask for with `-h` or `--help`, if `parser` has it; for a front-end
+/// command that takes only some of the global flags (`oob serve`, `engine pipe`).
+///
+/// Help works whatever global flags are given (bn-1lnmj), so those that `parser` does not
+/// take are left out first. This never gives anything but a help text: a line without one
+/// is for the caller to parse as it was given.
+#[must_use]
+pub fn help_asked(parser: Command, args: &[OsString]) -> Option<String> {
+    let taken = |long: &str| parser.get_arguments().any(|a| a.get_long() == Some(long));
+    let mut kept = Vec::with_capacity(args.len());
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        let text = word.to_string_lossy();
+        let (name, has_value) = match text.split_once('=') {
+            Some((name, _)) => (name, true),
+            None => (text.as_ref(), false),
+        };
+        let global = name.strip_prefix("--").and_then(argv::global_flag);
+        match global.filter(|flag| !taken(flag.long)) {
+            None => kept.push(word),
+            Some(flag) if flag.takes_value && !has_value => {
+                words.next();
+            }
+            Some(_) => {}
+        }
+    }
+    let shown = parser.try_get_matches_from(kept).err()?;
+    (shown.kind() == clap::error::ErrorKind::DisplayHelp).then(|| shown.render().to_string())
+}
+
 /// Facts about the process that change the defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[allow(

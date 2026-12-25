@@ -413,6 +413,12 @@ const CUTS_ALLOWED: &[(&str, &str, &str)] = &[
     ("teapot-core/src/token/saml.rs", "pairs", SLICE),
     ("teapot-core/src/token/saml.rs", "query_of", SLICE),
     ("teapot-core/src/token/saml.rs", "capped", LIST),
+    // bn-2tajq: the start of a secret, to look for it in what is shown.
+    (
+        "teapot-engine/src/commands/token_attack.rs",
+        "know",
+        COMPARE,
+    ),
     // bn-1hvi: the flow's method and path, recorded, then fitted to show.
     (
         "teapot-engine/src/commands/token_attack.rs",

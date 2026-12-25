@@ -38,7 +38,7 @@ use teapot_api::commands::token_attack::{
     TokenAttacked, reasons,
 };
 use teapot_api::registry::{
-    Advice, AdviceLevel, CommandError, CommandLine, Failure as _, Handler, Reply, reason,
+    Advice, AdviceLevel, CommandError, CommandLine, Failure as _, Handler, Reply, Withheld, reason,
 };
 use teapot_core::findings::{
     Confidence, Endpoint, Evidence, EvidenceRole, FindingSource, Severity,
@@ -96,11 +96,11 @@ const ATTACK: Caller = Caller {
 };
 
 /// Captured text (the flow's method, path, a key URL): every part that
-/// holds a token, or `token` (the token taken) or its signature, withheld
-/// (`select::withhold_text`, the one withholding function), then recorded
-/// and fitted for the output.
-pub(crate) fn shown(text: &str, max: usize, token: &str) -> String {
-    let recorded = teapot_api::registry::message_for_record(&select::withhold_text(text, &[token]));
+/// holds a token, or a secret of `known`, withheld ([`Withheld::text`], the
+/// one withholding function), then recorded and fitted for the output: in
+/// that order, as a secret that was cut is not found any more.
+pub(crate) fn shown(text: &str, max: usize, known: &Withheld) -> String {
+    let recorded = teapot_api::registry::message_for_record(&known.text(text));
     let text = recorded.as_str();
     match text.char_indices().nth(max) {
         Some((end, _)) => format!("{}...", &text[..end]),
@@ -114,7 +114,7 @@ fn usage(reason: &'static str, message: impl Into<String>) -> CommandError {
 
 /// The oracle the flags give, without the reference class (read from the
 /// flow later); `true` when it is `--oracle reference`.
-fn oracle_of(args: &TokenAttackArgs) -> Result<(Oracle, bool), CommandError> {
+fn oracle_of(args: &TokenAttackArgs, known: &Withheld) -> Result<(Oracle, bool), CommandError> {
     let explicit =
         args.accept_status.is_some() || args.accept_body.is_some() || args.accept_header.is_some();
     let reference = match args.oracle.as_deref() {
@@ -152,7 +152,7 @@ fn oracle_of(args: &TokenAttackArgs) -> Result<(Oracle, bool), CommandError> {
                         reasons::BAD_ORACLE,
                         format!(
                             "--accept-status takes status codes 100 to 599, comma-separated; `{}` is not one",
-                            teapot_core::redact::cut_for_message(word, 16)
+                            teapot_core::redact::cut_for_message(&known.text(word), 16)
                         ),
                     )
                 })?;
@@ -275,23 +275,25 @@ fn mask(what: &str, secret: &str, pem: bool) -> Result<(), CommandError> {
 }
 
 /// The endpoint of the reference request: its shape. No part of it holds
-/// a token, or `token` (the token taken) or its signature.
-fn endpoint_of(destination: &Destination, request: &Request, token: &str) -> Option<Endpoint> {
+/// a token or a secret of `known`.
+fn endpoint_of(destination: &Destination, request: &Request, known: &Withheld) -> Option<Endpoint> {
     let shape = Shape::of(&Input::from_request(destination, request, &[])?);
     // A finding's endpoint comes from the request too: no part of it may
     // hold a token.
     Some(Endpoint {
-        shape_key: select::withhold_text(shape.key().as_str(), &[token]),
+        shape_key: known.text(shape.key().as_str()),
         scheme: shape.scheme().to_owned(),
-        host: select::withhold_text(shape.host(), &[token]),
+        host: known.text(shape.host()),
         port: shape.port(),
-        method: select::withhold_text(shape.method(), &[token]),
-        template: select::withhold_text(shape.template(), &[token]),
+        method: known.text(shape.method()),
+        template: known.text(shape.template()),
     })
 }
 
 /// Everything decided before a send.
 struct Planned {
+    /// What [`hold`] registers before it.
+    held: Secrets,
     /// What to say of the stored request ([`body_note`]).
     notes: Vec<Advice>,
     target: Target,
@@ -303,13 +305,51 @@ struct Planned {
 /// The secrets of one attack, each `(what, text, pem)`.
 pub(crate) type Secrets = Vec<(String, String, bool)>;
 
-/// Every secret checked first, then every one registered, so a refusal
-/// leaves none of this list half held. The one way `token attack` and
-/// `token edit|sign --apply` register a token or a key.
-pub(crate) fn hold(secrets: &Secrets, caller: Caller) -> Result<(), CommandError> {
+/// Adds `secrets` to `known` as [`hold`] registers them: whole, and in the parts the
+/// masker holds them in, such as a line of a PEM key. And the start of each part, as a
+/// message may have cut what was typed. One too short to be held is left out: it would
+/// match any text.
+pub(crate) fn know(known: &mut Withheld, secrets: &Secrets) {
+    for (_, secret, _) in secrets {
+        let parts = attack::maskable(secret.as_bytes());
+        if !parts.is_empty() {
+            known.add(&**secret);
+        }
+        for part in parts {
+            known.add(String::from_utf8_lossy(part));
+            known.add(String::from_utf8_lossy(&part[..attack::MIN_PART]));
+        }
+    }
+}
+
+/// A token as [`hold`] takes it: whole, its claims and its signature. A claims or a
+/// signature too short to be held is left out, such as the empty one of `alg: none`.
+pub(crate) fn token_secrets(what: &str, token: &str) -> Secrets {
+    let masks = attack::token_masks(token).into_iter();
+    masks
+        .map(|t| (what.to_owned(), t.to_owned(), false))
+        .collect()
+}
+
+/// Refuses secrets that [`hold`] could not register whole. Registers none.
+pub(crate) fn check_hold(secrets: &Secrets, caller: Caller) -> Result<(), CommandError> {
     for (what, secret, pem) in secrets {
         check_mask_for(what, secret, *pem, caller.fix)?;
     }
+    Ok(())
+}
+
+/// Every secret checked first, then every one registered, so a refusal
+/// leaves none of this list half held. The one way `token attack` and
+/// `token edit|sign --apply` register a token or a key.
+///
+/// Only a call that sends does it, just before: a registered value stays for the life of
+/// the process, and there is room for `literal::MAX_LITERALS`, so a plan, or a call that
+/// was not confirmed, must take none of it (cr-3b3odd). A value it has already takes no
+/// other place. Of the 4,096 places, `token attack` with every case and RSA keys takes 106
+/// for a usual RS256 token, keys included, and 699 for the largest token that is read.
+pub(crate) fn hold(secrets: &Secrets, caller: Caller) -> Result<(), CommandError> {
+    check_hold(secrets, caller)?;
     for (what, secret, pem) in secrets {
         mask(what, secret, *pem)?;
     }
@@ -334,13 +374,12 @@ pub(crate) fn key_urls_in_scope(scope: &Scope, token: &str) -> Result<Vec<String
 /// search `token decode --from` uses, over the request as each send
 /// carries it (`select::left_in`). The one test of where a token is left,
 /// for `token attack` and `token edit|sign --apply`. Where a copy is is
-/// shown withheld as every field beside the token is (`token`, the token
-/// taken).
+/// shown withheld as every field beside the token is (`known`).
 pub(crate) fn refuse_left(
     id: FlowId,
     left: Result<(), Left>,
     caller: Caller,
-    token: &str,
+    known: &Withheld,
 ) -> Result<(), CommandError> {
     let refused =
         |reason, message: String| CommandError::usage(reason, message).with_fix(caller.fix);
@@ -351,14 +390,14 @@ pub(crate) fn refuse_left(
             reasons::TOKEN_IN_BODY,
             format!(
                 "flow {id}'s request body holds the token too, and a token in the body is not replaced, so it would go beside {sent}; it is at {}",
-                select::withhold_text(&at, &[token])
+                known.text(&at)
             ),
         )),
         Err(Left::Copy(at)) => Err(refused(
             reasons::TOKEN_ELSEWHERE,
             format!(
                 "flow {id}'s request still holds the token once its copies in header values and the target are replaced, and only its exact text there is replaced, so it would go beside {sent}; it is at {}",
-                select::withhold_text(&at, &[token])
+                known.text(&at)
             ),
         )),
         Err(Left::Unchecked(gap)) => Err(refused(
@@ -389,8 +428,23 @@ pub(crate) fn inherited_off_scope(id: FlowId, field: &str, caller: Caller) -> Co
 }
 
 #[allow(clippy::too_many_lines, reason = "the checks of one plan, in order")]
-async fn plan(ctx: &EngineCtx, args: &TokenAttackArgs) -> Result<Planned, CommandError> {
-    let (mut oracle, reference) = oracle_of(args)?;
+async fn plan(
+    ctx: &EngineCtx,
+    args: &TokenAttackArgs,
+    known: &mut Withheld,
+) -> Result<Planned, CommandError> {
+    let given = [
+        ("--public-key", &args.public_key),
+        ("--key", &args.key),
+        ("--own-key", &args.own_key),
+    ];
+    let given = given.into_iter().filter_map(|(what, secret)| {
+        let secret = secret.as_ref()?.expose();
+        Some((what.to_owned(), secret.clone(), is_pem(secret)))
+    });
+    let mut keys: Secrets = given.collect();
+    know(known, &keys);
+    let (mut oracle, reference) = oracle_of(args, known)?;
     key_url("--jku", args.jku.as_deref())?;
     key_url("--x5u", args.x5u.as_deref())?;
     let written = written(ctx).await?;
@@ -417,22 +471,12 @@ async fn plan(ctx: &EngineCtx, args: &TokenAttackArgs) -> Result<Planned, Comman
         jku: args.jku.as_deref(),
         x5u: args.x5u.as_deref(),
     };
-    // Before any output (a refusal, the plan): the token, its claims and
-    // signature on their own, and every key.
-    let mut held: Secrets = attack::token_masks(text)
-        .into_iter()
-        .map(|t| ("the token".to_owned(), t.to_owned(), false))
-        .collect();
-    for (what, secret) in [
-        ("--public-key", material.public_key),
-        ("--key", material.key),
-        ("--own-key", material.own_key),
-    ] {
-        if let Some(secret) = secret {
-            held.push((what.to_owned(), secret.to_owned(), is_pem(secret)));
-        }
-    }
-    hold(&held, ATTACK)?;
+    // Held before the first send: the token, its claims and signature on their
+    // own, and every key.
+    let mut held = token_secrets("the token", text);
+    know(known, &held);
+    held.append(&mut keys);
+    check_hold(&held, ATTACK)?;
     let (method, target_text) = flow.request.line.as_ref().map_or_else(
         || (String::new(), String::new()),
         |l| {
@@ -447,7 +491,7 @@ async fn plan(ctx: &EngineCtx, args: &TokenAttackArgs) -> Result<Planned, Comman
             reasons::STATE_CHANGING,
             format!(
                 "flow {id} is a {} request: every control and case would repeat it, and a method other than GET or HEAD may change state on the target each time",
-                shown(&method, 16, text)
+                shown(&method, 16, known)
             ),
         )
         .with_fix(CommandLine::with_ids(
@@ -481,7 +525,7 @@ async fn plan(ctx: &EngineCtx, args: &TokenAttackArgs) -> Result<Planned, Comman
             "the token was not taken from the flow",
         ));
     };
-    let (occurrence, location) = (*occurrence, select::withhold_text(location, &[text]));
+    let (occurrence, location) = (*occurrence, known.text(location));
     if !location.starts_with("request ") {
         return Err(CommandError::usage(
             reasons::TOKEN_NOT_IN_REQUEST,
@@ -519,10 +563,18 @@ async fn plan(ctx: &EngineCtx, args: &TokenAttackArgs) -> Result<Planned, Comman
             text,
         ),
         ATTACK,
-        text,
+        known,
     )?;
     let (built, skipped) = attack::cases(text, &material).map_err(|e| attack_error(&e))?;
     let invalid = attack::invalid_control(text).map_err(|e| make_error(&e, FIX))?;
+    let mut forged = token_secrets("the invalid control", &invalid);
+    for case in &built {
+        forged.append(&mut token_secrets(
+            &format!("case {}", case.info.name),
+            &case.token,
+        ));
+    }
+    know(known, &forged);
     // The token's own key URLs: the valid and invalid controls carry them.
     let scope = ctx.scope.current();
     let mut key_urls = Vec::new();
@@ -537,7 +589,9 @@ async fn plan(ctx: &EngineCtx, args: &TokenAttackArgs) -> Result<Planned, Comman
     };
     let mut cases = Vec::new();
     let mut rows = Vec::new();
-    let mut forged: Secrets = vec![("the invalid control".to_owned(), invalid.clone(), false)];
+    // Of the forged tokens those that are sent are held, and each one's claims and
+    // signature on their own: a server may repeat one of them (cr-6ova8z).
+    let mut sent = token_secrets("the invalid control", &invalid);
     for case in &built {
         // Every key URL of the case's header, its own and the token's.
         let urls = key_urls_in_scope(&scope, &case.token).ok();
@@ -547,16 +601,15 @@ async fn plan(ctx: &EngineCtx, args: &TokenAttackArgs) -> Result<Planned, Comman
             mistake: case.info.mistake.to_owned(),
             outcome: if urls.is_some() { "planned" } else { "blocked" }.to_owned(),
             reason: urls.is_none().then(|| "off-scope".to_owned()),
-            key_url: case.key_url.as_deref().map(|u| shown(u, PATH_SHOWN, text)),
+            key_url: case.key_url.as_deref().map(|u| shown(u, PATH_SHOWN, known)),
             flow: None,
             status: None,
             finding: None,
         });
         if let Some(urls) = urls {
-            forged.push((
-                format!("case {}", case.info.name),
-                case.token.clone(),
-                false,
+            sent.append(&mut token_secrets(
+                &format!("case {}", case.info.name),
+                &case.token,
             ));
             cases.push((
                 rows.len() - 1,
@@ -568,24 +621,24 @@ async fn plan(ctx: &EngineCtx, args: &TokenAttackArgs) -> Result<Planned, Comman
             ));
         }
     }
-    // Every forged token, before the plan is shown or a byte is sent.
-    hold(&forged, ATTACK)?;
+    check_hold(&sent, ATTACK)?;
+    held.append(&mut sent);
     let estimate = 3 * CONTROLS + cases.len() as u64;
     let units_left = ctx.jobs.plan(estimate, Some(estimate)).ceiling_left;
-    let path = shown(&target_text, PATH_SHOWN, text);
-    let listed = format!("{} {path}", shown(&method, 16, text));
+    let path = shown(&target_text, PATH_SHOWN, known);
+    let listed = format!("{} {path}", shown(&method, 16, known));
     let out = TokenAttacked {
         job: None,
         state: "planned".to_owned(),
         plan: false,
         flow: id.0,
-        method: shown(&method, 16, text),
+        method: shown(&method, 16, known),
         path,
         occurrence,
         location,
         alg: select::alg_label(&taken.token).map(str::to_owned),
         copies: copies as u64,
-        oracle: select::withhold_text(&oracle.describe(), &[text]),
+        oracle: known.text(&oracle.describe()),
         estimate,
         units: estimate,
         units_left,
@@ -606,7 +659,7 @@ async fn plan(ctx: &EngineCtx, args: &TokenAttackArgs) -> Result<Planned, Comman
             .collect(),
         summary: String::new(),
     };
-    let endpoint = endpoint_of(&destination, &request, text);
+    let endpoint = endpoint_of(&destination, &request, known);
     let plan = Plan {
         valid: message(text),
         invalid: message(&invalid),
@@ -626,6 +679,7 @@ async fn plan(ctx: &EngineCtx, args: &TokenAttackArgs) -> Result<Planned, Comman
         estimate
     );
     Ok(Planned {
+        held,
         notes: body_note(&flow).into_iter().collect(),
         target: Target {
             flow: id,
@@ -1053,14 +1107,26 @@ fn finished(
     }
 }
 
+/// Whatever the attack answers shows no token and no key of it.
 async fn attack_flow(
     ctx: &EngineCtx,
     args: TokenAttackArgs,
 ) -> Result<Reply<TokenAttacked>, CommandError> {
-    let planned = plan(ctx, &args).await?;
+    let mut known = Withheld::default();
+    let answer = attack_knowing(ctx, args, &mut known).await;
+    known.answer(answer)
+}
+
+async fn attack_knowing(
+    ctx: &EngineCtx,
+    args: TokenAttackArgs,
+    known: &mut Withheld,
+) -> Result<Reply<TokenAttacked>, CommandError> {
+    let planned = plan(ctx, &args, known).await?;
     if args.plan {
         return Ok(noted(planned_reply(planned.out), &planned.notes));
     }
+    hold(&planned.held, ATTACK)?;
     let cx = Cx::current().ok_or_else(|| {
         CommandError::system(reason::INTERNAL, "token attack has no runtime context")
     })?;
@@ -1135,7 +1201,7 @@ mod tests {
     #[test]
     fn an_oracle_is_required_and_read_strictly() {
         let reason = |a| {
-            oracle_of(&args(a))
+            oracle_of(&args(a), &Withheld::default())
                 .map(|_| ())
                 .expect_err("refused")
                 .reason()
@@ -1156,12 +1222,12 @@ mod tests {
         ] {
             assert_eq!(reason(bad.clone()), reasons::BAD_ORACLE, "{bad}");
         }
-        let (o, reference) = oracle_of(&args(json!({
+        let explicit = args(json!({
             "accept_status": "200, 204",
             "accept_body": "alice",
             "accept_header": "X-User: alice"
-        })))
-        .expect("oracle");
+        }));
+        let (o, reference) = oracle_of(&explicit, &Withheld::default()).expect("oracle");
         assert!(!reference);
         assert_eq!(o.statuses, [200, 204]);
         assert_eq!(o.body.as_deref(), Some(&b"alice"[..]));
@@ -1169,8 +1235,66 @@ mod tests {
             o.header,
             Some(("X-User".to_owned(), Some(b"alice".to_vec())))
         );
-        let (o, reference) = oracle_of(&args(json!({"oracle": "reference"}))).expect("oracle");
+        let (o, reference) =
+            oracle_of(&args(json!({"oracle": "reference"})), &Withheld::default()).expect("oracle");
         assert!(reference && o.is_empty());
+    }
+
+    /// How many places of the mask an attack takes on an RS256 token with these claims,
+    /// with every key given.
+    fn places(claims: &str) -> usize {
+        let b64 = |bytes: &[u8]| teapot_core::codec_text::b64::encode(bytes, true, 1 << 16);
+        let read = |name: &str| {
+            let keys = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../teapot-core/tests/token_keys/"
+            );
+            let key = std::fs::read_to_string(format!("{keys}{name}")).expect("a key");
+            key.trim_end().to_owned() // with a newline there is one case less
+        };
+        let (public, private) = (read("rsa2048-public.pem"), read("rsa2048-pkcs8.pem"));
+        let own = read("rsa2048-pkcs1.pem");
+        let parts = [
+            br#"{"alg":"RS256","typ":"JWT"}"#,
+            claims.as_bytes(),
+            &[7; 256],
+        ];
+        let token = parts.map(|part| b64(part).expect("base64")).join(".");
+        let material = Material {
+            public_key: Some(&public),
+            key: Some(&private),
+            own_key: Some(&own),
+            jku: Some("http://app.example.test/jwks.json"),
+            x5u: Some("http://app.example.test/cert.pem"),
+        };
+        let (cases, skipped) = attack::cases(&token, &material).expect("the cases");
+        let skipped: Vec<_> = skipped.iter().map(|s| (s.info.name, s.reason)).collect();
+        assert_eq!(skipped, [("", ""); 0]);
+
+        let mut held = token_secrets("the token", &token);
+        held.extend([&public, &private, &own].map(|key| ("a key".to_owned(), key.clone(), true)));
+        let invalid = attack::invalid_control(&token).expect("a control");
+        held.append(&mut token_secrets("the invalid control", &invalid));
+        for case in &cases {
+            held.append(&mut token_secrets(case.info.name, &case.token));
+        }
+        check_hold(&held, ATTACK).expect("a part too short is left out");
+        let values = held
+            .iter()
+            .flat_map(|(_, s, _)| attack::maskable(s.as_bytes()));
+        values.collect::<std::collections::BTreeSet<_>>().len()
+    }
+
+    /// The numbers in the comment of [`hold`].
+    #[test]
+    fn an_attack_leaves_room_in_the_mask() {
+        let usual = r#"{"sub":"alice","role":"user","iss":"https://app.example.test","aud":"web","iat":1767225600,"nbf":1767225600,"exp":1767229200}"#;
+        let long = (0..1500).fold(String::new(), |mut long, n| {
+            let _ = write!(long, "{n:08}");
+            long
+        });
+        let largest = format!(r#"{{"sub":"{long}","exp":1767229200}}"#);
+        assert_eq!([places(usual), places(&largest)], [106, 699]);
     }
 
     #[test]

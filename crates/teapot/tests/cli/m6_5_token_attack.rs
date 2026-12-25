@@ -95,7 +95,7 @@ fn key_file(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn key_arg(name: &str) -> String {
+pub fn key_arg(name: &str) -> String {
     format!("@{}", key_file(name).display())
 }
 
@@ -446,6 +446,98 @@ const ROWS: &[RowRun] = &[
         accepted: &[],
     },
 ];
+
+/// cr-6ova8z th-1s6l6y: a server that knows its key and ignores `exp`, and that repeats one
+/// segment of what it was sent: the claims of a token it takes, the signature of another.
+/// Alone they look like nothing, and only the attack knows that they are of its tokens, so
+/// it has them masked in what is stored.
+#[test]
+fn a_part_of_a_forged_token_that_a_server_repeats_is_not_stored() {
+    use teapot_core::flow::FlowId;
+    use teapot_store::query::{BodyRead, FlowReader};
+    use teapot_store::record::MessageKind;
+
+    fn bearer(request: &str) -> &str {
+        let line = request.lines().find_map(|l| l.split_once("Bearer "));
+        line.map_or("", |(_, token)| token.trim())
+    }
+
+    let w = World::with_config(&[], &[("jobs.rate", "1000")]);
+    w.secret_file("strong-secret", PUBLIC_TEST_STRONG_SECRET);
+    let key = format!("@{}", w.root().join("strong-secret").display());
+    let t = jwt::issue(PUBLIC_TEST_STRONG_SECRET, "judy-6ova8z", "user", FIXED_NOW);
+    let url = format!("http://{}/who", w.authority_a());
+    let headers = [("Authorization", &*format!("Bearer {t}"))];
+    let flow = import(&w, "GET", &url, &headers, None, "{}");
+    let run = ["--accept-status", "200", "--key", &key];
+    let (exit, plan) = attack(&w, flow, &[&run[..], &["--plan"]].concat());
+    assert_eq!(exit, 0, "{plan:#}");
+    let estimate = plan["attacked"]["estimate"].as_u64().expect("an estimate");
+
+    let count = usize::try_from(estimate).expect("small");
+    let server = crate::macros_run::serve_by(&w.a, count, |request| {
+        let token = bearer(request);
+        let (signed, signature) = token.rsplit_once('.').unwrap_or((token, ""));
+        let mac = jwt::hmac_sha256(PUBLIC_TEST_STRONG_SECRET.as_bytes(), signed.as_bytes());
+        let (status, part) = if jwt::b64url(&mac) == signature {
+            ("200 OK", signed.split('.').nth(1).unwrap_or_default())
+        } else {
+            ("401 Unauthorized", signature)
+        };
+        format!(
+            "HTTP/1.1 {status}\r\nX-Part: {part}\r\nContent-Type: text/plain\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{part}",
+            part.len()
+        )
+    });
+    let (exit, value) = attack(&w, flow, &run);
+    let a = &value["attacked"];
+    assert_eq!((exit, a["sent"].as_u64()), (0, Some(estimate)), "{value:#}");
+    assert_eq!(named(&value, "accepted"), ["exp:expired"], "{value:#}");
+    let requests = server.join().expect("the server");
+
+    let mut flows: Vec<u64> = ["valid", "invalid", "non_token"]
+        .iter()
+        .flat_map(|kind| a["controls"][kind].as_array().expect("flows"))
+        .filter_map(Value::as_u64)
+        .collect();
+    let cases = a["cases"].as_array().expect("cases");
+    flows.extend(cases.iter().filter_map(|case| case["flow"].as_u64()));
+    assert_eq!(flows.len(), count, "{value:#}");
+    let dir = teapot_store::project::ProjectDir::new(w.project());
+    let reader = FlowReader::open(&dir).expect("open");
+    let stored: Vec<String> = flows
+        .into_iter()
+        .map(|id| {
+            let id = FlowId::from_rowid(i64::try_from(id).expect("an id")).expect("an id");
+            let flow = reader.get(id).expect("read").expect("there");
+            let read = BodyRead {
+                decode: false,
+                max_bytes: 1 << 16,
+            };
+            let body = reader.read_body(id, MessageKind::Response, read);
+            let body = body.expect("read").map_or_else(Vec::new, |body| body.bytes);
+            format!("{:?} {}", flow.response, String::from_utf8_lossy(&body))
+        })
+        .collect();
+    let mut looked_for = std::collections::BTreeSet::new();
+    for token in requests.iter().map(|request| bearer(request)) {
+        // The control that is no token has no segment.
+        for part in token.split('.').skip(1).filter(|part| part.len() >= 16) {
+            looked_for.insert(part);
+        }
+    }
+    // The claims and the changed ones; the signature, the inverted one, that of the case
+    // and those of the two with an empty key.
+    assert_eq!(looked_for.len(), 7, "{looked_for:#?}");
+    let is_stored = |part: &&str| stored.iter().any(|stored| stored.contains(part));
+    let leaked: Vec<&str> = looked_for.into_iter().filter(is_stored).collect();
+    assert_eq!(leaked, [""; 0], "{stored:#?}");
+    let masked = stored
+        .iter()
+        .filter(|stored| stored.contains("[REDACTED--"));
+    assert_eq!(masked.count(), 3 + 3 + 3, "{stored:#?}");
+}
 
 /// The instrumented check: an engine logging at `trace`; a run on every
 /// planted row and on each correct verifier, with every key; then the

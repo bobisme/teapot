@@ -590,10 +590,21 @@ impl Drop for World {
 /// Serves `answers.len()` connections on `listener`, one answer each, and
 /// returns the requests read (head and `Content-Length` body).
 pub fn serve(listener: &TcpListener, answers: Vec<String>) -> JoinHandle<Vec<String>> {
+    let count = answers.len();
+    let mut answers = answers.into_iter();
+    serve_by(listener, count, move |_| answers.next().expect("an answer"))
+}
+
+/// [`serve`] for `count` connections, each answered by what was asked.
+pub fn serve_by(
+    listener: &TcpListener,
+    count: usize,
+    mut answer: impl FnMut(&str) -> String + Send + 'static,
+) -> JoinHandle<Vec<String>> {
     let listener = listener.try_clone().expect("clone");
     std::thread::spawn(move || {
         let mut seen = Vec::new();
-        for answer in answers {
+        for _ in 0..count {
             let (stream, _) = listener.accept().expect("accept");
             let mut stream = bounded_within(stream, GUARD);
             let mut got = Vec::new();
@@ -620,8 +631,9 @@ pub fn serve(listener: &TcpListener, answers: Vec<String>) -> JoinHandle<Vec<Str
                     }
                 }
             }
-            stream.write_all(answer.as_bytes()).expect("answer");
-            seen.push(String::from_utf8_lossy(&got).into_owned());
+            let got = String::from_utf8_lossy(&got).into_owned();
+            stream.write_all(answer(&got).as_bytes()).expect("answer");
+            seen.push(got);
         }
         seen
     })
