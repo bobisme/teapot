@@ -722,12 +722,15 @@ fn a_jwk_is_caught_wherever_its_brace_sits() {
     }
     // Linear: 10 000 braces, and a whole key's worth of them.
     let all = "{".repeat(MAX_KEY_TEXT);
-    for (text, key) in [(braces.as_bytes(), true), (all.as_bytes(), false)] {
-        let started = std::time::Instant::now();
-        assert_eq!(looks_like_key_material(text), key);
-        let took = started.elapsed();
-        assert!(took < std::time::Duration::from_millis(500), "{took:?}");
-    }
+    assert!(looks_like_key_material(braces.as_bytes()));
+    assert!(!looks_like_key_material(all.as_bytes()));
+    // Sixteen times the braces: 16 times the work, not 256 times.
+    let few = &all.as_bytes()[..MAX_KEY_TEXT / 16];
+    crate::cpu_work::assert_at_most(
+        64,
+        || looks_like_key_material(few),
+        || looks_like_key_material(all.as_bytes()),
+    );
 }
 
 /// A secret that is not a key still signs, whatever it looks like.

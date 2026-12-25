@@ -69,6 +69,10 @@ x86_64 with glibc. Commands and file formats may change before 1.0.
 - `upstream backend set` and `config set upstream.backend` refuse impersonate
   for an IP address (`impersonate-address-host`). A config.toml that has one
   still loads (bn-228o).
+- `api import` of a description imported before, with another `--server`, closes
+  the open leads of `api diff` that no longer hold and says why in each
+  (`leads_closed` counts them). A dismissed or promoted lead stays as it is
+  (bn-20fd8).
 
 ### Fixed
 
@@ -76,6 +80,9 @@ x86_64 with glibc. Commands and file formats may change before 1.0.
   always null when read from a stored job (bn-228o).
 - A refused request that was captured through the proxy is listed with its URL;
   the scheme and host were there twice (bn-228o).
+- The TUI no longer freezes or loses its borders and colours while the engine
+  is slow to answer. Opening a few views was enough: with 12 reads waiting it
+  drew plain text, with 16 nothing at all (bn-280fe).
 
 ## 0.2.1
 

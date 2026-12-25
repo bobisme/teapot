@@ -240,7 +240,8 @@ names! {
     pub enum LeadState ("lead state", "open, dismissed, promoted") {
         /// Raised and not dealt with.
         Open => "open",
-        /// Hidden by a dismissal of any scope.
+        /// Hidden by a dismissal of any scope, or closed because it is no
+        /// longer true.
         Dismissed => "dismissed",
         /// Turned into a finding (`leads.promoted_finding`).
         Promoted => "promoted",

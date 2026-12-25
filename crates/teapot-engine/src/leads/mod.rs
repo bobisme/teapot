@@ -66,7 +66,9 @@
 //!
 //! At most [`MAX_LEADS`] open leads are kept. Past the cap a *new* distinct
 //! lead is dropped (counted as `capped`); a merge of an existing lead always
-//! applies, so a kept lead never stops gaining `seen`. The store keeps no
+//! applies, so a kept lead never stops gaining `seen`. A closed lead that
+//! would open again counts as a new one: at the cap it stays closed
+//! ([`store::opens_again`]). The store keeps no
 //! lead delete, so the cap is a stop on growth, not an eviction; ranking and
 //! paging keep the list usable below it.
 //!
@@ -196,7 +198,8 @@ pub struct RaiseInput<'a> {
 pub struct RaiseOutcome {
     /// Each lead the store raised or merged, in input order.
     pub raised: Vec<store::Raised>,
-    /// New distinct leads dropped because the cap ([`MAX_LEADS`]) was full.
+    /// New distinct leads dropped, and closed ones left closed, because the
+    /// cap ([`MAX_LEADS`]) was full.
     pub capped: usize,
 }
 
@@ -321,7 +324,7 @@ fn open_leads(conn: &teapot_store::annotate::Connection) -> Result<Vec<LeadRow>,
 }
 
 /// Raises `news` on `conn` (module docs, "The cap"): merges each by its key,
-/// drops a new distinct lead past [`MAX_LEADS`], and re-ranks every open
+/// drops one that would be newly open past [`MAX_LEADS`], and re-ranks every open
 /// lead of each rule in `rules`. Adds to `marked` the flows whose lead mark
 /// changed (bn-2nmj), also when it fails part way (each raise commits on
 /// its own), for the caller to publish. bn-3907: `api diff` raises its
@@ -341,7 +344,11 @@ pub(crate) fn raise_rows(
     // bn-2nmj: flows newly linked to a lead that is open.
     for nl in news {
         let existing = store::get_by_key(conn, &nl.key())?;
-        if existing.is_none() && open >= MAX_LEADS {
+        let opens = match &existing {
+            Some(row) => store::opens_again(conn, row)?,
+            None => true,
+        };
+        if opens && open >= MAX_LEADS {
             out.capped += 1;
             continue;
         }
@@ -350,7 +357,10 @@ pub(crate) fn raise_rows(
             None => Vec::new(),
         };
         let raised = store::raise(conn, nl)?;
-        if raised.new {
+        let was_open = existing
+            .as_ref()
+            .is_some_and(|lead| lead.state == teapot_core::findings::LeadState::Open);
+        if !was_open && raised.state == teapot_core::findings::LeadState::Open {
             open += 1;
         }
         if existing

@@ -80,6 +80,10 @@
 //! by rule, endpoint key and point, so a repeated comparison merges into the
 //! same rows. They link no flow. Nothing is raised when a limit is passed.
 //!
+//! An `api import` that changes a description's server judges the open ones
+//! again ([`close_untrue`], bn-20fd8): one this comparison could not raise
+//! from the descriptions as they are now is closed, with a word why.
+//!
 //! # Untrusted text
 //!
 //! A description's text is the tester's input, and a flow's the target's.
@@ -112,13 +116,13 @@ use teapot_core::api_doc::{Location as DocLocation, Origin};
 use teapot_core::api_infer::{
     InferError, Inferrer, Limits, MASK, Name, Observed, RequestBody, SECRET_SEGMENT,
 };
-use teapot_core::findings::{LeadSource, PointRef};
+use teapot_core::findings::{LeadSource, LeadState, PointRef};
 use teapot_core::leads::api as kinds;
 use teapot_core::shape::canonical_host;
 use teapot_store::annotate::Connection;
-use teapot_store::api_docs::{self, CrawlOp, CrawlReadError, CrawlReadLimits};
+use teapot_store::api_docs::{self, ApiDocsError, CrawlOp, CrawlReadError, CrawlReadLimits};
 use teapot_store::findings as sfindings;
-use teapot_store::leads::NewLead;
+use teapot_store::leads::{self as store_leads, LeadCursor, LeadQuery, LeadRow, NewLead};
 use teapot_store::project::ProjectDir;
 use teapot_store::query::{FlowReader, Summary};
 use teapot_store::sitemap::text_is_secret;
@@ -687,6 +691,18 @@ fn join_observed(origin: &Origin, observed: &Observed, docs: &mut HashMap<Key, D
     row
 }
 
+/// The origins the descriptions place an operation on.
+fn documented_origins(ops: &[CrawlOp]) -> HashSet<Origin> {
+    ops.iter()
+        .filter_map(|op| op.origin.as_ref())
+        .map(|o| Origin {
+            scheme: o.scheme.clone(),
+            host: canonical_host(&o.host),
+            port: o.port,
+        })
+        .collect()
+}
+
 /// Compares the documented and observed operations of `host` (or of every
 /// host a description names): pure over the store's two readers.
 ///
@@ -707,15 +723,7 @@ pub fn compare(
     let ops =
         api_docs::crawl_operations(conn, None, READ_LIMITS).map_err(DiffFailure::Documented)?;
     let named = host.map(canonical_host);
-    let documented_origins: HashSet<Origin> = ops
-        .iter()
-        .filter_map(|op| op.origin.as_ref())
-        .map(|o| Origin {
-            scheme: o.scheme.clone(),
-            host: canonical_host(&o.host),
-            port: o.port,
-        })
-        .collect();
+    let documented_origins = documented_origins(&ops);
     let wanted = |h: Option<&str>| named.as_deref().is_none_or(|named| h == Some(named));
     let mut rows = Vec::new();
     let mut docs = documented(&ops, &wanted, &mut rows);
@@ -824,6 +832,7 @@ fn leads(compared: &Compared, at: OffsetDateTime) -> (Vec<NewLead>, u64) {
             ));
         } else if row.status == BOTH.0 {
             for (location, name) in &row.observed_only {
+                let id = point_id(&cleaner, location, name);
                 let (name, _) = cleaner.text(&shown_name(name), MAX_SHOWN);
                 let mut detail = where_.clone();
                 detail["parameter"] = serde_json::json!(format!("{location} {name}"));
@@ -834,7 +843,7 @@ fn leads(compared: &Compared, at: OffsetDateTime) -> (Vec<NewLead>, u64) {
                         row.method
                     ),
                     Some(PointRef {
-                        id: format!("{location}:{name}"),
+                        id,
                         point: serde_json::json!({"location": location, "name": name}),
                     }),
                     detail,
@@ -844,6 +853,80 @@ fn leads(compared: &Compared, at: OffsetDateTime) -> (Vec<NewLead>, u64) {
         }
     }
     (out, more)
+}
+
+/// A parameter's point id: its location and its name as shown.
+fn point_id(cleaner: &Cleaner, location: &str, name: &str) -> String {
+    let (name, _) = cleaner.text(&shown_name(name), MAX_SHOWN);
+    format!("{location}:{name}")
+}
+
+/// Closes the open leads of [`leads`] that the stored descriptions no longer
+/// raise (module docs, "Leads"): how many. Past a read limit it closes none,
+/// as the comparison then raises none.
+///
+/// # Errors
+///
+/// SQLite errors.
+pub(super) fn close_untrue(conn: &Connection) -> Result<u64, ApiDocsError> {
+    let ops = match api_docs::crawl_operations(conn, None, READ_LIMITS) {
+        Ok(ops) => ops,
+        Err(CrawlReadError::Sqlite(e)) => return Err(e.into()),
+        Err(_) => return Ok(0),
+    };
+    let cleaner = Cleaner::standard();
+    let origins: HashSet<String> = documented_origins(&ops).iter().map(shown_origin).collect();
+    let docs: HashMap<String, Documented> = documented(&ops, &|_| true, &mut Vec::new())
+        .into_iter()
+        .map(|((o, method, path), doc)| {
+            let key = kinds::endpoint_key(&method, &o.scheme, &o.host, o.port, &path);
+            (key, doc)
+        })
+        .collect();
+    let untrue = |lead: &LeadRow| {
+        let origin = lead.detail["origin"].as_str().unwrap_or(MASK);
+        if !origin.contains(MASK) && !origins.contains(origin) {
+            return Some("no imported description names this origin any more");
+        }
+        let doc = docs.get(&lead.shape_key);
+        let Some(point) = &lead.point else {
+            return doc.map(|_| "an imported description names this operation now");
+        };
+        let Some(doc) = doc else {
+            return Some("no imported description names this operation any more");
+        };
+        let body = format!("{}:", DocLocation::Body.as_str());
+        let named = (doc.params.iter()).any(|(l, name)| point_id(&cleaner, l, name) == point.id);
+        if named {
+            return Some("an imported description names this parameter now");
+        }
+        (doc.body_not_described && point.id.starts_with(&body))
+            .then_some("an imported description does not say what this body holds now")
+    };
+    let mut closed = 0;
+    for rule in kinds::KINDS {
+        let mut after = None;
+        loop {
+            let query = LeadQuery {
+                states: &[LeadState::Open],
+                rule: Some(rule),
+                after,
+                ..LeadQuery::default()
+            };
+            let page = store_leads::list(conn, &query)?;
+            let Some(last) = page.last() else { break };
+            after = Some(LeadCursor {
+                rank: last.rank,
+                id: last.id,
+            });
+            for lead in &page {
+                if let Some(why) = untrue(lead) {
+                    closed += u64::from(store_leads::close(conn, lead.id, why)?);
+                }
+            }
+        }
+    }
+    Ok(closed)
 }
 
 // ---- Errors -----------------------------------------------------------------------

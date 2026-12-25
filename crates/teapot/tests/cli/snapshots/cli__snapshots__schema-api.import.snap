@@ -275,6 +275,13 @@ expression: pretty(schema)
             },
             "type": "array"
           },
+          "leads_closed": {
+            "default": 0,
+            "description": "Open leads of `api diff` closed because the document's server changed\nand the descriptions no longer raise them; 0 with `--dry-run`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "masked_examples": {
             "description": "Example values not stored because they look like credentials.",
             "format": "uint64",

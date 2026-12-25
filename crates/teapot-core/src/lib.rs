@@ -25,6 +25,8 @@ pub mod codec;
 pub mod codec_text;
 pub mod cookie;
 pub mod correlate;
+#[cfg(test)]
+mod cpu_work;
 pub mod crawl;
 pub mod decode;
 pub mod diff;

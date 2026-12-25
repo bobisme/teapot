@@ -86,13 +86,14 @@ The operations are placed on the origin the document's servers name (Swagger:
 the operations of a GraphQL schema or of a document whose servers are relative.
 
 Importing the same file again replaces what it said, keeping its ID (`updated`),
-or changes nothing (`unchanged`). An example that looks like a credential is not
-stored. `sitemap show` lists the imported operations no captured flow has
-reached as `unseen`.
+or changes nothing (`unchanged`). Importing it with another `--server` closes
+the open leads of `api diff` that no longer hold; a lead you dismissed or
+promoted stays as it is. An example that looks like a credential is not stored.
 
-With --dry-run the description is read and checked and nothing is written (a URL
-is still fetched). A file works with no engine running; with one, the engine's
-writer stores the rows. A URL needs the engine.
+`sitemap show` lists the imported operations no captured flow has reached as
+`unseen`. With --dry-run the description is read and checked and nothing is
+written (a URL is still fetched). A file works with no engine running; with one,
+the engine's writer stores the rows. A URL needs the engine.
 
 Examples:
   # Check what a description holds

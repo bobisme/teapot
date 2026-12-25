@@ -18,6 +18,9 @@
 //!   whose key is still there, rewrites the parameters and removes the
 //!   operations that are gone: [`Outcome::Updated`].
 //!
+//! [`store_then`] runs one more step in that transaction when the import
+//! changed the document's server (bn-20fd8).
+//!
 //! A failure anywhere rolls the whole import back: the tables hold the old
 //! document or the new one, never a part.
 //!
@@ -145,6 +148,8 @@ pub struct DocumentRow {
     pub fingerprint: String,
     /// Operations.
     pub operations: u64,
+    /// The `--server` it was imported with.
+    pub server: Option<String>,
 }
 
 /// Why an import could not be stored.
@@ -210,7 +215,7 @@ pub fn document(
     source: &str,
 ) -> rusqlite::Result<Option<DocumentRow>> {
     conn.query_row(
-        "SELECT id, digest, fingerprint, operations FROM api_documents \
+        "SELECT id, digest, fingerprint, operations, server FROM api_documents \
          WHERE source_kind = ?1 AND source = ?2",
         params![kind.as_str(), source],
         |r| {
@@ -219,6 +224,7 @@ pub fn document(
                 digest: r.get(1)?,
                 fingerprint: r.get(2)?,
                 operations: u64_of(r.get(3)?),
+                server: r.get(4)?,
             })
         },
     )
@@ -236,12 +242,30 @@ pub fn store(
     doc: &ApiDoc,
     import: &Import<'_>,
 ) -> Result<Stored, ApiDocsError> {
+    store_then(conn, doc, import, |_| Ok(())).map(|(stored, _)| stored)
+}
+
+/// [`store`]; when the source was stored before with another `server`, runs
+/// `moved` in the same transaction, over the new rows, and gives its result.
+///
+/// # Errors
+///
+/// As [`store`], and what `moved` fails with. Either way nothing is written.
+pub fn store_then<T>(
+    conn: &mut Connection,
+    doc: &ApiDoc,
+    import: &Import<'_>,
+    moved: impl FnOnce(&Connection) -> Result<T, ApiDocsError>,
+) -> Result<(Stored, Option<T>), ApiDocsError> {
     if import.source.is_empty() || import.source.len() > MAX_SOURCE {
         return Err(ApiDocsError::Source);
     }
     let fingerprint = doc.fingerprint();
     let tx = conn.transaction()?;
     let known = document(&tx, import.kind, import.source)?;
+    let other_server = known
+        .as_ref()
+        .is_some_and(|row| row.server.as_deref() != import.server);
     let stored = match known {
         Some(row) if row.fingerprint == fingerprint => {
             tx.execute(
@@ -271,8 +295,9 @@ pub fn store(
         }
         known => write(&tx, doc, import, &fingerprint, known.map(|row| row.id))?,
     };
+    let then = other_server.then(|| moved(&tx)).transpose()?;
     tx.commit()?;
-    Ok(stored)
+    Ok((stored, then))
 }
 
 /// Writes the document row, its operations and their parameters.

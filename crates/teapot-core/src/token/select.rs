@@ -2421,19 +2421,17 @@ mod tests {
 
     /// Round 3 (th-3qbymz): the reviewer's body, `e30.e30.cw ` 95,325 times
     /// (about 1 MiB), stops at the 33rd token: incomplete, at most 33
-    /// tokens decoded, promptly.
+    /// tokens decoded.
     #[test]
     fn a_body_of_one_token_repeated_stops_at_the_cap() {
         let body = "e30.e30.cw ".repeat(95_325);
         assert!(body.len() <= MAX_BODY_SCAN);
         let h = Headers::default();
         DECODED.with(|n| n.set(0));
-        let started = std::time::Instant::now();
         let found = find(
             request(&h, None, None),
             Some(request(&h, None, Some(body.as_bytes()))),
         );
-        let took = started.elapsed();
         assert_eq!(found.occurrences.len(), MAX_OCCURRENCES);
         assert_eq!(found.gaps(), [Gap::TooMany]);
         assert!(matches!(
@@ -2441,7 +2439,6 @@ mod tests {
             Err(SelectError::TooMany { count: 32 })
         ));
         assert!(DECODED.with(std::cell::Cell::get) <= MAX_OCCURRENCES + 1);
-        assert!(took < std::time::Duration::from_secs(1), "{took:?}");
         // Past the cap nothing more is scanned, in any later field.
         let many: Vec<(String, String)> = (0..40)
             .map(|i| (format!("x-{i}"), "e30.e30.cw".to_owned()))

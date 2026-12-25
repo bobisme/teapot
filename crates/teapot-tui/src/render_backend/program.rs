@@ -173,14 +173,16 @@ fn terminal_config() -> ProgramConfig {
         // skipped frame adds no sample, so the screen stayed blank for good
         // (the remote TUI on a slow CI runner).
         .without_conformal()
+        // bn-280fe: off, ftui's queue guardrail. It simplifies frames and at
+        // 16 draws none at all, to relieve a queue of frames; but what it
+        // counts is the tasks in flight, and teapot's are reads that wait for
+        // the engine. Skipping frames ends none of them: with a slow engine,
+        // opening a few views froze the screen until it answered.
         .with_guardrails(GuardrailsConfig {
-            // Frankentui counts in-flight effects here. A routine tick can
-            // dispatch seven short reads together even on an idle screen
-            // (bn-1j6e), so the default warning at three fires during normal
-            // operation. Allow that burst while keeping the emergency limit.
             queue: QueueConfig {
-                warn_depth: 8,
-                max_depth: 12,
+                warn_depth: u32::MAX,
+                max_depth: u32::MAX,
+                emergency_depth: u32::MAX,
                 ..QueueConfig::default()
             },
             ..GuardrailsConfig::default()
@@ -279,10 +281,10 @@ mod tests {
     use ftui_render::frame_guardrails::FrameGuardrails;
 
     #[test]
-    fn routine_poll_burst_does_not_reduce_render_quality() {
+    fn reads_in_flight_do_not_reduce_render_quality() {
         let mut guardrails = FrameGuardrails::new(terminal_config().guardrails);
-        assert!(guardrails.check_frame(0, 7).is_clear());
-        assert!(guardrails.check_frame(0, 8).should_degrade());
-        assert!(guardrails.check_frame(0, 16).should_drop_frame());
+        for waiting in [7, 8, 12, 16, 10_000] {
+            assert!(guardrails.check_frame(0, waiting).is_clear(), "{waiting}");
+        }
     }
 }

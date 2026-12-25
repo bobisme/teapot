@@ -258,3 +258,83 @@ fn the_budget_is_charged_across_origins_as_the_flows_are_read() {
     assert_eq!(read.flows, 4);
     assert_eq!(read.operations, 4);
 }
+
+/// Review cr-3rc3i6, th-2qu76b: a closed lead does not open past the cap; one
+/// that a person dismissed merges at the cap as before.
+#[test]
+fn a_closed_lead_opens_again_only_below_the_cap_on_open_leads() {
+    use teapot_core::findings::DismissScope;
+
+    use crate::leads::{MAX_LEADS, raise_rows};
+
+    const AT: time::OffsetDateTime = time::macros::datetime!(2030-01-01 00:00 UTC);
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = ProjectDir::new(tmp.path());
+    let acquired = dir.acquire("test").expect("acquire");
+    let mut conn = teapot_store::open::open_write(&dir, &acquired.lock).expect("open");
+    let lead = |n: usize| NewLead {
+        rule: kinds::UNDOCUMENTED_ENDPOINT.to_owned(),
+        shape_key: format!("api1-{n}"),
+        host: "a.test".to_owned(),
+        port: 443,
+        method: "GET".to_owned(),
+        template: format!("/{n}"),
+        point: None,
+        title: format!("lead {n}"),
+        detail: serde_json::json!({}),
+        weight: 5,
+        follow_up: None,
+        source: LeadSource::Cross,
+        flows: Vec::new(),
+        at: AT,
+    };
+    let (closed, dismissed, both, new) = (0, 1, 2, 3);
+    for n in [closed, dismissed, both] {
+        let id = store_leads::raise(&mut conn, &lead(n)).expect("raise").id;
+        if n != dismissed {
+            assert!(store_leads::close(&conn, id, "not true any more").expect("close"));
+        }
+        if n != closed {
+            let row = store_leads::get(&conn, id).expect("get").expect("row");
+            let by_person = store_leads::Dismissal::of_lead(&row, DismissScope::Lead, "known", AT);
+            store_leads::dismiss(&mut conn, &by_person).expect("dismiss");
+        }
+    }
+    for n in 0..MAX_LEADS {
+        store_leads::raise(&mut conn, &lead(100 + n)).expect("raise");
+    }
+    let open = |conn: &Connection| -> usize {
+        let query = LeadQuery {
+            states: &[LeadState::Open],
+            ..LeadQuery::default()
+        };
+        let first = store_leads::list(conn, &query).expect("list");
+        let last = first.last().expect("a lead");
+        let after = Some(LeadCursor {
+            rank: last.rank,
+            id: last.id,
+        });
+        let rest = store_leads::list(conn, &LeadQuery { after, ..query }).expect("list");
+        first.len() + rest.len()
+    };
+    let raise = |conn: &mut Connection, leads: &[usize]| {
+        let news: Vec<NewLead> = leads.iter().map(|n| lead(*n)).collect();
+        raise_rows(conn, &news, &kinds::KINDS, &mut Vec::new()).expect("raise")
+    };
+    assert_eq!(open(&conn), MAX_LEADS);
+    let outcome = raise(&mut conn, &[closed, dismissed, both, new]);
+    assert_eq!(open(&conn), MAX_LEADS);
+    assert_eq!(outcome.capped, 2, "the closed one and the new one");
+    let merged: Vec<_> = outcome.raised.iter().map(|r| (r.seen, r.state)).collect();
+    assert_eq!(merged, [(2, LeadState::Dismissed); 2]);
+
+    // With room for one, it opens again, and takes that room.
+    let one = store_leads::get_by_key(&conn, &lead(100).key())
+        .expect("get")
+        .expect("row");
+    store_leads::close(&conn, one.id, "not true any more").expect("close");
+    let outcome = raise(&mut conn, &[closed, new]);
+    assert_eq!((outcome.capped, open(&conn)), (1, MAX_LEADS));
+    assert_eq!(outcome.raised[0].state, LeadState::Open);
+}

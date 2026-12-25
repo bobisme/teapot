@@ -20,6 +20,9 @@
 //!   transaction. A dismissal outlives the lead row.
 //! - [`promote`] records the finding (`crate::findings::record`'s body) and
 //!   marks the lead `promoted` with `promoted_finding`, in one transaction.
+//! - [`close`] marks an open lead `dismissed` with a word why in its detail
+//!   and stores no dismissal (bn-20fd8): what it said stopped being true, and
+//!   nobody judged it. Raised again it is open again.
 //! - [`set_ranks`] writes ranks (bn-2l53 computes them).
 //!
 //! As for findings, text and JSON are redacted by the caller (layout rule
@@ -356,6 +359,17 @@ fn covered(conn: &Connection, rule: &str, shape_key: &str, key: &str) -> rusqlit
     )
 }
 
+/// Whether [`raise`] would open `lead` again: it is dismissed and no stored
+/// dismissal covers it, so [`close`] closed it and no person has judged it.
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn opens_again(conn: &Connection, lead: &LeadRow) -> rusqlite::Result<bool> {
+    Ok(lead.state == LeadState::Dismissed
+        && !covered(conn, &lead.rule, &lead.shape_key, lead.key.as_str())?)
+}
+
 /// Raises `lead` (module docs, "Writes"), in one transaction.
 ///
 /// # Errors
@@ -380,7 +394,10 @@ pub fn raise(conn: &mut Connection, lead: &NewLead) -> Result<Raised, LeadError>
          seen = seen + NOT ?17, \
          first_at = min(first_at, excluded.first_at), \
          last_at = max(last_at, excluded.last_at), \
-         state = CASE WHEN state = 'open' AND ?15 THEN 'dismissed' ELSE state END \
+         detail = CASE WHEN state = 'dismissed' AND NOT ?15 THEN excluded.detail \
+         ELSE detail END, \
+         state = CASE WHEN state = 'open' AND ?15 THEN 'dismissed' \
+         WHEN state = 'dismissed' AND NOT ?15 THEN 'open' ELSE state END \
          RETURNING id, state, seen",
         params![
             lead.rule,
@@ -450,6 +467,25 @@ fn names_already(conn: &Connection, key: &str, flows: &[FlowId]) -> Result<bool,
         }
     }
     Ok(!flows.is_empty())
+}
+
+/// The key of a lead's detail that says why [`close`] closed it.
+pub const CLOSED: &str = "closed";
+
+/// Closes lead `id` because it is no longer true (module docs, "Writes"),
+/// inside the caller's transaction. True when it was open: a lead a person
+/// dismissed or promoted stays as it is.
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn close(conn: &Connection, id: i64, why: &str) -> rusqlite::Result<bool> {
+    let closed = conn.execute(
+        "UPDATE leads SET state = 'dismissed', detail = json_set(detail, '$.' || ?3, ?2) \
+         WHERE id = ?1 AND state = 'open'",
+        params![id, why, CLOSED],
+    )?;
+    Ok(closed > 0)
 }
 
 /// Stores `dismissal` and marks the open leads it covers dismissed, in one

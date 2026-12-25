@@ -99,6 +99,10 @@ pub struct ApiImported {
     pub skipped: u64,
     /// Example values not stored because they look like credentials.
     pub masked_examples: u64,
+    /// Open leads of `api diff` closed because the document's server changed
+    /// and the descriptions no longer raise them; 0 with `--dry-run`.
+    #[serde(default)]
+    pub leads_closed: u64,
 }
 
 /// Most origins [`ApiImported::hosts`] lists.
@@ -144,7 +148,9 @@ impl Command for ApiImport {
          `--server URL` replaces it, and places the operations of a GraphQL schema or \
          of a document whose servers are relative. Importing the same file again \
          replaces what it said, keeping its ID (`updated`), or changes nothing \
-         (`unchanged`). An example that looks like a credential is not stored. \
+         (`unchanged`). Importing it with another `--server` closes the open leads of \
+         `api diff` that no longer hold; a lead you dismissed or promoted stays as it is. \
+         An example that looks like a credential is not stored. \
          `sitemap show` lists the imported operations no captured flow has reached \
          as `unseen`. With --dry-run the description is read and checked and nothing \
          is written (a URL is still fetched). A file works with no engine running; with \

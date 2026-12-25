@@ -90,10 +90,12 @@ fn no_ftui_path_outside_render_backend() {
     let backend = root.join("src/render_backend");
     // bn-331's smoke test checks ftui's terminal backend itself.
     let pty_smoke = root.join("tests/backend_pty.rs");
+    // bn-280fe: reads the pty's bytes through ftui's terminal model.
+    let pty_screen = root.join("tests/slow_engine_pty.rs");
     assert!(files.len() > 50, "found only {} files", files.len());
     let mut found = Vec::new();
     for file in files {
-        if file.starts_with(&backend) || file == pty_smoke {
+        if file.starts_with(&backend) || file == pty_smoke || file == pty_screen {
             continue;
         }
         let text = std::fs::read_to_string(&file).expect("read source");

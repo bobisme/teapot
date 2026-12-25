@@ -392,6 +392,7 @@ impl Parsed {
             external_refs: self.doc.external_refs,
             skipped: self.doc.skipped,
             masked_examples: 0,
+            leads_closed: 0,
         }
     }
 
@@ -410,11 +411,17 @@ impl Parsed {
 
     /// Stores the document on a write connection.
     fn store(&self, conn: &mut Connection, at_ns: i64) -> Result<ApiImported, CommandError> {
-        let stored =
-            api_docs::store(conn, &self.doc, &self.import(at_ns)).map_err(|e| store_error(&e))?;
+        let (stored, closed) = api_docs::store_then(
+            conn,
+            &self.doc,
+            &self.import(at_ns),
+            super::api_diff::close_untrue,
+        )
+        .map_err(|e| store_error(&e))?;
         let mut result = self.result(stored.outcome.as_str());
         result.document = u64::try_from(stored.document).ok();
         result.masked_examples = stored.masked;
+        result.leads_closed = closed.unwrap_or(0);
         Ok(result)
     }
 }
@@ -482,6 +489,18 @@ fn reply(result: ApiImported, host: Option<String>) -> Reply<ApiImported> {
             format!(
                 "{} example values look like credentials and were not stored",
                 result.masked_examples
+            ),
+        ));
+    }
+    if result.leads_closed > 0 {
+        advice.push(Advice::new(
+            AdviceLevel::Info,
+            "leads-closed",
+            format!(
+                "{} open leads of `api diff` were closed: with the new server the imported \
+                 descriptions no longer raise them (`leads show` says why); `teapot api diff` \
+                 compares again",
+                result.leads_closed
             ),
         ));
     }

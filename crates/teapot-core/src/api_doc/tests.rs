@@ -9,17 +9,7 @@
 )]
 
 use super::*;
-
-/// The CPU time this thread has used. The reader runs on the caller's thread
-/// alone, so this counts its work and not the wait for a busy machine.
-fn cpu_time() -> std::time::Duration {
-    let now = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
-    std::time::Duration::try_from(now).expect("a time since the thread started")
-}
-
-fn cpu_since(started: std::time::Duration) -> std::time::Duration {
-    cpu_time().saturating_sub(started)
-}
+use crate::cpu_work;
 
 fn read(text: &str) -> ApiDoc {
     parse(text.as_bytes(), &Options::default()).expect("parses")
@@ -867,20 +857,22 @@ fn server_variables_are_substituted_once_and_charged_before_they_are_copied() {
     // Expanded again and again this doubles to 2^30 bytes; substituted in
     // one pass (a default is not itself a template) it is a URL still
     // holding `{v01}`, which is not usable: the operation is unplaced.
-    let mut variables = String::new();
-    for i in 0..30 {
-        let next = i + 1;
-        variables.push_str(&format!(
-            "\"v{i:02}\": {{\"default\": \"{{v{next:02}}}{{v{next:02}}}\"}},"
-        ));
-    }
-    variables.push_str(r#""v30": {"default": "x"}"#);
-    let doubling = format!(
-        r#"{{"openapi": "3.0.0", "info": {{}}, "servers": [{{"url": "https://api.example.test/{{v00}}", "variables": {{{variables}}}}}], "paths": {{"/a": {{"get": {{}}}}}}}}"#
-    );
-    let started = cpu_time();
-    let doc = read(&doubling);
-    assert!(cpu_since(started) < std::time::Duration::from_secs(1));
+    let doubling = |links: u32| {
+        let mut variables = String::new();
+        for i in 0..links {
+            let next = i + 1;
+            variables.push_str(&format!(
+                "\"v{i:02}\": {{\"default\": \"{{v{next:02}}}{{v{next:02}}}\"}},"
+            ));
+        }
+        variables.push_str(&format!("\"v{links:02}\": {{\"default\": \"x\"}}"));
+        format!(
+            r#"{{"openapi": "3.0.0", "info": {{}}, "servers": [{{"url": "https://api.example.test/{{v00}}", "variables": {{{variables}}}}}], "paths": {{"/a": {{"get": {{}}}}}}}}"#
+        )
+    };
+    let (short, long) = (doubling(15), doubling(30));
+    cpu_work::assert_at_most(16, || read(&short), || read(&long));
+    let doc = read(&long);
     assert_eq!(doc.operations.len(), 1);
     assert!(doc.operations[0].origin.is_none(), "{doc:?}");
 
@@ -972,20 +964,14 @@ fn postman_variables_are_charged_before_they_are_copied() {
 }
 
 #[test]
-fn thirty_thousand_parameters_are_refused_promptly() {
+fn thirty_thousand_parameters_are_refused_at_the_cap() {
     // th-252yix: refused at the 513th entry, not after building 30,000 and
     // searching them.
     let params = items(30_000, |i| format!(r#"{{"name": "p{i}", "in": "query"}}"#));
     let text = format!(
         r#"{{"openapi": "3.0.0", "info": {{}}, "paths": {{"/a": {{"get": {{"parameters": [{params}]}}}}}}}}"#
     );
-    let started = cpu_time();
     assert_eq!(refused(&text), DocError::TooManyParameters { limit: 512 });
-    let took = cpu_since(started);
-    assert!(
-        took < std::time::Duration::from_secs(1),
-        "took {took:?} (debug build)"
-    );
     // Refused at the cap, while the entries are read: the last of 30,000 is
     // a reference to nothing, which a reader that read them all would
     // report instead.
@@ -1217,20 +1203,16 @@ fn a_long_reference_chain_costs_one_step_each() {
             r##"{{"openapi": "3.0.0", "info": {{}}, "paths": {{"/a": {{"get": {{"parameters": [{{"$ref": "#/components/parameters/P0"}}]}}}}}}, "components": {{"parameters": {{{params}}}}}}}"##
         )
     }
-    let started = cpu_time();
     assert_eq!(
         refused(&chain(100_000)),
         DocError::TooComplex { limit: 100_000 }
     );
-    let doc = read(&chain(99_999));
-    let took = cpu_since(started);
+    let (short, long) = (chain(9_999), chain(99_999));
+    let doc = read(&long);
     assert_eq!(doc.operations[0].params[0].name, "q");
-    // Both chains take about 0.3 s here; a check that scanned the chain at
-    // each step (about 10^10 comparisons) took 13 s.
-    assert!(
-        took < std::time::Duration::from_secs(3),
-        "took {took:?} (debug build)"
-    );
+    // Ten times the links are about ten times the work; a check that scanned
+    // the chain at each step (about 10^10 comparisons) took a hundred.
+    cpu_work::assert_at_most(40, || read(&short), || read(&long));
 }
 
 #[test]
@@ -1395,45 +1377,40 @@ fn a_raw_query_is_read_pair_by_pair_and_only_when_there_is_no_structured_one() {
     // th-252yix round 2: one anchored request whose raw URL holds 500,000
     // query pairs, with a structured `query: []` that wins, and 61 aliases
     // of it. The raw query is never split: 62 operations merged into one,
-    // no parameter, in about 17 ms here (the reader that split it made about
-    // 31,000,000 pairs and took 1.3 s).
-    let mut text = String::from(
-        "info: {name: c}\nitem:\n  - &r\n    request:\n      url:\n        raw: 'https://a.test/?",
-    );
-    text.push_str(&"x&".repeat(500_000));
-    text.push_str("'\n        query: []\n");
-    for _ in 0..61 {
-        text.push_str("  - *r\n");
-    }
+    // no parameter, for the work of a raw query as long that is one pair
+    // (the reader that split it made about 31,000,000 pairs and took 75
+    // times as long).
+    let aliased = |query: &str| {
+        let mut text = String::from(
+            "info: {name: c}\nitem:\n  - &r\n    request:\n      url:\n        raw: 'https://a.test/?",
+        );
+        text.push_str(query);
+        text.push_str("'\n        query: []\n");
+        for _ in 0..61 {
+            text.push_str("  - *r\n");
+        }
+        text
+    };
+    let (pairs, one_pair) = ("x&".repeat(500_000), "xx".repeat(500_000));
+    let text = aliased(&pairs);
     assert!(text.len() < 1_100_000);
-    let started = cpu_time();
     let doc = read(&text);
-    let took = cpu_since(started);
     assert_eq!(
         doc.operations.len(),
         1,
         "62 copies of one operation, merged"
     );
     assert_eq!(doc.operations[0].params.len(), 0);
-    assert!(
-        took < std::time::Duration::from_millis(300),
-        "took {took:?} (debug build)"
-    );
+    let plain = aliased(&one_pair);
+    cpu_work::assert_at_most(8, || read(&plain), || read(&text));
 
     // With no structured query the raw pairs are read in place, each counted
     // before anything of it is copied: refused at the 513th, not after
     // building 500,000.
-    let mut raw = String::from("https://a.test/?");
-    raw.push_str(&"x&".repeat(500_000));
-    let text =
-        format!(r#"{{"info": {{"name": "c"}}, "item": [{{"request": {{"url": "{raw}"}}}}]}}"#);
-    let started = cpu_time();
-    assert_eq!(refused(&text), DocError::TooManyParameters { limit: 512 });
-    let took = cpu_since(started);
-    assert!(
-        took < std::time::Duration::from_millis(300),
-        "took {took:?} (debug build)"
+    let text = format!(
+        r#"{{"info": {{"name": "c"}}, "item": [{{"request": {{"url": "https://a.test/?{pairs}"}}}}]}}"#
     );
+    assert_eq!(refused(&text), DocError::TooManyParameters { limit: 512 });
     // After the tree, the reader made only what 512 entries of `x` charge.
     let budget = budget::Budget::new(Limits::DEFAULT);
     let root = tree::json(&text, &budget).expect("json");

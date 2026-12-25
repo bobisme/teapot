@@ -149,6 +149,26 @@ impl Lab {
         assert_eq!(exit, 0, "{value:#}");
     }
 
+    /// Every lead's title and state, by title.
+    fn lead_states(&self) -> Vec<(String, String)> {
+        let (_, all) = self.json(&["leads", "list", "--state", "all"]);
+        let text = |lead: &Value, key: &str| lead[key].as_str().unwrap_or("").to_owned();
+        let rows = all["leads"]["rows"].as_array().expect("leads");
+        let mut rows: Vec<_> = rows
+            .iter()
+            .map(|l| (text(l, "title"), text(l, "state")))
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    fn lead_id(&self, title: &str) -> String {
+        let (_, all) = self.json(&["leads", "list", "--state", "all"]);
+        let rows = all["leads"]["rows"].as_array().expect("leads");
+        let row = rows.iter().find(|l| l["title"] == title);
+        row.expect("the lead")["id"].to_string()
+    }
+
     fn root(&self) -> &Path {
         &self.root
     }
@@ -568,6 +588,115 @@ fn leads_are_raised_once_and_a_repeat_gives_the_same_leads_and_bytes() {
     }
     let shown = serde_json::to_string(&second_leads).expect("json");
     assert_no_secret(&shown);
+}
+
+/// bn-20fd8: the leads of a wrong `--server` are judged again by the import
+/// that corrects it.
+#[test]
+fn an_import_with_another_server_closes_the_leads_that_no_longer_hold() {
+    let lab = Lab::new();
+    let doc = json!({
+        "openapi": "3.0.3",
+        "info": {"title": "Shop", "version": "1"},
+        "paths": {
+            "/orders": {"get": {"parameters": [
+                {"name": "page", "in": "query", "schema": {"type": "integer"}}
+            ]}},
+            "/v2/orders": {"get": {}}
+        }
+    });
+    let (wrong, right) = (format!("https://{API}"), format!("https://{API}/v2"));
+    lab.import("api.json", &doc, Some(&wrong));
+    write_flows(
+        lab.root(),
+        &[
+            https(API, b"GET", "/v2/orders?page=1"),
+            https(API, b"GET", "/v2/v2/orders?debug=1"),
+            https(API, b"GET", "/v2/admin"),
+            https(API, b"GET", "/v2/mine"),
+        ],
+    );
+    let diff = |leads: u64| {
+        let (exit, value) = lab.json(&["api", "diff"]);
+        assert_eq!(
+            (exit, &value["api"]["leads"]),
+            (0, &json!(leads)),
+            "{value:#}"
+        );
+    };
+    let expect = |rows: [(&str, &str); 4]| {
+        assert_eq!(
+            lab.lead_states(),
+            rows.map(|(t, s)| (t.to_owned(), s.to_owned()))
+        );
+    };
+    let (admin, mine, nested, page) = (
+        "Undocumented endpoint: GET /v2/admin",
+        "Undocumented endpoint: GET /v2/mine",
+        "Undocumented endpoint: GET /v2/v2/orders",
+        "Undocumented query parameter page on GET /v2/orders",
+    );
+    diff(4);
+    let (exit, value) = lab.json(&["leads", "dismiss", &lab.lead_id(mine), "--reason", "known"]);
+    assert_eq!(exit, 0, "{value:#}");
+    expect([
+        (admin, "open"),
+        (mine, "dismissed"),
+        (nested, "open"),
+        (page, "open"),
+    ]);
+
+    // The same server again judges nothing.
+    lab.import("api.json", &doc, Some(&wrong));
+    expect([
+        (admin, "open"),
+        (mine, "dismissed"),
+        (nested, "open"),
+        (page, "open"),
+    ]);
+
+    // Now `/v2/orders` takes `page` and `/v2/v2/orders` is described.
+    let file = lab
+        .tmp
+        .path()
+        .join("api.json")
+        .to_string_lossy()
+        .into_owned();
+    let (exit, value) = lab.json(&["api", "import", &file, "--server", &right]);
+    assert_eq!(
+        (exit, &value["api"]["leads_closed"]),
+        (0, &json!(2)),
+        "{value:#}"
+    );
+    expect([
+        (admin, "open"),
+        (mine, "dismissed"),
+        (nested, "dismissed"),
+        (page, "dismissed"),
+    ]);
+    let (_, shown) = lab.json(&["leads", "show", &lab.lead_id(page)]);
+    let text = shown.to_string();
+    assert!(text.contains("names this parameter now"), "{shown:#}");
+
+    // Another host altogether: only what a person judged keeps its state for
+    // good, and a comparison that finds a closed lead true opens it again.
+    lab.import("api.json", &doc, Some("https://elsewhere.example.test"));
+    expect([
+        (admin, "dismissed"),
+        (mine, "dismissed"),
+        (nested, "dismissed"),
+        (page, "dismissed"),
+    ]);
+    lab.import("api.json", &doc, Some(&wrong));
+    diff(4);
+    expect([
+        (admin, "open"),
+        (mine, "dismissed"),
+        (nested, "open"),
+        (page, "open"),
+    ]);
+    let (_, shown) = lab.json(&["leads", "show", &lab.lead_id(page)]);
+    assert!(!shown.to_string().contains("\"closed\""), "{shown:#}");
 }
 
 #[test]
