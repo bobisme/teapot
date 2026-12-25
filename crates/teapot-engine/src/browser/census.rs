@@ -1036,18 +1036,16 @@ mod tests {
     }
 
     /// A process tree under a test-owned root: each line on the root's
-    /// standard input starts one child, `r` a renderer (by its command line,
-    /// without a filter), `o` another process. Killed on drop.
+    /// standard input starts one child of that type: `renderer` (by its command
+    /// line, without a filter) or another process. Killed on drop.
     struct Tree(Child);
 
     impl Tree {
         fn new() -> Self {
-            let script = r#"while read kind; do
-  case "$kind" in
-    r) sh -c 'sleep 60; :' --type=renderer & ;;
-    o) sh -c 'sleep 60; :' --type=utility & ;;
-  esac
-done"#;
+            // The type is read, not written here: a child that has forked and
+            // not yet run `exec` still has the root's command line, and with
+            // the word in it would be a renderer.
+            let script = r#"while read kind; do sh -c 'sleep 60; :' "--type=$kind" & done"#;
             let child = Command::new("sh")
                 .arg("-c")
                 .arg(script)
@@ -1055,6 +1053,8 @@ done"#;
                 .process_group(0)
                 .spawn()
                 .expect("sh");
+            let root = fs::read(format!("/proc/{}/cmdline", child.id())).expect("cmdline");
+            assert!(!sandbox::is_renderer(&root), "the root is no renderer");
             Self(child)
         }
 
@@ -1147,12 +1147,12 @@ done"#;
         let mut tree = Tree::new();
         let census = RendererCensus::new(RendererReader::proc(), tree.pid());
         assert!(census.holds(true), "an empty tree holds");
-        tree.start("o");
+        tree.start("utility");
         tree.wait_for(1);
         assert!(census.holds(false), "a utility process holds");
         assert!(census.holds(true));
         assert!(!census.tripped());
-        tree.start("r");
+        tree.start("renderer");
         tree.wait_for_renderer();
         // bn-gwd3: the reading names the renderer it could not verify.
         let renderer = sandbox::renderers_in(Path::new("/proc"), tree.pid())[0].pid;
@@ -1171,8 +1171,8 @@ done"#;
     #[test]
     fn the_children_files_list_what_the_parent_links_list() {
         let mut tree = Tree::new();
-        tree.start("o");
-        tree.start("r");
+        tree.start("utility");
+        tree.start("renderer");
         // The root is this test's own child, so only its own processes are
         // under it; the readings are taken once the tree stands still.
         tree.wait_for_settled(2);
