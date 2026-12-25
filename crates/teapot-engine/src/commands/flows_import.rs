@@ -35,7 +35,6 @@ use teapot_core::flow::Flow;
 use teapot_store::budget::CaptureHandle;
 use teapot_store::import::har::{HarError, ImportLimits, ParsedHar};
 use teapot_store::import::{self, ImportError, Written};
-use teapot_store::lock::LockError;
 use teapot_store::project::ProjectDir;
 use time::OffsetDateTime;
 
@@ -252,10 +251,7 @@ fn import_error(error: &ImportError) -> CommandError {
                 .with_fix("teapot flows import ./capture.har --dry-run")
         }
         ImportError::BadTag(_) => CommandError::usage("invalid-tag", message),
-        ImportError::Lock(LockError::Held { .. }) => {
-            CommandError::system("engine-running", message).with_fix("teapot proxy stop")
-        }
-        ImportError::Lock(_) => CommandError::system("engine-lock", message),
+        ImportError::Lock(lock) => super::projects::lock_error(lock),
         ImportError::Start(_) => CommandError::system("writer-start-failed", message),
         _ => CommandError::system("import-failed", message).with_fix("teapot projects verify"),
     }

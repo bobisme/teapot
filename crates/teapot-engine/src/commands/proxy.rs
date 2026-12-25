@@ -813,6 +813,20 @@ pub fn holder_now(
     }
 }
 
+/// What to say when `holder` is a command at work on the project, not an
+/// engine (bn-292ew).
+pub(super) fn busy_with(dir: &ProjectDir, holder: &LockHolder) -> Option<CommandError> {
+    let holder = teapot_store::lock::Holder {
+        pid: holder.pid,
+        instance: holder.instance.clone(),
+    };
+    holder.command()?;
+    Some(super::projects::lock_error(&LockError::Held {
+        path: dir.lock_path(),
+        holder: Some(holder),
+    }))
+}
+
 fn answering_engine(
     dir: &ProjectDir,
     env: &Env,
@@ -950,6 +964,17 @@ fn find_engine_inner(
     let probe = || holder_now(dir, Some(&seen));
     let retry_until = deadline_after(config.start_grace);
     let retry_until = deadline.map_or(retry_until, |bound| bound.min(retry_until));
+    // bn-292ew: a command at work with no engine: there is no socket to find.
+    while let Some(holder) = probe().map_err(|e| lock_unreadable(&e))? {
+        let Some(busy) = busy_with(dir, &holder) else {
+            break;
+        };
+        let remaining = remaining_until(retry_until);
+        if remaining.is_zero() {
+            return Err(busy);
+        }
+        std::thread::sleep(config.retry.min(remaining));
+    }
     let key = loop {
         let Some(holder) = probe().map_err(|e| lock_unreadable(&e))? else {
             return Ok(None);
@@ -1408,6 +1433,12 @@ fn config_error(e: impl std::fmt::Display) -> CommandError {
 
 fn start_project_error(error: ProjectError) -> CommandError {
     match error {
+        ProjectError::Lock(
+            ref lock @ LockError::Held {
+                holder: Some(ref holder),
+                ..
+            },
+        ) if holder.command().is_some() => super::projects::lock_error(lock),
         ProjectError::Lock(LockError::Held { .. }) => CommandError::system(
             "engine-running",
             format!("{error}; it was started meanwhile"),

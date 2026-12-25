@@ -964,6 +964,10 @@ pub struct Launch {
     store: StoreWatch,
     report_file: File,
     notes: Vec<String>,
+    /// The pass file, its id and owner, and its window's end as read at the
+    /// start.
+    pass: PathBuf,
+    approval: (String, String),
     valid_until: OffsetDateTime,
     pass_digest: hallpass::Digest,
     clock: SharedClock,
@@ -1027,7 +1031,9 @@ impl Launch {
             store,
             report_file,
             notes,
+            pass: spec.pass.to_owned(),
             valid_until: loaded.pass.approval.valid_until,
+            approval: (loaded.pass.id, loaded.pass.approval.owner),
             pass_digest: loaded.digest,
             clock: SystemClock::shared(),
         })
@@ -1076,6 +1082,24 @@ impl Launch {
         self.run_and_read(|_| ()).map(|(finished, ())| finished)
     }
 
+    /// When the window ended for the engine: the earlier of the pass's end at
+    /// the start and now, as its gate has it (`Gate::window_end`). bn-2w81z:
+    /// the owner may have shortened it while the engine ran. A pass that
+    /// cannot be read any more says nothing of that, nor does another
+    /// approval (another id or owner), which the gate does not run under
+    /// (`gate::watch`, `pass-replaced`).
+    fn window_end(&self) -> OffsetDateTime {
+        hallpass::load(&self.pass)
+            .ok()
+            .filter(|now| {
+                let (id, owner) = &self.approval;
+                now.pass.id == *id && now.pass.approval.owner == *owner
+            })
+            .map_or(self.valid_until, |now| {
+                self.valid_until.min(now.pass.approval.valid_until)
+            })
+    }
+
     pub(crate) fn run_and_read<T>(
         self,
         read_inner: impl FnOnce(&Path) -> T,
@@ -1107,9 +1131,9 @@ impl Launch {
         };
         // The engine's own stop before the window ends (exit 4 once its
         // self-stop moment has passed) is a window end like playpen's.
-        let window_end = (self.clock.now_utc() + WINDOW_SLACK
-            >= self.valid_until - shutdown::SELF_STOP_LEAD)
-            .then_some(self.valid_until);
+        let until = self.window_end();
+        let window_end = (self.clock.now_utc() + WINDOW_SLACK >= until - shutdown::SELF_STOP_LEAD)
+            .then_some(until);
         let mut finished = translate(status, read, window_end)?;
         if let Some(line) = cleaned {
             finished.lines.push(line);
@@ -2347,6 +2371,40 @@ esac
             EngineLock::holder(&s.project.lock_path()).expect("holder"),
             None
         );
+    }
+
+    /// bn-2w81z: the owner shortens the pass while the engine runs, and the
+    /// engine ends itself with exit 4: that is the window's end. An exit 4
+    /// under a pass that goes on, is another one or is gone is not.
+    #[test]
+    fn a_pass_shortened_while_it_ran_is_a_window_end() {
+        let ran = r#"{"outcome":"ran","exit_code":4,"playpen_exit_status":4}"#;
+        let end = |edit: &dyn Fn(&str) -> Option<String>| {
+            let s = scratch();
+            let launch = launch(&s, stub(&s.dir, ran, 4));
+            let text = std::fs::read_to_string(&s.pass).expect("pass");
+            match edit(&text) {
+                Some(text) => std::fs::write(&s.pass, text).expect("edit in place"),
+                None => std::fs::remove_file(&s.pass).expect("remove"),
+            }
+            let finished = launch.run().expect("ran");
+            assert_eq!(finished.exit, Exit::Refused);
+            (finished.reason, finished.stop_reason)
+        };
+        let (start, short) = ("2099-01-01T00:00:00Z", "2021-01-01T00:00:00Z");
+        let shortened = |text: &str| text.replace(start, short);
+
+        let (reason, why) = end(&|text| Some(shortened(text)));
+        assert_eq!(reason, Some(PASS_WINDOW_ENDED));
+        assert!(why.is_some_and(|why| why.contains("2021-01-01")));
+        let longer = |text: &str| text.replace(start, "2100-01-01T00:00:00Z");
+        assert_eq!(end(&|text| Some(longer(text))), (None, None));
+        let other = |text: &str| shortened(text).replacen("id = \"t\"", "id = \"u\"", 1);
+        assert_eq!(end(&|text| Some(other(text))), (None, None));
+        // Review cr-3ru8im, th-nvml5q: another owner's approval too.
+        let owner = |text: &str| shortened(text).replacen("owner = \"o\"", "owner = \"x\"", 1);
+        assert_eq!(end(&|text| Some(owner(text))), (None, None));
+        assert_eq!(end(&|_| None), (None, None));
     }
 
     /// bn-2025i (review cr-ehlpb5): however a launch ends, it removes its

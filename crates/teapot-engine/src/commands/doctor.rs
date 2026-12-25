@@ -1215,6 +1215,9 @@ impl Check for EngineState {
             // WAL files, and `doctor` changes nothing.)
             return Outcome::ok("no engine runs for this project");
         };
+        if let Some(busy) = super::proxy::busy_with(&dir, &holder) {
+            return Outcome::warn(busy.message(), "teapot proxy status");
+        }
         // An engine runs, so the database is open in it and reading the
         // project ID leaves no new files.
         let key = open::open_read(&dir)

@@ -49,7 +49,6 @@ use teapot_store::blob::{BlobConfig, BlobError, BlobStore};
 use teapot_store::budget::GcError;
 use teapot_store::config::budget::BudgetConfig;
 use teapot_store::delete::{self, Collection, DELETE_MAX, DeleteError, DeleteReport};
-use teapot_store::lock::{EngineLock, LockError};
 use teapot_store::open::{self, OpenError};
 use teapot_store::query::{FlowReader, ListOptions};
 use teapot_store::selector::Selector;
@@ -57,7 +56,7 @@ use teapot_store::writer::WriterJobOutcome;
 
 use super::Offline;
 use super::flows::{Written, filter_error, open_reader, query_error, selector_error, written};
-use super::projects::{ProjectCtx, existing};
+use super::projects::{ProjectCtx, existing, lock_error};
 use crate::engine::EngineCtx;
 
 /// Pages of a filter's matches read before giving up; each page is up to
@@ -95,9 +94,7 @@ impl Writes for Offline {
         + 'static,
     ) -> impl Future<Output = Result<R, CommandError>> + Send {
         ready(existing(self).and_then(|dir| {
-            let lock =
-                EngineLock::acquire(&dir.lock_path(), &format!("flows-{}", std::process::id()))
-                    .map_err(|e| lock_error(&e))?;
+            let lock = dir.lock_offline("flows").map_err(|e| lock_error(&e))?;
             let mut conn = open::open_write(&dir, &lock).map_err(|e| open_error(&e))?;
             let mut store =
                 BlobStore::open(&dir, BlobConfig::default()).map_err(|e| blob_error(&e))?;
@@ -143,15 +140,6 @@ impl Writes for EngineCtx {
 }
 
 // ---- Errors -------------------------------------------------------------------
-
-fn lock_error(error: &LockError) -> CommandError {
-    match error {
-        LockError::Held { .. } => {
-            CommandError::system("engine-running", error.to_string()).with_fix("teapot proxy stop")
-        }
-        other => CommandError::system("engine-lock", other.to_string()),
-    }
-}
 
 fn open_error(error: &OpenError) -> CommandError {
     CommandError::system("project-unreadable", error.to_string()).with_fix("teapot projects verify")

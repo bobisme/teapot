@@ -484,6 +484,14 @@ impl Backend for Start {
     }
 }
 
+/// Something holds the project, or may, and no engine answers for it.
+const UNREACHED: [&str; 4] = [
+    teapot_engine::commands::projects::PROJECT_BUSY,
+    "project-held",
+    "lock-unreadable",
+    teapot_api::socket::protocol::reason::ENGINE_UNREACHABLE,
+];
+
 /// Chooses where `info` runs: the engine if one runs, otherwise `offline()`
 /// for commands that run offline.
 ///
@@ -497,8 +505,17 @@ pub fn select(
     engines: &dyn Engines,
     offline: impl FnOnce() -> Result<Box<dyn Backend>, CommandError>,
 ) -> Result<Box<dyn Backend>, CommandError> {
-    if let Some(engine) = engines.connect(project)? {
-        return Ok(engine);
+    match engines.connect(project) {
+        Ok(Some(engine)) => return Ok(engine),
+        Ok(None) => {}
+        // bn-292ew: `doctor` is the command to look with, and only reads: its
+        // `engine` check says what holds the project. Not for an engine on
+        // another host: this one's report would say nothing of it.
+        Err(error)
+            if info.name() == "doctor"
+                && engines.detached().is_some()
+                && UNREACHED.contains(&error.reason()) => {}
+        Err(error) => return Err(error),
     }
     // bn-gg3q: the spec's own refusal, which an offline registry gives too
     // (`Registry::register_engine_only`). bn-18t3t: the one mark that says a

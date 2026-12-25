@@ -56,13 +56,12 @@ use teapot_core::api_doc::{self, ApiDoc, DocError, Limits, Options};
 use teapot_store::annotate::Connection;
 use teapot_store::api_docs::{self, Import, SourceKind};
 use teapot_store::budget::GcError;
-use teapot_store::lock::{EngineLock, LockError};
 use teapot_store::open;
 use time::OffsetDateTime;
 
 use super::Offline;
 use super::flows_import::on_thread;
-use super::projects::{ProjectCtx, existing};
+use super::projects::{ProjectCtx, existing, lock_error};
 use crate::api_fetch::{self, Kind, Target};
 use crate::clock::{Clock as _, SystemClock};
 use crate::engine::EngineCtx;
@@ -120,15 +119,6 @@ fn read_error(path: &str, why: &str) -> CommandError {
         format!("cannot read `{}`: {why}", clipped_for_record(path, 256)),
     )
     .with_fix("teapot api import ./openapi.yaml --dry-run")
-}
-
-fn lock_error(error: &LockError) -> CommandError {
-    match error {
-        LockError::Held { .. } => {
-            CommandError::system("engine-running", error.to_string()).with_fix("teapot proxy stop")
-        }
-        other => CommandError::system("engine-lock", other.to_string()),
-    }
 }
 
 fn store_error(error: &impl std::fmt::Display) -> CommandError {
@@ -544,11 +534,7 @@ fn offline(ctx: &Offline, args: ApiImportArgs) -> Result<Reply<ApiImported>, Com
         let conn = open::open_read(&dir).map_err(|e| super::findings::open_error(&e))?;
         parsed.dry_run(&conn)?
     } else {
-        let lock = EngineLock::acquire(
-            &dir.lock_path(),
-            &format!("api-import-{}", std::process::id()),
-        )
-        .map_err(|e| lock_error(&e))?;
+        let lock = dir.lock_offline("api-import").map_err(|e| lock_error(&e))?;
         let mut conn =
             open::open_write(&dir, &lock).map_err(|e| super::findings::open_error(&e))?;
         parsed.store(&mut conn, nanos(SystemClock::shared().now_utc()))?

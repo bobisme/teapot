@@ -71,14 +71,13 @@ use teapot_store::annotate::Connection;
 use teapot_store::budget::GcError;
 use teapot_store::config::sessions::{DeclareError, DeclareKeys, Declared, Sessions, declare_keys};
 use teapot_store::config::{Config, ConfigError, ConfigLock, SECTIONS};
-use teapot_store::lock::{EngineLock, LockError};
 use teapot_store::open::{self, OpenError};
 use teapot_store::sessions::{self as store, SessionStoreError};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::Offline;
-use super::projects::{ProjectCtx, existing};
+use super::projects::{ProjectCtx, existing, lock_error};
 use crate::clock::{SharedClock, SystemClock};
 use crate::engine::EngineCtx;
 use crate::macros::record::{NewCookie, NewSecret};
@@ -223,11 +222,7 @@ impl SessionHost for Offline {
         job: impl FnOnce(&mut Connection) -> R + Send + 'static,
     ) -> Result<R, CommandError> {
         let dir = existing(self)?;
-        let lock = EngineLock::acquire(
-            &dir.lock_path(),
-            &format!("sessions-{}", std::process::id()),
-        )
-        .map_err(|e| lock_error(&e))?;
+        let lock = dir.lock_offline("sessions").map_err(|e| lock_error(&e))?;
         let mut conn = open::open_write(&dir, &lock).map_err(|e| open_error(&e))?;
         Ok(job(&mut conn))
     }
@@ -307,15 +302,6 @@ impl SessionHost for EngineCtx {
 }
 
 // ---- Errors ---------------------------------------------------------------------
-
-fn lock_error(error: &LockError) -> CommandError {
-    match error {
-        LockError::Held { .. } => {
-            CommandError::system("engine-running", error.to_string()).with_fix("teapot proxy stop")
-        }
-        other => CommandError::system("engine-lock", other.to_string()),
-    }
-}
 
 fn open_error(error: &OpenError) -> CommandError {
     CommandError::system("project-unreadable", error.to_string()).with_fix("teapot projects verify")

@@ -81,7 +81,6 @@ pub const SURFACE: Surface = Surface {
         ("teapot findings list", 0),
         ("teapot findings list --help", 0),
         ("teapot projects verify", 0),
-        ("teapot proxy stop", 0),
     ],
     printed_templates: &[
         ("teapot findings show {}", "teapot/tests/cli/findings.rs"),

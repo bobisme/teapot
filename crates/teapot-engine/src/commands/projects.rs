@@ -209,14 +209,22 @@ pub(crate) fn project_error(error: ProjectError) -> CommandError {
     }
 }
 
-fn lock_error(error: &LockError) -> CommandError {
+/// The error of a command that could not take the project.
+pub(super) fn lock_error(error: &LockError) -> CommandError {
     match error {
+        LockError::Held {
+            holder: Some(holder),
+            ..
+        } if holder.command().is_some() => CommandError::system(PROJECT_BUSY, error.to_string()),
         LockError::Held { .. } => {
             CommandError::system("engine-running", error.to_string()).with_fix("teapot proxy stop")
         }
         other => CommandError::system("engine-lock", other.to_string()),
     }
 }
+
+/// bn-292ew: a teapot command writes to the project, and no engine runs.
+pub const PROJECT_BUSY: &str = "project-busy";
 
 fn no_project(dir: &ProjectDir) -> CommandError {
     CommandError::usage(
@@ -510,6 +518,7 @@ fn show(ctx: &impl ProjectCtx) -> Result<Reply<ProjectInfo>, CommandError> {
             EngineLock::holder(&dir.lock_path())
                 .ok()
                 .flatten()
+                .filter(|h| h.command().is_none())
                 .map(|h| h.pid)
         },
         flows: 0,
@@ -588,15 +597,7 @@ fn remove(
         }));
     }
     // Held while the directory goes, so no engine can start in it meanwhile.
-    let _lock = EngineLock::acquire(&dir.lock_path(), &format!("remove-{}", std::process::id()))
-        .map_err(|e| lock_error(&e))?;
-    // bn-3n727: an engine may run though its lock file is gone.
-    if dir.root_held().map_err(|e| lock_error(&e))? {
-        return Err(lock_error(&LockError::Held {
-            path: dir.lock_path(),
-            holder: None,
-        }));
-    }
+    let _lock = dir.lock_offline("remove").map_err(|e| lock_error(&e))?;
     fs::remove_dir_all(store)
         .map_err(|e| CommandError::system("remove-failed", format!("{}: {e}", store.display())))?;
     Ok(Reply::new(result).next("teapot projects init"))
@@ -829,8 +830,7 @@ impl AuditSink for ProjectAudit {
                 dir.root().display()
             )));
         }
-        let lock = EngineLock::acquire(&dir.lock_path(), &format!("audit-{}", std::process::id()))
-            .map_err(|e| fail(e.to_string()))?;
+        let lock = dir.lock_offline("audit").map_err(|e| fail(e.to_string()))?;
         let conn = open::open_write(&dir, &lock).map_err(|e| fail(e.to_string()))?;
         audit::insert(&conn, &event_of(record)).map_err(|e| fail(e.to_string()))?;
         Ok(())

@@ -52,15 +52,43 @@ pub struct Holder {
     pub instance: String,
 }
 
+impl Holder {
+    /// The command that holds the project for a write of its own, with no
+    /// engine (`ProjectDir::lock_offline`); `None` for an engine. Such a
+    /// record's instance is the command's word and this very pid, which no
+    /// engine's is.
+    #[must_use]
+    pub fn command(&self) -> Option<&str> {
+        self.instance
+            .strip_suffix(&self.pid.to_string())
+            .and_then(|word| word.strip_suffix('-'))
+            .filter(|word| !word.is_empty())
+    }
+}
+
+/// Who holds the project, for people.
+fn held_words(holder: Option<&Holder>) -> String {
+    let Some(h) = holder else {
+        return "another teapot engine or command holds this project (holder unknown)".to_owned();
+    };
+    let Some(word) = h.command() else {
+        return format!(
+            "another teapot engine is running for this project (pid {}, instance {})",
+            h.pid, h.instance
+        );
+    };
+    format!(
+        "another teapot command ({word}, pid {}) is at work on this project, and no engine runs; try again when it has ended",
+        h.pid
+    )
+}
+
 /// The engine lock could not be taken.
 #[derive(Debug, thiserror::Error)]
 pub enum LockError {
     /// Another engine holds the lock. `holder` is what it wrote in the lock
     /// file; `None` when the file was unreadable or not yet written.
-    #[error("another teapot engine is running for this project ({})",
-        holder.as_ref().map_or_else(
-            || "holder unknown".to_owned(),
-            |h| format!("pid {}, instance {}", h.pid, h.instance)))]
+    #[error("{}", held_words(holder.as_ref()))]
     Held {
         /// The lock file.
         path: PathBuf,

@@ -23,7 +23,7 @@ use time::OffsetDateTime;
 
 use self::har::{HarError, ImportLimits, ParsedHar};
 use crate::blob::BlobConfig;
-use crate::lock::{EngineLock, LockError};
+use crate::lock::LockError;
 use crate::project::ProjectDir;
 use crate::queue::{MarkState, Sender};
 use crate::record::{
@@ -216,7 +216,7 @@ pub fn write_offline(
     for tag in tags {
         check_tag(tag)?;
     }
-    let lock = EngineLock::acquire(&dir.lock_path(), &format!("import-{}", std::process::id()))?;
+    let lock = dir.lock_offline("import")?;
     let writer = Writer::start(dir, &lock, WriterConfig::default(), BlobConfig::default())?;
     let sender = writer.sender();
     let probe = || {

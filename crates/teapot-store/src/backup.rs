@@ -77,7 +77,7 @@ use teapot_core::flow::BodyHash;
 use crate::blob::{
     BlobConfig, BlobError, BlobStore, GcReport, Opened, Verify, open_no_follow, split_hex,
 };
-use crate::lock::{EngineLock, LockError};
+use crate::lock::LockError;
 use crate::open::{self, OpenError};
 use crate::progress::step;
 use crate::project::{ProjectDir, STORE_DIR};
@@ -336,7 +336,7 @@ pub fn backup_offline(
     dest: &Path,
     progress: &mut dyn FnMut(&Progress),
 ) -> Result<BackupReport, BackupError> {
-    let _lock = EngineLock::acquire(&project.lock_path(), "backup")?;
+    let _lock = project.lock_offline("backup")?;
     backup(project, dest, &GcGate::new(), progress)
 }
 

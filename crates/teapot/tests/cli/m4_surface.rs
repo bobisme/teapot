@@ -1173,7 +1173,7 @@ const M4_SOURCES: &[&str] = &[
 
 /// The printed lines with no variable part, and the exit each makes run as
 /// printed in a project with an engine, a session alice and a recording
-/// (in this order; `proxy stop` last).
+/// (in this order).
 const PRINTED_AS_IS: &[(&str, i32)] = &[
     ("teapot authz compare --help", 0),
     ("teapot authz compare --sessions anon --dry-run", 0),
@@ -1217,7 +1217,6 @@ const PRINTED_AS_IS: &[(&str, i32)] = &[
     ("teapot sessions use --none", 0),
     ("teapot sitemap show", 0),
     ("teapot sitemap show --help", 0),
-    ("teapot proxy stop", 0),
 ];
 
 /// The printed lines with a variable part (`{}`: a name, an ID, a host),

@@ -815,11 +815,14 @@ fn real_playpen_revocation_stops_the_engine_with_the_reason() {
 #[ignore = "needs a real playpen and user namespaces; run by just enforce-tests"]
 fn real_playpen_window_end_teapot_stops_itself_first() {
     require_lab();
-    // Enough for start-up on a slow machine; the self-stop is at -2 s.
-    let until = OffsetDateTime::now_utc() + time::Duration::seconds(12);
-    let mut lab = Lab::start("window", "wait", until);
+    // The owner shortens the pass once the engine runs, so no start-up races
+    // the window (bn-2w81z). The engine reads the edit within a few seconds,
+    // well before its self-stop at -2 s.
+    let mut lab = Lab::start("window", "wait", hour());
     let dir = lab.dir.clone();
     lab.wait_for("engine.ready");
+    let until = OffsetDateTime::now_utc() + time::Duration::seconds(12);
+    write_pass(&lab.dir, until, false);
     let result = lab.finish();
     let stopped: Value = serde_json::from_str(
         &std::fs::read_to_string(dir.join("engine.stopped")).expect("engine.stopped"),

@@ -163,13 +163,7 @@ impl ProjectDir {
     pub fn root_held(&self) -> Result<bool, LockError> {
         let probe = || {
             // `O_DIRECTORY`: a FIFO here must not make this wait.
-            let flags = (rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC)
-                .bits()
-                .cast_signed();
-            let root = OpenOptions::new()
-                .read(true)
-                .custom_flags(flags)
-                .open(&self.root)?;
+            let root = directory_options().open(&self.root)?;
             match root.try_lock_shared() {
                 Ok(()) => root.unlock().map(|()| false),
                 Err(TryLockError::WouldBlock) => Ok(true),
@@ -190,6 +184,63 @@ impl ProjectDir {
                 source,
             }),
         }
+    }
+
+    /// Takes the project for a command that writes while no engine runs,
+    /// `who` with this process's pid in its record ([`Holder::command`]).
+    ///
+    /// bn-292ew: the returned lock holds the project directory's lock too, as
+    /// an engine's does, so no engine starts beside the command when its lock
+    /// file is taken away. Nothing of the layout is made.
+    ///
+    /// # Errors
+    ///
+    /// [`LockError::Held`] when something holds either lock; otherwise as
+    /// [`EngineLock::acquire`] and [`ProjectDir::root_held`].
+    ///
+    /// [`Holder::command`]: crate::lock::Holder::command
+    pub fn lock_offline(&self, who: &str) -> Result<EngineLock, LockError> {
+        self.refuse_held()?;
+        let instance = format!("{who}-{}", std::process::id());
+        let lock = EngineLock::acquire(&self.lock_path(), &instance)?;
+        let held = || LockError::Held {
+            path: self.lock_path(),
+            holder: None,
+        };
+        let failed = |source| LockError::Io {
+            path: self.root.clone(),
+            source,
+        };
+        let root = directory_options().open(&self.root).map_err(failed)?;
+        match lock_root(&root, || std::thread::sleep(HELD_RETRY_DELAY)) {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(held()),
+            Err(TryLockError::Error(e)) => return Err(failed(e)),
+        }
+        // Another lock file may have come in its place before that.
+        if !lock.matches_path(&self.lock_path())? {
+            return Err(held());
+        }
+        Ok(lock.with_locked_root(Arc::new(root)))
+    }
+
+    /// Refuses a project directory that something holds, before anything is
+    /// made in it: a lock file made in a store that is being removed, or
+    /// beside an engine that lost its own, would name the wrong holder.
+    fn refuse_held(&self) -> Result<(), LockError> {
+        for _ in 0..HELD_RETRIES {
+            if !self.root_held()? {
+                return Ok(());
+            }
+            std::thread::sleep(HELD_RETRY_DELAY);
+        }
+        if !self.root_held()? {
+            return Ok(());
+        }
+        Err(LockError::Held {
+            path: self.lock_path(),
+            holder: EngineLock::holder(&self.lock_path()).ok().flatten(),
+        })
     }
 
     /// Starts the engine's hold on the project: takes the engine lock
@@ -230,13 +281,10 @@ impl ProjectDir {
             .map_err(|e| io_error(&self.root, e))?;
         if self.store.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             check_owned(&self.store)?;
-        } else if self.root_held()? {
-            // bn-2025i: an engine whose store was taken away still holds the
-            // project: leave no new store with only a lock file in it.
-            return Err(ProjectError::Changed {
-                path: self.root.clone(),
-            });
         }
+        // bn-2025i: also for an engine whose store was taken away: leave no
+        // new store with only a lock file in it.
+        self.refuse_held()?;
         make_private_dir(&self.store)?;
         let lock = EngineLock::acquire(&self.lock_path(), instance)?;
         let root_dir = open_directory_following(&self.root)?;
@@ -1027,9 +1075,10 @@ fn lock_namespace(
             let root = Arc::new(root);
             Ok((lock.with_locked_root(Arc::clone(&root)), root))
         }
-        Err(TryLockError::WouldBlock) => Err(ProjectError::Changed {
-            path: path.to_owned(),
-        }),
+        Err(TryLockError::WouldBlock) => Err(ProjectError::Lock(LockError::Held {
+            path: lock.path().to_owned(),
+            holder: None,
+        })),
         Err(TryLockError::Error(error)) => Err(io_error(path, error)),
     }
 }
@@ -1061,14 +1110,19 @@ fn open_directory(path: &Path) -> Result<File, ProjectError> {
 }
 
 fn open_directory_following(path: &Path) -> Result<File, ProjectError> {
+    directory_options()
+        .open(path)
+        .map_err(|e| io_error(path, e))
+}
+
+/// Opens a directory only, following a link to it.
+fn directory_options() -> OpenOptions {
     let flags = (rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC)
         .bits()
         .cast_signed();
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(flags)
-        .open(path)
-        .map_err(|e| io_error(path, e))
+    let mut options = OpenOptions::new();
+    options.read(true).custom_flags(flags);
+    options
 }
 
 /// `dir` by its handle: good while `dir` is open.
@@ -1376,6 +1430,90 @@ mod tests {
         );
     }
 
+    /// bn-292ew: an engine that lost its lock file still keeps an offline
+    /// writer out, and the writer leaves nothing locked.
+    #[test]
+    fn an_offline_writer_is_kept_out_by_an_engine_without_its_lock_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ProjectDir::new(tmp.path().join("p"));
+        let engine = dir.acquire("engine").expect("acquire");
+        std::fs::remove_file(dir.lock_path()).expect("the lock file");
+        for _ in 0..2 {
+            let refused = dir.lock_offline("test").expect_err("an engine runs");
+            assert!(
+                matches!(refused, LockError::Held { holder: None, .. }),
+                "{refused}"
+            );
+        }
+        drop(engine);
+        let lock = dir.lock_offline("test").expect("free");
+        assert_eq!(
+            lock.holder_info().instance,
+            format!("test-{}", std::process::id())
+        );
+        assert!(dir.acquire("engine").is_err(), "none starts meanwhile");
+    }
+
+    /// bn-292ew (review cr-3ru8im, th-1kbpn6): an offline writer keeps the
+    /// project for as long as it works, whatever becomes of its lock file, and
+    /// nothing is made in the store it may be removing.
+    #[test]
+    fn an_offline_writer_keeps_the_project_without_its_lock_file() {
+        for replaced in [false, true] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let dir = ProjectDir::new(tmp.path().join("p"));
+            drop(dir.acquire("engine").expect("a project"));
+            let writer = dir.lock_offline("import").expect("free");
+            fs::remove_file(dir.lock_path()).expect("unlink");
+            if replaced {
+                fs::write(dir.lock_path(), "").expect("another lock file");
+            }
+            let engine = dir.acquire("engine").expect_err("an engine beside it");
+            assert!(
+                matches!(engine, ProjectError::Lock(LockError::Held { .. })),
+                "{engine}"
+            );
+            let other = dir.lock_offline("flows").expect_err("a second writer");
+            assert!(matches!(other, LockError::Held { .. }), "{other}");
+            assert!(dir.root_held().expect("held"));
+            assert_eq!(dir.lock_path().exists(), replaced, "a lock file was made");
+            drop(writer);
+            assert!(!dir.root_held().expect("free"));
+            dir.acquire("engine").expect("after the writer");
+        }
+    }
+
+    /// bn-292ew: who holds the project is said as what it is.
+    #[test]
+    fn a_held_project_names_a_command_or_an_engine() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ProjectDir::new(tmp.path().join("p"));
+        let engine = dir.acquire("3f9c-1").expect("a project");
+        let said = |dir: &ProjectDir| dir.lock_offline("flows").expect_err("held").to_string();
+        assert!(said(&dir).contains("teapot engine is running"));
+        drop(engine);
+        let writer = dir.lock_offline("api-import").expect("free");
+        let words = said(&dir);
+        let pid = std::process::id();
+        assert!(
+            words.contains(&format!("command (api-import, pid {pid})")),
+            "{words}"
+        );
+        assert!(words.contains("no engine runs"), "{words}");
+        let start = dir.acquire("engine").expect_err("held").to_string();
+        assert_eq!(start, words);
+        drop(writer);
+    }
+
+    /// bn-292ew: two that only look do not take each other for a holder.
+    #[test]
+    fn probes_of_the_root_lock_do_not_see_each_other() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let probe = File::open(tmp.path()).expect("probe");
+        probe.lock_shared().expect("a probe's lock");
+        assert!(!ProjectDir::new(tmp.path()).root_held().expect("free"));
+    }
+
     /// bn-3n727: a probe that holds the directory lock as an engine starts
     /// does not fail the start; a lock that stays is reported.
     #[test]
@@ -1494,7 +1632,7 @@ mod tests {
         fs::rename(dir.store(), tmp.path().join("moved")).expect("take");
         assert!(matches!(
             dir.acquire("two"),
-            Err(ProjectError::Changed { .. })
+            Err(ProjectError::Lock(LockError::Held { holder: None, .. }))
         ));
         assert!(!dir.store().exists());
     }
@@ -1670,7 +1808,7 @@ mod tests {
                     .acquire("contender")
                     .expect_err("root namespace reservation excludes contender");
                 assert!(
-                    matches!(contender, ProjectError::Changed { .. }),
+                    matches!(contender, ProjectError::Lock(LockError::Held { .. })),
                     "{contender}"
                 );
                 Ok(())

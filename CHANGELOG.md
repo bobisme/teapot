@@ -22,6 +22,9 @@ x86_64 with glibc. Commands and file formats may change before 1.0.
   counts the reasons in `skipped_reasons` (bn-1u63l).
 - `flows replay --as-sent` no longer repeats a raw send that timed out and
   whose announced body is not stored (bn-92d4e).
+- While a command writes to a project with no engine (an import, a backup), other
+  commands and `proxy start` fail with the reason `project-busy` and name it.
+  Before, they said that an engine was running (bn-292ew).
 
 ## 0.2.1
 

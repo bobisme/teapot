@@ -1737,6 +1737,65 @@ fn changes_reach_an_engine_without_its_lock_file() {
     world.assert_no_leftovers();
 }
 
+/// bn-292ew: `doctor` prints its whole report, with the failed `engine`
+/// check, for a project it cannot reach the holder of.
+fn doctor_reports_the_holder(world: &World) {
+    let out = world.run(&["doctor", "--json"]);
+    assert_eq!(code(&out), 3, "{}{}", stdout(&out), stderr(&out));
+    let report: Value = serde_json::from_str(stdout(&out).trim()).expect("JSON");
+    let checks = report["checks"].as_array().expect("checks");
+    assert!(checks.len() > 5, "{report:#}");
+    let engine = (checks.iter())
+        .find(|check| check["id"] == "engine")
+        .expect("the engine check");
+    assert_eq!(engine["status"], "fail", "{report:#}");
+    assert!(
+        engine.to_string().contains("something holds this project"),
+        "{engine:#}"
+    );
+}
+
+/// bn-292ew (review cr-3ru8im, th-1kbpn6): while a command writes with no
+/// engine, another one and a start say which command it is, and never that an
+/// engine runs; without its lock file no engine starts beside it either.
+#[test]
+fn a_command_at_work_on_the_project_is_named_and_keeps_an_engine_out() {
+    let world = World::new();
+    assert_eq!(world.json(&["projects", "init"]).0, 0);
+    let writer = world.dir().lock_offline("import").expect("free");
+    let start = ["proxy", "start", "--detach", "--listen", "127.0.0.1:0"];
+    for args in [
+        &start[..],
+        &["flows", "list"],
+        &["scope", "add", "127.0.0.1"],
+    ] {
+        let (exit, error) = world.json(args);
+        assert_eq!(exit, 2, "{args:?}: {error:#}");
+        assert_eq!(
+            error["error"]["reason"], "project-busy",
+            "{args:?}: {error:#}"
+        );
+        let message = error["error"]["message"].as_str().expect("a message");
+        assert!(message.contains("command (import, pid"), "{message}");
+        assert!(message.contains("no engine runs"), "{message}");
+    }
+    let out = world.run(&["doctor", "--json"]);
+    assert!(
+        stdout(&out).contains("command (import, pid"),
+        "{}",
+        stdout(&out)
+    );
+
+    take_lock_file(&world, false);
+    let (exit, error) = world.json(&start);
+    assert_eq!(exit, 2, "{error:#}");
+    assert_eq!(error["error"]["reason"], "project-held", "{error:#}");
+    assert!(!world.dir().lock_path().exists(), "a lock file was made");
+    drop(writer);
+    assert_eq!(world.json(&["scope", "add", "127.0.0.1"]).0, 0);
+    world.assert_no_leftovers();
+}
+
 /// bn-3n727: a project that something holds and nothing answers for is never
 /// "not running": every command fails, `teapot stop` first of all.
 #[test]
@@ -1757,7 +1816,7 @@ fn a_held_project_that_cannot_be_reached_fails_loudly() {
     held(&["proxy", "status"]);
     held(&["proxy", "stop"]);
     held(&["projects", "remove", "--yes"]);
-    held(&["doctor"]);
+    doctor_reports_the_holder(&world);
     // The project ID is gone too. The engine is suspended: it would end
     // itself (bn-2025i).
     let pid = engine["pid"].as_u64().expect("pid").to_string();
@@ -1765,7 +1824,7 @@ fn a_held_project_that_cannot_be_reached_fails_loudly() {
     assert!(suspended.expect("kill").success());
     fs::rename(world.dir().store(), world.root().join("moved")).expect("rename");
     held(&["stop"]);
-    held(&["doctor"]);
+    doctor_reports_the_holder(&world);
     teapot_test_support::procs::kill_mentioning(world.root());
     world.assert_no_leftovers();
 }
@@ -1813,10 +1872,9 @@ fn a_held_project_is_not_mistaken_for_its_running_copy() {
     let root = fs::File::open(world.project()).expect("root");
     root.lock().expect("held by something else");
 
-    let commands: [&[&str]; 6] = [
+    let commands: [&[&str]; 5] = [
         &["scope", "add", "127.0.0.1"],
         &["projects", "show"],
-        &["doctor"],
         &["proxy", "status"],
         &["proxy", "stop"],
         &["stop"],

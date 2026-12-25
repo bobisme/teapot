@@ -860,3 +860,47 @@ fn units_left_in_a_moved_project_are_found_by_its_next_engine() {
     assert_eq!(read(&now), unused);
     assert_eq!(read(&rig.base.join("p/passes")), 0);
 }
+
+/// bn-b6wxg: with no engine, `jobs lookup` and `requests lookup` read the
+/// pass at the path recorded with the charge, which may be a copy at a moved
+/// project's old place. hallpass's witness decides what they believe: a copy
+/// that holds every charge answers as the project's own ledger does, and one
+/// that is behind answers nothing, not even for a charge it holds.
+#[test]
+fn a_lookup_at_the_old_path_believes_a_copy_only_while_it_holds_every_charge() {
+    use super::evidence::Evidence;
+    let rig = Rig::new("passes", |_| {});
+    rig.meter().debit("before", "t", None).expect("a debit");
+    let recorded = rig.base.join("p/passes").join(FILE);
+    let now = rig.move_away(true);
+    let spender = StateDirSpender(state(&rig.base));
+    let receipts = Evidence::Local(&spender);
+    let look = |path: &Path, reference: &str| {
+        let pass = receipts.load(path).expect("the pass loads");
+        assert_eq!(pass.id(), "moved");
+        let debits = receipts.ledger(&pass).map(|ledger| ledger.debits.len());
+        let found = receipts.receipt(&pass, reference);
+        (
+            debits.ok(),
+            found.ok().map(|found| format!("{:?}", found.matches)),
+        )
+    };
+
+    let copy = look(&recorded, "before");
+    assert!(
+        copy.0.is_some_and(|n| n > 0) && copy.1.is_some(),
+        "{copy:?}"
+    );
+    assert_eq!(copy, look(&now.join(FILE), "before"), "not behind");
+
+    rig.meter().debit("after", "t", None).expect("a debit");
+    for reference in ["before", "after"] {
+        assert_eq!(look(&recorded, reference), (None, None), "{reference}");
+        let own = look(&now.join(FILE), reference);
+        assert!(own.0.is_some() && own.1.is_some(), "{reference}: {own:?}");
+    }
+
+    // Nothing is left there.
+    fs::remove_dir_all(rig.base.join("p")).expect("remove the copy");
+    assert!(receipts.load(&recorded).is_err());
+}

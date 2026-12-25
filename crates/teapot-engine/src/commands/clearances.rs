@@ -10,7 +10,7 @@ use teapot_api::commands::clearances::{
 };
 use teapot_api::registry::{ArgClass, CommandError, CommandLine, Handler, NoArgs, Reply};
 use teapot_core::session::Clearance;
-use teapot_store::lock::{EngineLock, LockError};
+use teapot_store::lock::LockError;
 use teapot_store::open::{self, OpenError};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -32,9 +32,11 @@ fn host(raw: &str) -> Result<String, CommandError> {
 
 fn lock_error(error: &LockError) -> CommandError {
     match error {
-        LockError::Held { .. } => CommandError::system("engine-running", error.to_string())
-            .with_fix("retry the command so it is sent to the running engine"),
-        other => CommandError::system("engine-lock", other.to_string()),
+        LockError::Held { holder, .. } if holder.as_ref().is_none_or(|h| h.command().is_none()) => {
+            CommandError::system("engine-running", error.to_string())
+                .with_fix("retry the command so it is sent to the running engine")
+        }
+        other => super::projects::lock_error(other),
     }
 }
 
@@ -205,11 +207,9 @@ impl Handler<Offline> for ClearancesDrop {
         ready((|| {
             let host = host(&args.host)?;
             let dir = existing(ctx)?;
-            let lock = EngineLock::acquire(
-                &dir.lock_path(),
-                &format!("clearances-{}", std::process::id()),
-            )
-            .map_err(|error| lock_error(&error))?;
+            let lock = dir
+                .lock_offline("clearances")
+                .map_err(|error| lock_error(&error))?;
             let conn = open::open_write(&dir, &lock).map_err(|error| open_error(&error))?;
             let dropped = teapot_store::clearances::revoke(&conn, &host)
                 .map_err(|error| CommandError::system("store-error", error.to_string()))?;

@@ -56,13 +56,12 @@ use teapot_store::annotate::Connection;
 use teapot_store::budget::GcError;
 use teapot_store::export::redact::{MASK, Redactor};
 use teapot_store::findings::{self as store, EvidenceRow, FindingError, FindingQuery, FindingRow};
-use teapot_store::lock::{EngineLock, LockError};
 use teapot_store::open::{self, OpenError};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::Offline;
-use super::projects::{ProjectCtx, existing};
+use super::projects::{ProjectCtx, existing, lock_error};
 use super::snapshot;
 use crate::clock::{SharedClock, SystemClock};
 use crate::engine::EngineCtx;
@@ -103,11 +102,7 @@ impl FindingsHost for Offline {
         job: impl FnOnce(&mut Connection) -> Result<(R, bool), CommandError> + Send + 'static,
     ) -> impl Future<Output = Result<R, CommandError>> + Send {
         ready(existing(self).and_then(|dir| {
-            let lock = EngineLock::acquire(
-                &dir.lock_path(),
-                &format!("findings-{}", std::process::id()),
-            )
-            .map_err(|e| lock_error(&e))?;
+            let lock = dir.lock_offline("findings").map_err(|e| lock_error(&e))?;
             let mut conn = open::open_write(&dir, &lock).map_err(|e| open_error(&e))?;
             job(&mut conn).map(|(out, _)| out)
         }))
@@ -151,15 +146,6 @@ impl FindingsHost for EngineCtx {
 }
 
 // ---- Errors ---------------------------------------------------------------------
-
-fn lock_error(error: &LockError) -> CommandError {
-    match error {
-        LockError::Held { .. } => {
-            CommandError::system("engine-running", error.to_string()).with_fix("teapot proxy stop")
-        }
-        other => CommandError::system("engine-lock", other.to_string()),
-    }
-}
 
 pub(crate) fn open_error(error: &OpenError) -> CommandError {
     CommandError::system("project-unreadable", error.to_string()).with_fix("teapot projects verify")
