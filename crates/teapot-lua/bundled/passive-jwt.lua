@@ -162,11 +162,9 @@ local function tokens(flow)
     end
     local body = resp.body
     if type(body) == "string" and #body > 0 then
-      if #body > MAX_BODY then
-        -- A cut always notes: unread bytes may hold (or cut) a token.
-        view:note("read-cut")
-        body = body:sub(1, MAX_BODY)
-      end
+      -- A cut always notes: unread bytes may hold a token. One cut in its
+      -- signature is judged: its header and claims are whole.
+      body = view:cut(body, MAX_BODY)
       for _, entry in ipairs(found_in(body, view, 64)) do
         local name = field_of(body, entry.start)
         if name then add("body", "response-body:" .. clean(name:lower(), 60), entry) end

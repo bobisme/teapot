@@ -18,8 +18,9 @@ use std::time::Duration;
 
 use teapot_core::flow::connection::Scheme;
 use teapot_core::flow::{
-    Annotations, ConnectionFacts, Destination, Flow, FlowId, FlowState, Headers, HttpVersion,
-    Origin, Provenance, Request, RequestLine, Response, StatusLine, Timing, WireBytes,
+    Annotations, Body, Completeness, ConnectionFacts, Destination, Flow, FlowId, FlowState,
+    Headers, HttpVersion, Origin, Provenance, Request, RequestLine, Response, StatusLine, Timing,
+    WireBytes,
 };
 
 use super::*;
@@ -102,9 +103,11 @@ struct Case {
     target: String,
     request: Vec<(String, String)>,
     request_body: Vec<u8>,
+    /// The completeness of a request body that is not whole.
+    request_cut: Option<Completeness>,
     status: u16,
     response: Vec<(String, String)>,
-    body: String,
+    body: Vec<u8>,
 }
 
 impl Case {
@@ -115,12 +118,13 @@ impl Case {
             target: target.to_owned(),
             request: Vec::new(),
             request_body: Vec::new(),
+            request_cut: None,
             status: 200,
             response: vec![(
                 "Content-Type".to_owned(),
                 "text/html; charset=utf-8".to_owned(),
             )],
-            body: "<html><body>hello</body></html>".to_owned(),
+            body: b"<html><body>hello</body></html>".to_vec(),
         }
     }
 
@@ -143,9 +147,9 @@ impl Case {
         self
     }
 
-    fn answer(mut self, content_type: &str, body: &str) -> Self {
+    fn answer(mut self, content_type: &str, body: impl AsRef<[u8]>) -> Self {
         self.response = vec![("Content-Type".to_owned(), content_type.to_owned())];
-        self.body = body.to_owned();
+        self.body = body.as_ref().to_vec();
         self
     }
 
@@ -189,7 +193,11 @@ fn snapshot(c: &Case) -> FlowSnapshot {
                     version: HttpVersion::Http11,
                 }),
                 headers: headers(&c.request),
-                body: None,
+                body: c.request_cut.map(|completeness| {
+                    let mut b = Body::complete_bytes(c.request_body.clone());
+                    b.completeness = completeness;
+                    b
+                }),
                 trailers: None,
                 raw_head: WireBytes::default(),
                 anomalies: vec![],
@@ -227,7 +235,7 @@ fn snapshot(c: &Case) -> FlowSnapshot {
             BodyState::None
         } else {
             BodyState::Buffered {
-                decoded: c.body.as_bytes().to_vec(),
+                decoded: c.body.clone(),
                 raw: None,
             }
         },
@@ -767,6 +775,463 @@ fn a_post_with_a_defence_or_without_a_session_is_not_a_csrf_lead() {
     }
 }
 
+/// bn-1ijdw: that no defence is there shows only in a body read whole, and
+/// what a field holds only when the field has ended.
+#[test]
+fn a_cut_form_says_nothing_of_a_token_or_of_its_last_field() {
+    let post = |body: &str, cut| {
+        let mut c = Case::post(
+            "/account/email",
+            "application/x-www-form-urlencoded",
+            body.as_bytes(),
+        )
+        .header("Cookie", "session=abc");
+        c.request_cut = cut;
+        c
+    };
+    let raised = |body: &str, cut| {
+        let leads = judge(&post(body, cut));
+        fired(&leads)
+            .iter()
+            .map(|&r| r.to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        raised("a=1&order=1001", None),
+        ["lead.object-id", "lead.csrf"]
+    );
+    assert!(raised("a=1&order=1001-draft-copy&csrf_token=zz", None).is_empty());
+    for cut in [Completeness::Interrupted, Completeness::Truncated] {
+        assert!(raised("a=1&order=1001", Some(cut)).is_empty(), "{cut:?}");
+        // Further up it has ended.
+        assert_eq!(
+            raised("order=1001&a=1", Some(cut)),
+            ["lead.object-id"],
+            "{cut:?}"
+        );
+    }
+}
+
+/// bn-1ijdw: an upload is read by its bytes, and behind the first 64 KiB by
+/// the heads of its parts.
+#[test]
+fn a_token_anywhere_in_an_upload_is_seen_and_a_body_not_read_whole_is_no_lead() {
+    let part = |name: &str, value: &[u8]| {
+        let mut p =
+            format!("--x\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n").into_bytes();
+        p.extend_from_slice(value);
+        p.extend_from_slice(b"\r\n");
+        p
+    };
+    let leads = |parts: &[Vec<u8>], ctype: &str| {
+        let mut body = parts.concat();
+        body.extend_from_slice(b"--x--\r\n");
+        let c = Case::post("/profile/avatar", ctype, &body).header("Cookie", "session=abc");
+        of(&judge(&c), "lead.csrf").len()
+    };
+    let form = "multipart/form-data; boundary=x";
+    let (jpeg, large) = (
+        b"\xff\xd8\xff\xe0\x00\x10JFIF".to_vec(),
+        vec![b'y'; 100_000],
+    );
+    let token = || part("csrf_token", b"zz");
+    for file in [&jpeg, &large] {
+        assert_eq!(leads(&[token(), part("doc", file)], form), 0);
+        assert_eq!(leads(&[part("doc", file), token()], form), 0);
+        assert_eq!(leads(&[part("doc", file)], form), 1, "there is none");
+    }
+    // However many parts there are, and in any other body.
+    let many = |n: usize| (0..n).map(|_| part("doc", b"y")).collect::<Vec<_>>();
+    assert_eq!(leads(&many(64), form), 1);
+    assert_eq!(leads(&many(65), form), 1);
+    let field = [b"a=".to_vec(), large].concat();
+    assert_eq!(leads(&[field], "application/x-www-form-urlencoded"), 1);
+}
+
+/// A multipart body with the boundary `x`: each part's head and content.
+fn multipart(parts: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (head, content) in parts {
+        body.extend_from_slice(b"--x\r\n");
+        body.extend_from_slice(head.as_bytes());
+        body.extend_from_slice(b"\r\n\r\n");
+        body.extend_from_slice(content);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(b"--x--\r\n");
+    body
+}
+
+/// The leads of `rule` on an upload with `body`, sent with a session.
+fn on_upload(rule: &str, ctype: &str, body: &[u8]) -> Vec<LeadOut> {
+    let c = Case::post("/profile/avatar", ctype, body).header("Cookie", "session=s");
+    of(&judge(&c), rule).into_iter().cloned().collect()
+}
+
+const FORM: &str = "multipart/form-data; boundary=x";
+
+/// th-gafkz2: only the name of a real part shows an anti-forgery field: not
+/// what a file holds, whatever it looks like, nor what a file is called.
+#[test]
+fn nothing_but_a_fields_name_is_an_anti_forgery_field() {
+    let photo = "Content-Disposition: form-data; name=\"photo\"; filename=\"a.jpg\"";
+    let csrf = |parts: &[(&str, &[u8])]| on_upload("lead.csrf", FORM, &multipart(parts)).len();
+    let far = vec![b'A'; 65_536];
+    let line = b"\nContent-Disposition: form-data; name=\"csrf_token\"\n";
+    let crlf = b"\r\nContent-Disposition: form-data; name=\"csrf_token\"\r\n\r\nzz";
+    let other = b"\nContent-Disposition: form-data; name=\"note\"\n".repeat(65);
+    for (what, file) in [
+        ("a line in it", [&far[..], line].concat()),
+        ("a whole head in it", [&far[..], crlf].concat()),
+        ("65 such lines", [&far[..], &other].concat()),
+        ("the word, near the start", b"\xff a csrf note".to_vec()),
+        ("a longer boundary", [&b"\r\n--xZ"[..], crlf].concat()),
+        (
+            "a boundary within a line",
+            [&b"\r\nis --x"[..], crlf].concat(),
+        ),
+        (
+            "a boundary behind a bare newline",
+            [&b"\n--x"[..], crlf].concat(),
+        ),
+    ] {
+        assert_eq!(csrf(&[(photo, &file)]), 1, "{what}");
+        let token = "Content-Disposition: form-data; name=\"csrf_token\"";
+        assert_eq!(
+            csrf(&[(photo, &file), (token, b"zz")]),
+            0,
+            "{what}, and one"
+        );
+    }
+    for (head, leads) in [
+        (
+            "Content-Disposition: form-data; name=\"avatar\"; filename=\"csrf.png\"",
+            1,
+        ),
+        (
+            "Content-Disposition: form-data; filename=\"a; name=csrf\"; name=\"avatar\"",
+            1,
+        ),
+        (
+            "Content-Disposition: form-data; filename=\"a\\\"; name=csrf\"; name=\"avatar\"",
+            1,
+        ),
+        (
+            "X-Note: csrf\r\nContent-Disposition: form-data; name=\"avatar\"",
+            1,
+        ),
+        ("content-disposition: form-data; name=csrf_token", 0),
+        (
+            "Content-Type: text/plain\r\nContent-Disposition: form-data;\r\n\tname=\"csrf\"",
+            0,
+        ),
+        ("Content-Disposition: form-data; name=\"user[_csrf]\"", 0),
+        // As in a form that is not multipart.
+        ("Content-Disposition: form-data; name=\"_token\"", 0),
+    ] {
+        assert_eq!(csrf(&[(photo, &far), (head, b"DATA")]), leads, "{head}");
+    }
+}
+
+/// th-2491rn: only a real boundary counts, so nothing in a part hides the
+/// parts behind it.
+#[test]
+fn an_upload_behind_anything_a_part_may_hold_is_a_lead() {
+    let note = "Content-Disposition: form-data; name=\"note\"";
+    let avatar = "Content-Disposition: form-data; name=\"avatar\"; filename=\"pic.jpg\"";
+    let points = |ctype: &str, body: &[u8]| -> Vec<String> {
+        on_upload("lead.upload", ctype, body)
+            .iter()
+            .map(|l| {
+                l.point
+                    .as_ref()
+                    .map_or_else(String::new, ToString::to_string)
+            })
+            .collect()
+    };
+    let padded = |n: usize| format!("X-Pad: {}\r\n{avatar}", "p".repeat(n));
+    let named = |name: &str| avatar.replace("pic.jpg", name);
+    for (what, parts) in [
+        (
+            "63 longer ones",
+            vec![
+                (note.to_owned(), b"\n--xZ".repeat(63)),
+                (avatar.to_owned(), vec![]),
+            ],
+        ),
+        (
+            "many more",
+            vec![
+                (note.to_owned(), b"\r\n--xZ\r\n--x-\r\na --x".repeat(5_000)),
+                (avatar.to_owned(), vec![]),
+            ],
+        ),
+        ("a head of 1,100 bytes", vec![(padded(1_100), vec![])]),
+        (
+            "a lone return in the head",
+            vec![(format!("X-A: a\rb\r\n{avatar}"), vec![])],
+        ),
+        (
+            "another in the value",
+            vec![(avatar.replace("; filename", ";\rfilename"), vec![])],
+        ),
+        (
+            "a file name of 85 characters",
+            vec![(named(&format!("{}.jpg", "写".repeat(85))), vec![])],
+        ),
+        (
+            "a quote in the file name",
+            vec![(named("a\\\"b.jpg"), vec![])],
+        ),
+    ] {
+        let parts: Vec<(&str, &[u8])> = parts
+            .iter()
+            .map(|(h, c)| (h.as_str(), c.as_slice()))
+            .collect();
+        assert_eq!(points(FORM, &multipart(&parts)), ["body:avatar"], "{what}");
+    }
+    // Behind the last boundary there is no part.
+    let mut body = multipart(&[(note, b"hi")]);
+    body.extend_from_slice(&multipart(&[(avatar, b"")]));
+    assert!(points(FORM, &body).is_empty());
+    // As other clients write it: blanks behind the boundary, text before the
+    // first, bare newlines, a boundary that is a pattern.
+    let body = String::from_utf8(multipart(&[(note, b"hi"), (avatar, b"DATA")])).expect("text");
+    for (ctype, body) in [
+        (FORM, body.replace("--x\r\n", "--x \t\r\n")),
+        (FORM, format!("see --x\r\n{body}")),
+        (FORM, body.replace('\r', "")),
+        (
+            "multipart/form-data; boundary=\"a+(b.c)?'\"",
+            body.replace("--x", "--a+(b.c)?'"),
+        ),
+    ] {
+        assert_eq!(
+            points(ctype, body.as_bytes()),
+            ["body:avatar"],
+            "{ctype}: {body}"
+        );
+    }
+}
+
+/// th-3rflpz: a form is a form, whatever words a parameter of its type holds.
+#[test]
+fn a_form_with_another_type_in_a_parameter_is_still_a_form() {
+    for ctype in [
+        "application/x-www-form-urlencoded; note=\"multipart/form-data\"",
+        "application/x-www-form-urlencoded; note=multipart/form-data",
+        "application/x-www-form-urlencoded; note=\"application/json\"",
+        "Application/X-WWW-Form-Urlencoded ; charset=utf-8",
+    ] {
+        let post = |body: &[u8]| {
+            let c = Case::post("/profile/avatar", ctype, body).header("Cookie", "session=s");
+            let raised = judge(&c);
+            fired(&raised)
+                .iter()
+                .map(|&r| r.to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(post(b"amount=1"), ["lead.csrf"], "{ctype}");
+        assert_eq!(post(b"order=1001&_token=zz"), ["lead.object-id"], "{ctype}");
+    }
+}
+
+/// The same for the boundary: another parameter's text does not name it.
+#[test]
+fn a_boundary_within_another_parameter_is_not_the_boundary() {
+    let avatar = "Content-Disposition: form-data; name=\"avatar\"; filename=\"pic.jpg\"";
+    let token = "Content-Disposition: form-data; name=\"csrf\"";
+    for ctype in [
+        "multipart/form-data; a=\"; boundary=a\"; boundary=x",
+        "multipart/form-data; a=\"\\\"; boundary=a\"; boundary=\"x\"",
+        "Multipart/Form-Data;note=\"application/json\";BOUNDARY=x",
+    ] {
+        let raised =
+            |rule, parts: &[(&str, &[u8])]| on_upload(rule, ctype, &multipart(parts)).len();
+        assert_eq!(raised("lead.upload", &[(avatar, b"")]), 1, "{ctype}");
+        assert_eq!(raised("lead.csrf", &[(avatar, b"")]), 1, "{ctype}");
+        assert_eq!(
+            raised("lead.csrf", &[(avatar, b""), (token, b"")]),
+            0,
+            "{ctype}"
+        );
+    }
+    // No boundary at all: there is no part, so no file and no field.
+    for ctype in [
+        "multipart/form-data; a=\"; boundary=x\"",
+        "multipart/form-data; boundary=",
+    ] {
+        let body = multipart(&[(avatar, b"")]);
+        assert_eq!(on_upload("lead.csrf", ctype, &body).len(), 1, "{ctype}");
+        assert!(on_upload("lead.upload", ctype, &body).is_empty(), "{ctype}");
+    }
+}
+
+/// And for a response.
+#[test]
+fn a_response_is_read_by_its_media_type_alone() {
+    let trace = "\tat com.example.shop.OrderService.total(OrderService.java:88)\n";
+    let schema = r#"{"data":{"__schema":{"queryType":{"name":"Query"}}}}"#;
+    for (kind, body, leads) in [
+        ("text/html; note=json", trace, 1),
+        ("image/png; note=\"text/html\"", trace, 0),
+        ("application/octet-stream; name=\"a.json\"", schema, 0),
+        (
+            "Application/GraphQL-Response+JSON; charset=utf-8",
+            schema,
+            1,
+        ),
+    ] {
+        let raised = judge(&Case::get("/x").answer(kind, body));
+        assert_eq!(raised.len(), leads, "{kind}: {raised:?}");
+    }
+}
+
+/// th-brec54: nothing a client sends in front of it hides a lead: whatever is
+/// limited, these are past it.
+#[test]
+fn no_number_and_no_length_hides_a_lead() {
+    let photo = "Content-Disposition: form-data; name=\"photo\"; filename=\"a.jpg\"";
+    let note = "Content-Disposition: form-data; name=\"note\"";
+    let token = "Content-Disposition: form-data; name=\"csrf_token\"";
+    let quoted = |n: usize| " p=\"x\";".repeat(n);
+    let padded = |head: &str| format!("X-Pad: {}\r\n{head}", "p".repeat(70_000));
+    let boundary = "b".repeat(1_000);
+    let is = |what: &str, ctype: &str, body: &[u8], csrf: usize, upload: usize| {
+        let raised = (
+            on_upload("lead.csrf", ctype, body).len(),
+            on_upload("lead.upload", ctype, body).len(),
+        );
+        assert_eq!(raised, (csrf, upload), "{what}");
+    };
+    for n in [63, 64, 65, 9_000] {
+        let ctype = format!("multipart/form-data;{} boundary=x", quoted(n));
+        is(
+            "parameters before it",
+            &ctype,
+            &multipart(&[(photo, b"DATA")]),
+            1,
+            1,
+        );
+        is(
+            "and a token",
+            &ctype,
+            &multipart(&[(photo, b""), (token, b"")]),
+            0,
+            1,
+        );
+    }
+    let many = |last: &str| {
+        let mut parts = vec![(note, &b"y"[..]); 5_000];
+        parts.push((last, b"DATA"));
+        multipart(&parts)
+    };
+    is("5,000 parts before the file", FORM, &many(photo), 1, 1);
+    is("5,000 parts before the token", FORM, &many(token), 0, 0);
+    is(
+        "a long head",
+        FORM,
+        &multipart(&[(&padded(photo), b"")]),
+        1,
+        1,
+    );
+    is(
+        "a long head of the token",
+        FORM,
+        &multipart(&[(&padded(token), b"")]),
+        0,
+        0,
+    );
+    let long = |body: Vec<u8>| {
+        let text = String::from_utf8(body).expect("text");
+        text.replace("--x", &format!("--{boundary}")).into_bytes()
+    };
+    let ctype = format!("multipart/form-data; boundary={boundary}");
+    is(
+        "a long boundary",
+        &ctype,
+        &long(multipart(&[(photo, b"")])),
+        1,
+        1,
+    );
+    is(
+        "and a token",
+        &ctype,
+        &long(multipart(&[(token, b"")])),
+        0,
+        0,
+    );
+    // Without its boundary nobody finds a field in it.
+    let bare = "multipart/form-data";
+    is("no boundary", bare, &multipart(&[(photo, b"")]), 1, 0);
+    is("and the word", bare, &multipart(&[(token, b"")]), 0, 0);
+    // A form, and a body of another kind.
+    let form = "application/x-www-form-urlencoded";
+    let large = "a=1&".repeat(20_000);
+    for (last, csrf) in [
+        ("b=2", 1),
+        ("note=csrf", 1),
+        ("user[csrf]=zz", 0),
+        ("_token=zz", 0),
+        ("my_token=zz", 1),
+    ] {
+        is(last, form, format!("{large}{last}").as_bytes(), csrf, 0);
+    }
+    // In a body of another kind only a mention at the start, as ever.
+    let (behind, before) = (format!("{large}csrf=zz"), format!("csrf=zz{large}"));
+    is("text", "text/plain", behind.as_bytes(), 1, 0);
+    is("text with it", "text/plain", before.as_bytes(), 0, 0);
+    // A name that ends in a backslash, as a browser sends it; a comma.
+    let slash = photo.replace("photo", "photo\\");
+    is("a backslash", FORM, &multipart(&[(&slash, b"DATA")]), 1, 1);
+    let comma = "multipart/form-data, boundary=x";
+    is("a comma", comma, &multipart(&[(photo, b"DATA")]), 1, 1);
+}
+
+/// What the client sends cannot make a rule run out of its budget: the runner
+/// would count that against it.
+#[test]
+fn a_hostile_upload_is_read_in_bounds() {
+    let mib = |unit: &[u8]| {
+        unit.iter()
+            .copied()
+            .cycle()
+            .take(1 << 20)
+            .collect::<Vec<u8>>()
+    };
+    let head = b"--x\r\nContent-Disposition: form-data";
+    let params = [&head[..], &b";name=".repeat(1_300), b"\r\n\r\n\r\n"].concat();
+    for body in [
+        mib(b"\r\n--xZ"),
+        mib(b"\r\n--x\r\n"),
+        mib(b"\r\n--x\r\nA: b\r\n\r\n"),
+        mib(&params),
+        mib(b"\r\n--x\r\nContent-Disposition: \"\r\n\t\""),
+        mib(b"\r\n--x\r\nContent-Disposition: ; filename=\r\n\r\n"),
+        [&b"--x\r\n"[..], &mib(b"a\r\n")].concat(),
+        [&head[..], &mib(b"; name=\"\\\"")].concat(),
+    ] {
+        // Neither fails; what they say of such a body is no matter.
+        on_upload("lead.csrf", FORM, &body);
+    }
+    // The largest head teapot takes is 64 KiB.
+    let head = format!(
+        "multipart/form-data{}; boundary=x",
+        ";a=\"\"".repeat(13_000)
+    );
+    assert_eq!(on_upload("lead.csrf", &head, b"--x--").len(), 1);
+    let long = format!("multipart/form-data; boundary={}", "+".repeat(60_000));
+    assert_eq!(on_upload("lead.csrf", &long, b"--x--").len(), 1);
+    // The longest boundary read, each character written as an escape.
+    let line = "+".repeat(8_192);
+    let body = multipart(&[("Content-Disposition: form-data; name=\"csrf\"", b"")]);
+    let body = String::from_utf8(body)
+        .expect("text")
+        .replace("--x", &format!("--{line}"));
+    let ctype = format!("multipart/form-data; boundary={line}");
+    assert!(on_upload("lead.csrf", &ctype, body.as_bytes()).is_empty());
+}
+
 // ---- lead.upload ------------------------------------------------------------------------
 
 #[test]
@@ -794,6 +1259,148 @@ fn a_multipart_file_is_a_lead_naming_the_field_and_the_extension() {
         b"filename=\"a\"",
     ));
     assert!(of(&form, "lead.upload").is_empty());
+}
+
+/// bn-1ijdw: most uploads are no UTF-8. What a file holds is never read as the
+/// head of a part, whatever it looks like.
+#[test]
+fn an_uploaded_image_is_a_lead_and_no_byte_of_the_file_is_in_it() {
+    let head =
+        format!("Content-Disposition: form-data; name=\"{MARKER}\"; filename=\"{MARKER}.key\"");
+    let mut image = b"\xff\xd8\xff\xe0\x00\x10JFIF\r\n".to_vec();
+    // As a picture's comment, on a line of its own, and behind a boundary that
+    // does not start its line.
+    for text in [
+        head.clone(),
+        format!("\r\n{head}\r\n\r\n"),
+        format!("--Up1\r\n{head}\r\n\r\n"),
+    ] {
+        image.extend_from_slice(b"\xfe");
+        image.extend_from_slice(text.as_bytes());
+    }
+    let upload = |ctype: &str, name: &[u8]| {
+        let mut body =
+            b"--Up1\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhi\r\n--Up1\r\n\
+            Content-Disposition: form-data; name=\"avatar\"; filename=\""
+                .to_vec();
+        body.extend_from_slice(name);
+        body.extend_from_slice(b"\"\r\nContent-Type: image/jpeg\r\n\r\n");
+        body.extend_from_slice(&image);
+        body.extend_from_slice(b"\r\n--Up1--\r\n");
+        judge(&Case::post("/profile/avatar", ctype, &body))
+    };
+    for (ctype, name) in [
+        ("multipart/form-data; boundary=Up1", &b"me.JPG"[..]),
+        (
+            "multipart/form-data; charset=utf-8; Boundary=\"Up1\"",
+            b"me.JPG",
+        ),
+        ("multipart/form-data; boundary=Up1", b"caf\xe9.JPG"),
+    ] {
+        let raised = upload(ctype, name);
+        assert_eq!(fired(&raised), ["lead.upload"], "{ctype}");
+        let l = of(&raised, "lead.upload")[0];
+        assert_eq!(l.point.as_ref().expect("point").to_string(), "body:avatar");
+        assert_eq!(
+            l.detail,
+            "multipart field avatar carries a file (extension: jpg). Check which types, names and \
+             sizes the server accepts and where the file is served from."
+        );
+    }
+}
+
+/// bn-1ijdw: the same for what a response holds: a page in another charset, or
+/// one cut inside a character, has the same ASCII in it.
+#[test]
+fn a_body_that_is_no_utf8_is_read_by_every_rule() {
+    // An `é` as Windows-1252 writes it, and the first of its two bytes in UTF-8.
+    let legacy = |text: &str| [text.as_bytes(), b" caf\xe9 "].concat();
+    let cut = |text: &str| [text.as_bytes(), b" caf\xc3"].concat();
+    let trace = "\tat com.example.shop.OrderService.total(OrderService.java:88)\n";
+    let schema = r#"{"data":{"__schema":{"queryType":{"name":"Query"}}}}"#;
+    // `{"alg":"none"}` and `{"sub":"1"}`.
+    let token = r#"{"token":"eyJhbGciOiJub25lIn0.eyJzdWIiOiIxIn0."}"#;
+    for (rule, target, kind, text) in [
+        ("lead.verbose-error", "/x", "text/html", trace),
+        (
+            "lead.reflection",
+            "/x?q=needle-7c1e",
+            "text/html",
+            "you sent needle-7c1e",
+        ),
+        (
+            "lead.graphql-introspection",
+            "/x",
+            "application/json",
+            schema,
+        ),
+        ("lead.jwt", "/x", "application/json", token),
+    ] {
+        let whole = judge(&Case::get(target).answer(kind, text));
+        assert_eq!(fired(&whole), [rule]);
+        for (what, kind, body) in [
+            (
+                "another charset",
+                format!("{kind}; charset=windows-1252"),
+                legacy(text),
+            ),
+            ("undeclared", kind.to_owned(), legacy(text)),
+            ("cut", format!("{kind}; charset=utf-8"), cut(text)),
+        ] {
+            let raised = judge(&Case::get(target).answer(&kind, body));
+            assert_eq!(raised, whole, "{rule}: {what}");
+        }
+    }
+}
+
+/// bn-1ijdw: a byte that is no UTF-8 loses no lead (a result that cannot be
+/// written as JSON is none) and is in none.
+#[test]
+fn a_lead_on_bytes_that_are_no_utf8_is_printable_text() {
+    let upload = b"--x\r\nContent-Disposition: form-data; name=\"caf\xe9\"; filename=\"caf\xe9.jpg\"\r\n\r\n\xff\xd8\r\n--x--\r\n";
+    let page = |target: &str, body: &[u8]| Case::get(target).answer("text/html", body);
+    // `{"alg":"n\u{f6}ne"}` and `{"sub":"1"}`: the claims a token brings.
+    let token = b"{\"t\":\"eyJhbGciOiJuw7ZuZSJ9.eyJzdWIiOiIxIn0.\"} \xe9";
+    for (rule, case, says, point) in [
+        (
+            "lead.upload",
+            Case::post("/avatar", "multipart/form-data; boundary=x", upload),
+            "multipart field caf? carries a file (extension: jpg).",
+            None,
+        ),
+        (
+            "lead.verbose-error",
+            page(
+                "/x",
+                b"Warning: caf\xe9 in /a.php on line 12\nORA-00933: caf\xe9",
+            ),
+            "the response holds a database error message",
+            None,
+        ),
+        (
+            "lead.reflection",
+            page("/x?q=caf%E9-7c1e", b"you sent caf\xe9-7c1e"),
+            "query parameter q is echoed in the response (as sent).",
+            Some("query:q"),
+        ),
+        (
+            "lead.jwt",
+            Case::get("/x").answer("application/json", token),
+            "it uses an unusual algorithm (n??ne)",
+            None,
+        ),
+    ] {
+        let raised = judge(&case);
+        assert_eq!(fired(&raised), [rule]);
+        let l = &raised[0].1;
+        assert!(l.detail.contains(says), "{rule}: {}", l.detail);
+        let at = l.point.as_ref().map(ToString::to_string);
+        assert_eq!(at.as_deref(), point, "{rule}");
+        for text in [Some(&l.title), Some(&l.detail), l.follow_up.as_ref()] {
+            let text = text.map_or("", String::as_str);
+            assert!(text.bytes().all(|b| (b' '..=b'~').contains(&b)), "{text:?}");
+        }
+    }
 }
 
 // ---- lead.verbose-error -----------------------------------------------------------------
@@ -943,7 +1550,7 @@ fn an_odd_token_in_a_request_or_an_issued_token_with_authority_is_a_lead() {
     );
     let login = Case::post("/api/login", "application/json", br#"{"u":"a"}"#).answer(
         "application/json",
-        &format!(r#"{{"access_token":"{issued}"}}"#),
+        format!(r#"{{"access_token":"{issued}"}}"#),
     );
     let raised = judge(&login);
     assert_eq!(fired(&raised), ["lead.jwt"]);
@@ -963,8 +1570,8 @@ fn an_odd_token_behind_an_encoding_is_a_lead() {
     let cases = [
         Case::get("/api/me").header("Authorization", &format!("Bearer {blob}")),
         Case::get("/api/me").header("Cookie", &format!("a=1; session={blob}")),
-        Case::get("/x").answer("application/json", &format!(r#"{{"t":"{escaped}"}}"#)),
-        Case::get("/x").answer("application/json", &format!(r#"{{"t":"{blob}"}}"#)),
+        Case::get("/x").answer("application/json", format!(r#"{{"t":"{escaped}"}}"#)),
+        Case::get("/x").answer("application/json", format!(r#"{{"t":"{blob}"}}"#)),
     ];
     for case in cases {
         let raised = judge(&case);
@@ -994,9 +1601,9 @@ fn an_ordinary_token_is_not_a_lead() {
         Case::get("/api/me").header("Authorization", &format!("Bearer {good}")),
         Case::get("/api/me").header("Authorization", &format!("Bearer {with_role}")),
         Case::get("/api/me").header("Cookie", &format!("session={with_role}")),
-        Case::get("/x").answer("application/json", &format!(r#"{{"t":"{good}"}}"#)),
+        Case::get("/x").answer("application/json", format!(r#"{{"t":"{good}"}}"#)),
         // An ordinary login: a token with the role "user".
-        Case::get("/x").answer("application/json", &format!(r#"{{"t":"{with_role}"}}"#)),
+        Case::get("/x").answer("application/json", format!(r#"{{"t":"{with_role}"}}"#)),
         Case::get("/x").header("Authorization", "Bearer not-a-jwt"),
         Case::get("/x").header("Cookie", "a=eyJbroken; b=eyJ.x.y"),
     ] {
@@ -1026,7 +1633,7 @@ fn a_refused_token_is_a_lead_with_the_readers_word() {
         [
             Case::get("/api/me").header("Authorization", &format!("Bearer {tok}")),
             Case::get("/api/me").header("Cookie", &format!("session={tok}")),
-            Case::get("/x").answer("application/json", &format!(r#"{{"t":"{tok}"}}"#)),
+            Case::get("/x").answer("application/json", format!(r#"{{"t":"{tok}"}}"#)),
         ]
     };
     for case in cases(&twice) {
@@ -1069,7 +1676,7 @@ fn no_value_from_the_wire_reaches_a_lead_and_every_follow_up_is_a_safe_command()
         .header("Cookie", &format!("session={MARKER}; jwt={secret_token}"))
         .answer(
             "text/html",
-            &format!("<p>{MARKER}</p> Traceback (most recent call last): ORA-00933: x"),
+            format!("<p>{MARKER}</p> Traceback (most recent call last): ORA-00933: x"),
         ),
         Case::post("/up", "multipart/form-data; boundary=x", body.as_bytes())
             .header("Cookie", &format!("session={MARKER}")),
@@ -1230,8 +1837,8 @@ fn every_spelling_the_reader_refuses_is_a_lead_in_every_place() {
         [
             Case::get("/api/me").header("Authorization", &format!("Bearer {tok}")),
             Case::get("/api/me").header("Cookie", &format!("a=1; session={tok}")),
-            Case::get("/x").answer("application/json", &format!(r#"{{"t":"{tok}"}}"#)),
-            Case::get("/x").answer("text/plain", &format!("grant=x&access_token={tok}&n=1")),
+            Case::get("/x").answer("application/json", format!(r#"{{"t":"{tok}"}}"#)),
+            Case::get("/x").answer("text/plain", format!("grant=x&access_token={tok}&n=1")),
         ]
     };
     for tok in spellings(r#"{"sub":"alice","sub":"admin","exp":1900000000}"#) {

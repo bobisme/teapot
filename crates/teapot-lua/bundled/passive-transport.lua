@@ -74,10 +74,7 @@ local function html_page(flow)
     if view:complete() then return nil end
     return resp, nil, view
   end
-  if #body > MAX_BODY then
-    body = body:sub(1, MAX_BODY)
-    view:note("read-cut")
-  end
+  body = view:cut(body, MAX_BODY)
   return resp, body, view
 end
 

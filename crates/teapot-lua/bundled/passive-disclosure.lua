@@ -95,10 +95,7 @@ local function read(flow, accept)
     if view:complete() then return nil end
     return resp, nil, view
   end
-  if #body > MAX_BODY then
-    body = body:sub(1, MAX_BODY)
-    view:note("read-cut")
-  end
+  body = view:cut(body, MAX_BODY)
   return resp, body, view
 end
 
@@ -379,7 +376,9 @@ t.check.passive{
       if not m[2] then
         local a, b, c, d = ip:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
         local class = a and internal_class(tonumber(a), tonumber(b), tonumber(c), tonumber(d))
-        if class and ip ~= flow.request.host and not seen[ip] then
+        -- A dot right behind it may be the start of a fifth number.
+        local stop = body:sub(m.stop + 1, m.stop + 1) == "." and m.stop + 1 or m.stop
+        if class and ip ~= flow.request.host and not seen[ip] and not view:at_cut(stop) then
           candidates = candidates + 1
           if candidates > MAX_CANDIDATES then
             view:note("candidate-bound")
@@ -478,14 +477,12 @@ t.check.passive{
     local view = complete.view(reads and resp or nil)
     local body = resp.body
     if reads and body and #body > 0 then
-      if #body > MAX_BODY then
-        body = body:sub(1, MAX_BODY)
-        view:note("read-cut")
-      end
+      body = view:cut(body, MAX_BODY)
       -- The map itself.
       if mapish and body:find("^%s*{") then
-        if re.find([[(?-u)"version"\s*:\s*3\b]], body) and re.find([[(?-u)"sources"\s*:\s*\[]], body)
-          and re.find([[(?-u)"mappings"\s*:\s*"]], body) then
+        local _, version = re.find([[(?-u)"version"\s*:\s*3\b]], body)
+        if version and re.find([[(?-u)"sources"\s*:\s*\[]], body)
+          and re.find([[(?-u)"mappings"\s*:\s*"]], body) and not view:at_cut(version) then
           local content = re.find([[(?-u)"sourcesContent"\s*:\s*\[\s*"]], body) ~= nil
           return view:attach({
             point = "response-body:source-map",
@@ -502,7 +499,9 @@ t.check.passive{
       if scripty(kind) then
         local tail = body:sub(-4096)
         local last
-        for m in re.gmatch(SOURCE_MAP_DIRECTIVE, tail) do last = m[1] end
+        for m in re.gmatch(SOURCE_MAP_DIRECTIVE, tail) do
+          if not view:at_cut(#body - #tail + m.stop) then last = m[1] end
+        end
         if last then reference = { kind = last:find("^data:") and "inline" or "reference", target = last } end
       end
     end

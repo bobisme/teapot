@@ -22,10 +22,18 @@
 --   local complete = require("completeness")
 --   local view = complete.view(flow.response)   -- notes an engine-cut or unread body
 --   if complete.unread(flow.response) then return view:finish(nil) end
---   view:note("read-cut")                       -- any other bound reached
+--   body = view:cut(body, MAX_BODY)             -- the check's own read limit
+--   view:note("match-cap")                      -- any other bound reached
 --   ...
 --   return view:finish(nil)             -- nothing found: nil, or coverage
 --   return view:attach(report)          -- a finding: itself, plus coverage
+--
+-- A match that ends where the body was cut (bn-1ijdw) may be the start of
+-- something else: a key ID whose word goes on, `10.0.0.1` of `10.0.0.12`. So a
+-- check whose match could go on asks `view:at_cut(m.stop)` and skips that one
+-- match; what stands further up in a cut body is proven as ever. Not needed
+-- where the match ends by itself (a closing quote or bracket), or where what
+-- may follow changes nothing the finding says.
 --
 -- A finding is only ever a POSITIVE, observed result. With no positive
 -- result and an incomplete view, `finish` returns the coverage record, a
@@ -59,8 +67,32 @@ end
 function M.view(resp)
   local v = setmetatable({ incomplete = false, reasons = {}, named = {} }, View)
   if M.unread(resp) then v:note("body-unread") end
-  if resp ~= nil and resp.body_complete == false then v:note("body-cut-by-engine") end
+  if resp ~= nil and resp.body_complete == false then
+    v.engine_cut = true
+    v:note("body-cut-by-engine")
+  end
   return v
+end
+
+-- `body`, the whole of what the engine gave, cut to the `max` bytes the check
+-- reads. Remembers where the body ends if it was cut, by either.
+function View:cut(body, max)
+  if #body > max then
+    body = body:sub(1, max)
+    self:note("read-cut")
+    self.cut_at = max
+  elseif self.engine_cut then
+    self.cut_at = #body
+  end
+  return body
+end
+
+-- True (and coverage) when a match whose last byte is `stop` in the body
+-- `cut` returned ends where that body was cut.
+function View:at_cut(stop)
+  if self.cut_at == nil or stop < self.cut_at then return false end
+  self:note("match-at-cut")
+  return true
 end
 
 -- Records that a bound was reached (or a source of truncation seen).

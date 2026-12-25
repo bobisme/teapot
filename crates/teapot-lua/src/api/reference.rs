@@ -202,7 +202,7 @@ pub const REFERENCE: &[ApiEntry] = &[
     crate::flow::read::entry(
         "flow.request.body_complete",
         "flow.request.body_complete",
-        "For a buffered body: false when it was truncated or interrupted. Nil otherwise.",
+        "For a buffered body: false when it was truncated or interrupted (see flow.response.body_complete). Nil otherwise.",
     ),
     crate::flow::read::entry(
         "flow.request.timing",
@@ -297,7 +297,7 @@ pub const REFERENCE: &[ApiEntry] = &[
     crate::flow::read::entry(
         "flow.response.body_complete",
         "flow.response.body_complete",
-        "For a buffered body: false when it was truncated or interrupted. Nil otherwise.",
+        "For a buffered body: false when it was truncated or interrupted. Nil otherwise. Such a body may end in the middle of a word, so a match that ends at its last byte may be the start of something else: skip it with if resp.body_complete == false and m.stop == #resp.body then return end (m from t.util.re.match).",
     ),
     crate::flow::read::entry(
         "flow.response.headers_done",

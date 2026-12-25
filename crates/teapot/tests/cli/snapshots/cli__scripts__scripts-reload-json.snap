@@ -269,49 +269,49 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
           {
             "id": "disclosure.server-banner",
             "kind": "passive",
-            "line": 135,
+            "line": 132,
             "severity": "low",
             "state": "enabled"
           },
           {
             "id": "disclosure.x-powered-by",
             "kind": "passive",
-            "line": 147,
+            "line": 144,
             "severity": "low",
             "state": "enabled"
           },
           {
             "id": "disclosure.aspnet-version",
             "kind": "passive",
-            "line": 159,
+            "line": 156,
             "severity": "low",
             "state": "enabled"
           },
           {
             "id": "disclosure.stack-trace",
             "kind": "passive",
-            "line": 201,
+            "line": 198,
             "severity": "low",
             "state": "enabled"
           },
           {
             "id": "disclosure.internal-ip",
             "kind": "passive",
-            "line": 349,
+            "line": 346,
             "severity": "low",
             "state": "enabled"
           },
           {
             "id": "disclosure.source-map",
             "kind": "passive",
-            "line": 457,
+            "line": 456,
             "severity": "low",
             "state": "enabled"
           },
           {
             "id": "disclosure.directory-listing",
             "kind": "passive",
-            "line": 526,
+            "line": 525,
             "severity": "low",
             "state": "enabled"
           }
@@ -348,35 +348,35 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
           {
             "id": "disclosure.secret-aws-access-key",
             "kind": "passive",
-            "line": 158,
+            "line": 155,
             "severity": "medium",
             "state": "enabled"
           },
           {
             "id": "disclosure.secret-github-token",
             "kind": "passive",
-            "line": 158,
+            "line": 155,
             "severity": "high",
             "state": "enabled"
           },
           {
             "id": "disclosure.secret-slack-token",
             "kind": "passive",
-            "line": 158,
+            "line": 155,
             "severity": "high",
             "state": "enabled"
           },
           {
             "id": "disclosure.secret-stripe-key",
             "kind": "passive",
-            "line": 158,
+            "line": 155,
             "severity": "critical",
             "state": "enabled"
           },
           {
             "id": "disclosure.secret-private-key",
             "kind": "passive",
-            "line": 240,
+            "line": 241,
             "severity": "critical",
             "state": "enabled"
           }
@@ -413,21 +413,21 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
           {
             "id": "transport.mixed-content",
             "kind": "passive",
-            "line": 115,
+            "line": 112,
             "severity": "medium",
             "state": "enabled"
           },
           {
             "id": "transport.form-http",
             "kind": "passive",
-            "line": 213,
+            "line": 210,
             "severity": "medium",
             "state": "enabled"
           },
           {
             "id": "transport.cacheable-auth",
             "kind": "passive",
-            "line": 332,
+            "line": 329,
             "severity": "low",
             "state": "enabled"
           }
@@ -464,28 +464,28 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
           {
             "id": "jwt.alg-none",
             "kind": "passive",
-            "line": 244,
+            "line": 242,
             "severity": "medium",
             "state": "enabled"
           },
           {
             "id": "jwt.long-expiry",
             "kind": "passive",
-            "line": 264,
+            "line": 262,
             "severity": "low",
             "state": "enabled"
           },
           {
             "id": "jwt.no-expiry",
             "kind": "passive",
-            "line": 288,
+            "line": 286,
             "severity": "low",
             "state": "enabled"
           },
           {
             "id": "jwt.sensitive-claims",
             "kind": "passive",
-            "line": 333,
+            "line": 331,
             "severity": "medium",
             "state": "enabled"
           }
@@ -571,67 +571,67 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
         "leads": [
           {
             "id": "lead.object-id",
-            "line": 328,
+            "line": 402,
             "state": "enabled",
             "weight": 6
           },
           {
             "id": "lead.file-param",
-            "line": 429,
+            "line": 503,
             "state": "enabled",
             "weight": 7
           },
           {
             "id": "lead.redirect-param",
-            "line": 486,
+            "line": 560,
             "state": "enabled",
             "weight": 7
           },
           {
             "id": "lead.url-param",
-            "line": 516,
+            "line": 590,
             "state": "enabled",
             "weight": 6
           },
           {
             "id": "lead.reflection",
-            "line": 559,
+            "line": 633,
             "state": "enabled",
             "weight": 4
           },
           {
             "id": "lead.admin-path",
-            "line": 649,
+            "line": 723,
             "state": "enabled",
             "weight": 5
           },
           {
             "id": "lead.csrf",
-            "line": 690,
+            "line": 801,
             "state": "enabled",
             "weight": 4
           },
           {
             "id": "lead.upload",
-            "line": 738,
+            "line": 854,
             "state": "enabled",
             "weight": 5
           },
           {
             "id": "lead.verbose-error",
-            "line": 786,
+            "line": 899,
             "state": "enabled",
             "weight": 4
           },
           {
             "id": "lead.graphql-introspection",
-            "line": 818,
+            "line": 931,
             "state": "enabled",
             "weight": 7
           },
           {
             "id": "lead.jwt",
-            "line": 944,
+            "line": 1057,
             "state": "enabled",
             "weight": 4
           }

@@ -78,10 +78,7 @@ local function body_of(flow)
     if view:complete() then return nil end
     return nil, view
   end
-  if #body > MAX_BODY then
-    body = body:sub(1, MAX_BODY)
-    view:note("read-cut")
-  end
+  body = view:cut(body, MAX_BODY)
   return body, view
 end
 
@@ -174,7 +171,11 @@ local function token_check(spec)
           break
         end
         local value = m[0]
-        if not seen[value] then
+        -- A part of a token has another fingerprint than the token. A group of
+        -- the pattern matched when the run goes on past the longest token.
+        local long = m[1] or m[2]
+        if long then view:note("token-size") end
+        if not long and not seen[value] and not view:at_cut(m.stop) then
           seen[value] = true
           local sent, unsure = sent_by_client(flow, value)
           if unsure then view:note("request-unread") end
@@ -210,7 +211,7 @@ token_check{
 token_check{
   kind = "github-token",
   quick = [[(?-u)gh[pousr]_|github_pat_]],
-  pattern = [[(?-u)\b(?:gh[pousr]_[A-Za-z0-9]{30,255}|github_pat_[A-Za-z0-9_]{20,255})]],
+  pattern = [[(?-u)\b(?:gh[pousr]_[A-Za-z0-9]{30,255}([A-Za-z0-9])?|github_pat_[A-Za-z0-9_]{20,255}([A-Za-z0-9_])?)]],
   title = "A GitHub token is shown in a response",
   severity = "high",
   description = "A response contains a string in the format of a GitHub personal access, OAuth, user, server or refresh token. Whoever reads the response can act as the token's owner within its scopes.",
@@ -220,7 +221,7 @@ token_check{
 token_check{
   kind = "slack-token",
   quick = [[(?-u)xox[abprs]-]],
-  pattern = [[(?-u)\bxox[abprs]-[A-Za-z0-9-]{10,200}]],
+  pattern = [[(?-u)\bxox[abprs]-[A-Za-z0-9-]{10,200}([A-Za-z0-9-])?]],
   title = "A Slack token is shown in a response",
   severity = "high",
   description = "A response contains a string in the format of a Slack API token. Whoever reads the response can act as the token's bot or user within its scopes.",
@@ -230,7 +231,7 @@ token_check{
 token_check{
   kind = "stripe-key",
   quick = [[(?-u)_live_]],
-  pattern = [[(?-u)\b(?:sk|rk)_live_[A-Za-z0-9]{16,200}]],
+  pattern = [[(?-u)\b(?:sk|rk)_live_[A-Za-z0-9]{16,200}([A-Za-z0-9])?]],
   title = "A Stripe live secret key is shown in a response",
   severity = "critical",
   description = "A response contains a string in the format of a Stripe live secret or restricted key. Whoever reads the response can use it against the account's live data and payments within the key's rights.",

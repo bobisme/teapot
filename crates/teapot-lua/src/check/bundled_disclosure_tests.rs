@@ -111,6 +111,8 @@ struct Case {
     /// A buffered response body of zero bytes with this completeness (an
     /// interrupted answer the engine cut to nothing, or a complete empty one).
     empty: Option<Completeness>,
+    /// The completeness of a response body that is not whole.
+    cut: Option<Completeness>,
 }
 
 /// A response of `ctype` and `status` with `body`, to `GET /page` over https.
@@ -128,6 +130,7 @@ fn reply(ctype: &str, status: u16, body: impl Into<Vec<u8>>) -> Case {
         body: body.into(),
         unread: false,
         empty: None,
+        cut: None,
     }
 }
 
@@ -190,7 +193,7 @@ fn snapshot(c: &Case) -> FlowSnapshot {
                     reason: "".into(),
                 }),
                 headers: headers(&c.response),
-                body: c.empty.map(|completeness| {
+                body: c.empty.or(c.cut).map(|completeness| {
                     let mut b = Body::complete_bytes(Vec::new());
                     b.completeness = completeness;
                     b
@@ -262,10 +265,15 @@ fn coverage_of(case: &Case) -> Vec<(String, Vec<String>)> {
 }
 
 fn judge_raw(case: &Case) -> Vec<(String, Json)> {
+    run(case, CHECKS)
+}
+
+/// What `checks` return on `case`.
+fn run(case: &Case, checks: &[(&str, &str)]) -> Vec<(String, Json)> {
     let host = CheckHost::start(Limits::default(), Arc::new(Quiet), pack()).expect("start");
     let flow = Arc::new(snapshot(case));
     let mut out = Vec::new();
-    for (n, (check, script)) in CHECKS.iter().enumerate() {
+    for (n, (check, script)) in checks.iter().enumerate() {
         let (tx, rx) = mpsc::channel::<(JobId, JobResult)>();
         let id = JobId(n as u64 + 1);
         host.submit(Job {
@@ -1844,5 +1852,150 @@ fn serve_index_and_iis_listings_are_found_and_their_lookalikes_are_not() {
             !fires(&html(body), "disclosure.directory-listing"),
             "{body}"
         );
+    }
+}
+
+// ---- a match at the end of a cut body (bn-1ijdw) -----------------------------
+
+/// `open`, white space and `text`, cut right behind `text` in each way there
+/// is: the server broke off, the engine kept no more, the check reads no more.
+/// The last is whole and goes on with `rest`.
+fn cut_behind(ctype: &str, open: &str, text: &str, rest: &str) -> [(&'static str, Case); 3] {
+    let short = format!("{open}{text}");
+    let fill = " ".repeat(1024 * 1024 - short.len());
+    let cut = |completeness| Case {
+        cut: Some(completeness),
+        ..reply(ctype, 200, short.as_bytes())
+    };
+    [
+        ("broken off", cut(Completeness::Interrupted)),
+        ("cut by the engine", cut(Completeness::Truncated)),
+        (
+            "cut by the check",
+            reply(ctype, 200, format!("{open}{fill}{text}{rest}").as_bytes()),
+        ),
+    ]
+}
+
+/// The findings of `check` alone, and its coverage words.
+fn findings_and_words(case: &Case, check: &str) -> (Vec<Json>, Vec<String>) {
+    let one: Vec<_> = CHECKS.iter().filter(|(id, _)| *id == check).collect();
+    let mut found = Vec::new();
+    let mut words = Vec::new();
+    for (_, r) in run(case, &[*one[0]]) {
+        match r.get("coverage").and_then(Json::as_array) {
+            Some(list) => words.extend(list.iter().filter_map(Json::as_str).map(str::to_owned)),
+            None => found.push(r),
+        }
+    }
+    (found, words)
+}
+
+#[test]
+fn a_match_that_ends_where_the_body_was_cut_is_coverage_and_one_further_up_a_finding() {
+    let secret = |kind: &str| format!("disclosure.secret-{kind}");
+    let (ip, map) = ("disclosure.internal-ip", "disclosure.source-map");
+    let (text, json, script) = ("text/plain", "application/json", "text/javascript");
+    let github = github_token();
+    let (slack, stripe) = (slack_token(), stripe_key("live"));
+    // The check; the type; how the body opens; what it holds up to the cut;
+    // how it goes on, and whether that whole body gives a finding; what stands
+    // behind the same match further up.
+    #[rustfmt::skip]
+    let rows: Vec<(String, &str, &str, String, &str, bool, &str)> = vec![
+        // Nothing is there but what the cut makes of it.
+        (secret("aws-access-key"), text, "", format!("key {}", aws_key()), "BCD", false, " and"),
+        (ip.into(), text, "", "release 10.0.0.1".into(), ".5 is out", false, " is"),
+        (ip.into(), text, "", "release 10.0.0.1.".into(), "5 is out", false, " It"),
+        (ip.into(), text, "", "at 192.168.1.25".into(), "9 of them", false, " of"),
+        (map.into(), json, "{", r#""sources":[],"mappings":"","version":3"#.into(), "4}", false, ","),
+        // Something is, and it is not what the cut shows.
+        (ip.into(), text, "", "host 10.0.0.1".into(), "2 is up", true, " is"),
+        (secret("github-token"), text, "", format!("t {}", &github[..36]), &github[36..], true, " t"),
+        (secret("github-token"), text, "", format!("t {github}"), "EXAMPLE", true, " t"),
+        (secret("slack-token"), text, "", format!("t {}", &slack[..17]), &slack[17..], true, " t"),
+        (secret("stripe-key"), text, "", format!("t {}", &stripe[..26]), &stripe[26..], true, " t"),
+        (map.into(), script, "", "f();\n//# sourceMappingURL=/static/app.js.m".into(), "ap\n", true, "\nf()"),
+        (map.into(), script, "", "f();\n//# sourceMappingURL=dat".into(), "a:text/plain,x\n", true, "\nf()"),
+        // A key that does end there: the price of not knowing.
+        (secret("aws-access-key"), text, "", format!("key {}", aws_key()), "\n", true, " and"),
+    ];
+    for (check, ctype, open, held, rest, real, behind) in rows {
+        let whole = reply(ctype, 200, format!("{open}{held}{rest}").as_bytes());
+        let (found, words) = findings_and_words(&whole, &check);
+        assert_eq!((!found.is_empty(), words.len()), (real, 0), "{held}{rest}");
+        for (way, case) in cut_behind(ctype, open, &held, rest) {
+            let (found, words) = findings_and_words(&case, &check);
+            assert_eq!(found, Vec::<Json>::new(), "{held}: {way}");
+            assert!(
+                words.iter().any(|w| w == "match-at-cut"),
+                "{held}: {way}: {words:?}"
+            );
+        }
+        // Not the cut decides, but where the match stands.
+        let up = format!("{held}{behind}");
+        let (proven, _) = findings_and_words(&reply(ctype, 200, format!("{open}{up}")), &check);
+        assert_eq!(proven.len(), 1, "{up}");
+        for (way, case) in cut_behind(ctype, open, &up, rest) {
+            let (found, words) = findings_and_words(&case, &check);
+            assert_eq!(found, proven, "{up}: {way}");
+            assert_eq!(words.len(), 1, "the cut alone, {up}: {way}: {words:?}");
+        }
+    }
+}
+
+#[test]
+fn a_match_at_the_cut_takes_nothing_from_the_ones_before_it() {
+    let page = "db 10.0.0.7, cache 192.168.4.2, next 10.0.0.1";
+    for (way, case) in cut_behind("text/plain", "", page, "2") {
+        let (found, words) = findings_and_words(&case, "disclosure.internal-ip");
+        assert_eq!(
+            found[0]["detail"]["addresses"],
+            serde_json::json!(["10.0.0.7", "192.168.4.2"]),
+            "{way}"
+        );
+        assert!(words.iter().any(|w| w == "match-at-cut"), "{way}");
+    }
+    // A header names the map, whatever the script's end says.
+    let mut script = reply("text/javascript", 200, "f();\n//# sourceMappingURL=/b.js.m");
+    script.cut = Some(Completeness::Interrupted);
+    script.response.push(("SourceMap", "/a.js.map".to_owned()));
+    let (found, _) = findings_and_words(&script, "disclosure.source-map");
+    assert_eq!(found[0]["detail"]["target"], "/a.js.map");
+}
+
+/// th-wm4hi9: a run longer than any token of its format has no fingerprint,
+/// wherever the body ends.
+#[test]
+fn a_run_past_the_longest_token_is_coverage_never_the_start_of_it() {
+    let github = format!("{}_", "ghp");
+    let fine = format!("{}_", "github_pat");
+    let (slack, stripe) = (format!("{}-", "xoxb"), format!("{}_live_", "sk"));
+    for (kind, start, longest) in [
+        ("github-token", github, 255),
+        ("github-token", fine, 255),
+        ("slack-token", slack, 200),
+        ("stripe-key", stripe, 200),
+    ] {
+        let check = format!("disclosure.secret-{kind}");
+        let run = |n: usize| format!("t {start}{}", "aB3".repeat(n).split_at(n).0);
+        let (found, words) = findings_and_words(&reply("text/plain", 200, run(longest)), &check);
+        assert_eq!((found.len(), words.len()), (1, 0), "{start}: the longest");
+        for case in cut_behind("text/plain", "", &run(longest + 1), "aB3aB3")
+            .into_iter()
+            .map(|(_, case)| case)
+            .chain([reply(
+                "text/plain",
+                200,
+                format!("{} end", run(longest + 9)),
+            )])
+        {
+            let (found, words) = findings_and_words(&case, &check);
+            assert_eq!(found, Vec::<Json>::new(), "{start}");
+            assert!(
+                words.iter().any(|w| w == "token-size"),
+                "{start}: {words:?}"
+            );
+        }
     }
 }

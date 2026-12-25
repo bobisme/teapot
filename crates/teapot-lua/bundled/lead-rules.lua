@@ -88,7 +88,10 @@ local function status_of(flow)
   return r and r.status or nil
 end
 
--- The decoded text of a message's body, or nil (not text, not kept).
+-- A message's body as text, or its bytes when it is not text we can decode: a
+-- page in another charset, a body cut inside a character, a file in an upload.
+-- What the rules look for is ASCII, and stands in the bytes too. Nil when the
+-- body was not kept.
 local function body_text(msg)
   if msg == nil then
     return nil
@@ -99,14 +102,25 @@ local function body_text(msg)
   if ok and type(text) == "string" then
     return text
   end
-  return nil
+  return msg.body
 end
 
-local function is_textual(ctype)
-  return ctype:find("text/", 1, true) ~= nil
-    or ctype:find("json", 1, true) ~= nil
-    or ctype:find("xml", 1, true) ~= nil
-    or ctype:find("javascript", 1, true) ~= nil
+-- The media type of a message in lower case, "" when it names none. Only this
+-- says what a body is: a parameter behind it may hold any words.
+local function media_type(msg)
+  return lower_header(msg, "content-type"):match("^%s*([^;,%s]+)") or ""
+end
+
+local function is_json(msg)
+  return media_type(msg):find("json", 1, true) ~= nil
+end
+
+local function is_textual(msg)
+  local kind = media_type(msg)
+  return kind:find("^text/") ~= nil
+    or kind:find("json", 1, true) ~= nil
+    or kind:find("xml", 1, true) ~= nil
+    or kind:find("javascript", 1, true) ~= nil
 end
 
 local UUID = "^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$"
@@ -206,14 +220,15 @@ local function request_params(flow)
     end
   end
 
-  local ctype = lower_header(req, "content-type")
-  if ctype:find("application/x-www-form-urlencoded", 1, true) then
+  if media_type(req) == "application/x-www-form-urlencoded" then
     local fok, form = pcall(function()
       return (req:form())
     end)
     if fok and type(form) == "table" then
+      -- The last field of a body that was cut may go on: it is not read.
+      local whole = req.body_complete == false and #form - 1 or #form
       for n, p in ipairs(form) do
-        if n > MAX_PARAMS then
+        if n > MAX_PARAMS or n > whole then
           break
         end
         if safe_name(p.name) then
@@ -221,7 +236,7 @@ local function request_params(flow)
         end
       end
     end
-  elseif ctype:find("json", 1, true) then
+  elseif is_json(req) then
     local jok, doc = pcall(function()
       return (req:json())
     end)
@@ -249,6 +264,65 @@ local function request_params(flow)
     end
   end
   return out
+end
+
+-- ---- The parts of an upload -----------------------------------------------------------
+--
+-- Each question about an upload is one regex over the whole body: linear in it,
+-- and with nothing to count, so nothing a client sends uses up a limit and
+-- hides what stands behind it.
+
+-- A header's value piece by piece: a character, a line that goes on in the
+-- next, or quoted text as a whole, so that nothing in it is taken for a
+-- parameter. And what may stand before a parameter.
+local QUOTED = [[(?:[^"\\\n]|\\[^\n]|\n[ \t])*]]
+local PIECE = [[(?:[^"\n]|\n[ \t]|"]] .. QUOTED .. [[")]]
+local GAP = [[(?:[; \t\r]|\n[ \t])]]
+
+-- The parameter `key` of a header's value: the first of that name, nil when
+-- there is none.
+local function param(value, key)
+  local text = [[=(?:"(]] .. QUOTED .. [[)"|([^;\s"]*))]]
+  local m = t.util.re.match("(?i-u)^" .. PIECE .. "*?" .. GAP .. key .. text, value)
+  return m and (m[1] or m[2]) or nil
+end
+
+-- The longest boundary read. RFC 2046 allows 70 characters, and servers refuse
+-- a header line of this length.
+local BOUNDARY_MAX = 8192
+
+-- The parts of a multipart/form-data body, to be searched: the body up to its
+-- last boundary, and the start of a pattern, up to the value of the
+-- Content-Disposition header in the head of a part (it needs a `)` at its end).
+-- Nil when the body is none, was not kept, or has no line that is the boundary
+-- its type names: then nobody finds a field in it.
+--
+-- A part ends at a line that is the boundary and nothing else, and no part can
+-- hold such a line (RFC 2046, 5.1.1); its head ends at the first empty line.
+-- So what a file holds is never read as a head.
+local function parts_of(req)
+  local body = req.body
+  if body == nil or media_type(req) ~= "multipart/form-data" then
+    return nil
+  end
+  local boundary = param(req.headers:get("content-type"), "boundary") or ""
+  if #boundary < 1 or #boundary > BOUNDARY_MAX then
+    return nil
+  end
+  local line = "--" .. boundary:gsub("%W", function(c)
+    return ("\\x%02x"):format(c:byte())
+  end)
+  -- Every line ends as the first boundary's does: a client that sends bare
+  -- newlines does so throughout.
+  local first = t.util.re.match("(?m-u)^" .. line .. "[ \\t]*(\\r?)$", body)
+  if first == nil then
+    return nil
+  end
+  local eol = first[1] == "" and "\\n" or "\\r\\n"
+  line = "(?-u)(?:\\A|" .. eol .. ")" .. line
+  local last = t.util.re.find(line .. "--[ \\t]*(?:" .. eol .. "|\\z)", body)
+  return last and body:sub(1, last - 1) or body,
+    line .. "[ \\t]*" .. eol .. "(?i:(?:[^\\n]*?[^\\r\\n][^\\n]*\\n)*?content-disposition:"
 end
 
 -- ---- lead.object-id ------------------------------------------------------------------
@@ -567,7 +641,7 @@ t.lead{
     if resp == nil or status == nil or status >= 300 or status == 204 then
       return
     end
-    if not is_textual(lower_header(resp, "content-type")) then
+    if not is_textual(resp) then
       return
     end
     local body
@@ -687,6 +761,43 @@ local function mentions_csrf(text)
   return false
 end
 
+-- Whether a field called `name` (lower case) is an anti-forgery token.
+local function csrf_name(name)
+  return mentions_csrf(name) or name == "_token" or name == "token"
+end
+
+-- A field's name that csrf_name takes, in the head of a part and in a form.
+local CSRF_ANY = "(?:" .. table.concat(CSRF_WORDS, "|") .. ")"
+local CSRF_PART = PIECE .. "*?" .. GAP .. [[name=(?:"(?:(?:[^"\\\n]|\\[^\n])*?]] .. CSRF_ANY
+  .. [[|_?token")|[^;\s"]*?]] .. CSRF_ANY .. [[|_?token[;\s])]]
+local CSRF_FIELD = "(?i-u)(?:^|&)(?:[^=&]*?" .. CSRF_ANY .. "|_?token(?:[=&]|$))"
+
+-- The first bytes of a body that is no upload, where any mention of a defence
+-- counts: what is a name in it nobody knows.
+local CSRF_TEXT = 65536
+
+-- Whether the request's body has an anti-forgery field; nil when that cannot
+-- be told, since it was not read whole. Bytes, not text: it need not be UTF-8.
+--
+-- Of an upload only the names of its fields count, never what a file holds or
+-- is called. Of any other body a mention at its start counts, and of a form
+-- the names behind that too.
+local function body_mentions_csrf(req)
+  if req.body_state == "none" then
+    return false
+  end
+  local body = req.body
+  if body == nil or req.body_complete == false then
+    return nil
+  end
+  local parts, head = parts_of(req)
+  if parts then
+    return t.util.re.find(head .. CSRF_PART .. ")", parts) ~= nil
+  end
+  return mentions_csrf(body:sub(1, CSRF_TEXT):lower())
+    or media_type(req) == "application/x-www-form-urlencoded" and t.util.re.find(CSRF_FIELD, body) ~= nil
+end
+
 t.lead{
   id = "lead.csrf",
   title = "A state-changing request has no CSRF defence",
@@ -703,8 +814,7 @@ t.lead{
     if cookie == nil or #cookie == 0 or req.headers:has("authorization") then
       return
     end
-    local ctype = lower_header(req, "content-type")
-    if ctype:find("json", 1, true) then
+    if is_json(req) then
       return
     end
     local path = (req.path or ""):lower()
@@ -718,13 +828,12 @@ t.lead{
       end
     end
     for _, p in ipairs(request_params(flow)) do
-      local n = p.name:lower()
-      if p.class ~= "path" and (mentions_csrf(n) or n == "_token" or n == "token") then
+      if p.class ~= "path" and csrf_name(p.name:lower()) then
         return
       end
     end
-    local body = body_text(req)
-    if body and mentions_csrf(body:sub(1, 65536):lower()) then
+    -- That there is none shows only in a body read whole.
+    if body_mentions_csrf(req) ~= false then
       return
     end
     return {
@@ -735,6 +844,13 @@ t.lead{
 
 -- ---- lead.upload ---------------------------------------------------------------------
 
+-- A Content-Disposition with a field's name and a file's, in either order. A
+-- browser sends a backslash in a name as it is, other clients to escape a
+-- quote: read either way.
+local EITHER = "(?:" .. PIECE .. [[|"[^"\n]*")]]
+local FILE_PART = "(" .. EITHER .. "*?" .. GAP .. "name=" .. EITHER .. "*?" .. GAP .. "filename=" .. EITHER .. "*|"
+  .. EITHER .. "*?" .. GAP .. "filename=" .. EITHER .. "*?" .. GAP .. "name=" .. EITHER .. "*)"
+
 t.lead{
   id = "lead.upload",
   title = "A file upload",
@@ -742,20 +858,14 @@ t.lead{
   follow_up = "teapot flows show {flow}",
   run = function(flow)
     local req = flow.request
-    if not lower_header(req, "content-type"):find("multipart/form-data", 1, true) then
-      return
-    end
-    local body = body_text(req)
-    if not body then
-      return
-    end
     local leads = {}
-    for m in t.util.re.gmatch([[name="([^"]{1,64})";\s*filename="([^"]{0,200})"]], body:sub(1, 262144)) do
-      if #leads >= 2 then
-        break
-      end
-      local field = m[1]
-      local ext = (m[2]:match("%.(%a%w?%w?%w?%w?%w?%w?%w?)$") or "none"):lower()
+    local parts, head = parts_of(req)
+    if parts == nil then
+      return
+    end
+    for m in t.util.re.gmatch(head .. FILE_PART .. ")", parts) do
+      local field, file = param(m[1], "name") or "", param(m[1], "filename") or ""
+      local ext = (file:match("%.(%a%w?%w?%w?%w?%w?%w?%w?)$") or "none"):lower()
       local point
       if safe_name(field) then
         point = "body:" .. field
@@ -764,6 +874,9 @@ t.lead{
         detail = "multipart field " .. clean(field, 64) .. " carries a file (extension: " .. clean(ext, 8) .. "). Check which types, names and sizes the server accepts and where the file is served from.",
         point = point,
       }
+      if #leads >= 2 then
+        break
+      end
     end
     return leads
   end,
@@ -790,7 +903,7 @@ t.lead{
   follow_up = "teapot flows show {flow}",
   run = function(flow)
     local resp = flow.response
-    if resp == nil or not is_textual(lower_header(resp, "content-type")) then
+    if resp == nil or not is_textual(resp) then
       return
     end
     local body = body_text(resp)
@@ -823,7 +936,7 @@ t.lead{
   run = function(flow)
     local resp = flow.response
     local status = status_of(flow)
-    if resp == nil or status == nil or status >= 300 or not lower_header(resp, "content-type"):find("json", 1, true) then
+    if resp == nil or status == nil or status >= 300 or not is_json(resp) then
       return
     end
     local body = body_text(resp)
@@ -987,7 +1100,7 @@ t.lead{
     end
     -- Tokens the server issues: also what it puts in them. The first three.
     local resp = flow.response
-    if resp and #leads < 3 and is_textual(lower_header(resp, "content-type")) then
+    if resp and #leads < 3 and is_textual(resp) then
       local body = body_text(resp)
       if body then
         for _, entry in ipairs(tokens_in(body:sub(1, 262144), 3)) do
