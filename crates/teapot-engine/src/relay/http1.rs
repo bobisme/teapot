@@ -3862,7 +3862,7 @@ where
         };
         let hooks = upgrade
             .as_ref()
-            .and_then(|upgrade| self.ctx.lua.websocket(upgrade));
+            .map(|upgrade| self.ctx.lua.websocket(upgrade));
         let intercept = upgrade.as_ref().map(|upgrade| {
             crate::websocket::intercept::WebSocketIntercept::new(
                 self.ctx.intercept.clone(),
@@ -3908,6 +3908,7 @@ where
                 recorder: &mut fl.recorder,
                 clock: self.ctx.clock.clone(),
                 give_up: self.ctx.relay.capture_give_up,
+                scope: self.ctx.intercept.scope().clone(),
                 hooks,
                 intercept,
                 injection,

@@ -49,8 +49,9 @@ whose file changed, does not run until `scripts trust` approves its digest.
 `name` limits the rows shown, not what is loaded.
 
 Needs a running engine; an engine reads the scripts once at start-up, and when a
-reload is already running this one is refused at once. The change is recorded in
-the audit log.
+reload is already running this one is refused at once. A `websocket_message`
+hook applies to open WebSockets too, from the next message; one whose data
+teapot cannot read closes. The change is recorded in the audit log.
 
 Examples:
   # Load the scripts again

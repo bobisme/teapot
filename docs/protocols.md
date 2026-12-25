@@ -113,16 +113,27 @@ Known limits:
   or dropped.
 - **A full intercept queue.** A message that would be paused passes instead, with
   the tag `intercept-ws-skipped:queue-full` or `intercept-ws-skipped:byte-budget`.
-- **A hook loaded later.** If no script had a `websocket_message` hook when the
-  connection opened, one loaded after that does not apply to the connection.
-  Reconnect to have it apply. Intercept rules apply from the next message.
-- **A rule added while a message is on its way.** An intercept rule applies to
-  every message that begins after you add it. The message under way passes whole
-  and unpaused, because its first bytes may have gone already. If that message
-  then breaks the protocol or cannot be read, the connection closes after those
-  first bytes. If teapot was holding messages already, for a script's
-  `websocket_message` hook or another rule, the new rule applies to the message
-  under way too.
+- **A rule or hook that comes while a message is on its way.** An intercept rule
+  you add, and a `websocket_message` hook you load with `teapot scripts reload`,
+  apply to open connections, to every message that begins after that. The message
+  under way passes whole, without the hook and unpaused, because its first bytes
+  may have gone already. If that message then breaks the protocol or cannot be
+  read, the connection closes after those first bytes. If teapot was holding
+  messages already, for a hook or a rule, the new one applies to the message under
+  way too. A hook you remove, or whose script is disabled, gets no message after
+  that.
+- **A reload can close connections.** Once a loaded hook covers a connection, what
+  teapot cannot read closes it as described above: a message that cannot be read,
+  bytes that break the protocol, or a `101` that was not a valid handshake.
+- **Scope and tags of an open connection.** Scope is asked for each message, for a
+  hook's `in:scope` filter, for a script's edit and for a rule's filter. If the
+  flow is out of scope by the time the hook answers, or when you forward a message
+  that was paused after a script edited it, the edit is not sent: the message goes
+  on as it came, with the tag `script-ws-refused:SCRIPT`. If scope goes once
+  teapot has begun to send the edit, or is about to, the connection closes with
+  the same tag, as it does for your own edit of a paused message. The tag
+  `script-ws-edited:SCRIPT` may be there too, from before. The flow's tags, as a
+  hook or a filter sees them, are those from when the connection opened.
 
 A host on the impersonate backend does not take WebSockets yet.
 

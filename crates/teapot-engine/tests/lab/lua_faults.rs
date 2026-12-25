@@ -2281,6 +2281,13 @@ mod ws {
                 let ctx = ConnContext {
                     capture: Some(capture),
                     minter: Arc::new(MinterSlot::default()),
+                    // One scope for both, as the engine has it.
+                    intercept: teapot_engine::intercept::Intercept::load(
+                        &teapot_store::config::intercept::Intercept::default(),
+                        lua.scope().clone(),
+                        clock.clone(),
+                        None,
+                    ),
                     lua,
                     websocket,
                     relay: RelayTimeouts {

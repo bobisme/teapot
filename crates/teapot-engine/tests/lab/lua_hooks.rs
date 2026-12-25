@@ -33,6 +33,7 @@ use teapot_engine::dispatch::{ConnContext, ConnSettings, Dispatcher, MinterSlot}
 use teapot_engine::engine::NoResolver;
 use teapot_engine::gate::scope::ScopeSnapshot;
 use teapot_engine::gate::{Gate, GateSettings};
+use teapot_engine::intercept::Intercept;
 use teapot_engine::listener::{self, ListenerStats, RegionMode, ServeConfig};
 use teapot_engine::lua::Lua;
 use teapot_engine::lua::call::HookRequest;
@@ -53,6 +54,7 @@ use teapot_store::backup::GcGate;
 use teapot_store::blob::BlobConfig;
 use teapot_store::budget::{CaptureHandle, CaptureSupervisor, SupervisorParts, SystemProbes};
 use teapot_store::config::budget::BudgetConfig;
+use teapot_store::config::intercept::Intercept as Section;
 use teapot_store::config::lua::LuaConfig;
 use teapot_store::open::open_read;
 use teapot_store::project::{Acquired, ProjectDir};
@@ -377,6 +379,13 @@ where
                 capture: Some(opts.capture),
                 sandbox_gate: opts.sandbox,
                 minter,
+                // One scope for both, as the engine has it.
+                intercept: Intercept::load(
+                    &Section::default(),
+                    opts.lua.scope().clone(),
+                    clock.clone(),
+                    None,
+                ),
                 lua: opts.lua,
                 relay: RelayTimeouts {
                     upstream_response: TIMEOUT,

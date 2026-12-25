@@ -26,7 +26,11 @@
 //!   its address (a revoked lease ends the relay), and an edited payload is
 //!   sent only when the flow is in the confirmed scope; out of scope the
 //!   edit is refused, the original goes on and the flow is tagged
-//!   [`WS_REFUSED_TAG`]. A drop sends less, so it is always allowed. The
+//!   [`WS_REFUSED_TAG`]. That is asked for each message (bn-urw5j), before
+//!   the call and after it, and again with each write of the edit: scope
+//!   gone by then ends the connection, as it does for an operator's edit,
+//!   since the original is no longer there to send.
+//!   A drop sends less, so it is always allowed. The
 //!   relay keeps frame order: a message is held until it is whole (with the
 //!   control frames that came inside it), and what the hook decided goes in
 //!   its place. Edits and drops are marked on the flow ([`WS_EDITED_TAG`],
@@ -46,7 +50,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::Duration;
 
 use asupersync::Cx;
@@ -56,6 +60,7 @@ use teapot_core::flow::{
     Request, Response, WsMessage,
 };
 use teapot_core::noise::NoiseSource;
+use teapot_core::scope::Scope;
 use teapot_lua::Limits;
 use teapot_lua::error::ScriptError;
 use teapot_lua::handoff::{
@@ -394,7 +399,12 @@ pub enum WsAction {
     /// Send it as it came.
     Forward,
     /// Send this payload in its place (same opcode).
-    Replace(Vec<u8>),
+    Replace {
+        /// The payload.
+        payload: Vec<u8>,
+        /// The script that set it.
+        by: String,
+    },
     /// Send nothing for it.
     Drop,
 }
@@ -418,18 +428,20 @@ impl WsVerdict {
 }
 
 /// The `websocket_message` hooks of one upgraded flow
-/// ([`LuaEvents::websocket`]).
-pub struct WsHooks {
+/// ([`LuaEvents::websocket`]): those of the scripts loaded when it is asked,
+/// not of those loaded when the connection opened (bn-urw5j).
+pub struct WsHooks<'a> {
     events: LuaEvents,
-    /// The upgrade flow as hook filters and `flow` see it (no messages).
-    base: Flow,
-    in_scope: bool,
+    upgrade: Upgrade<'a>,
+    /// The upgrade flow as hook filters and `flow` see it (no messages),
+    /// copied when a hook first counts.
+    base: OnceLock<Flow>,
 }
 
-impl fmt::Debug for WsHooks {
+impl fmt::Debug for WsHooks<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WsHooks")
-            .field("in_scope", &self.in_scope)
+            .field("wanted", &self.wanted())
             .finish_non_exhaustive()
     }
 }
@@ -490,6 +502,12 @@ impl LuaEvents {
         self.scripts.current().table.wants(event)
     }
 
+    /// The scope it asks.
+    #[must_use]
+    pub const fn scope(&self) -> &ScopeSnapshot {
+        &self.scope
+    }
+
     /// The counts so far.
     #[must_use]
     pub fn stats(&self) -> EventStats {
@@ -524,28 +542,16 @@ impl LuaEvents {
         crate::replay::script_snapshot(flow, BodyState::None, BodyState::None, in_scope)
     }
 
-    /// The `websocket_message` hooks for a relay that starts now; `None`
-    /// when no script has one (the relay then never holds a byte). A reload
-    /// later does not turn them on for this relay.
+    /// The `websocket_message` hooks for a relay that starts now. They count
+    /// only while a loaded script has one ([`WsHooks::wanted`]): until then
+    /// nothing is copied, and the relay holds no byte for them.
     #[must_use]
-    pub fn websocket(&self, upgrade: &Upgrade<'_>) -> Option<WsHooks> {
-        if !self.wants(HookEvent::WebsocketMessage) {
-            return None;
-        }
-        let flow = live_flow(
-            upgrade.id,
-            (upgrade.request.clone(), upgrade.provenance),
-            Some(upgrade.response.clone()),
-            upgrade.destination.cloned(),
-            upgrade.facts.clone(),
-            upgrade.tags,
-        );
-        let snap = self.snapshot(flow);
-        Some(WsHooks {
+    pub fn websocket<'a>(&self, upgrade: &Upgrade<'a>) -> WsHooks<'a> {
+        WsHooks {
             events: self.clone(),
-            base: snap.flow,
-            in_scope: snap.in_scope,
-        })
+            upgrade: *upgrade,
+            base: OnceLock::new(),
+        }
     }
 
     /// `tls_connect` for an intercepted `CONNECT` whose client handshake
@@ -676,36 +682,107 @@ impl LuaEvents {
     }
 }
 
-impl WsHooks {
+impl WsHooks<'_> {
+    /// Whether a loaded script has a `websocket_message` hook now, whatever
+    /// its filter. One atomic load.
+    #[must_use]
+    pub fn wanted(&self) -> bool {
+        self.events.scripts.websocket_wanted()
+    }
+
+    /// The flow and its tags as they were at the upgrade.
+    fn base(&self) -> &Flow {
+        self.base.get_or_init(|| {
+            let upgrade = &self.upgrade;
+            let flow = live_flow(
+                upgrade.id,
+                (upgrade.request.clone(), upgrade.provenance),
+                Some(upgrade.response.clone()),
+                upgrade.destination.cloned(),
+                upgrade.facts.clone(),
+                upgrade.tags,
+            );
+            self.events.snapshot(flow).flow
+        })
+    }
+
+    /// Whether `scope` covers the flow: an edit needs that.
+    #[must_use]
+    pub fn in_scope(&self, scope: &Scope) -> bool {
+        scope.contains_flow(self.base())
+    }
+
     /// The upgrade flow with `message` in hand.
-    fn snapshot(&self, message: &WsMessage) -> FlowSnapshot {
-        let mut flow = self.base.clone();
+    fn snapshot(&self, message: &WsMessage, in_scope: bool) -> FlowSnapshot {
+        let mut flow = self.base().clone();
         flow.websocket = Some(vec![message.clone()]);
-        crate::replay::script_snapshot(flow, BodyState::None, BodyState::None, self.in_scope)
+        crate::replay::script_snapshot(flow, BodyState::None, BodyState::None, in_scope)
     }
 
     /// bn-3s5la: whether a hook would be called for `message`, whose payload
-    /// could not be read (it has none here).
+    /// could not be read (it has none here), with `scope` in force.
     #[must_use]
-    pub fn applies(&self, message: &WsMessage) -> bool {
+    pub fn applies(&self, message: &WsMessage, scope: &Scope) -> bool {
+        if !self.wanted() {
+            return false;
+        }
         let set = self.events.scripts.current();
         set.table
-            .plan_or_back(HookEvent::WebsocketMessage, self.snapshot(message))
+            .plan_or_back(
+                HookEvent::WebsocketMessage,
+                self.snapshot(message, self.in_scope(scope)),
+            )
             .is_ok_and(|mut plan| {
                 self.events.health.withhold(&set, &mut plan.hooks);
                 !plan.hooks.is_empty()
             })
     }
 
+    /// The end of a verdict: an edit stays only when `scope`, the one in
+    /// force after the call, covers the flow too. Tags and counts it.
+    pub fn settle(&self, verdict: &mut WsVerdict, scope: &Scope) {
+        let WsAction::Replace { by, .. } = &verdict.action else {
+            return;
+        };
+        if self.in_scope(scope) {
+            self.events
+                .counters
+                .ws_edited
+                .fetch_add(1, Ordering::Relaxed);
+            verdict.tags.push(script_tag(WS_EDITED_TAG, by));
+        } else {
+            verdict.tags.push(self.refused(by));
+            verdict.action = WsAction::Forward;
+        }
+    }
+
+    /// Counts an edit of the script `by` that is not sent, since the scope
+    /// does not cover the flow; the tag that says so.
+    #[must_use]
+    pub fn refused(&self, by: &str) -> String {
+        // A content edit needs the confirmed scope (bn-39op's rule).
+        self.events
+            .counters
+            .ws_refused
+            .fetch_add(1, Ordering::Relaxed);
+        tracing::info!(script = %by, "a WebSocket message edit out of scope was refused");
+        script_tag(WS_REFUSED_TAG, by)
+    }
+
     /// Runs the hooks for one whole text or binary `message`; at most the
-    /// hook deadline.
-    pub async fn message(&self, cx: &Cx, message: &WsMessage) -> WsVerdict {
+    /// hook deadline. `scope` is the one in force now: a filter's `in:scope`
+    /// and an edit are judged with it. The caller ends with [`Self::settle`].
+    pub async fn message(&self, cx: &Cx, message: &WsMessage, scope: &Scope) -> WsVerdict {
         let events = &self.events;
+        if !self.wanted() {
+            return WsVerdict::forward(Vec::new());
+        }
         let set = events.scripts.current();
-        let Ok(mut plan) = set
-            .table
-            .plan_or_back(HookEvent::WebsocketMessage, self.snapshot(message))
-        else {
+        let in_scope = self.in_scope(scope);
+        let Ok(mut plan) = set.table.plan_or_back(
+            HookEvent::WebsocketMessage,
+            self.snapshot(message, in_scope),
+        ) else {
             return WsVerdict::forward(Vec::new());
         };
         // A disabled script is sent nothing: frames pass byte for byte.
@@ -751,15 +828,10 @@ impl WsHooks {
             tags.push(script_tag(WS_DROPPED_TAG, &by));
             WsAction::Drop
         } else if let Some(payload) = change.message {
-            if self.in_scope {
-                events.counters.ws_edited.fetch_add(1, Ordering::Relaxed);
-                tags.push(script_tag(WS_EDITED_TAG, &by));
-                WsAction::Replace(payload)
+            if in_scope {
+                WsAction::Replace { payload, by }
             } else {
-                // A content edit needs the confirmed scope (bn-39op's rule).
-                events.counters.ws_refused.fetch_add(1, Ordering::Relaxed);
-                tracing::info!(script = %by, "a WebSocket message edit out of scope was refused; the message goes on unedited");
-                tags.push(script_tag(WS_REFUSED_TAG, &by));
+                tags.push(self.refused(&by));
                 WsAction::Forward
             }
         } else {

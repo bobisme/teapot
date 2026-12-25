@@ -218,6 +218,9 @@ pub enum LoadError {
 /// The engine's loader: the current [`ScriptSet`] and the load guard.
 pub struct Loader {
     set: Mutex<Arc<ScriptSet>>,
+    /// bn-urw5j: `set` has a `websocket_message` hook. Every open WebSocket
+    /// asks for each read, without the lock ([`Self::swap`]).
+    websocket: AtomicBool,
     dirs: Mutex<Option<ScriptDirs>>,
     trust: Mutex<TrustCheck>,
     loading: AtomicBool,
@@ -242,6 +245,7 @@ impl Loader {
     pub fn new() -> Self {
         Self {
             set: Mutex::new(Arc::new(ScriptSet::empty())),
+            websocket: AtomicBool::new(false),
             dirs: Mutex::new(None),
             trust: Mutex::new(untrusted()),
             loading: AtomicBool::new(false),
@@ -264,8 +268,22 @@ impl Loader {
         Arc::clone(&self.set.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
+    /// Puts `set` in force. The set is stored first and the flag after it
+    /// (`Release`), both under the lock: a relay that reads "yes" (`Acquire`)
+    /// and then asks for the set gets this one or a later one, never the one
+    /// before. A load answers after this, so what a relay reads after the
+    /// answer finds both.
     fn swap(&self, set: Arc<ScriptSet>) {
-        *self.set.lock().unwrap_or_else(PoisonError::into_inner) = set;
+        let websocket = set.table.wants(HookEvent::WebsocketMessage);
+        let mut current = self.set.lock().unwrap_or_else(PoisonError::into_inner);
+        *current = set;
+        self.websocket.store(websocket, Ordering::Release);
+        drop(current);
+    }
+
+    /// bn-urw5j: whether a loaded script has a `websocket_message` hook.
+    pub(super) fn websocket_wanted(&self) -> bool {
+        self.websocket.load(Ordering::Acquire)
     }
 
     /// The project's scripts directory of the last load, if any.

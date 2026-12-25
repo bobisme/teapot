@@ -8,6 +8,7 @@ use super::compressed::{
     BOTH_WAYS, REWRITE, TAKEOVER, at_origin, frame_of, no_rules, opts, rule_for, rule_for_payload,
     tags, through,
 };
+use super::later_hooks::Reloads;
 use super::*;
 
 const TO_CLIENT: &[u8] = b"server bytes";
@@ -138,16 +139,18 @@ fn a_101_that_is_no_handshake_closes_where_something_covers_the_flow() {
     }
 }
 
-/// A rule for one direction, added while such a connection is open, ends it
-/// before the next byte of either side goes on.
+/// A rule for one direction, or a hook (bn-urw5j), added while such a
+/// connection is open, ends it before the next byte of either side goes on.
 #[test]
-fn a_rule_added_later_closes_a_connection_without_a_handshake_at_the_next_bytes() {
+fn a_rule_or_a_hook_added_later_closes_a_connection_without_a_handshake_at_the_next_bytes() {
     let (reason, request, head) = invalid_handshakes().remove(0);
     let mut seed = 1150;
-    for (rule_way, _) in BOTH_WAYS {
+    for rule_way in [Some(BOTH_WAYS[0].0), Some(BOTH_WAYS[1].0), None] {
         for client_sends in [true, false] {
             seed += 1;
-            let case = format!("{rule_way:?}, the client sends: {client_sends}");
+            let case = format!("rule {rule_way:?}, the client sends: {client_sends}");
+            let host = ScriptHost::load(&[]);
+            let reloads = Reloads::of(&host);
             let net = VirtualNet::new();
             let later = if client_sends {
                 Vec::new()
@@ -158,7 +161,7 @@ fn a_rule_added_later_closes_a_connection_without_a_handshake_at_the_next_bytes(
             let mut store = Store::start();
             let rules = no_rules();
             let live = rules.clone();
-            let options = opts(&store, &rules, LuaEvents::off());
+            let options = opts(&store, &rules, lua_events(&host));
             let request = request.clone();
             let back = run(seed, &net, options, move |cx, net| async move {
                 let mut stream = client(&net);
@@ -168,7 +171,12 @@ fn a_rule_added_later_closes_a_connection_without_a_handshake_at_the_next_bytes(
                     stream.write_all(b"before").await.expect("before");
                 }
                 sleep(cx.now(), Duration::from_millis(100)).await;
-                live.replace(&section(rule_way, 8, 10)).expect("rule");
+                match rule_way {
+                    Some(way) => {
+                        live.replace(&section(way, 8, 10)).expect("rule");
+                    }
+                    None => reloads.add(),
+                }
                 if client_sends {
                     stream.write_all(b"after").await.expect("after");
                 }

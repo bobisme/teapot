@@ -910,19 +910,46 @@ fn with_rule_at(
     pieces: Vec<Vec<u8>>,
     rule: Option<(usize, Section)>,
 ) -> Vec<u8> {
-    let net = VirtualNet::new();
     let rules = no_rules();
     let live = rules.clone();
     let options = opts(store, &rules, lua);
+    let act = move |n: usize, _: usize| {
+        if let Some((at, section)) = &rule
+            && *at == n
+        {
+            live.replace(section).expect("rule");
+        }
+    };
+    acting(seed, options, direction, pieces, Arc::new(act))
+}
+
+/// What is done before each piece: its number, and how many bytes have come
+/// out on the other side.
+pub(super) type Act = Arc<dyn Fn(usize, usize) + Send + Sync>;
+
+/// Sends `pieces` in `direction`, each a write of its own, with `act` before
+/// each. Returns what came out on the other side.
+pub(super) fn acting(
+    seed: u64,
+    options: Opts,
+    direction: WebSocketDirection,
+    pieces: Vec<Vec<u8>>,
+    act: Act,
+) -> Vec<u8> {
+    let net = VirtualNet::new();
+    let to_client = Arc::new(AtomicUsize::new(0));
+    let (origin, counted) = (net.clone(), Arc::clone(&to_client));
     let feed = move |cx: Cx, mut stream: NetStream| {
-        let (live, pieces, rule) = (live.clone(), pieces.clone(), rule.clone());
+        let (act, pieces) = (Arc::clone(&act), pieces.clone());
+        let (origin, counted) = (origin.clone(), Arc::clone(&counted));
         async move {
             for (n, piece) in pieces.iter().enumerate() {
-                if let Some((at, section)) = &rule
-                    && *at == n
-                {
-                    live.replace(section).expect("rule");
-                }
+                let arrived = if direction == WebSocketDirection::ClientToServer {
+                    at_origin(&origin).1.len()
+                } else {
+                    counted.load(Ordering::SeqCst)
+                };
+                act(n, arrived);
                 stream.write_all(piece).await.expect("piece");
                 sleep(cx.now(), Duration::from_millis(20)).await;
             }
@@ -958,7 +985,11 @@ fn with_rule_at(
     run(seed, &net, options, move |_cx, net| async move {
         let mut stream = upgraded(&net).await;
         let mut back = Vec::new();
-        let _ = stream.read_to_end(&mut back).await;
+        let mut chunk = [0_u8; 4096];
+        while let Ok(n @ 1..) = stream.read(&mut chunk).await {
+            back.extend_from_slice(&chunk[..n]);
+            to_client.store(back.len(), Ordering::SeqCst);
+        }
         back
     })
 }
@@ -1375,7 +1406,10 @@ fn drop_secrets(direction: WebSocketDirection) -> Section {
 /// What a receiver of `direction` reads: each message's opcode and payload,
 /// inflated in one stream. Panics when it is not whole frames that keep the
 /// protocol.
-fn read_by_receiver(direction: WebSocketDirection, wire: &[u8]) -> Vec<(WsOpcode, Vec<u8>)> {
+pub(super) fn read_by_receiver(
+    direction: WebSocketDirection,
+    wire: &[u8],
+) -> Vec<(WsOpcode, Vec<u8>)> {
     use teapot_core::flow::Completeness;
     use teapot_engine::websocket::deflate::Direction;
     use teapot_engine::websocket::frames::{Observed, Observer, Reading};

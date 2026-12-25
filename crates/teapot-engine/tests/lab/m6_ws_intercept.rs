@@ -9,7 +9,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -63,6 +63,8 @@ use crate::lua_stage::{HANG_GUARD, ScriptHost, wait_for_hook};
 
 #[path = "m6_ws_intercept/compressed.rs"]
 mod compressed;
+#[path = "m6_ws_intercept/later_hooks.rs"]
+mod later_hooks;
 #[path = "m6_ws_intercept/unseen.rs"]
 mod unseen;
 

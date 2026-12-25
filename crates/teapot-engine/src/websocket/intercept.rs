@@ -26,6 +26,7 @@ use teapot_core::flow::{
     WsMessage, WsOpcode,
 };
 use teapot_core::names::extract::{Extraction, extract_names};
+use teapot_core::scope::Scope;
 use teapot_store::config::intercept::{
     OnTimeout, WebSocketDirection, WebSocketOpcode, WebSocketRule,
 };
@@ -93,12 +94,7 @@ impl CompiledRule {
             })
     }
 
-    fn matches_flow(
-        &self,
-        flow: &Flow,
-        message: &WsMessage,
-        scope: &teapot_core::scope::Scope,
-    ) -> bool {
+    fn matches_flow(&self, flow: &Flow, message: &WsMessage, scope: &Scope) -> bool {
         let mut view = flow.clone();
         view.websocket = Some(vec![message.clone()]);
         let noise = FlowNoise(None);
@@ -221,18 +217,13 @@ impl WebSocketIntercept {
     /// matches text ([`CompiledRule::selects_message`]), so such a rule would not
     /// have paused the message had it been readable, and must not close the
     /// connection over it.
-    pub(crate) fn applies(&self, message: &WsMessage) -> bool {
+    pub(crate) fn applies(&self, message: &WsMessage, scope: &Scope) -> bool {
         let set = self.intercept.current();
-        let mut scope = None;
         set.websocket.iter().any(|rule| {
             direction_matches(rule.direction, message.direction)
                 && opcode_matches(rule.opcode, message.opcode)
                 && (rule.payload_contains.is_none() || message.opcode == WsOpcode::Text)
-                && rule.matches_flow(
-                    &self.flow,
-                    message,
-                    scope.get_or_insert_with(|| self.intercept.scope().current()),
-                )
+                && rule.matches_flow(&self.flow, message, scope)
         })
     }
 
@@ -262,6 +253,7 @@ impl WebSocketIntercept {
         &self,
         message: &WsMessage,
         held_wire_bytes: usize,
+        scope: &Scope,
     ) -> Option<Result<Pause, WebSocketHoldError>> {
         if !matches!(message.opcode, WsOpcode::Text | WsOpcode::Binary) {
             return None;
@@ -275,14 +267,9 @@ impl WebSocketIntercept {
                 .map_or(kept, |len| len.max(kept))
         });
         let set = self.intercept.current();
-        let mut scope = None;
         let rule = set.websocket.iter().find(|rule| {
             rule.selects_message(message.direction, message.opcode, payload)
-                && rule.matches_flow(
-                    &self.flow,
-                    message,
-                    scope.get_or_insert_with(|| self.intercept.scope().current()),
-                )
+                && rule.matches_flow(&self.flow, message, scope)
         })?;
         let limits = WebSocketQueueLimits {
             items: set.websocket_queue_capacity,
@@ -684,7 +671,12 @@ mod tests {
     }
 
     mod cancelled_write {
+        use teapot_store::config::lua::LuaConfig;
+
         use super::*;
+        use crate::lua::Lua;
+        use crate::lua::events::WsHooks;
+        use crate::lua::loader::ScriptDirs;
 
         use std::future::{Future, ready};
         use std::io;
@@ -837,6 +829,7 @@ mod tests {
                         recorder: &mut recorder,
                         clock: clock(),
                         give_up: Duration::from_secs(1),
+                        scope: scope(),
                         hooks: None,
                         intercept: Some(websocket),
                         injection: None,
@@ -963,6 +956,7 @@ mod tests {
                             recorder: &mut recorder,
                             clock: clock(),
                             give_up: Duration::from_secs(1),
+                            scope: scope(),
                             hooks: None,
                             intercept: Some(websocket),
                             injection: None,
@@ -989,8 +983,25 @@ mod tests {
             take: usize,
             stalls: usize,
             resets: bool,
-            rule: Option<(&'a Intercept, Section, usize)>,
+            act: Option<(Act<'a>, usize)>,
+            /// bn-urw5j: done as the last read returns.
+            last_read: Option<Act<'a>>,
+            /// bn-urw5j: once so many bytes have arrived no more are taken
+            /// until this is done. It is done between two writes, from this
+            /// peer's read: a script's edit is written under the scope's
+            /// guard, where the scope cannot change.
+            between: Option<(Act<'a>, usize)>,
+            refusing: bool,
             written: Vec<u8>,
+        }
+
+        type Act<'a> = Box<dyn FnOnce() + 'a>;
+
+        /// Puts `rule` in place.
+        fn adds(intercept: &Intercept, rule: Section) -> Act<'_> {
+            Box::new(move || {
+                intercept.replace(&rule).expect("rule");
+            })
         }
 
         impl RuleInWrite<'_> {
@@ -1000,7 +1011,10 @@ mod tests {
                     take: usize::MAX,
                     stalls: 0,
                     resets: false,
-                    rule: None,
+                    act: None,
+                    last_read: None,
+                    between: None,
+                    refusing: false,
                     written: Vec::new(),
                 }
             }
@@ -1019,7 +1033,19 @@ mod tests {
                     task.waker().wake_by_ref();
                     return Poll::Pending;
                 }
+                if self.between.is_some() && !self.refusing {
+                    task.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                if let Some((act, _)) = self.between.take() {
+                    act();
+                }
                 if let Some(read) = self.reads.pop_front() {
+                    if self.reads.is_empty()
+                        && let Some(act) = self.last_read.take()
+                    {
+                        act();
+                    }
                     out.put_slice(&read);
                 }
                 Poll::Ready(Ok(()))
@@ -1037,11 +1063,16 @@ mod tests {
                     task.waker().wake_by_ref();
                     return Poll::Pending;
                 }
+                if (self.between.as_ref()).is_some_and(|(_, at)| self.written.len() >= *at) {
+                    self.refusing = true;
+                    task.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
                 let n = data.len().min(self.take);
                 self.written.extend_from_slice(&data[..n]);
                 let arrived = self.written.len();
-                if let Some((intercept, rule, _)) = self.rule.take_if(|(_, _, at)| arrived >= *at) {
-                    intercept.replace(&rule).expect("rule");
+                if let Some((act, _)) = self.act.take_if(|(_, at)| arrived >= *at) {
+                    act();
                 }
                 Poll::Ready(Ok(n))
             }
@@ -1073,6 +1104,19 @@ mod tests {
             direction: WsDirection,
             switch: Switch,
             websocket: WebSocketIntercept,
+            source: RuleInWrite<'_>,
+            sink: RuleInWrite<'_>,
+        ) -> (Vec<u8>, Vec<u8>, WsEnd, Vec<Record>) {
+            relay_with(direction, switch, websocket, None, scope(), source, sink)
+        }
+
+        /// [`relay_between`] with `hooks`, under `scope`.
+        fn relay_with(
+            direction: WsDirection,
+            switch: Switch,
+            websocket: WebSocketIntercept,
+            hooks: Option<WsHooks<'_>>,
+            scope: ScopeSnapshot,
             mut source: RuleInWrite<'_>,
             mut sink: RuleInWrite<'_>,
         ) -> (Vec<u8>, Vec<u8>, WsEnd, Vec<Record>) {
@@ -1106,7 +1150,8 @@ mod tests {
                         recorder: &mut recorder,
                         clock: clock(),
                         give_up: Duration::from_secs(1),
-                        hooks: None,
+                        scope,
+                        hooks,
                         intercept: Some(websocket),
                         injection: None,
                     },
@@ -1128,7 +1173,7 @@ mod tests {
                 let (intercept, websocket, _) = setup(&Section::default());
                 let mut sink = RuleInWrite::sending(b"");
                 sink.take = 1;
-                sink.rule = Some((&intercept, section(4), 1));
+                sink.act = Some((adds(&intercept, section(4)), 1));
                 let source = RuleInWrite::sending(b"AB");
                 let (_, got, end, records) =
                     relay_between(direction, NO_HANDSHAKE, websocket, source, sink);
@@ -1149,7 +1194,7 @@ mod tests {
             for direction in BOTH {
                 let (intercept, websocket, _) = setup(&Section::default());
                 let mut source = RuleInWrite::sending(b"waits");
-                source.rule = Some((&intercept, section(4), 1));
+                source.act = Some((adds(&intercept, section(4)), 1));
                 let mut sink = RuleInWrite::sending(b"goes");
                 sink.stalls = 1;
                 let (back, got, end, _) =
@@ -1170,7 +1215,7 @@ mod tests {
             let mut sink = RuleInWrite::sending(b"");
             sink.resets = true;
             sink.take = 1;
-            sink.rule = Some((&intercept, section(4), 1));
+            sink.act = Some((adds(&intercept, section(4)), 1));
             let (_, got, end, _) = relay_between(
                 WsDirection::ClientToServer,
                 NO_HANDSHAKE,
@@ -1248,7 +1293,7 @@ mod tests {
             let rule_at = if past { good.len() + 1 } else { 1 };
             let mut sink = RuleInWrite::sending(b"");
             sink.take = 1;
-            sink.rule = Some((&intercept, section_for(direction), rule_at));
+            sink.act = Some((adds(&intercept, section_for(direction)), rule_at));
             let (_, got, end, records) = relay_between(
                 direction,
                 Switch::WebSocket {
@@ -1284,6 +1329,197 @@ mod tests {
                 WsEnd::Unreadable
             };
             assert_eq!(end, expected, "{case}");
+        }
+
+        /// Uppercases every text message.
+        const UPPER: &str = "local t = require('teapot')\nt.on('websocket_message', function(flow)\n  flow.message.text = flow.message.text:upper()\nend)\n";
+
+        /// bn-urw5j: the real Lua host over a directory of its own.
+        struct Scripts {
+            dir: tempfile::TempDir,
+            lua: Lua,
+        }
+
+        impl Scripts {
+            /// With no script loaded.
+            fn none() -> Self {
+                let scripts = Self {
+                    dir: tempfile::tempdir().expect("directory"),
+                    lua: Lua::start(&LuaConfig {
+                        hook_deadline: Duration::from_secs(30),
+                        ..LuaConfig::default()
+                    }),
+                };
+                let dirs = ScriptDirs {
+                    user: Some(scripts.dir.path().to_owned()),
+                    project: None,
+                };
+                scripts.on_a_thread(async |cx, lua| {
+                    lua.load_scripts(cx, dirs, None).await.expect("load");
+                });
+                scripts
+            }
+
+            /// Adds [`UPPER`] by a reload.
+            fn upper(&self) {
+                std::fs::write(self.dir.path().join("upper.lua"), UPPER).expect("script");
+                self.on_a_thread(async |cx, lua| {
+                    let set = lua.reload_scripts(cx, None).await.expect("reload");
+                    assert!(set.running.iter().any(|id| id.name == "upper"));
+                });
+            }
+
+            /// A load waits for the Lua threads: not in the relay's runtime.
+            fn on_a_thread(&self, work: impl AsyncFnOnce(&Cx, &Lua) + Send) {
+                std::thread::scope(|threads| {
+                    threads.spawn(|| {
+                        let runtime = RuntimeBuilder::new().build().expect("runtime");
+                        runtime.block_on(async {
+                            work(&Cx::current().expect("task context"), &self.lua).await;
+                        });
+                    });
+                });
+            }
+        }
+
+        impl Drop for Scripts {
+            fn drop(&mut self) {
+                self.lua.stop();
+            }
+        }
+
+        const PLAIN: Switch = Switch::WebSocket {
+            extensions: crate::websocket::deflate::Answer::None,
+        };
+
+        /// [`relay_with`] the hooks of `scripts`, under `scope`.
+        fn relay_hooked(
+            direction: WsDirection,
+            scripts: &Scripts,
+            scope: &ScopeSnapshot,
+            source: RuleInWrite<'_>,
+            sink: RuleInWrite<'_>,
+        ) -> (Vec<u8>, WsEnd, Vec<Record>) {
+            let (_, websocket, _) = setup(&Section::default());
+            let (request, response) = (request(), response());
+            let destination = Destination {
+                scheme: Scheme::Http,
+                host: "example.test".to_owned(),
+                port: 80,
+            };
+            let facts = ConnectionFacts::default();
+            let hooks = scripts.lua.events(scope.clone()).websocket(&Upgrade {
+                id: Some(FlowId(7)),
+                request: &request,
+                response: &response,
+                destination: Some(&destination),
+                facts: &facts,
+                tags: &[],
+                provenance: teapot_core::flow::Provenance::Relayed,
+            });
+            let hooks = Some(hooks);
+            let (_, got, end, records) = relay_with(
+                direction,
+                PLAIN,
+                websocket,
+                hooks,
+                scope.clone(),
+                source,
+                sink,
+            );
+            (got, end, records)
+        }
+
+        /// The text messages in `wire`, whole frames of `direction`'s sender.
+        fn texts(direction: WsDirection, wire: &[u8]) -> Vec<String> {
+            use crate::websocket::frames::{Observer, Reading};
+            let mut observer = Observer::new(direction, 1 << 20, Reading::Plain);
+            let mut seen = Vec::new();
+            observer.feed(wire, &mut seen);
+            assert!(observer.at_message_boundary(), "{wire:02x?}");
+            seen.into_iter()
+                .map(|observed| match observed {
+                    Observed::Message(m) => String::from_utf8(m.payload).expect("text"),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        }
+
+        /// bn-urw5j: a hook loaded before the bytes of a read were returned
+        /// gets every message that begins in them, and not the one whose
+        /// first bytes went on before.
+        #[test]
+        fn a_hook_loaded_during_a_read_gets_the_messages_that_begin_in_it() {
+            for direction in BOTH {
+                for tail in [false, true] {
+                    let scripts = Scripts::none();
+                    let one = frame_bytes(direction, WsOpcode::Text, b"one").expect("frame");
+                    let two = frame_bytes(direction, WsOpcode::Text, b"two").expect("frame");
+                    let mut source = RuleInWrite::sending(b"");
+                    source.reads = if tail {
+                        [one[..4].to_vec(), [&one[4..], &two].concat()].into()
+                    } else {
+                        [two].into()
+                    };
+                    source.last_read = Some(Box::new(|| scripts.upper()));
+                    let sink = RuleInWrite::sending(b"");
+                    let (got, end, _) = relay_hooked(direction, &scripts, &scope(), source, sink);
+                    let expected: &[&str] = if tail { &["one", "TWO"] } else { &["TWO"] };
+                    assert_eq!(texts(direction, &got), expected, "{direction:?} {tail}");
+                    assert_eq!(end, WsEnd::Closed, "{direction:?} {tail}");
+                }
+            }
+        }
+
+        /// bn-urw5j: scope that goes after the hook's answer, before or
+        /// during the write of its edit, stops the edit there and ends the
+        /// connection.
+        #[test]
+        fn a_script_edit_is_not_written_once_the_scope_is_gone() {
+            use teapot_core::flow::WsProvenance::{Dropped, Relayed};
+            for direction in BOTH {
+                for written in [0, 1] {
+                    let case = format!("{direction:?} after {written}");
+                    let scripts = Scripts::none();
+                    scripts.upper();
+                    let scope = scope();
+                    let frame = frame_bytes(direction, WsOpcode::Text, b"hello").expect("frame");
+                    let mut sink = RuleInWrite::sending(b"");
+                    sink.take = 1;
+                    let narrow = || {
+                        scope.replace(Scope::default());
+                    };
+                    sink.between = Some((Box::new(narrow), written));
+                    let source = RuleInWrite::sending(&frame);
+                    let (got, end, records) =
+                        relay_hooked(direction, &scripts, &scope, source, sink);
+                    assert_eq!(got, [0x81][..written], "{case}");
+                    let denied = io::ErrorKind::PermissionDenied;
+                    let expected = match direction {
+                        WsDirection::ClientToServer => WsEnd::ServerFailed(denied),
+                        WsDirection::ServerToClient => WsEnd::ClientFailed(denied),
+                    };
+                    assert_eq!(end, expected, "{case}");
+                    let messages: Vec<_> = records
+                        .iter()
+                        .filter_map(|record| match record {
+                            Record::WebSocket(m) => Some((m.provenance, m.completeness)),
+                            _ => None,
+                        })
+                        .collect();
+                    let expected = if written == 0 {
+                        (Dropped, Completeness::Complete)
+                    } else {
+                        (Relayed, Completeness::Interrupted)
+                    };
+                    assert_eq!(messages, [expected], "{case}");
+                    let records = format!("{records:?}");
+                    assert!(
+                        records.contains("script-ws-refused:upper"),
+                        "{case}: {records}"
+                    );
+                }
+            }
         }
 
         fn check_rule_in_read(direction: WsDirection, compressed: bool, tail: bool) {
@@ -1361,6 +1597,7 @@ mod tests {
                         recorder: &mut recorder,
                         clock: clock(),
                         give_up: Duration::from_secs(1),
+                        scope: scope(),
                         hooks: None,
                         intercept: Some(websocket),
                         injection: None,
@@ -1398,6 +1635,7 @@ mod tests {
                 .hold(
                     &message(WsDirection::ClientToServer, WsOpcode::Text, b"command=list",),
                     0,
+                    &scope().current()
                 )
                 .is_some_and(|result| result.is_ok())
         );
@@ -1406,6 +1644,7 @@ mod tests {
                 .hold(
                     &message(WsDirection::ServerToClient, WsOpcode::Text, b"command=list",),
                     0,
+                    &scope().current()
                 )
                 .is_none()
         );
@@ -1418,6 +1657,7 @@ mod tests {
                         b"command=list",
                     ),
                     0,
+                    &scope().current()
                 )
                 .is_none()
         );
@@ -1426,6 +1666,7 @@ mod tests {
                 .hold(
                     &message(WsDirection::ClientToServer, WsOpcode::Text, b"command=\xff",),
                     0,
+                    &scope().current()
                 )
                 .is_none()
         );
@@ -1434,6 +1675,7 @@ mod tests {
                 .hold(
                     &message(WsDirection::ClientToServer, WsOpcode::Ping, b"command=list",),
                     0,
+                    &scope().current()
                 )
                 .is_none()
         );
@@ -1445,10 +1687,10 @@ mod tests {
         initial.websocket_rules[0].payload_contains = Some("never=".to_owned());
         let (intercept, websocket, _) = setup(&initial);
         let matching = message(WsDirection::ClientToServer, WsOpcode::Text, b"command=list");
-        assert!(websocket.hold(&matching, 0).is_none());
+        assert!(websocket.hold(&matching, 0, &scope().current()).is_none());
         intercept.replace(&section(4)).expect("replace rules");
         let pause = websocket
-            .hold(&matching, 0)
+            .hold(&matching, 0, &scope().current())
             .expect("new rule matched")
             .expect("queue room");
         assert_eq!(intercept.queue().websocket_len(), 1);
@@ -1461,11 +1703,11 @@ mod tests {
         let (intercept, websocket, scope) = setup(&section(1));
         let matching = message(WsDirection::ClientToServer, WsOpcode::Text, b"command=list");
         let first = websocket
-            .hold(&matching, 0)
+            .hold(&matching, 0, &scope.current())
             .expect("match")
             .expect("first room");
         assert!(matches!(
-            websocket.hold(&matching, 0),
+            websocket.hold(&matching, 0, &scope.current()),
             Some(Err(WebSocketHoldError::Full))
         ));
         let id = intercept.queue().websocket_list()[0].id;
@@ -1499,7 +1741,10 @@ mod tests {
             let mut cut = message(WsDirection::ClientToServer, WsOpcode::Text, b"command=list");
             cut.payload.completeness = Completeness::Truncated;
             cut.payload.observed_len = Some(observed);
-            let _pause = websocket.hold(&cut, 0).expect("match").expect("room");
+            let _pause = websocket
+                .hold(&cut, 0, &scope().current())
+                .expect("match")
+                .expect("room");
             let id = intercept.queue().websocket_list()[0].id;
             let refusal = intercept
                 .websocket_edit(id, b"command=delete".to_vec())
@@ -1520,7 +1765,7 @@ mod tests {
 
         // 4 exact held wire bytes + four 12-byte payload buffers.
         let first = websocket
-            .hold(&matching, 4)
+            .hold(&matching, 4, &scope().current())
             .expect("match")
             .expect("first fits");
         let paused = intercept.queue().websocket_list();
@@ -1530,7 +1775,7 @@ mod tests {
         // The shared connection budget covers both directions. This second
         // 48-byte reservation would bring it to 100.
         assert!(matches!(
-            websocket.hold(&matching, 0),
+            websocket.hold(&matching, 0, &scope().current()),
             Some(Err(WebSocketHoldError::ConnectionBytes))
         ));
         drop(first);
@@ -1538,7 +1783,7 @@ mod tests {
 
         // Admission fails before the queue-owned payload clone is made.
         assert!(matches!(
-            websocket.hold(&matching, 17),
+            websocket.hold(&matching, 17, &scope().current()),
             Some(Err(WebSocketHoldError::MessageBytes))
         ));
         assert_eq!(intercept.queue().websocket_len(), 0);

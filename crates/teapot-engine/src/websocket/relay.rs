@@ -31,8 +31,11 @@
 //!
 //! # `websocket_message` hooks (bn-2nel)
 //!
-//! When a script has a `websocket_message` hook as the relay starts, each
-//! direction holds what it read instead of writing it on at once: bytes
+//! While a loaded script has a `websocket_message` hook, each direction
+//! holds what it read instead of writing it on at once. A hook that a reload
+//! adds gets every message that begins after it, as an intercept rule does
+//! (bn-3flm1), and one that is taken away gets none after it (bn-urw5j).
+//! Bytes
 //! are released in stream order up to the end of the last whole frame that
 //! is not inside a data message, and a data message is held until its last
 //! frame is in, together with the control frames that came between its
@@ -109,6 +112,7 @@ use teapot_core::flow::{
     Body, BodyRef, Completeness, Delivery, TunnelSummary, WireBytes, WsCompression, WsDirection,
     WsMessage, WsOpcode, WsProvenance,
 };
+use teapot_core::scope::Scope;
 
 use super::WsLimits;
 use super::deflate::{self, Answer, Deflater};
@@ -117,6 +121,7 @@ use super::handshake::{COMPRESSED_TAG, HANDSHAKE_TAG_PREFIX, Invalid, RAW_UPGRAD
 use super::intercept::{BYTE_BUDGET_TAG, WebSocketIntercept};
 use crate::capture::flow::{FlowCapture, Marks};
 use crate::clock::SharedClock;
+use crate::gate::scope::ScopeSnapshot;
 use crate::gate::{Lease, RevokeReason};
 use crate::lua::events::{WS_SKIPPED_TAG, WsAction, WsHooks};
 use crate::pipeline::capture::{CaptureEvent, FlowChange, MAX_WEBSOCKET_BATCH_RECORDS, RecordSink};
@@ -169,9 +174,12 @@ pub struct WsCapture<'a, S> {
     /// How long one record may wait for room before capture is dropped for
     /// the rest of the flow (`RelayTimeouts::capture_give_up`).
     pub give_up: Duration,
-    /// bn-2nel: the flow's `websocket_message` hooks; `None` relays every
-    /// byte as it comes.
-    pub hooks: Option<WsHooks>,
+    /// bn-urw5j: the scope each message is judged with, by its hooks and
+    /// by the intercept rules alike.
+    pub scope: ScopeSnapshot,
+    /// bn-2nel: the flow's `websocket_message` hooks. They count while a
+    /// loaded script has one ([`WsHooks::wanted`]).
+    pub hooks: Option<WsHooks<'a>>,
     /// bn-2f58: live operator interception, after Lua. Connections that
     /// enter the whole-message hold path read this handle's current rules
     /// for every message rather than keeping a compiled snapshot.
@@ -248,6 +256,16 @@ struct Hold {
 struct PostHook {
     payload: Vec<u8>,
     edited: bool,
+    /// The script that edited it.
+    by: Option<String>,
+}
+
+/// bn-urw5j: a script's edit in `out`: its bytes, counted as `out_done` is.
+#[derive(Debug)]
+struct ScriptEdit {
+    start: u64,
+    end: u64,
+    by: String,
 }
 
 #[derive(Debug)]
@@ -377,7 +395,12 @@ struct Asks<'a, 'p> {
     policy: &'a dyn Fn() -> HoldPolicy<'p>,
     /// th-1zo9xx: [`Recorder::unparsed_covered`].
     covered: &'a dyn Fn(WsDirection, NotParsed) -> bool,
+    /// bn-urw5j: [`Recorder::write_in_scope`].
+    in_scope: &'a dyn Fn(&mut PollWrite<'_>) -> Option<Poll<io::Result<usize>>>,
 }
+
+/// One nonblocking write or flush (which counts no bytes).
+type PollWrite<'a> = dyn FnMut() -> Poll<io::Result<usize>> + 'a;
 
 /// Why a direction's bytes are not parsed.
 #[derive(Debug, Clone, Copy)]
@@ -494,6 +517,12 @@ struct Pump {
     /// flush settle. Until then this tracks the payload prefix that actually
     /// crossed the writer.
     active_edit: Option<ActiveEdit>,
+    /// bn-urw5j: the scripts' edits in `out`, in order; the script whose
+    /// edit was written and not flushed; and the one whose edit the scope no
+    /// longer allowed, which ends the connection.
+    script_edits: VecDeque<ScriptEdit>,
+    unflushed_edit: Option<String>,
+    refused_edit: Option<String>,
     completed_edits: Vec<WsMessage>,
     failed_edits: Vec<WsMessage>,
     /// bn-cad7: one whole operator-created message, written only at a
@@ -567,6 +596,9 @@ impl Pump {
             decided: None,
             deliveries: Vec::new(),
             active_edit: None,
+            script_edits: VecDeque::new(),
+            unflushed_edit: None,
+            refused_edit: None,
             completed_edits: Vec::new(),
             failed_edits: Vec::new(),
             injection: None,
@@ -620,6 +652,12 @@ impl Pump {
                 passing: false,
                 limit,
             });
+        }
+        // bn-urw5j: what counts now may need more held than what counted when
+        // the hold began (a hook more than a rule). It never needs less: the
+        // message under way was promised the old limit.
+        if let (Some(hold), Some(limit)) = (&mut self.hold, policy.limit) {
+            hold.limit = hold.limit.max(limit);
         }
         let split = self.hold.is_none() && policy.limit.is_some();
         if let Some(observer) = &mut self.observer {
@@ -957,6 +995,51 @@ impl Pump {
         })
     }
 
+    /// bn-urw5j: the script whose edit is next in `out`, and how many bytes
+    /// of `out` go in the next write: up to where an edit begins or ends.
+    fn next_script_edit(&mut self) -> (Option<String>, usize) {
+        while self
+            .script_edits
+            .front()
+            .is_some_and(|edit| edit.end <= self.out_done)
+        {
+            self.script_edits.pop_front();
+        }
+        let (by, upto) = match self.script_edits.front() {
+            Some(edit) if self.out_done < edit.start => (None, edit.start),
+            Some(edit) => (Some(edit.by.clone()), edit.end),
+            None => return (None, usize::MAX),
+        };
+        let len = usize::try_from(upto - self.out_done).unwrap_or(usize::MAX);
+        (by, len)
+    }
+
+    /// Writes or flushes bytes of `out`. Those of the script `by`'s edit go
+    /// only while the scope covers the flow, asked under the scope's guard
+    /// as for an operator's edit ([`Self::poll_edit_io`]). That one is asked
+    /// for all of `out`, with the same scope, so it is not asked twice.
+    fn poll_out(
+        &self,
+        by: Option<&str>,
+        asks: &Asks<'_, '_>,
+        poll: &mut PollWrite<'_>,
+    ) -> Result<Poll<io::Result<usize>>, String> {
+        match by {
+            Some(by) if self.admitted_edit().is_none() => {
+                (asks.in_scope)(poll).ok_or_else(|| by.to_owned())
+            }
+            _ => Ok(self.poll_edit_io(poll)),
+        }
+    }
+
+    /// The scope no longer covers a script's edit, or the rest of one: the
+    /// connection ends.
+    fn refuse_edit(&mut self, by: String) -> (Side, io::Error) {
+        self.fail_active_edit();
+        self.refused_edit = Some(by);
+        (Side::To, io::ErrorKind::PermissionDenied.into())
+    }
+
     /// The stream ended or failed: an open message is captured as
     /// interrupted, and the observer is done.
     fn finish_observer(&mut self) {
@@ -1151,9 +1234,14 @@ impl Pump {
                         return Poll::Pending;
                     }
                 }
-                match self.poll_edit_io(|| {
-                    Pin::new(&mut *to).poll_write(task, &self.out[self.out_at..end])
-                }) {
+                let (by, len) = self.next_script_edit();
+                end = end.min(self.out_at.saturating_add(len));
+                let mut write = || Pin::new(&mut *to).poll_write(task, &self.out[self.out_at..end]);
+                let polled = match self.poll_out(by.as_deref(), asks, &mut write) {
+                    Ok(polled) => polled,
+                    Err(by) => return Poll::Ready(Err(self.refuse_edit(by))),
+                };
+                match polled {
                     Poll::Ready(Ok(0)) => {
                         self.fail_active_edit();
                         return Poll::Ready(Err((Side::To, io::ErrorKind::WriteZero.into())));
@@ -1164,6 +1252,9 @@ impl Pump {
                                 admitted.ticket.sent(n as u64);
                             }
                             edit.wrote(self.out_at, self.out_at + n);
+                        }
+                        if by.is_some() {
+                            self.unflushed_edit = by;
                         }
                         self.out_at += n;
                         self.out_done += n as u64;
@@ -1213,9 +1304,16 @@ impl Pump {
                 }
             }
             if self.flush {
-                match self.poll_edit_io(|| Pin::new(&mut *to).poll_flush(task)) {
-                    Poll::Ready(Ok(())) => {
+                let by = self.unflushed_edit.clone();
+                let mut flush = || Pin::new(&mut *to).poll_flush(task).map_ok(|()| 0);
+                let polled = match self.poll_out(by.as_deref(), asks, &mut flush) {
+                    Ok(polled) => polled,
+                    Err(by) => return Poll::Ready(Err(self.refuse_edit(by))),
+                };
+                match polled {
+                    Poll::Ready(Ok(_)) => {
                         self.flush = false;
+                        self.unflushed_edit = None;
                         self.deliveries.clear();
                         if let Some(edit) = self.active_edit.take() {
                             self.completed_edits.push(edit.message);
@@ -1314,6 +1412,7 @@ where
     U: AsyncRead + AsyncWrite + Unpin,
     S: RecordSink + Marks + Clone,
 {
+    let scope = capture.scope.clone();
     let hooks = capture.hooks.take();
     let intercept = capture.intercept.take();
     let injection = capture.injection.take();
@@ -1321,6 +1420,7 @@ where
         cx,
         capture,
         seq: 0,
+        scope,
         hooks,
         intercept,
         tagged: std::collections::BTreeSet::new(),
@@ -1438,6 +1538,7 @@ where
             let asks = Asks {
                 policy: &|| rec.hold_policy(&limits),
                 covered: &|direction, why| rec.unparsed_covered(direction, why),
+                in_scope: &|poll| rec.write_in_scope(poll),
             };
             let up_state = up.poll(cx, task, client, server, &mut progressed, &asks);
             if let Poll::Ready(Err((side, e))) = up_state {
@@ -1496,6 +1597,14 @@ where
     // from the opposite pump, after this direction already moved a prefix.
     // Preserve that exact prefix even on cancellation; otherwise a visible
     // replacement could disappear from durable history altogether.
+    for pump in [&mut up, &mut down] {
+        if let Some(by) = pump.refused_edit.take()
+            && let Some(hooks) = &rec.hooks
+        {
+            let tag = hooks.refused(&by);
+            rec.tag_once(tag).await;
+        }
+    }
     if end == WsEnd::SandboxGate {
         // No hook runs for what is left; the cut's tag goes first, with the
         // cut's own budget (bn-23vf).
@@ -1581,8 +1690,9 @@ struct Recorder<'a, S> {
     cx: &'a Cx,
     capture: WsCapture<'a, S>,
     seq: u64,
+    scope: ScopeSnapshot,
     /// bn-2nel: the flow's hooks, and the tags they already put on it.
-    hooks: Option<WsHooks>,
+    hooks: Option<WsHooks<'a>>,
     /// bn-2f58: operator interception after `hooks`.
     intercept: Option<WebSocketIntercept>,
     tagged: std::collections::BTreeSet<String>,
@@ -1603,7 +1713,7 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
     /// Lua has the historical capture cap; operator-only connections use the
     /// stricter live per-message byte budget.
     fn hold_policy(&self, limits: &WsLimits) -> HoldPolicy<'_> {
-        if self.hooks.is_some() {
+        if self.hooks.as_ref().is_some_and(WsHooks::wanted) {
             return HoldPolicy {
                 limit: Some(limits.message_cap.saturating_add(HOLD_SLACK)),
                 miss_check: None,
@@ -1769,15 +1879,52 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
         self.tag_once(tag).await;
     }
 
+    /// bn-urw5j: one write or flush of a script's edit, under a guard on the
+    /// scope; `None`, and nothing is written, where it does not cover the
+    /// flow (any more).
+    fn write_in_scope(&self, poll: &mut PollWrite<'_>) -> Option<Poll<io::Result<usize>>> {
+        let hooks = self.hooks.as_ref()?;
+        // The flow was copied for the hook that made the edit: nothing asks
+        // for the scope under its own guard.
+        self.scope
+            .poll_allowed(|scope| hooks.in_scope(scope).then_some(()).ok_or(()), poll)
+            .ok()
+    }
+
+    /// bn-urw5j: a script's edit that waited for the operator is sent only if
+    /// the scope still covers the flow; else the message goes as it came.
+    async fn still_in_scope(&mut self, held: &mut HeldMessage) {
+        if let Some(tag) = self.withdraw_edit(held, &self.scope.current()) {
+            self.tag_once(tag).await;
+        }
+    }
+
+    /// Takes a script's edit out of `held` where `scope` does not cover the
+    /// flow; the tag that says so.
+    fn withdraw_edit(&self, held: &mut HeldMessage, scope: &Scope) -> Option<String> {
+        let by = held.post_hook.by.as_deref()?;
+        let hooks = self.hooks.as_ref()?;
+        if hooks.in_scope(scope) {
+            return None;
+        }
+        let tag = hooks.refused(by);
+        held.post_hook = PostHook {
+            payload: message_payload(&held.original).unwrap_or_default().to_vec(),
+            edited: false,
+            by: None,
+        };
+        Some(tag)
+    }
+
     /// Whether a hook or an intercept rule covers a message of which only
     /// `direction` and `opcode` are known.
-    fn covered(&self, direction: WsDirection, opcode: WsOpcode) -> bool {
-        let (hook, rule) = self.covered_by(direction, opcode);
+    fn covered(&self, direction: WsDirection, opcode: WsOpcode, scope: &Scope) -> bool {
+        let (hook, rule) = self.covered_by(direction, opcode, scope);
         hook || rule
     }
 
     /// [`Self::covered`], apart: by a hook, and by an intercept rule.
-    fn covered_by(&self, direction: WsDirection, opcode: WsOpcode) -> (bool, bool) {
+    fn covered_by(&self, direction: WsDirection, opcode: WsOpcode, scope: &Scope) -> (bool, bool) {
         let unread = Captured {
             opcode,
             payload: Vec::new(),
@@ -1790,8 +1937,12 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
         };
         let message = Self::message(direction, unread, self.seq, self.capture.clock.now_utc());
         (
-            self.hooks.as_ref().is_some_and(|h| h.applies(&message)),
-            self.intercept.as_ref().is_some_and(|i| i.applies(&message)),
+            self.hooks
+                .as_ref()
+                .is_some_and(|h| h.applies(&message, scope)),
+            self.intercept
+                .as_ref()
+                .is_some_and(|i| i.applies(&message, scope)),
         )
     }
 
@@ -1814,8 +1965,10 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
     /// pump that stops where `unparsed` lets the bytes pass would be sent
     /// back to them without end.
     fn unparsed_covered(&self, direction: WsDirection, why: NotParsed) -> bool {
+        let scope = self.scope.current();
         let data = |direction| {
-            self.covered(direction, WsOpcode::Text) || self.covered(direction, WsOpcode::Binary)
+            self.covered(direction, WsOpcode::Text, &scope)
+                || self.covered(direction, WsOpcode::Binary, &scope)
         };
         !self.ending
             && match why {
@@ -1848,7 +2001,7 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
         }
         let direction = pump.direction;
         self.tag_unread(direction, why).await;
-        let prefix = if self.covered(direction, opcode) {
+        let prefix = if self.covered(direction, opcode, &self.scope.current()) {
             CLOSED_UNREAD_TAG_PREFIX
         } else if pump.rewriting {
             CLOSED_REWRITE_TAG_PREFIX
@@ -1915,11 +2068,12 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
             }
             _ => None,
         });
+        let scope = self.scope.current();
         let Some((opcode, compressed)) = open else {
-            return self.covered(direction, WsOpcode::Text)
-                || self.covered(direction, WsOpcode::Binary);
+            return self.covered(direction, WsOpcode::Text, &scope)
+                || self.covered(direction, WsOpcode::Binary, &scope);
         };
-        let drop = self.covered(direction, opcode) || (pump.rewriting && compressed);
+        let drop = self.covered(direction, opcode, &scope) || (pump.rewriting && compressed);
         if drop {
             self.tag_once(format!(
                 "{UNREAD_TAG_PREFIX}{}:{CUT_SHORT}",
@@ -1997,7 +2151,13 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
         for queued in std::mem::take(&mut pump.injected) {
             self.record_injection(queued).await;
         }
-        if let Some(decided) = pump.decided.take() {
+        if let Some(mut decided) = pump.decided.take() {
+            if matches!(
+                decided.decision,
+                crate::intercept::queue::WebSocketDecision::Forward
+            ) {
+                self.still_in_scope(&mut decided.held).await;
+            }
             if decided.timed_out {
                 self.tag_once(super::intercept::TIMED_OUT_TAG.to_owned())
                     .await;
@@ -2153,7 +2313,7 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
         }
         pump.resolve_unsent();
         if let Some(opcode) = unseen {
-            let by = self.covered_by(direction, opcode);
+            let by = self.covered_by(direction, opcode, &self.scope.current());
             self.passed_unseen(by).await;
         }
     }
@@ -2195,29 +2355,34 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
         let passing = std::mem::replace(&mut buffer.passing, false);
         buffer.open = false;
         let controls = std::mem::take(&mut buffer.controls);
+        // bn-urw5j: the scope is taken anew for each question, with nothing
+        // awaited between taking it and using it (th-tugh7t): the hook's
+        // call and every tag can wait long enough for it to change.
         let verdict = match &self.hooks {
             Some(hooks) if holdable && !passing && !self.gate_cut => {
                 // bn-23vf: a close of the browser's sandbox gate ends the
                 // wait (no I/O would). The message stays held, unsent, and
                 // is recorded as received and not sent (`dropped`); the
                 // relay ends as the gate's cut.
-                let hook = hooks.message(self.cx, &message);
-                let Ok(verdict) = crate::browser::gate::unless_revoked(hook).await else {
+                let scope = self.scope.current();
+                let hook = hooks.message(self.cx, &message, &scope);
+                let Ok(mut verdict) = crate::browser::gate::unless_revoked(hook).await else {
                     self.gate_cut = true;
                     return Some(unsent_message(message));
                 };
+                hooks.settle(&mut verdict, &self.scope.current());
                 Some(verdict)
             }
             _ => None,
         };
         // Over the cap: no hook runs, and a rule sees only what was kept of
         // it. An unreadable one has its own tag.
-        let (hook, rule) = if !holdable && !passing && !unreadable {
-            self.covered_by(message.direction, message.opcode)
-        } else {
-            (false, false)
-        };
-        self.passed_unseen((hook, false)).await;
+        let unseen = !holdable && !passing && !unreadable;
+        if unseen {
+            let scope = self.scope.current();
+            let (hook, _) = self.covered_by(message.direction, message.opcode, &scope);
+            self.passed_unseen((hook, false)).await;
+        }
         let (action, tags) =
             verdict.map_or((WsAction::Forward, Vec::new()), |v| (v.action, v.tags));
         for tag in tags {
@@ -2227,10 +2392,12 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
             WsAction::Forward => PostHook {
                 payload: message_payload(&message).unwrap_or_default().to_vec(),
                 edited: false,
+                by: None,
             },
-            WsAction::Replace(payload) => PostHook {
+            WsAction::Replace { payload, by } => PostHook {
                 payload,
                 edited: true,
+                by: Some(by),
             },
             WsAction::Drop => {
                 let held = HeldMessage {
@@ -2238,6 +2405,7 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
                     post_hook: PostHook {
                         payload: Vec::new(),
                         edited: false,
+                        by: None,
                     },
                     span,
                     controls,
@@ -2253,7 +2421,6 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
                 .await;
             }
         };
-        let candidate = sent_message(&message, &post_hook.payload, post_hook.edited);
         // The start of a passing message has gone, so it cannot be paused:
         // over every byte budget.
         let held_wire_bytes = if passing {
@@ -2261,7 +2428,7 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
         } else {
             pump.hold.as_ref().map_or(0, |hold| hold.held.len())
         };
-        let held = HeldMessage {
+        let mut held = HeldMessage {
             original: message,
             post_hook,
             span,
@@ -2269,14 +2436,29 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
             controls_released: false,
             intercepted: false,
         };
-        match self
+        // One step, with the scope of this moment and no await in it: what
+        // the operator is shown is no edit that scope refuses, and only what
+        // a rule selects now is queued.
+        let scope = self.scope.current();
+        let withdrawn = self.withdraw_edit(&mut held, &scope);
+        let post_hook = &held.post_hook;
+        let candidate = sent_message(&held.original, &post_hook.payload, post_hook.edited);
+        let (_, rule) = if unseen {
+            self.covered_by(candidate.direction, candidate.opcode, &scope)
+        } else {
+            (false, false)
+        };
+        let admitted = self
             .intercept
             .as_ref()
-            .and_then(|intercept| intercept.hold(&candidate, held_wire_bytes))
-        {
+            .and_then(|intercept| intercept.hold(&candidate, held_wire_bytes, &scope));
+        drop(scope);
+        if let Some(tag) = withdrawn {
+            self.tag_once(tag).await;
+        }
+        match admitted {
             Some(Ok(pause)) => {
                 self.tag_once(pause.tag.clone()).await;
-                let mut held = held;
                 held.intercepted = true;
                 if let Some(buffer) = pump.hold.as_ref() {
                     for control in &held.controls {
@@ -2361,6 +2543,7 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
         if pump.hold.is_none() {
             return Some(original);
         }
+        let before = pump.out_appended();
         let compressed = original.compression == Some(WsCompression::Inflated);
         let forward = matches!(
             decision,
@@ -2408,6 +2591,14 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
                     &controls
                 };
                 if replace_held(hold, &mut pump.out, retained, span, bytes).is_some() {
+                    if let Some(by) = post_hook.by {
+                        let end = pump.out_appended();
+                        pump.script_edits.push_back(ScriptEdit {
+                            start: before,
+                            end,
+                            by,
+                        });
+                    }
                     if intercepted && post_hook.edited {
                         Some(sent_message(&original, &post_hook.payload, true))
                     } else {
