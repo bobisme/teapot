@@ -34,6 +34,13 @@
 //! them; shapes that already have `authz_results` rows are not raised again
 //! (the follow-up has been done).
 //!
+//! # When a flow is read
+//!
+//! What a session sent is read as soon as the flow's response head is in and
+//! its request has ended; a script when its body has. The walk goes on past a
+//! flow that is not there yet (held at intercept with no response, a script
+//! still arriving) and reads it when it is (`super::unended`, bn-3k31k).
+//!
 //! # Cost of one run
 //!
 //! Bounded by constants, whatever a site or a client sends:
@@ -93,6 +100,7 @@ use teapot_store::project::ProjectDir;
 use teapot_store::query::{BodyRead, FlowReader, MAX_BODY_READ};
 use teapot_store::record::MessageKind;
 
+use super::unended::{ENDED, HEAD_IN, Seen, Unended};
 use super::{LeadOrigin, LeadSource, Leads, LeadsError, RaiseInput};
 
 /// The id of the rule for a parameter that takes different values in
@@ -285,6 +293,8 @@ struct State {
     reader: Option<FlowReader>,
     /// Flows at or below this id have been walked.
     cursor: u64,
+    /// Those of them that did not have all the rules read yet.
+    unended: Unended,
     /// bn-3li3: flows at or below this id have had both rules' pass: walked,
     /// every changed parameter judged (and its lead raised), and no script
     /// of theirs still waiting to be judged ([`Cross::settled`]).
@@ -328,6 +338,10 @@ impl std::fmt::Debug for Cross {
 }
 
 /// One flow row the walk selected.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts of one flow, as its row says them"
+)]
 struct Row {
     id: i64,
     session: Option<String>,
@@ -340,6 +354,10 @@ struct Row {
     query: Option<String>,
     req_type: Option<String>,
     req_size: i64,
+    /// The flow ended.
+    ended: bool,
+    /// Its response head is in and its request has ended.
+    head_in: bool,
 }
 
 fn text<E: std::fmt::Display>(e: &E) -> CrossError {
@@ -568,17 +586,20 @@ fn settle(state: &mut State) {
 }
 
 const ROWS_SQL: &str = "SELECT f.id, f.session, f.res_content_type, f.scheme, f.host, f.port, \
-     f.method, f.path, f.query, f.req_content_type, coalesce(f.req_size, 0) \
+     f.method, f.path, f.query, f.req_content_type, coalesce(f.req_size, 0), \
+     <ENDED>, <HEAD_IN> \
      FROM flows AS f \
      WHERE f.id > ?1 AND f.id <= ?2 AND f.host IS NOT NULL AND f.method IS NOT NULL \
-       AND f.path IS NOT NULL AND f.state NOT IN ('live', 'intercepted') \
+       AND f.path IS NOT NULL \
        AND f.origin NOT IN (<ACTIVE>) \
-       AND (f.session IS NOT NULL OR f.res_content_type IN (<SCRIPTS>)) \
+       AND (f.session IS NOT NULL OR f.res_content_type IN (<SCRIPTS>) \
+            OR NOT (<ENDED> OR <HEAD_IN>)) \
        AND NOT EXISTS (SELECT 1 FROM flow_tags AS t WHERE t.flow_id = f.id \
                          AND t.tag IN ('browser-own', 'authz-compare')) \
      ORDER BY f.id LIMIT ?3";
 
-/// [`ROWS_SQL`] with its lists: the script media types, and every active
+/// [`ROWS_SQL`] with how far a flow has come and its lists (a flow with no
+/// response yet may turn out to be a script): the script media types, and every active
 /// origin ([`Origin::ACTIVE`]: teapot's own probes are not traffic to learn
 /// from; bn-2bvs's `params-discover` carries guessed names).
 fn rows_sql() -> String {
@@ -589,52 +610,103 @@ fn rows_sql() -> String {
     ROWS_SQL
         .replace("<SCRIPTS>", SCRIPT_TYPES)
         .replace("<ACTIVE>", &active.join(", "))
+        .replace("<ENDED>", ENDED)
+        .replace("<HEAD_IN>", HEAD_IN)
 }
 
-/// Reads the next flows up to the site map watermark and folds them in.
+/// The walk's rows above `from`, up to `to`.
+fn read_rows(reader: &FlowReader, from: u64, to: u64) -> Result<Vec<Row>, CrossError> {
+    let sql = rows_sql();
+    let conn = reader.connection();
+    let mut stmt = conn.prepare_cached(&sql).map_err(|e| text(&e))?;
+    let limit = i64::try_from(MAX_FLOWS).unwrap_or(i64::MAX);
+    let from = i64::try_from(from).unwrap_or(i64::MAX);
+    let to = i64::try_from(to).unwrap_or(i64::MAX);
+    let mapped = stmt
+        .query_map([from, to, limit], |r| {
+            let res_type: Option<String> = r.get(2)?;
+            let port: i64 = r.get(5)?;
+            Ok(Row {
+                id: r.get(0)?,
+                session: r.get(1)?,
+                script: res_type
+                    .as_deref()
+                    .is_some_and(|t| SCRIPT_LIST.contains(&t)),
+                scheme: r.get(3)?,
+                host: r.get(4)?,
+                port: u16::try_from(port).unwrap_or(0),
+                method: r.get(6)?,
+                path: r.get(7)?,
+                query: r.get(8)?,
+                req_type: r.get(9)?,
+                req_size: r.get(10)?,
+                ended: r.get(11)?,
+                head_in: r.get(12)?,
+            })
+        })
+        .map_err(|e| text(&e))?;
+    mapped.collect::<Result<Vec<_>, _>>().map_err(|e| text(&e))
+}
+
+/// Folds in what there is of the flow of `row`, and keeps the flow when
+/// there is more to come. `head_read`: what a session sent in it was folded
+/// in before.
+fn fold(
+    state: &mut State,
+    reader: &FlowReader,
+    row: &Row,
+    head_read: bool,
+    nodes: &mut HashMap<String, Option<Endpoint>>,
+    out: &mut Outcome,
+) -> Result<(), CrossError> {
+    let Some(flow) = FlowId::from_rowid(row.id) else {
+        return Ok(());
+    };
+    if reader.id_in_scope(flow).map_err(|e| text(&e))? == Some(true) {
+        if !(row.ended || row.head_in) {
+            state.unended.keep(flow.0, false);
+            return Ok(());
+        }
+        if let Some(session) = row.session.as_deref().filter(|_| !head_read) {
+            session_flow(state, reader, row, flow, session, nodes, out)?;
+        }
+        if row.script && !row.ended {
+            state.unended.keep(flow.0, true);
+            return Ok(());
+        }
+        if row.script {
+            script_flow(state, reader, row, flow, out);
+        }
+    } else if !row.ended {
+        state.unended.keep_unplaced(flow.0, row.head_in);
+        return Ok(());
+    }
+    state.unended.remove(flow.0);
+    Ok(())
+}
+
+/// Reads the next flows up to the site map watermark and folds them in, and
+/// those it passed before that have come further.
 fn walk(
     state: &mut State,
     reader: &FlowReader,
     bound: u64,
     out: &mut Outcome,
 ) -> Result<(), CrossError> {
+    let mut nodes: HashMap<String, Option<Endpoint>> = HashMap::new();
+    for (id, seen) in state.unended.next_turn() {
+        match read_rows(reader, id.saturating_sub(1), id)?.first() {
+            Some(row) if !seen.due(row.ended, row.head_in) => {}
+            Some(row) => fold(state, reader, row, seen == Seen::Head, &mut nodes, out)?,
+            None => state.unended.remove(id),
+        }
+    }
     if state.cursor >= bound {
         return Ok(());
     }
     let from = state.cursor;
     let to = bound.min(from.saturating_add(MAX_WALK));
-    let sql = rows_sql();
-    let rows: Vec<Row> = {
-        let conn = reader.connection();
-        let mut stmt = conn.prepare_cached(&sql).map_err(|e| text(&e))?;
-        let limit = i64::try_from(MAX_FLOWS).unwrap_or(i64::MAX);
-        let from_i = i64::try_from(from).unwrap_or(i64::MAX);
-        let to_i = i64::try_from(to).unwrap_or(i64::MAX);
-        let mapped = stmt
-            .query_map([from_i, to_i, limit], |r| {
-                let res_type: Option<String> = r.get(2)?;
-                let port: i64 = r.get(5)?;
-                Ok(Row {
-                    id: r.get(0)?,
-                    session: r.get(1)?,
-                    script: res_type
-                        .as_deref()
-                        .is_some_and(|t| SCRIPT_LIST.contains(&t)),
-                    scheme: r.get(3)?,
-                    host: r.get(4)?,
-                    port: u16::try_from(port).unwrap_or(0),
-                    method: r.get(6)?,
-                    path: r.get(7)?,
-                    query: r.get(8)?,
-                    req_type: r.get(9)?,
-                    req_size: r.get(10)?,
-                })
-            })
-            .map_err(|e| text(&e))?;
-        mapped
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| text(&e))?
-    };
+    let rows = read_rows(reader, from, to)?;
     out.flows = rows.len();
     // A full page: the walk stopped at its last row; else it reached `to`.
     let reached = if rows.len() >= MAX_FLOWS {
@@ -644,22 +716,10 @@ fn walk(
         to
     };
     out.walked = reached.saturating_sub(from);
-    let mut nodes: HashMap<String, Option<Endpoint>> = HashMap::new();
     for row in &rows {
-        let Some(flow) = FlowId::from_rowid(row.id) else {
-            continue;
-        };
-        if reader.id_in_scope(flow).map_err(|e| text(&e))? != Some(true) {
-            continue;
-        }
-        if let Some(session) = row.session.as_deref() {
-            session_flow(state, reader, row, flow, session, &mut nodes, out)?;
-        }
-        if row.script {
-            script_flow(state, reader, row, flow, out);
-        }
+        fold(state, reader, row, false, &mut nodes, out)?;
         // A failed read of a later row must not replay an admission or touch.
-        state.cursor = flow.0;
+        state.cursor = u64::try_from(row.id).unwrap_or(state.cursor);
     }
     state.cursor = reached;
     Ok(())

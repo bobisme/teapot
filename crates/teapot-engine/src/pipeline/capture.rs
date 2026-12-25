@@ -82,8 +82,9 @@ pub enum CaptureEvent {
     Chunk(MessageKind, Vec<u8>),
     /// A body ended: its captured bytes, lengths and completeness.
     Body(Box<BodyRecord>),
-    /// A message with no body section (204, 304, HEAD) ended at this time
-    /// (bn-1jv: the store's `duration_ns` needs it).
+    /// A message with no body section (204, 304, HEAD; a request without one)
+    /// ended at this time (bn-1jv: the store's `duration_ns` needs it;
+    /// bn-3k31k: the passive checks wait for the end of the request).
     MessageDone(MessageKind, OffsetDateTime),
     /// Facts of the live flow changed.
     Update(Box<FlowChange>),

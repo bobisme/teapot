@@ -292,6 +292,83 @@ impl Flow {
             .flat_map(|m| &m.anomalies);
         requests.chain(responses)
     }
+
+    /// What this record can say of the request's body ([`BodyPresence`]).
+    #[must_use]
+    pub fn request_body_presence(&self) -> BodyPresence {
+        let request = &self.request;
+        // An HTTP/1 head that announces no body rules one out. An HTTP/2
+        // stream may carry one whatever its head and its method say: only its
+        // recorded end shows that none came.
+        let bodiless = self.request_http_version() != Some(FlowHttpVersion::Http2)
+            && !request.headers.contains(b"transfer-encoding")
+            && request
+                .headers
+                .get(b"content-length")
+                .is_none_or(|n| n.trim_ascii() == b"0");
+        self.presence(request.body.as_ref(), &request.timing, bodiless)
+    }
+
+    /// What this record can say of the response's body ([`BodyPresence`]).
+    /// With no response yet, the body may still come; with none in a flow
+    /// that ended, there is none.
+    #[must_use]
+    pub fn response_body_presence(&self) -> BodyPresence {
+        let Some(response) = &self.response else {
+            return if self.state.is_final() {
+                BodyPresence::Absent
+            } else {
+                BodyPresence::Open
+            };
+        };
+        let method = self.request.method().unwrap_or_default();
+        let bodiless = response.status().is_some_and(|status| {
+            matches!(status, 100..=199 | 204 | 304)
+                || (method == b"CONNECT" && (200..300).contains(&status))
+        }) || method == b"HEAD";
+        self.presence(response.body.as_ref(), &response.timing, bodiless)
+    }
+
+    const fn presence(&self, body: Option<&Body>, timing: &Timing, bodiless: bool) -> BodyPresence {
+        match body {
+            Some(body) if matches!(body.completeness, Completeness::Partial) => {
+                if self.state.is_final() {
+                    BodyPresence::Lost
+                } else {
+                    BodyPresence::Open
+                }
+            }
+            Some(_) => BodyPresence::Recorded,
+            None if bodiless || timing.body_done.is_some() => BodyPresence::Absent,
+            None => match self.state {
+                FlowState::Live | FlowState::Intercepted => BodyPresence::Open,
+                FlowState::Complete => BodyPresence::Absent,
+                _ => BodyPresence::Lost,
+            },
+        }
+    }
+}
+
+/// What a flow's record can say of one message's body (bn-3k31k).
+///
+/// "The record holds no body" is not "the message has no body": the body may
+/// still be arriving, or its flow may have broken off before any of it was
+/// kept. Whoever reads a body to judge it asks this first
+/// ([`Flow::request_body_presence`], [`Flow::response_body_presence`]), and
+/// only [`Self::Absent`] is a message without one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyPresence {
+    /// The body ended and is recorded; its [`Completeness`] says how much.
+    Recorded,
+    /// The message has no body: it ended without one, its flow completed
+    /// without one, or its head rules one out (a `HEAD` answer, a 204).
+    Absent,
+    /// The message has not ended: the body, or the rest of it, may still
+    /// come. What is recorded (often nothing) is not the whole.
+    Open,
+    /// The flow broke off after the head and nothing says there was no body:
+    /// whether there was one, and what it held, is not known.
+    Lost,
 }
 
 /// What a tunnel relayed without interception: a TCP flow summary

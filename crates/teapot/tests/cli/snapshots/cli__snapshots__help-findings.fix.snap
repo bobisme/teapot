@@ -51,8 +51,9 @@ kept in the finding's note, which `findings show` prints, and in the audit log.
 
 Fixing a fixed finding changes nothing and says `already fixed`. A dismissed
 finding is not fixed by this command: open it again first with
-`findings reopen`. A scan that finds a fixed finding again opens it again. It
-never asks for a confirmation and sends nothing.
+`findings reopen`. A scan that finds a fixed finding again, on a flow it does
+not name yet, opens it again. It never asks for a confirmation and sends
+nothing.
 
 With no engine running the command takes the project lock; with one it writes
 through the engine's store writer, and the findings count in the header follows.

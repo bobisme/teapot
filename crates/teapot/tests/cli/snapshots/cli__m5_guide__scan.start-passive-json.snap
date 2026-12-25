@@ -67,6 +67,7 @@ expression: body
       },
       "incomplete_calls": 0,
       "limited": false,
+      "open_flows": 0,
       "partial_flows": 0,
       "queue_skips": 0,
       "skipped": 0

@@ -1786,6 +1786,19 @@ fn passive_advice(report: &ScanReport) -> Option<Advice> {
             "Passive replay stopped before reaching the end of history. Try a narrower filter.",
         ));
     }
+    if passive.open_flows > 0 {
+        return Some(Advice::new(
+            AdviceLevel::Info,
+            "passive-open-flows",
+            format!(
+                "{} flow(s) had not ended. This scan made no finding from what was still to \
+                 come of them (a body still arriving). The passive checks judge each when it \
+                 ends. See `teapot proxy status --fields health.pending.passive_waiting`, then \
+                 `teapot findings list`.",
+                passive.open_flows
+            ),
+        ));
+    }
     if passive.incomplete_calls > 0 {
         return Some(Advice::new(
             AdviceLevel::Info,

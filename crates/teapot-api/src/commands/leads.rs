@@ -234,7 +234,8 @@ pub struct LeadListRow {
     pub path: String,
     /// The point's name; null for the endpoint as a whole.
     pub point: Option<String>,
-    /// How many times the lead was raised.
+    /// How many times the lead was raised. The same flows read again count
+    /// once.
     pub seen: u64,
     /// A scan, fuzz, race or minimise has tested this endpoint.
     pub tested: bool,
@@ -406,7 +407,7 @@ pub struct LeadDetail {
     pub detail: serde_json::Value,
     /// The command that follows the lead up; null for none.
     pub follow_up: Option<crate::registry::CommandLine>,
-    /// How many times it was raised.
+    /// How many times it was raised. The same flows read again count once.
     pub seen: u64,
     /// When it was first raised (RFC 3339).
     pub first_seen: String,

@@ -111,7 +111,7 @@ use super::headers_phase::{
     BodyLimits, BodyPlan, StreamReason, asks_close, destination_of, request_plan, response_plan,
     run_request_finalizers, run_request_headers, run_response_headers, value_is,
 };
-use super::provenance::{EditScope, FlowProvenance};
+use super::provenance::FlowProvenance;
 use super::stage::{LocalReply, PrefixWant, StageOutcome, Stages};
 use crate::clock::SharedClock;
 use crate::intercept::queue::{Decided, Decision, Direction, Hold, Snapshot};
@@ -450,6 +450,8 @@ pub struct Exchange {
     working_body: Option<Vec<u8>>,
     original_destination: Option<Destination>,
     destination: Option<Destination>,
+    /// The destination the store was told last.
+    recorded_destination: Option<Destination>,
     request_framing: Option<Framing>,
     request_stream: Streamed,
     request_done: bool,
@@ -526,6 +528,7 @@ impl Exchange {
             working_body: None,
             original_destination: None,
             destination: None,
+            recorded_destination: None,
             request_framing: None,
             request_stream: Streamed::EMPTY,
             request_done: false,
@@ -1003,6 +1006,7 @@ impl Exchange {
             ..FlowChange::default()
         })));
         self.original_destination = Some(destination.clone());
+        self.recorded_destination = Some(destination.clone());
         self.working = Some(received);
         self.destination = Some(destination);
         self.request_framing = Some(framing);
@@ -1156,6 +1160,10 @@ impl Exchange {
             self.record_request_body(&bytes, Completeness::Complete, trailers);
             self.received_body = Some(bytes.clone());
             self.working_body = Some(bytes);
+        } else {
+            // bn-3k31k: no Body record carries the end, and only this says
+            // that none will come (HTTP/2 may send one no field announced).
+            self.capture(CaptureEvent::MessageDone(MessageKind::Request, now));
         }
         self.request_stages_from(0);
     }
@@ -3121,8 +3129,10 @@ impl Exchange {
             original,
             destination,
         );
-        let destination_changed = scope == EditScope::Destination;
-        let new_destination = destination.clone();
+        // bn-3k31k: each move, also a second one, or one back: the flow's scope
+        // is read from the store.
+        let moved_to =
+            (self.recorded_destination.as_ref() != Some(destination)).then(|| destination.clone());
         let before = self.parts.provenance.edit();
         let clearance_changed =
             self.clearance_applied.is_some() && self.parts.provenance.note_clearance();
@@ -3132,12 +3142,12 @@ impl Exchange {
         {
             self.tag(tag);
         }
-        if clearance_changed
-            || policy_changed
-            || destination_changed && before != EditScope::Destination
-        {
+        if clearance_changed || policy_changed || moved_to.is_some() {
+            if moved_to.is_some() {
+                self.recorded_destination.clone_from(&moved_to);
+            }
             self.capture(CaptureEvent::Update(Box::new(FlowChange {
-                destination: destination_changed.then_some(new_destination),
+                destination: moved_to,
                 provenance: (clearance_changed || policy_changed)
                     .then_some(self.parts.provenance.policy()),
                 ..FlowChange::default()

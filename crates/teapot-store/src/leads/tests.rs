@@ -122,6 +122,10 @@ fn a_lead_raised_twice_is_one_row_with_its_flows_linked_once() {
     );
     assert!(has_lead(&conn, FlowId(2)).expect("marker"));
     assert!(!has_lead(&conn, FlowId(4)).expect("marker"));
+    // The same flows read again are no new sighting (bn-3k31k).
+    let again = lead("lead.reflection", X, Some("q"), &[2, 3], 5);
+    let again = raise(&mut conn, &again).expect("again");
+    assert_eq!((again.new, again.seen, again.flows_linked), (false, 2, 0));
     // Another point is another lead.
     assert!(
         raise(&mut conn, &lead("lead.reflection", X, None, &[], 5))

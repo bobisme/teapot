@@ -549,6 +549,17 @@ impl Handler<EngineCtx> for ProxyStatusCommand {
             // bn-1wcr: whether `proxy setup` serves, where and until when.
             setup: Some(super::proxy_setup::status(ctx)),
         });
+        // bn-3k31k: no findings yet is not no findings.
+        let passive = ctx.passive.status();
+        for advice in [
+            crate::checks::passive::waiting_advice(passive.waiting, true),
+            crate::checks::passive::judged_open_advice(passive.judged_open),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            reply = reply.advise(advice);
+        }
         if let Some(w) = health.capture.writer.as_ref().filter(|w| w.wal_over_cap()) {
             // bn-1ppn: only a reader holding an old snapshot keeps it there.
             reply = reply.advise(Advice::new(

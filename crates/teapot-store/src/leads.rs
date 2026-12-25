@@ -370,13 +370,14 @@ pub fn raise(conn: &mut Connection, lead: &NewLead) -> Result<Raised, LeadError>
     let tx = conn.transaction()?;
     let hidden = covered(&tx, &lead.rule, &lead.shape_key, key.as_str())?;
     let at = nanos(lead.at);
+    let again = names_already(&tx, key.as_str(), &lead.flows)?;
     let (id, state, seen): (i64, String, i64) = tx.query_row(
         "INSERT INTO leads (rule, merge_key, shape_key, host, port, method, template, point_id, \
          point, title, detail, weight, follow_up, source, state, first_at, last_at) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, \
          CASE WHEN ?15 THEN 'dismissed' ELSE 'open' END, ?16, ?16) \
          ON CONFLICT (merge_key) DO UPDATE SET \
-         seen = seen + 1, \
+         seen = seen + NOT ?17, \
          first_at = min(first_at, excluded.first_at), \
          last_at = max(last_at, excluded.last_at), \
          state = CASE WHEN state = 'open' AND ?15 THEN 'dismissed' ELSE state END \
@@ -398,6 +399,7 @@ pub fn raise(conn: &mut Connection, lead: &NewLead) -> Result<Raised, LeadError>
             lead.source.as_str(),
             hidden,
             at,
+            again,
         ],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
@@ -425,13 +427,29 @@ pub fn raise(conn: &mut Connection, lead: &NewLead) -> Result<Raised, LeadError>
     Ok(Raised {
         id,
         key,
-        new: seen == 1,
+        new: seen == 1 && !again,
         state: state
             .parse()
             .map_err(|_| LeadError::Invalid(format!("lead {id} has an unknown state")))?,
         seen: u64::try_from(seen).unwrap_or(0),
         flows_linked: linked,
     })
+}
+
+/// True when the lead of `key` names every one of `flows` already: they were
+/// judged again (bn-3k31k), which is no new sighting. No flow is always new.
+fn names_already(conn: &Connection, key: &str, flows: &[FlowId]) -> Result<bool, LeadError> {
+    let mut known = conn.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM lead_flows AS f JOIN leads AS l ON l.id = f.lead \
+         WHERE l.merge_key = ?1 AND f.flow = ?2)",
+    )?;
+    for flow in flows {
+        let named: bool = known.query_row(params![key, flow_rowid(*flow)?], |r| r.get(0))?;
+        if !named {
+            return Ok(false);
+        }
+    }
+    Ok(!flows.is_empty())
 }
 
 /// Stores `dismissal` and marks the open leads it covers dismissed, in one

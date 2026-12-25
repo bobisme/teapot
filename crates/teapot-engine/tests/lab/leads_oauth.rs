@@ -18,7 +18,7 @@ use teapot_store::blob::BodyEnd;
 use teapot_store::export::findings::{self as export, Approval, Format, Options, Selection};
 use teapot_store::query::FlowReader;
 
-use super::{Arc, LeadRow, ProjectDir, World, world};
+use super::{Arc, LeadRow, ProjectDir, TURNS, World, flood_out_of_scope, world};
 
 const APP: &str = "app.example";
 const IDP: &str = "idp.example";
@@ -1370,4 +1370,164 @@ fn a_run_that_drops_nothing_is_complete() {
     assert_eq!(rules.capacity(), Capacity::default());
     assert!(!rules.capacity().incomplete());
     assert_eq!(rules.capacity().message(), None);
+}
+
+// ---- Flows in progress (bn-3k31k) ------------------------------------------------------
+
+/// Runs `sql` on the store.
+fn change(w: &World, sql: String) {
+    w.read(move |conn| conn.execute_batch(&sql).expect("sql"));
+}
+
+/// th-26p88r: an HTTP/2 exchange whose response head comes before the request
+/// has sent any of its body is read when the request has ended.
+#[test]
+fn an_exchange_still_being_sent_is_read_once_its_request_has_ended() {
+    let w = world();
+    let ids = plant(&w, code_flow(true, None, ""));
+    let exchange = ids.last().expect("the exchange");
+    change(
+        &w,
+        format!(
+            "CREATE TEMP TABLE kept AS SELECT body_hash, body_captured, body_observed, \
+             body_completeness, body_delivery FROM messages \
+             WHERE flow_id = {exchange} AND kind = 'request'; \
+             UPDATE messages SET body_hash = NULL, body_captured = NULL, body_observed = NULL, \
+             body_completeness = NULL, body_delivery = NULL \
+             WHERE flow_id = {exchange} AND kind = 'request'; \
+             UPDATE flows SET state = 'live', req_size = NULL, http_version = 'HTTP/2' \
+             WHERE id = {exchange};"
+        ),
+    );
+    let rules = rules_for(&w);
+    let out = rules.run(&w.leads, scope()).expect("run");
+    assert_eq!((out.exchanges, out.raised), (0, 0), "{out:?}");
+    change(
+        &w,
+        format!(
+            "UPDATE messages SET (body_hash, body_captured, body_observed, body_completeness, \
+             body_delivery) = (SELECT * FROM kept) WHERE flow_id = {exchange} AND kind = 'request'; \
+             UPDATE flows SET req_size = (SELECT body_observed FROM kept) WHERE id = {exchange};"
+        ),
+    );
+    let out = rules.run(&w.leads, scope()).expect("run");
+    assert_eq!((out.exchanges, out.raised), (1, 1), "{out:?}");
+    assert_eq!(
+        keys(&oauth_leads(&w)),
+        BTreeSet::from([key(PKCE_RULE, "POST", "/token", "body:code_verifier")])
+    );
+}
+
+/// th-223nbq: flows out of scope take no place among those the rules come back
+/// to, however many there are.
+#[test]
+fn flows_out_of_scope_do_not_displace_one_in_scope_that_has_not_ended() {
+    let w = world();
+    let q = format!("response_type=code&client_id=spa&redirect_uri={CB}&code_challenge=x");
+    let ids = plant(&w, vec![get(IDP, format!("/authorize?{q}"))]);
+    let held = ids[0];
+    change(
+        &w,
+        format!("UPDATE flows SET state = 'intercepted', status = NULL WHERE id = {held};"),
+    );
+    let last = flood_out_of_scope(&w, held);
+    let rules = rules_for(&w);
+    while rules.settled() < last {
+        let out = rules.run(&w.leads, scope()).expect("run");
+        assert!(out.walked > 0, "{out:?}");
+    }
+    assert_eq!(oauth_leads(&w).len(), 0);
+    change(
+        &w,
+        format!("UPDATE flows SET state = 'complete', status = 200 WHERE id = {held};"),
+    );
+    for _ in 0..TURNS {
+        rules.run(&w.leads, scope()).expect("run");
+    }
+    assert_eq!(
+        keys(&oauth_leads(&w)),
+        BTreeSet::from([key(NO_STATE_RULE, "GET", "/authorize", "query:state")])
+    );
+}
+
+/// th-223nbq, round 2: the scope at a flow's end decides. The host is out of
+/// scope while the request is on its way, and still when the response head is
+/// in.
+#[test]
+fn a_flow_whose_host_leaves_the_scope_and_comes_back_is_read_at_its_end() {
+    let elsewhere = || {
+        Arc::new(
+            Scope::from_entries(vec![ScopeEntry::parse("other.example").expect("entry")])
+                .expect("scope"),
+        )
+    };
+    let w = world();
+    let q = format!("response_type=code&client_id=spa&redirect_uri={CB}&code_challenge=x");
+    let ids = plant(&w, vec![get(IDP, format!("/authorize?{q}"))]);
+    let id = ids[0];
+    let rules = rules_for(&w);
+    for sql in [
+        format!(
+            "UPDATE flows SET state = 'live', status = NULL WHERE id = {id}; \
+             INSERT INTO messages (flow_id, kind, method, target, version, headers, raw_head, \
+             started_at) SELECT flow_id, 'request_sent', method, target, version, headers, X'', 1 \
+             FROM messages WHERE flow_id = {id} AND kind = 'request';"
+        ),
+        format!(
+            "UPDATE flows SET status = 200 WHERE id = {id}; \
+             UPDATE messages SET body_done_at = 7 WHERE flow_id = {id} AND kind = 'request';"
+        ),
+    ] {
+        change(&w, sql);
+        for _ in 0..2 {
+            rules.run(&w.leads, elsewhere()).expect("run");
+        }
+    }
+    change(
+        &w,
+        format!("UPDATE flows SET state = 'complete' WHERE id = {id};"),
+    );
+    rules.run(&w.leads, scope()).expect("run");
+    assert_eq!(
+        keys(&oauth_leads(&w)),
+        BTreeSet::from([key(NO_STATE_RULE, "GET", "/authorize", "query:state")])
+    );
+}
+
+/// bn-3k31k: a flow held out of scope may be sent into it. In between it is
+/// sent on and has no response yet.
+#[test]
+fn a_held_flow_out_of_scope_is_read_when_it_was_moved_into_scope() {
+    let w = world();
+    let q = format!("response_type=code&client_id=spa&redirect_uri={CB}&code_challenge=x");
+    let ids = plant(&w, vec![get(IDP, format!("/authorize?{q}"))]);
+    let held = ids[0];
+    let rules = rules_for(&w);
+    for (set, message) in [
+        (
+            "state = 'intercepted', status = NULL, host = 'other.example'",
+            "DELETE FROM messages WHERE flow_id = {id} AND kind = 'response';",
+        ),
+        (
+            "state = 'live', host = 'idp.example'",
+            "INSERT INTO messages (flow_id, kind, method, target, version, headers, raw_head, \
+             started_at) SELECT flow_id, 'request_sent', method, target, version, headers, X'', 1 \
+             FROM messages WHERE flow_id = {id} AND kind = 'request';",
+        ),
+        ("state = 'complete', status = 200", ""),
+    ] {
+        assert!(oauth_leads(&w).iter().all(|_| false), "{set}: too early");
+        let message = message.replace("{id}", &held.to_string());
+        change(
+            &w,
+            format!("UPDATE flows SET {set} WHERE id = {held}; {message}"),
+        );
+        for _ in 0..2 {
+            rules.run(&w.leads, scope()).expect("run");
+        }
+    }
+    assert_eq!(
+        keys(&oauth_leads(&w)),
+        BTreeSet::from([key(NO_STATE_RULE, "GET", "/authorize", "query:state")])
+    );
 }

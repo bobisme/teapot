@@ -172,7 +172,8 @@ pub struct FindingListRow {
     pub path: String,
     /// The point's name; null for the endpoint as a whole.
     pub point: Option<String>,
-    /// How many times it was found (a group: the first finding's).
+    /// How many times it was found (a group: the first finding's). The same
+    /// flows checked again count once.
     pub seen: u64,
     /// The group key (check id and point name); null for none.
     pub group: Option<String>,
@@ -529,7 +530,7 @@ pub struct FindingDetail {
     pub group: Option<String>,
     /// The session the finding was found as (its name).
     pub session: Option<String>,
-    /// How many times it was found.
+    /// How many times it was found. The same flows checked again count once.
     pub seen: u64,
     /// When it was first found (RFC 3339).
     pub first_seen: String,
@@ -765,7 +766,7 @@ impl Command for FindingsFix {
          in the finding's note, which `findings show` prints, and in the audit log. Fixing a \
          fixed finding changes nothing and says `already fixed`. A dismissed finding is not \
          fixed by this command: open it again first with `findings reopen`. A scan that finds \
-         a fixed finding again opens it again. It never asks for a confirmation and sends \
+         a fixed finding again, on a flow it does not name yet, opens it again. It never asks for a confirmation and sends \
          nothing. With no engine running the command takes the project lock; with one it \
          writes through the engine's store writer, and the findings count in the header \
          follows.",

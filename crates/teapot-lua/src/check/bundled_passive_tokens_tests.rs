@@ -405,6 +405,7 @@ fn judge_seq_raw(cases: &[Case], store: &Arc<MemStore>) -> Vec<Vec<(String, Json
                     flow: Arc::clone(&flow),
                     instructions: 1_000_000,
                     read_only_commands: Arc::from(Vec::<String>::new()),
+                    open: None,
                 })),
                 caller: Caller {
                     script: Some((*script).to_owned()),
@@ -2249,6 +2250,112 @@ fn an_equal_or_missing_head_completion_time_is_unordered() {
         );
         assert_eq!(ids(&out[2]), REPORTS, "second head {second:?}");
     }
+}
+
+/// A form page of flow `n`, whose head was complete `n` seconds after ten.
+fn page_at(n: u64, cookies: &[&str], sent: Option<&str>) -> Case {
+    const DONE: [&str; 10] = [
+        "2026-11-19T10:00:00.250Z",
+        "2026-11-19T10:00:01.250Z",
+        "2026-11-19T10:00:02.250Z",
+        "2026-11-19T10:00:03.250Z",
+        "2026-11-19T10:00:04.250Z",
+        "2026-11-19T10:00:05.123456Z",
+        "2026-11-19T10:00:06.250Z",
+        "2026-11-19T10:00:07.250Z",
+        "2026-11-19T10:00:08.250Z",
+        "2026-11-19T10:00:09.250Z",
+    ];
+    let lines: Vec<String> = cookies.iter().map(|&c| c.to_owned()).collect();
+    let done = DONE[usize::try_from(n).expect("small")];
+    timed(flow_no(form_with(&lines, sent), n), done, done)
+}
+
+#[test]
+fn a_page_judged_again_when_its_body_ended_is_judged_the_same() {
+    // bn-3k31k: the runner calls the check on a page once its head is in and
+    // again when its body ended. The newest change to the host's cookies is
+    // then this page's own, by id and by time: that is no crossed response.
+    for (cookie, expected) in [(UNCOVERED, REPORTS), (COVERED, &[][..])] {
+        let store = Arc::new(MemStore::default());
+        let page = || page_at(5, &[cookie], Some("sid=real"));
+        assert_eq!(ids(&judge_seq_raw(&[page()], &store)[0]), expected);
+        // The store writes its values as text.
+        for value in store.map.lock().expect("map").values_mut() {
+            *value = serde_json::from_str(&value.to_string()).expect("a round trip");
+        }
+        // Neither coverage nor another verdict.
+        let again = judge_seq_raw(&[page(), page()], &store);
+        assert_eq!(
+            (ids(&again[0]), ids(&again[1])),
+            (expected.to_vec(), expected.to_vec())
+        );
+    }
+    // The same time alone is not the same flow: which came last is unknown.
+    let store = Arc::new(MemStore::default());
+    let mut other = page_at(5, &[UNCOVERED], Some("sid=real"));
+    judge_seq_raw(&[page_at(5, &[COVERED], None)], &store);
+    other.flow = 6;
+    assert_eq!(ids(&judge_seq_in_b(&[other], &store)[0]), UNPROVEN);
+}
+
+#[test]
+fn a_page_judged_late_counts_only_later_changes_to_its_own_cookies() {
+    // bn-3k31k: page 5 sends the cookie page 3 set, its body takes long, and
+    // page 9 changes the host's cookies before page 5 is judged.
+    let late = |later: &[&str], first: &str| {
+        judge_seq_raw(
+            &[
+                page_at(3, &[first], None),
+                page_at(9, later, None),
+                page_at(5, &[], Some("sid=real")),
+                // Judging it changed nothing: a second time is the same.
+                page_at(5, &[], Some("sid=real")),
+            ],
+            &Arc::new(MemStore::default()),
+        )
+    };
+    let other = "sess2=1; Path=/; SameSite=None";
+    for n in [2, 3] {
+        // Another cookie's change says nothing about this page's own.
+        assert_eq!(ids(&late(&[other], UNCOVERED)[n]), REPORTS);
+    }
+    // Unsure is coverage, never a finding: page 9 set the page's own cookie
+    // again, deleted it, or set more than are read.
+    let many: Vec<String> = (0..33)
+        .map(|i| format!("session{i}=v; Path=/p{i}"))
+        .collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    for later in [
+        &[UNCOVERED][..],
+        &["sid=; Max-Age=0; Path=/"],
+        &["sid=other; Path=/elsewhere; SameSite=None"],
+        &many,
+    ] {
+        let out = late(later, UNCOVERED);
+        assert!(
+            out[2][0].1.get("coverage").is_some(),
+            "{later:?}: {:?}",
+            out[2]
+        );
+        assert!(
+            out[2][0].1.get("detail").is_none(),
+            "{later:?}: {:?}",
+            out[2]
+        );
+        assert!(
+            out[2][0].1["coverage"]
+                .as_array()
+                .is_some_and(|w| w.iter().any(|x| x == "stale-cookie-state")),
+            "{later:?}: {:?}",
+            out[2]
+        );
+    }
+    // A cookie whose life ended before page 9 is dropped with page 9's
+    // stamp: what it was at page 5 is no longer known.
+    let short = "sid=real; Path=/; SameSite=None; Max-Age=4";
+    let out = late(&[other], short);
+    assert!(out[2][0].1.get("coverage").is_some(), "{:?}", out[2]);
 }
 
 #[test]

@@ -397,6 +397,9 @@ fn v23_project(fillers: usize) -> Fixture {
          ALTER TABLE ws_messages DROP COLUMN compression;",
     )
     .expect("v23 ws_messages");
+    // And version 27.
+    tx.execute_batch("DROP TABLE passive_waiting;")
+        .expect("v23 has no passive_waiting");
     // Each body row's text, by a flow that links to it.
     let rows: Vec<(i64, i64, String, String, i64)> = tx
         .prepare(

@@ -389,7 +389,7 @@ expression: pretty(schema)
             "description": "The reproduction."
           },
           "seen": {
-            "description": "How many times it was found.",
+            "description": "How many times it was found. The same flows checked again count once.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"

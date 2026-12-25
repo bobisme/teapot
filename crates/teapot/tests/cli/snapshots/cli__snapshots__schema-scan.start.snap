@@ -1133,6 +1133,13 @@ expression: pretty(schema)
             "description": "Its flow limit stopped it with flows left.",
             "type": "boolean"
           },
+          "open_flows": {
+            "default": 0,
+            "description": "Flows that had not ended. No finding comes from what they had still to\nbring: a check that asked for it (a body still arriving) made none and\nis in `incomplete_calls`. With an engine capturing, the passive checks\njudge each when it ends.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "partial_flows": {
             "default": 0,
             "description": "Flows with at least one check skipped before running due to queue\nexpiry, including flows where every check was skipped.",

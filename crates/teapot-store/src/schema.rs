@@ -90,6 +90,8 @@
 //! Version 26 is `sql/v26_ws_compression.sql` (bn-3s5la):
 //! `ws_messages.compression` and `wire_len`, how a message was compressed on
 //! the wire. A message stored before it keeps NULL: not known.
+//! Version 27 is `sql/v27_passive_waiting.sql` (bn-3k31k): the flows the
+//! passive runner has passed but not judged to the end.
 //!
 //! Migrations run only under the engine lock (plan 5.1): see
 //! [`crate::project::ProjectDir::acquire`]. Every connection checks the result
@@ -360,6 +362,12 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 26,
         sql: &[include_str!("../sql/v26_ws_compression.sql")],
+        rebuild: None,
+    },
+    // bn-3k31k: passive_waiting, the flows to judge when they end.
+    Migration {
+        version: 27,
+        sql: &[include_str!("../sql/v27_passive_waiting.sql")],
         rebuild: None,
     },
 ];

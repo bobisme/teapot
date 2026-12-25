@@ -77,6 +77,47 @@ impl World {
     }
 }
 
+/// Out of scope and in progress: one more than the rules that compare flows
+/// come back to (bn-3k31k).
+const FLOOD: u64 = 4_097;
+/// The runs in which each of them, and one flow more, has its turn.
+const TURNS: u64 = FLOOD / 64 + 2;
+
+/// Plants [`FLOOD`] flows after `last`, none sent on yet, so that each may
+/// still be moved into scope. The site map is past them. Returns the id of the
+/// last one.
+fn flood_out_of_scope(w: &World, last: u64) -> u64 {
+    let end = last + FLOOD;
+    w.read(move |conn| {
+        let headers = teapot_core::flow::Headers::default().to_blob();
+        let tx = conn.transaction().expect("begin");
+        for id in last + 1..=end {
+            let id = i64::try_from(id).expect("id");
+            tx.execute(
+                "INSERT INTO flows (id, state, origin, provenance, started_at, scheme, host, \
+                 host_rev, port, method, path, noise) VALUES (?1, 'live', 'proxy', 'relayed', ?1, \
+                 'https', 'other.example', 'elpmaxe.rehto', 443, 'GET', '/', 'none')",
+                [id],
+            )
+            .expect("flow");
+            tx.execute(
+                "INSERT INTO messages (flow_id, kind, method, target, version, headers, \
+                 raw_head, started_at) VALUES (?1, 'request', X'474554', X'2f', \
+                 X'485454502f312e31', ?2, X'', ?1)",
+                (id, &headers),
+            )
+            .expect("message");
+        }
+        tx.execute(
+            "UPDATE sitemap_state SET watermark = ?1",
+            [i64::try_from(end).expect("id")],
+        )
+        .expect("watermark");
+        tx.commit().expect("commit");
+    });
+    end
+}
+
 /// A project with a running writer and flows 1 to 6.
 fn world() -> World {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -641,7 +682,10 @@ mod cross_rules {
     use teapot_testbed::endpoints::app::{spa, state};
     use teapot_testbed::server::Testbed;
 
-    use super::{Arc, Duration, LeadQuery, LeadRow, ProjectDir, World, json, sleads, world};
+    use super::{
+        Arc, Duration, LeadQuery, LeadRow, ProjectDir, TURNS, World, flood_out_of_scope, json,
+        sleads, world,
+    };
 
     /// A hang guard for every wait here, not a performance bound.
     const GUARD: Duration = Duration::from_secs(90);
@@ -937,6 +981,102 @@ mod cross_rules {
         let ran = cross.run(&w.leads, scope()).expect("run");
         assert_eq!((ran.flows, ran.raised, cross.settled()), (1, 1, 8));
         assert_eq!(cross_leads(&w).len(), 1);
+    }
+
+    /// th-223nbq: flows out of scope take no place among those the rules come
+    /// back to, however many there are.
+    #[test]
+    fn flows_out_of_scope_do_not_displace_one_in_scope_that_has_not_ended() {
+        let w = world();
+        let cross = cross_for(&w);
+        plant(&w, 7, Some("alice"), "/orders/1001", None);
+        plant(&w, 8, Some("bob"), "/orders/1003", None);
+        let change = |sql: &'static str| {
+            w.read(move |conn| conn.execute_batch(sql).expect("sql"));
+        };
+        change("UPDATE flows SET state = 'intercepted', status = NULL WHERE id = 7");
+        let last = flood_out_of_scope(&w, 8);
+        while cross.settled() < last {
+            let out = cross.run(&w.leads, scope()).expect("run");
+            assert!(out.walked > 0, "{out:?}");
+        }
+        assert_eq!(cross_leads(&w).len(), 0);
+        change("UPDATE flows SET state = 'complete', status = 200 WHERE id = 7");
+        for _ in 0..TURNS {
+            cross.run(&w.leads, scope()).expect("run");
+        }
+        assert_eq!(
+            points(&cross_leads(&w)),
+            BTreeSet::from(["path:id".to_owned()])
+        );
+    }
+
+    /// th-223nbq, round 2: the scope at a flow's end decides. The host is out
+    /// of scope while the request is on its way, and still when the response
+    /// head is in.
+    #[test]
+    fn a_flow_whose_host_leaves_the_scope_and_comes_back_is_read_at_its_end() {
+        let elsewhere = || {
+            Arc::new(
+                Scope::from_entries(vec![ScopeEntry::parse("other.example").expect("entry")])
+                    .expect("scope"),
+            )
+        };
+        let w = world();
+        let cross = cross_for(&w);
+        plant(&w, 7, Some("alice"), "/orders/1001", None);
+        for sql in [
+            "UPDATE flows SET state = 'live', status = NULL WHERE id = 7; \
+             INSERT INTO messages (flow_id, kind, method, target, version, headers, raw_head, \
+             started_at) SELECT flow_id, 'request_sent', method, target, version, headers, X'', 7 \
+             FROM messages WHERE flow_id = 7;",
+            "UPDATE flows SET status = 200 WHERE id = 7; \
+             UPDATE messages SET body_done_at = 7 WHERE flow_id = 7;",
+        ] {
+            w.read(move |conn| conn.execute_batch(sql).expect("sql"));
+            for _ in 0..2 {
+                cross.run(&w.leads, elsewhere()).expect("run");
+            }
+        }
+        w.read(|conn| {
+            conn.execute("UPDATE flows SET state = 'complete' WHERE id = 7", [])
+                .expect("its end");
+        });
+        plant(&w, 8, Some("bob"), "/orders/1003", None);
+        cross.run(&w.leads, scope()).expect("run");
+        assert_eq!(
+            points(&cross_leads(&w)),
+            BTreeSet::from(["path:id".to_owned()])
+        );
+    }
+
+    /// bn-3k31k: a flow held out of scope may be sent into it.
+    #[test]
+    fn a_held_flow_out_of_scope_is_read_when_it_was_moved_into_scope() {
+        let w = world();
+        let cross = cross_for(&w);
+        plant(&w, 7, Some("alice"), "/orders/1001", None);
+        plant(&w, 8, Some("bob"), "/orders/1003", None);
+        let change = |sql: &'static str| {
+            w.read(move |conn| conn.execute_batch(sql).expect("sql"));
+        };
+        change(
+            "UPDATE flows SET state = 'intercepted', status = NULL, host = 'other.example' \
+             WHERE id = 7",
+        );
+        for _ in 0..2 {
+            cross.run(&w.leads, scope()).expect("run");
+        }
+        assert_eq!((cross.settled(), cross_leads(&w).len()), (8, 0));
+        change(
+            "UPDATE flows SET state = 'complete', status = 200, host = 'shop.example' \
+             WHERE id = 7",
+        );
+        cross.run(&w.leads, scope()).expect("run");
+        assert_eq!(
+            points(&cross_leads(&w)),
+            BTreeSet::from(["path:id".to_owned()])
+        );
     }
 
     #[test]

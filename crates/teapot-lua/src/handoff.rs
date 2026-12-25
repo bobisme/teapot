@@ -20,6 +20,8 @@
 //! a defaulted addition named in its report.
 
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use teapot_core::flow::{Destination, Flow, Request, Response};
 
@@ -148,7 +150,44 @@ pub enum BodyState {
     Streamed,
     /// Above the buffer limit.
     TooLarge,
+    /// The message has not ended: its body, or the rest of it, may still
+    /// come (bn-3k31k). Never [`Self::None`], which says there is none.
+    Pending,
 }
+
+/// Whether a call on a flow in progress asked for what may still change until
+/// the flow has ended (bn-3k31k).
+///
+/// Shared by the call's flow object, which sets it, and whoever made the
+/// call, which reads it once the call has ended.
+///
+/// The read that sets it raises, which spares the rest of the call; a script
+/// may catch that, and it stays set. So the caller knows that the result is
+/// no verdict on the flow, whatever the script did, and a call that never
+/// asked has judged all it wanted to know.
+#[derive(Debug, Clone, Default)]
+pub struct Asked(Arc<AtomicBool>);
+
+impl Asked {
+    /// Notes that the call asked.
+    pub fn note(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// True once the call has asked.
+    #[must_use]
+    pub fn get(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+impl PartialEq for Asked {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Asked {}
 
 /// A flow handed to a hook: the record so far plus the bodies, owned.
 #[derive(Debug, Clone, PartialEq, Eq)]

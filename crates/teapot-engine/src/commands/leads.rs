@@ -341,6 +341,14 @@ fn offline_rules(conn: &Connection) -> Caught {
     }
 }
 
+/// bn-3k31k: says so while flows wait to be judged to the end.
+fn with_waiting(reply: Reply<LeadsListed>, waiting: u64, running: bool) -> Reply<LeadsListed> {
+    match crate::checks::passive::waiting_advice(waiting, running) {
+        Some(advice) => reply.advise(advice),
+        None => reply,
+    }
+}
+
 /// The ranked rows after `cursor`, at most `limit + 1`, and the filtered
 /// ones only when `--tested` or `--untested` asks.
 fn page(
@@ -924,7 +932,13 @@ impl Handler<Offline> for LeadsList {
         // `--wait` answers at once, with what the store recorded.
         ready(reader(ctx).and_then(|conn| {
             let rules = offline_rules(&conn);
-            list_reply(&conn, &args, rules)
+            // What the last engine had not judged to the end.
+            let waiting = teapot_store::passive::waiting(&conn).unwrap_or(0);
+            Ok(with_waiting(
+                list_reply(&conn, &args, rules)?,
+                waiting,
+                false,
+            ))
         }))
     }
 }
@@ -944,7 +958,8 @@ impl Handler<EngineCtx> for LeadsList {
             })
         };
         let conn = reader(ctx)?;
-        let reply = list_reply(&conn, &args, caught)?;
+        let waiting = ctx.passive.status().waiting;
+        let reply = with_waiting(list_reply(&conn, &args, caught)?, waiting, true);
         // bn-33mr9: the OAuth rules' bounded memory dropped something.
         Ok(match oauth_advice(ctx.passive.oauth_capacity()) {
             Some(advice) => reply.advise(advice),

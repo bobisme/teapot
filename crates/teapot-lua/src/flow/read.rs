@@ -28,6 +28,13 @@
 //! [`crate::error::BODY_NOT_READ`], naming the body hook to use (bn-s57n). The body is the decoded one
 //! (content-coding removed); `raw_body` is the wire bytes.
 //!
+//! A passive check may be given a flow that has not ended (bn-3k31k). Every
+//! read whose answer may still change goes through [`View::may_change`], which
+//! ends the call: the runner then knows that the call judged nothing, whatever
+//! the script did with it, and makes it again when the flow has ended. The
+//! test `every_member_is_known_to_be_fixed_or_to_change` lists every member
+//! with what settles it; one that is not in its table fails there.
+//!
 //! The objects are views on one shared [`View`] (bn-1plx): the snapshot as
 //! received and a copy-on-write working copy. Building them copies nothing,
 //! a body is copied into Lua once, when a script reads it, and until a hook
@@ -48,7 +55,7 @@ use mlua::{
     AnyUserData, Lua, LuaSerdeExt, MetaMethod, UserData, UserDataFields, UserDataMethods, Value,
 };
 use teapot_core::codec::head::TargetForm;
-use teapot_core::flow::{Headers, Request, Response, Timing};
+use teapot_core::flow::{BodyPresence, Headers, Request, Response, Timing};
 
 use super::edit::{self, Access, View};
 use crate::api::reference::{ApiEntry, Availability};
@@ -164,12 +171,31 @@ impl MessageObject {
         }
     }
 
+    /// The message, for a member whose answer rests on the message's body.
+    /// On a flow in progress whose message has not ended, the call ends here
+    /// ([`View::may_change`], bn-3k31k). Every such member starts here.
+    fn ended(&self) -> mlua::Result<Msg> {
+        let m = self.msg();
+        let view = self.view.borrow();
+        if view.is_open() && m.presence() == BodyPresence::Open {
+            view.may_change()?;
+        }
+        Ok(m)
+    }
+
+    /// The message, for a member that says where the request goes
+    /// ([`View::may_be_moved`]).
+    fn placed(&self) -> mlua::Result<Msg> {
+        self.view.borrow().may_be_moved()?;
+        Ok(self.msg())
+    }
+
     /// The message, for a body reader called `member`: raises
     /// [`crate::error::BODY_NOT_READ`] in a headers hook (bn-s57n), where
     /// the body has not arrived yet. Every other absent body reads as `nil`
     /// (a `t.flows.list` item's `not_read` body too).
     fn body_reader(&self, member: &str) -> mlua::Result<Msg> {
-        let m = self.msg();
+        let m = self.ended()?;
         if matches!(m.state(), BodyState::NotRead) && self.view.borrow().headers_phase() {
             let api = format!("flow.{}{member}", self.side.as_str());
             return Err(crate::error::raised(
@@ -202,6 +228,14 @@ impl Msg {
         match self.side {
             Side::Request => &self.snap.request_body,
             Side::Response => &self.snap.response_body,
+        }
+    }
+
+    /// What the record can say of the body.
+    fn presence(&self) -> BodyPresence {
+        match self.side {
+            Side::Request => self.snap.flow.request_body_presence(),
+            Side::Response => self.snap.flow.response_body_presence(),
         }
     }
 
@@ -272,6 +306,7 @@ pub(super) const fn state_name(state: &BodyState) -> &'static str {
         BodyState::NotRead => "not_read",
         BodyState::Streamed => "streamed",
         BodyState::TooLarge => "too_large",
+        BodyState::Pending => "pending",
     }
 }
 
@@ -475,13 +510,35 @@ fn timing_table(lua: &Lua, timing: &Timing) -> mlua::Result<mlua::Table> {
     Ok(table)
 }
 
+/// `timing` of a message of `view`. The table is a copy, so what it lacks
+/// cannot be noted when a script looks for it: on a flow in progress a message
+/// with no end time yet is a read that may change, whichever time is wanted.
+/// The one a check needs before the end has a member of its own
+/// (`flow.response.headers_done`).
+fn message_timing(
+    lua: &Lua,
+    view: &SharedView,
+    timing: Option<&Timing>,
+) -> mlua::Result<Option<mlua::Table>> {
+    if timing.is_none_or(|t| t.body_done.is_none()) {
+        view.borrow().may_change()?;
+    }
+    timing.map(|t| timing_table(lua, t)).transpose()
+}
+
 impl UserData for FlowObject {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
         fields.add_field_method_get("id", |_, this| Ok(this.snap().flow.id.0));
         fields.add_field_method_get("origin", |_, this| Ok(this.snap().flow.origin.as_str()));
-        fields.add_field_method_get("state", |_, this| Ok(this.snap().flow.state.as_str()));
+        // A flow in progress ends in another state (bn-3k31k).
+        fields.add_field_method_get("state", |_, this| {
+            this.view.borrow().may_change()?;
+            Ok(this.snap().flow.state.as_str())
+        });
         fields.add_field_method_get("parent", |_, this| Ok(this.snap().flow.parent.map(|p| p.0)));
+        // A stage or the end of the flow may add a tag or set the note.
         fields.add_field_method_get("tags", |lua, this| {
+            this.view.borrow().may_change()?;
             // The flow's tags and the ones hooks added (bn-1plx), sorted.
             let tags = this.view.borrow().tags_now();
             let table = lua.create_table_with_capacity(tags.len(), 0)?;
@@ -490,23 +547,36 @@ impl UserData for FlowObject {
             }
             Ok(table)
         });
-        fields.add_field_method_get("note", |_, this| Ok(this.view.borrow().note_now()));
+        fields.add_field_method_get("note", |_, this| {
+            this.view.borrow().may_change()?;
+            Ok(this.view.borrow().note_now())
+        });
         fields.add_field_method_get("session", |_, this| {
+            this.view.borrow().may_be_moved()?;
             Ok(this.snap().flow.annotations.session.clone())
         });
-        fields.add_field_method_get("in_scope", |_, this| Ok(this.snap().in_scope));
+        fields.add_field_method_get("in_scope", |_, this| {
+            this.view.borrow().may_be_moved()?;
+            Ok(this.snap().in_scope)
+        });
         // bn-39op: the noise class (bn-272e), as `noise:` reads it.
         fields.add_field_method_get("noise", |_, this| {
+            this.view.borrow().may_be_moved()?;
             Ok(this.snap().flow.annotations.noise.as_str())
         });
-        fields.add_field_method_get("error", |_, this| Ok(this.snap().flow.error.clone()));
+        fields.add_field_method_get("error", |_, this| {
+            this.view.borrow().may_change()?;
+            Ok(this.snap().flow.error.clone())
+        });
         fields.add_field_method_get("timing", |lua, this| {
             let snap = this.snap();
             let table = lua.create_table_with_capacity(0, 2)?;
-            table.set("request", timing_table(lua, &snap.flow.request.timing)?)?;
-            if let Some(response) = &snap.flow.response {
-                table.set("response", timing_table(lua, &response.timing)?)?;
-            }
+            let of = |timing| message_timing(lua, &this.view, timing);
+            table.set("request", of(Some(&snap.flow.request.timing))?)?;
+            table.set(
+                "response",
+                of(snap.flow.response.as_ref().map(|r| &r.timing))?,
+            )?;
             Ok(table)
         });
         fields.add_field_method_get("request", |lua, this| {
@@ -516,6 +586,10 @@ impl UserData for FlowObject {
             })
         });
         fields.add_field_method_get("response", |lua, this| {
+            if this.snap().flow.response.is_none() {
+                // None yet, on a flow in progress (bn-3k31k).
+                this.view.borrow().may_change()?;
+            }
             this.snap()
                 .flow
                 .response
@@ -560,7 +634,7 @@ impl UserData for MessageObject {
         });
         fields.add_field_method_get("scheme", |_, this| {
             Ok(this
-                .msg()
+                .placed()?
                 .snap
                 .flow
                 .destination
@@ -570,7 +644,7 @@ impl UserData for MessageObject {
         });
         fields.add_field_method_get("host", |_, this| {
             Ok(this
-                .msg()
+                .placed()?
                 .snap
                 .flow
                 .destination
@@ -580,7 +654,7 @@ impl UserData for MessageObject {
         });
         fields.add_field_method_get("port", |_, this| {
             Ok(this
-                .msg()
+                .placed()?
                 .snap
                 .flow
                 .destination
@@ -602,7 +676,7 @@ impl UserData for MessageObject {
                 .transpose()
         });
         fields.add_field_method_get("url", |lua, this| {
-            full_url(&this.msg())
+            full_url(&this.placed()?)
                 .map(|u| lua.create_string(u))
                 .transpose()
         });
@@ -621,6 +695,15 @@ impl UserData for MessageObject {
                 .and_then(|r| r.line.as_ref())
                 .map(|l| lua.create_string(l.reason.as_bytes()))
                 .transpose()
+        });
+        // bn-3k31k: known as soon as there is a response, unlike `timing`.
+        fields.add_field_method_get("headers_done", |lua, this| {
+            let m = this.msg();
+            let timing = m.timing().filter(|_| this.side == Side::Response);
+            timing
+                .map(|t| timing_table(lua, t)?.get::<Option<String>>("headers_done"))
+                .transpose()
+                .map(Option::flatten)
         });
         shared_fields(fields);
         // bn-1plx: assignable request line, URL parts and status line.
@@ -704,7 +787,7 @@ fn shared_fields<F: UserDataFields<MessageObject>>(fields: &mut F) {
         })
     });
     fields.add_field_method_get("trailers", |lua, this| {
-        let m = this.msg();
+        let m = this.ended()?;
         let has = match this.side {
             Side::Request => m.request().trailers.is_some(),
             Side::Response => m.response().is_some_and(|r| r.trailers.is_some()),
@@ -732,17 +815,16 @@ fn shared_fields<F: UserDataFields<MessageObject>>(fields: &mut F) {
             _ => Ok(None),
         }
     });
-    fields.add_field_method_get("body_state", |_, this| Ok(state_name(this.msg().state())));
+    fields.add_field_method_get("body_state", |_, this| {
+        Ok(state_name(this.ended()?.state()))
+    });
     fields.add_field_method_get("body_complete", |_, this| {
-        let m = this.msg();
+        let m = this.ended()?;
         Ok(matches!(m.state(), BodyState::Buffered { .. })
             .then(|| m.completeness().is_none_or(|c| c == "complete")))
     });
     fields.add_field_method_get("timing", |lua, this| {
-        this.msg()
-            .timing()
-            .map(|t| timing_table(lua, t))
-            .transpose()
+        message_timing(lua, &this.view, this.msg().timing())
     });
 }
 
@@ -934,6 +1016,268 @@ mod tests {
 
     fn run<R: mlua::FromLuaMulti>(code: &str) -> R {
         with_flow(snapshot("/a/b?x=1&y=%41+b"), code)
+    }
+
+    /// What settles the answer of a member on a flow in progress.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Settles {
+        /// Nothing changes it.
+        Start,
+        /// The response head: where the request goes, and what follows from
+        /// that and from the heads.
+        Head,
+        /// The end of its message.
+        Message(Side),
+        /// Only the end of the flow.
+        End,
+    }
+
+    /// Every member a check can read, with what settles it. A new one is
+    /// listed here, or the test below fails.
+    const MEMBERS: &[(Settles, &[&str])] = &[
+        (
+            Settles::Start,
+            &[
+                "flow.id",
+                "flow.origin",
+                "flow.parent",
+                // Only in a `websocket_message` hook.
+                "flow.message",
+                "flow.request",
+                "flow.request.method",
+                "flow.request.target",
+                "flow.request.path",
+                "flow.request.query",
+                "flow.request:query_pairs",
+                "flow.request.version",
+                "flow.request.headers",
+                "flow.request.headers:get",
+                "flow.request.headers:get_all",
+                "flow.request.headers:has",
+                "flow.request.headers:count",
+                "flow.request.headers:names",
+                "flow.request.headers:iter",
+            ],
+        ),
+        (
+            Settles::Head,
+            &[
+                "flow.session",
+                "flow.in_scope",
+                "flow.noise",
+                "flow.request.scheme",
+                "flow.request.host",
+                "flow.request.port",
+                "flow.request.url",
+                "flow.response",
+                "flow.response.status",
+                "flow.response.reason",
+                "flow.response.version",
+                "flow.response.headers_done",
+                "flow.response.headers",
+                "flow.response.headers:get",
+                "flow.response.headers:get_all",
+                "flow.response.headers:has",
+                "flow.response.headers:count",
+                "flow.response.headers:names",
+                "flow.response.headers:iter",
+            ],
+        ),
+        (
+            Settles::Message(Side::Request),
+            &[
+                "flow.request.trailers",
+                "flow.request.body",
+                "flow.request.raw_body",
+                "flow.request.body_state",
+                "flow.request.body_complete",
+                "flow.request.timing",
+                "flow.request:text",
+                "flow.request:json",
+                "flow.request:form",
+            ],
+        ),
+        (
+            Settles::Message(Side::Response),
+            &[
+                "flow.response.trailers",
+                "flow.response.body",
+                "flow.response.raw_body",
+                "flow.response.body_state",
+                "flow.response.body_complete",
+                "flow.response.timing",
+                "flow.response:text",
+                "flow.response:json",
+                "flow.response:form",
+                // Both messages; the response ends last.
+                "flow.timing",
+            ],
+        ),
+        (
+            Settles::End,
+            &["flow.state", "flow.tags", "flow.note", "flow.error"],
+        ),
+    ];
+
+    /// The methods of a hook's flow, which a read-only object refuses.
+    const EDITS: &[&str] = &[
+        "flow:tag",
+        "flow:drop",
+        "flow:respond",
+        "flow:intercept",
+        "flow:stream",
+    ];
+
+    /// One flow as it goes: held with no response; its response head in; its
+    /// request ended; its response ended; ended. Everything that can change
+    /// between two of them does.
+    fn stages() -> [FlowSnapshot; 5] {
+        let body = || BodyState::Buffered {
+            decoded: b"{}".to_vec(),
+            raw: None,
+        };
+        let trailers = || Some(std::iter::once(("T", "1")).collect());
+        let mut held = snapshot("/a?q=1");
+        held.flow.state = FlowState::Intercepted;
+        held.flow.request.headers.push("Content-Length", "2");
+        held.flow.request.body = None;
+        held.request_body = BodyState::Pending;
+        held.response_body = BodyState::Pending;
+        let response = held.flow.response.take();
+        // Sent elsewhere than it was going, as a session.
+        let mut headed = held.clone();
+        headed.flow.state = FlowState::Live;
+        headed.flow.response = response;
+        let to = headed.flow.destination.as_mut().expect("destination");
+        (to.scheme, to.port) = (Scheme::Http, 81);
+        to.host = "other.example.com".to_owned();
+        headed.in_scope = !held.in_scope;
+        headed.flow.annotations.session = Some("admin".to_owned());
+        headed.flow.annotations.noise = teapot_core::noise::NoiseClass::Static;
+        let mut sent = headed.clone();
+        let request = &mut sent.flow.request;
+        request.trailers = trailers();
+        request.body = Some(Body::complete_bytes(b"{}".to_vec()));
+        request.timing.body_done = Some(request.timing.start);
+        sent.request_body = body();
+        let mut answered = sent.clone();
+        let response = answered.flow.response.as_mut().expect("response");
+        response.trailers = trailers();
+        response.body = Some(Body::complete_bytes(b"{}".to_vec()));
+        response.timing.body_done = Some(response.timing.start);
+        answered.response_body = body();
+        let mut ended = answered.clone();
+        ended.flow.state = FlowState::Interrupted;
+        ended.flow.error = Some("cut".to_owned());
+        ended.flow.annotations.tags.insert("late".to_owned());
+        ended.flow.annotations.note = Some("late".to_owned());
+        [held, headed, sent, answered, ended]
+    }
+
+    /// bn-3k31k: a check is stopped at a read whose answer may still change,
+    /// for every member there is, and at no other: one that does not stop it
+    /// answers the same when the flow has ended.
+    #[test]
+    fn every_member_is_known_to_be_fixed_or_to_change() {
+        const SHOW: &str = r#"
+            local function show(v)
+              if type(v) == "userdata" then
+                local parts = {}
+                if pcall(function()
+                  for name, value in v:iter() do parts[#parts + 1] = name .. "=" .. value end
+                end) then return table.concat(parts, ";") end
+                return tostring(v)
+              end
+              if type(v) == "function" then return "function" end
+              if type(v) ~= "table" then return tostring(v) end
+              local parts = {}
+              for key, value in pairs(v) do parts[#parts + 1] = tostring(key) .. "=" .. show(value) end
+              table.sort(parts)
+              return "{" .. table.concat(parts, ",") .. "}"
+            end
+            return function(f) return show({ pcall(f) }) end
+        "#;
+        let mut listed: Vec<&str> = MEMBERS.iter().flat_map(|(_, m)| *m).copied().collect();
+        let mut members: Vec<&str> = crate::api::reference::REFERENCE
+            .iter()
+            .map(|entry| entry.name)
+            .filter(|name| name.starts_with("flow.") || name.starts_with("flow:"))
+            .filter(|name| {
+                let last = name.rsplit([':', '.']).next().unwrap_or_default();
+                !(last.starts_with("set") || matches!(last, "add" | "remove"))
+            })
+            .filter(|name| !EDITS.contains(name))
+            .collect();
+        listed.sort_unstable();
+        members.sort_unstable();
+        assert_eq!(listed, members, "a member not in MEMBERS, or gone");
+        // Nor is there one the reference does not have.
+        let code = include_str!("read.rs");
+        let code = &code[..code.find("mod tests {").expect("tests")];
+        for call in ["add_field_method_get(\"", "add_method(\""] {
+            for name in code.split(call).skip(1).filter_map(|c| c.split('"').next()) {
+                let ends = |m: &&str| m.rsplit([':', '.']).next() == Some(name);
+                assert!(listed.iter().any(ends), "{name} is not in MEMBERS");
+            }
+        }
+
+        let lua = Lua::new();
+        let show: mlua::Function = lua.load(SHOW).eval().expect("show");
+        // The answer, and whether it asked for what may change.
+        let read = |snap: &FlowSnapshot, member: &str| {
+            let asked = (!snap.flow.state.is_final()).then(crate::handoff::Asked::default);
+            let flow = edit::open_flow_object(&lua, snap.clone(), asked.clone()).expect("flow");
+            lua.globals().set("flow", flow).expect("global");
+            let call = match member.rsplit_once(':') {
+                Some((_, "get" | "get_all" | "has" | "count")) => format!("{member}('X-Dup')"),
+                Some(_) => format!("{member}()"),
+                None => member.to_owned(),
+            };
+            let read: mlua::Function = lua
+                .load(format!("return function() return {call} end"))
+                .eval()
+                .expect(&call);
+            let answer: mlua::LuaString = show.call(read).expect(&call);
+            let answer = String::from_utf8_lossy(&answer.as_bytes()).into_owned();
+            (answer, asked.is_some_and(|asked| asked.get()))
+        };
+        let [held, headed, sent, answered, ended] = stages();
+        for (settles, members) in MEMBERS {
+            let settled_from = match settles {
+                Settles::Start => 0,
+                Settles::Head => 1,
+                Settles::Message(Side::Request) => 2,
+                Settles::Message(Side::Response) => 3,
+                Settles::End => 4,
+            };
+            for member in *members {
+                let (last, _) = read(&ended, member);
+                assert!(!last.contains(edit::STOPPED), "{member}: {last}");
+                for (stage, snap) in [&held, &headed, &sent, &answered].into_iter().enumerate() {
+                    let (answer, asked) = read(snap, member);
+                    if stage < settled_from {
+                        assert!(asked, "{member} may change after stage {stage}: {answer}");
+                        assert!(answer.contains(edit::STOPPED), "{member}: {answer}");
+                    } else {
+                        assert!(!asked, "{member} is settled at stage {stage}");
+                        assert_eq!(answer, last, "{member} changed after stage {stage}");
+                    }
+                }
+            }
+        }
+        // A script that catches it does not take the ask back.
+        assert!(
+            read(
+                &headed,
+                "(function() pcall(function() return flow.tags end) end)()"
+            )
+            .1
+        );
+        // The time of the head is the one `timing` has.
+        assert_eq!(
+            read(&headed, "flow.response.headers_done").0,
+            read(&ended, "flow.response.timing.headers_done").0
+        );
     }
 
     #[test]

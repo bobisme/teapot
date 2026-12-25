@@ -389,6 +389,14 @@ fn overlay_detail(detail: &mut CheckDetail, health: &CheckHealth) {
     overlay_list(&mut detail.others, health);
 }
 
+/// bn-3k31k: says so while flows wait to be judged: the counts are not final.
+fn still_waiting<T>(ctx: &EngineCtx, reply: Reply<T>) -> Reply<T> {
+    match crate::checks::passive::waiting_advice(ctx.passive.status().waiting, true) {
+        Some(advice) => reply.advise(advice),
+        None => reply,
+    }
+}
+
 impl Handler<Offline> for ChecksList {
     fn run(
         ctx: &Offline,
@@ -406,7 +414,7 @@ impl Handler<EngineCtx> for ChecksList {
         // bn-gmw9: overlay the check/lead-rule health onto the rows.
         ready(list_reply(&engine_registry(ctx), &args).map(|mut reply| {
             overlay_list(&mut reply.value, ctx.lua.check_health());
-            reply
+            still_waiting(ctx, reply)
         }))
     }
 }
@@ -429,7 +437,7 @@ impl Handler<EngineCtx> for ChecksShow {
         ready(
             show_reply(&engine_registry(ctx), &args.id).map(|mut reply| {
                 overlay_detail(&mut reply.value, ctx.lua.check_health());
-                reply
+                still_waiting(ctx, reply)
             }),
         )
     }

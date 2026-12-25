@@ -41,10 +41,10 @@ use teapot_test_support::sock::bounded_within;
 use teapot_testbed::server::Testbed;
 
 /// A hang guard for every wait in this file, not a performance bound.
-const GUARD: Duration = Duration::from_secs(90);
+pub const GUARD: Duration = Duration::from_secs(90);
 
-struct Running {
-    started: Started,
+pub struct Running {
+    pub started: Started,
     thread: JoinHandle<Result<Stopped, EngineError>>,
 }
 
@@ -56,7 +56,7 @@ struct Running {
 const NO_QUARANTINE: &str = "\n[lua]\ndisable-after-failures = 1000000\n";
 
 /// Writes the project, its config and the user scripts under `root`.
-fn layout(root: &Path, checks: &str, scripts: &[(&str, &str)]) -> PathBuf {
+pub fn layout(root: &Path, checks: &str, scripts: &[(&str, &str)]) -> PathBuf {
     let project = root.join("p");
     std::fs::create_dir_all(project.join(".teapot")).expect("project dir");
     std::fs::create_dir_all(root.join("run")).expect("run dir");
@@ -73,7 +73,7 @@ fn layout(root: &Path, checks: &str, scripts: &[(&str, &str)]) -> PathBuf {
     project
 }
 
-fn options(root: &Path, project: &Path) -> EngineOptions {
+pub fn options(root: &Path, project: &Path) -> EngineOptions {
     let env = Env::new()
         .with("XDG_RUNTIME_DIR", root.join("run"))
         .with("XDG_DATA_HOME", root.join("data"))
@@ -86,7 +86,7 @@ fn options(root: &Path, project: &Path) -> EngineOptions {
 }
 
 impl Running {
-    fn start(root: &Path, project: &Path) -> Self {
+    pub fn start(root: &Path, project: &Path) -> Self {
         let opts = options(root, project);
         let (tx, rx) = mpsc::channel();
         let thread = std::thread::spawn(move || {
@@ -98,15 +98,20 @@ impl Running {
         Self { started, thread }
     }
 
-    fn ok(&self, command: &str, args: &Value) -> Value {
+    pub fn ok(&self, command: &str, args: &Value) -> Value {
         ok(&self.started, command, args)
     }
 
-    fn passive(&self) -> PassiveStatus {
+    /// The codes of the advice `command` gives.
+    pub fn advice(&self, command: &str, args: &Value) -> Vec<String> {
+        reply(&self.started, command, args).1
+    }
+
+    pub fn passive(&self) -> PassiveStatus {
         self.started.engine.passive.status()
     }
 
-    fn counters(&self, check: &str) -> CheckCounters {
+    pub fn counters(&self, check: &str) -> CheckCounters {
         self.passive()
             .checks
             .get(check)
@@ -116,7 +121,7 @@ impl Running {
 
     /// Waits until `n` flows are stored and the runner has decided every
     /// one of them.
-    fn settle(&self, n: u64) -> PassiveStatus {
+    pub fn settle(&self, n: u64) -> PassiveStatus {
         let deadline = Instant::now() + GUARD;
         loop {
             let s = self.passive();
@@ -131,7 +136,7 @@ impl Running {
         }
     }
 
-    fn stop(self) {
+    pub fn stop(self) {
         self.started.shutdown.request();
         self.thread
             .join()
@@ -140,26 +145,33 @@ impl Running {
     }
 }
 
-fn ok(started: &Started, command: &str, args: &Value) -> Value {
+pub fn ok(started: &Started, command: &str, args: &Value) -> Value {
+    reply(started, command, args).0
+}
+
+/// The reply's value and the codes of its advice.
+fn reply(started: &Started, command: &str, args: &Value) -> (Value, Vec<String>) {
     let mut conn = Connection::connect(
         &started.control_socket,
         &Hello::new(ClientKind::Cli, None),
         &ClientConfig::default(),
     )
     .expect("control socket");
-    conn.call(
-        command,
-        args,
-        Confirmation::Yes,
-        &mut CollectItems::default(),
-    )
-    .unwrap_or_else(|e| panic!("{command}: {e:?}"))
-    .value
+    let reply = conn
+        .call(
+            command,
+            args,
+            Confirmation::Yes,
+            &mut CollectItems::default(),
+        )
+        .unwrap_or_else(|e| panic!("{command}: {e:?}"));
+    let codes = reply.advice.iter().map(|a| a.kind.to_string()).collect();
+    (reply.value, codes)
 }
 
 /// One GET through the proxy to `host` (an authority naming `origin`'s
 /// port); the status code.
-fn get(listener: SocketAddr, host: &str, path: &str) -> u16 {
+pub fn get(listener: SocketAddr, host: &str, path: &str) -> u16 {
     let mut stream = bounded_within(TcpStream::connect(listener).expect("connect"), GUARD);
     write!(
         stream,
@@ -461,7 +473,7 @@ fn an_error_page_that_only_a_scan_payload_causes_is_reported_once_per_endpoint()
 }
 
 /// A Java stack trace, as an application's error page prints it.
-const JAVA_TRACE: &str = "java.lang.NullPointerException: Cannot invoke \"Order.getTotal()\" because \"order\" is null\n\
+pub const JAVA_TRACE: &str = "java.lang.NullPointerException: Cannot invoke \"Order.getTotal()\" because \"order\" is null\n\
 \tat com.example.shop.OrderService.total(OrderService.java:88)\n\
 \tat com.example.shop.OrderController.show(OrderController.java:41)\n\
 \tat org.springframework.web.servlet.FrameworkServlet.service(FrameworkServlet.java:897)\n";
@@ -788,7 +800,7 @@ fn a_base_out_of_the_current_scope_is_not_used_as_the_key() {
 }
 
 /// Runs [`replay`] on the engine's runtime.
-fn run_replay(started: &Started, filter: &str, limit: u64, cancel: bool) -> ReplayReport {
+pub fn run_replay(started: &Started, filter: &str, limit: u64, cancel: bool) -> ReplayReport {
     let engine = std::sync::Arc::clone(&started.engine);
     let filter = teapot_core::filter::parse(filter).expect("filter");
     let (tx, rx) = mpsc::channel();
@@ -1301,7 +1313,51 @@ fn a_kill_between_a_finding_and_the_watermark_checks_again_without_a_second_repo
         .expect("seen");
     assert_eq!(
         u64::try_from(seen).expect("positive"),
-        hold + again,
-        "every report of the same finding merged into one row"
+        hold,
+        "a flow checked again is no second sighting (bn-3k31k)"
     );
+}
+
+/// A measurement, not a check (bn-3k31k): how long the runner takes for 1,000
+/// flows that had ended before it looked, with the bundled checks and rules.
+/// `cargo nextest run -p teapot-engine --run-ignored only -E
+/// 'test(time_for_a_thousand_ended_flows)' --no-capture`.
+#[test]
+#[ignore = "a measurement; run it by name"]
+fn time_for_a_thousand_ended_flows() {
+    const FLOWS: u64 = 1_000;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let project = layout(tmp.path(), "passive-time-ms = 60000\n", &[]);
+    let testbed = Testbed::start().expect("testbed");
+    let origin = testbed.http_addr();
+    let engine = Running::start(tmp.path(), &project);
+    engine.ok("scope.add", &json!({"target": "127.0.0.1"}));
+    let pages = [
+        "/app/cookie-scope/form",
+        "/app/cookie-scope/valid",
+        "/app/passive/clean/csrf-samesite",
+    ];
+    for n in 0..FLOWS {
+        let page = pages[usize::try_from(n).expect("small") % pages.len()];
+        get(engine.started.listener, &origin.to_string(), page);
+    }
+    engine.settle(FLOWS);
+    engine.stop();
+    for round in 1..=3 {
+        let conn = rusqlite::Connection::open(ProjectDir::new(&project).db_path()).expect("store");
+        conn.execute("UPDATE passive_state SET watermark = 0", [])
+            .expect("reset");
+        drop(conn);
+        let engine = Running::start(tmp.path(), &project);
+        let begun = Instant::now();
+        while engine.passive().decided < FLOWS {
+            assert!(begun.elapsed() < GUARD, "{:?}", engine.passive());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        println!(
+            "round {round}: {FLOWS} ended flows in {:?}",
+            begun.elapsed()
+        );
+        engine.stop();
+    }
 }

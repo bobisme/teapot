@@ -617,7 +617,7 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 /// the audit log, the sitemap), as opposed to what it CAPTURED (flows,
 /// messages, blobs and the session secrets, which hold the markers on
 /// purpose). Every row of each, every column, as text.
-const REPORT_TABLES: [&str; 13] = [
+const REPORT_TABLES: [&str; 14] = [
     "jobs",
     "events",
     "findings",
@@ -629,6 +629,7 @@ const REPORT_TABLES: [&str; 13] = [
     "authz_results",
     "fuzz_results",
     "passive_state",
+    "passive_waiting",
     "sitemap_nodes",
     "params",
 ];

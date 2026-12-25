@@ -88,7 +88,7 @@ use teapot_core::flow::{
 use super::read::{FlowObject, HeadersObject, MessageObject, Side, absolute_rest, state_name};
 use crate::error::{ErrorKind, ScriptError};
 use crate::handoff::{
-    BodyState, FlowAction, FlowChange, FlowSnapshot, HookEvent, RequestOut, ResponseOut,
+    Asked, BodyState, FlowAction, FlowChange, FlowSnapshot, HookEvent, RequestOut, ResponseOut,
 };
 
 /// Longest tag, in bytes (the store's `TAG_MAX_BYTES`).
@@ -97,6 +97,12 @@ pub const TAG_MAX_BYTES: usize = 64;
 pub const TAGS_MAX: usize = 32;
 /// Longest note, in bytes (the store's `NOTE_MAX_BYTES`).
 pub const NOTE_MAX_BYTES: usize = 64 * 1024;
+
+/// What ends a call that asked for what may still change
+/// ([`View::may_change`]). Its caller drops the call's result, so nobody
+/// sees it but a script that catches it.
+pub const STOPPED: &str =
+    "the flow has not ended: this call stops here and is made again when it has";
 
 /// What a flow object may change, by the hook it was handed to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -308,6 +314,8 @@ pub struct View {
     tags: Vec<String>,
     note: Option<String>,
     action: Option<FlowAction>,
+    /// bn-3k31k: the flow has not ended ([`View::in_progress`]).
+    open: Option<Asked>,
 }
 
 impl View {
@@ -325,7 +333,52 @@ impl View {
             tags: Vec::new(),
             note: None,
             action: None,
+            open: None,
         }
+    }
+
+    /// The same view of a flow in progress (bn-3k31k): a read whose answer
+    /// may still change is noted in `open` and raises
+    /// ([`View::may_change`]).
+    #[must_use]
+    pub fn in_progress(mut self, open: Option<Asked>) -> Self {
+        self.open = open;
+        self
+    }
+
+    /// True for a flow in progress ([`View::in_progress`]).
+    #[must_use]
+    pub const fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
+    /// The one place every read passes whose answer may still change until
+    /// the flow has ended (a body that is arriving, a tag, how the flow
+    /// ends): notes it for the caller and ends the call.
+    ///
+    /// # Errors
+    ///
+    /// [`STOPPED`] on a flow in progress; never on one that ended.
+    pub fn may_change(&self) -> mlua::Result<()> {
+        let Some(asked) = &self.open else {
+            return Ok(());
+        };
+        asked.note();
+        Err(mlua::Error::runtime(STOPPED))
+    }
+
+    /// [`Self::may_change`] for what is settled once the response head is in:
+    /// where the request went (a hook or a person may send it elsewhere until
+    /// then), and what follows from that and from the heads.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::may_change`], on a flow in progress with no response.
+    pub fn may_be_moved(&self) -> mlua::Result<()> {
+        if self.current.flow.response.is_none() {
+            self.may_change()?;
+        }
+        Ok(())
     }
 
     /// The same view for a headers hook (bn-s57n): `flow:stream()` may be
@@ -962,6 +1015,24 @@ pub fn hook_flow_object(
 ) -> mlua::Result<AnyUserData> {
     lua.create_userdata(FlowObject {
         view: Rc::new(RefCell::new(View::new(snapshot, access))),
+    })
+}
+
+/// A read-only flow object of a flow that may still be in progress
+/// (bn-3k31k, [`View::in_progress`]).
+///
+/// # Errors
+///
+/// Only when Lua cannot allocate the userdata (the memory limit).
+pub fn open_flow_object(
+    lua: &Lua,
+    snapshot: FlowSnapshot,
+    open: Option<Asked>,
+) -> mlua::Result<AnyUserData> {
+    lua.create_userdata(FlowObject {
+        view: Rc::new(RefCell::new(
+            View::new(snapshot, Access::ReadOnly).in_progress(open),
+        )),
     })
 }
 

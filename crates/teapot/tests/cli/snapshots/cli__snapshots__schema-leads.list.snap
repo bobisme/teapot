@@ -330,7 +330,7 @@ expression: pretty(schema)
             "type": "string"
           },
           "seen": {
-            "description": "How many times the lead was raised.",
+            "description": "How many times the lead was raised. The same flows read again count\nonce.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"

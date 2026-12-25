@@ -254,6 +254,7 @@ fn judge(case: &Case) -> Raised {
                 flow: Arc::clone(&flow),
                 instructions: 1_000_000,
                 read_only_commands: Arc::from(Vec::<String>::new()),
+                open: None,
             })),
             caller: Caller {
                 script: Some(SCRIPT.to_owned()),
@@ -1179,6 +1180,7 @@ fn a_lead_rule_never_sends() {
                 flow: Arc::clone(&flow),
                 instructions: 1_000_000,
                 read_only_commands: Arc::from(Vec::<String>::new()),
+                open: None,
             })),
             caller: Caller {
                 script: Some(SCRIPT.to_owned()),

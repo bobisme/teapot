@@ -802,6 +802,8 @@ impl EngineCtx {
         // M5 (notes/m5-layout.md): status fields, one slot per bone.
         // bn-hga0: `pending.passive_backlog`.
         health.pending.passive_backlog = self.passive.backlog();
+        // bn-3k31k: `pending.passive_waiting`.
+        health.pending.passive_waiting = self.passive.waiting();
 
         // bn-gmw9: the quarantined checks and lead rules (`CheckHealth`):
         // those whose passive calls failed too often in a row, with the

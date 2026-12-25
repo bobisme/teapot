@@ -14,7 +14,9 @@
 //! with its evidence or neither. A re-found finding adds its evidence,
 //! moves `last_seen_at`, `seen_count` and `last_job`; its text, severity
 //! and confidence stay as first reported. A dismissed finding stays
-//! dismissed; a `fixed` one found again is `open` again.
+//! dismissed; a `fixed` one found again is `open` again. A report whose every
+//! evidence flow the finding names already is the same sighting judged again
+//! (bn-3k31k): it moves neither `seen_count` nor a `fixed` state.
 //!
 //! - Evidence: a flow not in the store (capture off, deleted since) is
 //!   written as NULL rather than refused, so no finding is lost to a flow
@@ -59,8 +61,8 @@ use rusqlite::types::{Type, Value};
 use rusqlite::{Connection, OptionalExtension as _, Row, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use teapot_core::findings::{
-    Confidence, Endpoint, EvidenceRole, FINGERPRINT_VERSION, Finding, FindingSource, FindingState,
-    Fingerprint, PointRef, Severity, TestKind,
+    Confidence, Endpoint, Evidence, EvidenceRole, FINGERPRINT_VERSION, Finding, FindingSource,
+    FindingState, Fingerprint, PointRef, Severity, TestKind,
 };
 use teapot_core::flow::FlowId;
 use time::OffsetDateTime;
@@ -661,6 +663,7 @@ pub(crate) fn write_report(
     let (point_id, point) = point_parts(finding.point.as_ref())?;
     let e = &finding.endpoint;
     let at = nanos(report.at);
+    let again = names_already(conn, fingerprint.as_str(), &finding.evidence)?;
     let (id, state, seen): (i64, String, i64) = conn.query_row(
         "INSERT INTO findings (fingerprint, fingerprint_version, check_id, group_key, severity, \
          confidence, title, description, remediation, detail, source, shape_key, scheme, host, \
@@ -669,12 +672,12 @@ pub(crate) fn write_report(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
          ?18, ?19, ?20, ?21, ?21, ?22, ?22) \
          ON CONFLICT (fingerprint) DO UPDATE SET \
-         seen_count = seen_count + 1, \
+         seen_count = seen_count + NOT ?23, \
          first_seen_at = min(first_seen_at, excluded.first_seen_at), \
          last_seen_at = max(last_seen_at, excluded.last_seen_at), \
          first_job = coalesce(first_job, excluded.first_job), \
          last_job = coalesce(excluded.last_job, last_job), \
-         state = CASE WHEN state = 'fixed' THEN 'open' ELSE state END \
+         state = CASE WHEN state = 'fixed' AND NOT ?23 THEN 'open' ELSE state END \
          RETURNING id, state, seen_count",
         params![
             fingerprint.as_str(),
@@ -699,6 +702,7 @@ pub(crate) fn write_report(
             finding.session,
             job,
             at,
+            again,
         ],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
@@ -740,7 +744,7 @@ pub(crate) fn write_report(
     Ok(Recorded {
         id,
         fingerprint,
-        new: seen == 1,
+        new: seen == 1 && !again,
         state: state
             .parse()
             .map_err(|_| FindingError::Invalid(format!("finding {id} has an unknown state")))?,
@@ -749,6 +753,34 @@ pub(crate) fn write_report(
         evidence_dropped: dropped,
         tests_added,
     })
+}
+
+/// True when the finding of `fingerprint` names every flow of `evidence`
+/// already, each in its role: the same flows were judged again (bn-3k31k: a
+/// flow in progress is judged once more when it ends), which is no new
+/// sighting. Evidence with no flow, or none at all, is always new.
+fn names_already(
+    conn: &Connection,
+    fingerprint: &str,
+    evidence: &[Evidence],
+) -> Result<bool, FindingError> {
+    let mut known = conn.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM finding_evidence AS e JOIN findings AS f ON f.id = e.finding \
+         WHERE f.fingerprint = ?1 AND e.flow = ?2 AND e.role = ?3)",
+    )?;
+    for ev in evidence {
+        let Some(flow) = ev.flow else {
+            return Ok(false);
+        };
+        let named: bool = known.query_row(
+            params![fingerprint, flow_rowid(flow)?, ev.role.as_str()],
+            |r| r.get(0),
+        )?;
+        if !named {
+            return Ok(false);
+        }
+    }
+    Ok(!evidence.is_empty())
 }
 
 /// Writes endpoint tests alone, in one transaction. Returns how many.

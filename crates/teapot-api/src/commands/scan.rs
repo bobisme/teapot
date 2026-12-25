@@ -805,6 +805,12 @@ pub struct ScanPassive {
     /// which checks and why (`health.coverage`).
     #[serde(default)]
     pub incomplete_calls: u64,
+    /// Flows that had not ended. No finding comes from what they had still to
+    /// bring: a check that asked for it (a body still arriving) made none and
+    /// is in `incomplete_calls`. With an engine capturing, the passive checks
+    /// judge each when it ends.
+    #[serde(default)]
+    pub open_flows: u64,
     /// Flows matched and skipped (out of scope, origin, nothing to check).
     pub skipped: u64,
     /// Its flow limit stopped it with flows left.

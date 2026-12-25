@@ -197,7 +197,7 @@ pub const REFERENCE: &[ApiEntry] = &[
     crate::flow::read::entry(
         "flow.request.body_state",
         "flow.request.body_state",
-        "none, buffered, not_read (a headers hook: there every body reader raises \"body not read yet\", naming the body hook to use), streamed or too_large: why a body is or is not available.",
+        "none, buffered, not_read (a headers hook: there every body reader raises \"body not read yet\", naming the body hook to use), streamed, too_large, or pending (a flow in progress whose message has not ended: a passive check is run again on the flow once it has): why a body is or is not available.",
     ),
     crate::flow::read::entry(
         "flow.request.body_complete",
@@ -292,12 +292,17 @@ pub const REFERENCE: &[ApiEntry] = &[
     crate::flow::read::entry(
         "flow.response.body_state",
         "flow.response.body_state",
-        "none, buffered, not_read (a headers hook: there every body reader raises \"body not read yet\", naming the body hook to use), streamed or too_large: why a body is or is not available.",
+        "none, buffered, not_read (a headers hook: there every body reader raises \"body not read yet\", naming the body hook to use), streamed, too_large, or pending (a flow in progress whose message has not ended: a passive check is run again on the flow once it has): why a body is or is not available.",
     ),
     crate::flow::read::entry(
         "flow.response.body_complete",
         "flow.response.body_complete",
         "For a buffered body: false when it was truncated or interrupted. Nil otherwise.",
+    ),
+    crate::flow::read::entry(
+        "flow.response.headers_done",
+        "flow.response.headers_done",
+        "When the response head was complete, RFC 3339; nil when it is not known. The same time as timing.headers_done, but a passive check may read it on a flow still in progress without being run again.",
     ),
     crate::flow::read::entry(
         "flow.response.timing",

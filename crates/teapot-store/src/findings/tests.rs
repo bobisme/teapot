@@ -199,6 +199,36 @@ fn a_dismissed_finding_found_again_stays_dismissed() {
 }
 
 #[test]
+fn the_same_flows_judged_again_are_one_sighting() {
+    // bn-3k31k: a flow in progress is judged again when it ends.
+    let mut conn = conn();
+    let mut say = |evidence: &[(u64, EvidenceRole)], minute| {
+        let f = finding("xss.reflected", SHAPE, Some("query:q"), evidence);
+        record(&mut conn, &report(&f, None, minute), &[]).expect("record")
+    };
+    assert!(say(&[(1, EV)], 0).new);
+    let again = say(&[(1, EV)], 1);
+    assert_eq!((again.new, again.seen_count), (false, 1));
+    assert_eq!(again.evidence_added, 0);
+    // One flow it does not name, or one it names in another role, is news.
+    assert_eq!(say(&[(1, EV), (2, EV)], 2).seen_count, 2);
+    assert_eq!(say(&[(1, BASE)], 3).seen_count, 3);
+    // So is a report that names no flow: nothing says it is the same one.
+    assert_eq!(say(&[], 4).seen_count, 4);
+    assert_eq!(say(&[], 5).seen_count, 5);
+
+    // A fixed finding is not opened by a flow it was found on before.
+    conn.execute("UPDATE findings SET state = 'fixed'", [])
+        .expect("fixed");
+    let f = finding("xss.reflected", SHAPE, Some("query:q"), &[(1, EV)]);
+    let old = record(&mut conn, &report(&f, None, 6), &[]).expect("old flow");
+    assert_eq!((old.state, old.seen_count), (FindingState::Fixed, 5));
+    let f = finding("xss.reflected", SHAPE, Some("query:q"), &[(3, EV)]);
+    let new = record(&mut conn, &report(&f, None, 7), &[]).expect("new flow");
+    assert_eq!((new.state, new.seen_count), (FindingState::Open, 6));
+}
+
+#[test]
 fn evidence_of_a_missing_flow_is_null_and_a_repeat_is_kept_once() {
     let mut conn = conn();
     let mut f = finding(

@@ -772,7 +772,9 @@ impl FlowContext for SnapshotContext<'_> {
             BodyState::Buffered { decoded, .. } => BodyText::Text(String::from_utf8_lossy(
                 decoded.get(..max).unwrap_or(decoded),
             )),
-            BodyState::NotRead | BodyState::Streamed | BodyState::TooLarge => BodyText::Unavailable,
+            BodyState::NotRead | BodyState::Streamed | BodyState::TooLarge | BodyState::Pending => {
+                BodyText::Unavailable
+            }
         }
     }
 }

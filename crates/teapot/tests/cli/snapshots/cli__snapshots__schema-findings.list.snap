@@ -363,7 +363,7 @@ expression: pretty(schema)
             ]
           },
           "seen": {
-            "description": "How many times it was found (a group: the first finding's).",
+            "description": "How many times it was found (a group: the first finding's). The same\nflows checked again count once.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"

@@ -200,9 +200,10 @@ end
 -- that. A missing or invalid stamp proves nothing: a cookie whose life
 -- needs it is not tracked, and the flow is unordered (`samesite_state_of`),
 -- as is one equal to the newest (the order of the two is unknowable).
+-- (Not from `timing`, which is not final before the flow has ended: the
+-- cookies are remembered at the first look, in the order they came.)
 local function arrival(flow)
-  local timing = flow.timing
-  return instant(timing and timing.response and timing.response.headers_done)
+  return instant(flow.response and flow.response.headers_done)
 end
 
 -- The time a cookie's life is judged at: the head's completion (`arrival`).
@@ -398,10 +399,43 @@ local function save(key, value)
   return false
 end
 
+-- Whether what the host's state says of the cookies in play is what it was
+-- when this flow's response came (bn-3k31k). `known.names[name]` holds the
+-- flow that last changed anything of that name, as { flow id, arrival }. A
+-- later flow that changed other cookies says nothing about this one: a page
+-- that took long to end is judged after many later flows. The cookies in play
+-- are those the request sent, each last changed by a flow that came before
+-- this one by id AND by arrival, and those this response set, each last
+-- changed by this very flow (the same id AND the same arrival: it was looked
+-- at before, while its body was arriving). Anything else is unknown.
+local function same_time(a, b)
+  -- An arrival goes through the store as a decimal, so its last bit may move.
+  return math.abs(a - b) < 1e-6
+end
+
+local function unchanged_since(known, flow, cookies, at)
+  if at == nil then return false end
+  local sent, _, overflow = request_cookies(flow)
+  if overflow then return false end
+  local own = {}
+  for _, e in ipairs(cookies) do own[e.name] = true end
+  for name in pairs(sent) do own[name] = own[name] or false end
+  for name, mine in pairs(own) do
+    local last = known.names[name]
+    if type(last) ~= "table" or type(last[1]) ~= "number" or type(last[2]) ~= "number" then return false end
+    local same = same_time(last[2], at)
+    if mine and not (last[1] == flow.id and same) then return false end
+    if not mine and (last[1] >= flow.id or last[2] >= at or same) then return false end
+  end
+  return true
+end
+
 -- What the host's session cookies are, as far as this check has seen them:
--- `ids` (identity -> entry) and `names` (every session-like name ever set).
+-- `ids` (identity -> entry) and `names` (every session-like name ever set,
+-- with the flow that last changed it).
 -- Remembered per host in t.store (key v13, a digest of the whole host: an older store held names only,
--- which cannot tell two cookies of one name apart, and is ignored).
+-- which cannot tell two cookies of one name apart, and is ignored; a name stored as `true`, before
+-- names had a stamp, was changed at an unknown time).
 -- Updated with the cookies this response sets.
 local function samesite_state_of(flow, resp)
   -- The key holds a digest of the WHOLE canonical host, never a truncation of
@@ -453,13 +487,26 @@ local function samesite_state_of(flow, resp)
   -- slice), arrived before the high-water flow's response although its id is
   -- higher (concurrent responses that crossed), or no arrival time at all.
   -- Its own page then gives coverage only (never a finding, never a pass).
+  -- Two exceptions (bn-3k31k), both for a flow judged again or late because
+  -- its body took long: the newest change is this very flow's own, by id AND
+  -- by time (never by the time alone), so nothing came after it and it is
+  -- applied again to the same end; or nothing that came after it touched a
+  -- cookie in play (`unchanged_since`), and then the state is read, not written.
   local at = arrival(flow)
   local reason
+  local again = at ~= nil and fid == known.hw and same_time(at, known.hwk)
   if fid < known.hw then
     reason = "stale"
-  elseif at == nil or at <= known.hwk then
+  elseif not again and (at == nil or at <= known.hwk) then
     -- Equal to the newest change: which head completed first is unknowable.
     reason = "unordered"
+  end
+  if reason and not overflow and unchanged_since(known, flow, cookies, at) then
+    local ids = {}
+    for id, e in pairs(known.ids) do
+      if type(e) == "table" and (e.exp == nil or at < e.exp) then ids[id] = e end
+    end
+    return { ids = ids, names = known.names, fresh = cookies, overflow = false, stale = 0 }
   end
   if reason then
     -- Judged on its own request and response alone: the stored state is
@@ -484,10 +531,13 @@ local function samesite_state_of(flow, resp)
       unordered = reason == "unordered" and 1 or 0,
     }
   end
+  -- The flow that last changed anything of a name (`unchanged_since`).
+  local stamp = { fid, at }
   for id, e in pairs(known.ids) do
     -- A cookie past its end of life is gone from the browser.
     if type(e) ~= "table" or (e.exp ~= nil and (now == nil or now >= e.exp)) then
       known.ids[id] = nil
+      if type(e) == "table" and known.names[e.name] then known.names[e.name] = stamp end
       count = count - 1
       changed = true
     end
@@ -497,6 +547,7 @@ local function samesite_state_of(flow, resp)
     -- about what changed: forget every remembered identity of the host and
     -- remember none of this response's.
     known.ids = {}
+    for name in pairs(known.names) do known.names[name] = stamp end
     count = 0
     changed = true
     cookies = {}
@@ -511,10 +562,10 @@ local function samesite_state_of(flow, resp)
         save(key, { overflowed = true })
         return bound
       end
-      known.names[e.name] = true
       names = names + 1
       changed = true
     end
+    known.names[e.name] = stamp
     if e.gone and not e.rejected then
       -- A deletion removes exactly that identity.
       if known.ids[e.id] ~= nil then

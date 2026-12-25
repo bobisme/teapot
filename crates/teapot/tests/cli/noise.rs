@@ -449,7 +449,7 @@ fn the_engine_classifies_a_project_from_before_noise_classes_once_at_start() {
              ALTER TABLE flows DROP COLUMN http_version; \
              DROP TABLE send_refs; DROP TABLE fuzz_results; DROP TABLE endpoint_tests; \
              DROP TABLE lead_dismissals; DROP TABLE lead_flows; DROP TABLE leads; DROP TABLE finding_evidence; \
-             DROP TABLE findings; DROP TABLE passive_state; DROP INDEX flows_shape_key; \
+             DROP TABLE findings; DROP TABLE passive_waiting; DROP TABLE passive_state; DROP INDEX flows_shape_key; \
              ALTER TABLE flows DROP COLUMN shape_key; \
              DROP TABLE authz_results; DROP TABLE params; DROP TABLE sitemap_nodes; \
              DROP TABLE sitemap_state; DROP TABLE session_secrets; DROP TABLE sessions; \

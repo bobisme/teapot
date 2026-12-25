@@ -127,6 +127,7 @@ fn call_for(check: &str) -> PassiveCall {
         }),
         instructions: 1_000_000,
         read_only_commands: Arc::from([]),
+        open: None,
     }
 }
 
@@ -380,10 +381,11 @@ fn launch_replay_checks(
                     .into_iter()
                     .map(|check| ("timing".to_owned(), check))
                     .collect::<Vec<_>>();
-                let coverage = run_registered_checks(
+                let ran = run_registered_checks(
                     &shared,
                     flow,
                     &checks,
+                    Kind::Verdict,
                     |script, check| {
                         let (cx, host) = (&cx, host.as_ref());
                         let (queue_tx, interrupt_tx) = (&queue_tx, &interrupt_tx);
@@ -394,7 +396,7 @@ fn launch_replay_checks(
                                 .expect("unique snapshot")
                                 .flow
                                 .id = flow;
-                            call_job(
+                            let called = call_job(
                                 cx,
                                 BUDGET,
                                 passive,
@@ -415,7 +417,11 @@ fn launch_replay_checks(
                                     interrupt_tx.send(error).expect("cancellation record");
                                 },
                             )
-                            .await
+                            .await;
+                            Answer {
+                                called,
+                                asked: false,
+                            }
                         }
                     },
                     |check, reports| async move {
@@ -427,7 +433,7 @@ fn launch_replay_checks(
                 )
                 .await
                 .expect("flow outcome");
-                report.record_flow(coverage);
+                report.record_flow(ran.coverage);
             }
             report.history.exhausted = true;
             let counters = shared.status().checks.clone();

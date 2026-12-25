@@ -140,6 +140,28 @@ or SIGTERM ends it at once, with the same loss. If the system does not let go
 of a thread that waits for the mount, the process stays until the mount
 answers or is unmounted (`umount -f` or `umount -l`).
 
+## Findings missing from 0.2.1 and earlier
+
+teapot up to and including 0.2.1 ran the passive checks and lead rules on a
+flow once, as soon as its response head was in. If the body ended later (a
+slow or large page, a stream, a request held at intercept), the checks that
+read the body saw none and counted the flow as clean. Nothing said so. Later
+versions judge such a flow again when it ends, but they do not go back to the
+flows an older engine had already passed.
+
+To check those flows, start the engine and run
+`teapot scan start --passive "host:HOST" --wait`, then `teapot findings list`.
+It runs the passive checks over the stored history of the host and sends
+nothing.
+
+This does not bring back everything:
+
+- Lead rules do not run in a passive scan, so leads from such bodies stay
+  missing. Request the page again through the proxy to have them run.
+- `csrf.form-no-token` follows a host's cookies in the order they were set. On
+  old flows it mostly gives coverage, not findings.
+- A flow whose body was never stored, or was deleted, has nothing to check.
+
 ## The engine log
 
 An engine started with `teapot proxy start --detach` or `teapot demo

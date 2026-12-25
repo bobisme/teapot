@@ -7,8 +7,8 @@
 --
 -- A view is complete only if EVERY bound held:
 --   * the engine delivered the body at all: a body that is there but not
---     readable (`body_state` not_read, streamed or too_large) is the
---     furthest cut of all (`body-unread`);
+--     readable (`body_state` not_read, streamed or too_large), or that has
+--     not arrived yet (pending), is the furthest cut of all (`body-unread`);
 --   * the engine delivered the whole body (`response.body_complete` is not
 --     false: authoritative, never inferred from the length);
 --   * the check's own read did not cut the body;
@@ -45,8 +45,9 @@ local MAX_REASONS = 8
 local View = {}
 View.__index = View
 
--- The body states of a body that exists but whose bytes are not here.
-local UNREAD = { not_read = true, streamed = true, too_large = true }
+-- The body states of a body that exists, or may still come, but whose bytes
+-- are not here.
+local UNREAD = { not_read = true, streamed = true, too_large = true, pending = true }
 
 -- True when `resp` (a flow.response or nil) has a body the check cannot read.
 function M.unread(resp)

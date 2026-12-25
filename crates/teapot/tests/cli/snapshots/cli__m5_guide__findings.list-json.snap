@@ -44,7 +44,7 @@ expression: body
         "method": "GET",
         "path": "/",
         "point": null,
-        "seen": 2,
+        "seen": 1,
         "severity": "info",
         "state": "open",
         "title": "X-Content-Type-Options header is missing"
@@ -65,7 +65,7 @@ expression: body
         "method": "GET",
         "path": "/",
         "point": null,
-        "seen": 2,
+        "seen": 1,
         "severity": "low",
         "state": "open",
         "title": "Content-Security-Policy header is missing"
@@ -86,7 +86,7 @@ expression: body
         "method": "GET",
         "path": "/",
         "point": null,
-        "seen": 2,
+        "seen": 1,
         "severity": "low",
         "state": "open",
         "title": "No framing protection (X-Frame-Options or CSP frame-ancestors)"
@@ -107,7 +107,7 @@ expression: body
         "method": "GET",
         "path": "/",
         "point": null,
-        "seen": 2,
+        "seen": 1,
         "severity": "info",
         "state": "open",
         "title": "Permissions-Policy header is missing"
@@ -128,7 +128,7 @@ expression: body
         "method": "GET",
         "path": "/",
         "point": null,
-        "seen": 2,
+        "seen": 1,
         "severity": "info",
         "state": "open",
         "title": "Referrer-Policy header is missing"

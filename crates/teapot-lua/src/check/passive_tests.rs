@@ -103,6 +103,20 @@ t.check.passive{
   end,
 }
 t.check.passive{
+  id = "probe.catches", title = "Asks, catches, goes on", severity = "info",
+  run = function(flow)
+    local ok, e = pcall(t.flows.get, "1")
+    return { got = ok, text = tostring(e), state = pcall(function() return flow.state end) }
+  end,
+}
+t.check.passive{
+  id = "probe.sessions", title = "Reads what no flow changes", severity = "info",
+  run = function(flow)
+    t.sessions.list()
+    return { path = flow.request.path }
+  end,
+}
+t.check.passive{
   id = "probe.report", title = "Reports", severity = "low",
   run = function(flow)
     return { { detail = { seen = flow.request.path } } }
@@ -195,6 +209,7 @@ fn passive(
             flow: Arc::new(snapshot()),
             instructions,
             read_only_commands: Arc::from(vec!["scope.list".to_owned()]),
+            open: None,
         })),
         caller: Caller {
             script: Some("probe".to_owned()),
@@ -287,6 +302,41 @@ fn reads_reach_the_runner_and_the_same_send_from_a_job_does_too() {
         runner.seen.lock().expect("lock").last(),
         Some(OpRequest::HttpSend(_))
     ));
+    host.stop();
+}
+
+#[test]
+fn a_store_read_on_a_flow_in_progress_is_an_ask_and_ends_the_call() {
+    use crate::handoff::Asked;
+    let runner = Arc::new(Recording::default());
+    let host = start(&runner);
+    let (tx, rx) = mpsc::channel();
+    let mut n = 0;
+    let mut run = |check: &str| {
+        n += 1;
+        let asked = Asked::default();
+        let mut job = passive(n, check, 1_000_000, &tx);
+        if let JobKind::Passive(call) = &mut job.kind {
+            call.open = Some(asked.clone());
+        }
+        host.submit(job).expect("queued");
+        let (_, result) = rx.recv_timeout(HANG).expect("done");
+        (result, asked.get())
+    };
+    // What the store holds of a flow in progress may change: the read never
+    // reaches the runner, and a script that catches it does not take the ask
+    // back.
+    let (result, asked) = run("probe.reads");
+    assert_eq!((result.is_err(), asked), (true, true));
+    let (result, asked) = run("probe.catches");
+    let value = result.expect("it caught both");
+    assert_eq!((&value["got"], asked), (&serde_json::json!(false), true));
+    assert_eq!(value["text"], crate::flow::edit::STOPPED);
+    assert_eq!(value["state"], false);
+    assert!(runner.seen.lock().expect("lock").is_empty());
+    // Neither a session list nor the request asks.
+    let (result, asked) = run("probe.sessions");
+    assert_eq!((result.is_ok(), asked), (true, false));
     host.stop();
 }
 

@@ -162,9 +162,13 @@ pub struct Pending {
     pub sitemap_backlog: Option<u64>,
     // M5 (notes/m5-layout.md): one field per bone, under its own slot.
     // bn-hga0: `passive_backlog`, flows above the passive follower's watermark.
-    /// Flows not yet handed to the passive checks (bn-hga0): above the
-    /// passive follower's watermark; `null` when the follower is not running.
+    /// Flows the passive checks have not come to yet (bn-hga0); `null` when
+    /// the follower is not running.
     pub passive_backlog: Option<u64>,
+    /// Flows in scope that have not ended (bn-3k31k): the passive checks and lead
+    /// rules judge what is still to come of each when it does, so what they
+    /// found is not final; `null` when the follower is not running.
+    pub passive_waiting: Option<u64>,
 }
 
 /// The process and its runtime.

@@ -255,3 +255,103 @@ fn active_origins_are_teapots_payload_traffic() {
         ]
     );
 }
+
+/// bn-3k31k: only an ended message, a completed flow or a head that rules a
+/// body out is "no body"; a flow in progress may still bring one, and one
+/// that broke off may have had one.
+#[test]
+fn no_recorded_body_is_not_no_body() {
+    use BodyPresence::{Absent, Lost, Open, Recorded};
+    let bare = |state: FlowState, method: &str, status: u16| {
+        let mut flow = sample_flow();
+        flow.state = state;
+        flow.request.line.as_mut().expect("line").method = method.into();
+        let response = flow.response.as_mut().expect("response");
+        response.line.as_mut().expect("line").status = status;
+        response.body = None;
+        response.timing.body_done = None;
+        flow
+    };
+    for (state, expected) in [
+        (FlowState::Live, Open),
+        (FlowState::Intercepted, Open),
+        (FlowState::Interrupted, Lost),
+        (FlowState::Error, Lost),
+        (FlowState::Malformed, Lost),
+        (FlowState::Complete, Absent),
+    ] {
+        let flow = bare(state, "GET", 200);
+        assert_eq!(flow.response_body_presence(), expected, "{state}");
+        // The head, or a recorded end, decides whatever the state.
+        for (method, status) in [("HEAD", 200), ("GET", 204), ("GET", 304), ("GET", 101)] {
+            let flow = bare(state, method, status);
+            assert_eq!(flow.response_body_presence(), Absent, "{state} {method}");
+        }
+        let mut ended = bare(state, "GET", 200);
+        ended.response.as_mut().expect("response").timing.body_done =
+            Some(datetime!(2026-11-19 10:00:01 UTC));
+        assert_eq!(ended.response_body_presence(), Absent, "{state}");
+        // Pieces of a body are not the body.
+        let mut some = bare(state, "GET", 200);
+        let mut body = Body::complete_bytes(b"<html>".to_vec());
+        body.completeness = Completeness::Partial;
+        some.response.as_mut().expect("response").body = Some(body.clone());
+        let partly = if state.is_final() { Lost } else { Open };
+        assert_eq!(some.response_body_presence(), partly, "{state}");
+        body.completeness = Completeness::Interrupted;
+        some.response.as_mut().expect("response").body = Some(body);
+        assert_eq!(some.response_body_presence(), Recorded, "{state}");
+        // No response at all: it may still come, or never came.
+        let mut none = bare(state, "GET", 200);
+        none.response = None;
+        let expected = if state.is_final() { Absent } else { Open };
+        assert_eq!(none.response_body_presence(), expected, "{state}");
+    }
+}
+
+/// bn-3k31k: an HTTP/1 request that declares no body has none, at any time;
+/// one that does and has none recorded is open, or lost. An HTTP/2 stream may
+/// carry one whatever the head and the method say, until its recorded end.
+#[test]
+fn a_request_has_no_body_when_http1_says_so_or_its_end_is_recorded() {
+    use BodyPresence::{Absent, Lost, Open};
+    let with = |state: FlowState, method: &str, version, headers: &[(&str, &str)]| {
+        let mut flow = sample_flow();
+        flow.state = state;
+        flow.http_version = Some(version);
+        flow.request.line.as_mut().expect("line").method = method.into();
+        flow.request.body = None;
+        flow.request.headers = headers.iter().map(|(n, v)| (*n, v.as_bytes())).collect();
+        flow.request_body_presence()
+    };
+    let (h1, h2) = (FlowHttpVersion::Http1_1, FlowHttpVersion::Http2);
+    let (live, cut) = (FlowState::Live, FlowState::Interrupted);
+    for (state, declared) in [(live, Open), (cut, Lost)] {
+        assert_eq!(with(state, "GET", h1, &[]), Absent);
+        assert_eq!(with(state, "POST", h1, &[]), Absent);
+        assert_eq!(
+            with(state, "POST", h1, &[("Content-Length", " 0 ")]),
+            Absent
+        );
+        assert_eq!(
+            with(state, "POST", h1, &[("Content-Length", "5")]),
+            declared
+        );
+        assert_eq!(
+            with(state, "POST", h1, &[("Transfer-Encoding", "chunked")]),
+            declared
+        );
+        for method in ["GET", "HEAD", "OPTIONS", "DELETE", "TRACE", "POST"] {
+            assert_eq!(with(state, method, h2, &[]), declared, "{method}");
+            let zero = [("Content-Length", "0")];
+            assert_eq!(with(state, method, h2, &zero), declared, "{method}");
+        }
+        let mut ended = sample_flow();
+        ended.state = state;
+        ended.http_version = Some(h2);
+        ended.request.body = None;
+        ended.request.timing.body_done = Some(datetime!(2026-11-19 10:00:01 UTC));
+        assert_eq!(ended.request_body_presence(), Absent);
+    }
+    assert_eq!(with(FlowState::Complete, "POST", h2, &[]), Absent);
+}

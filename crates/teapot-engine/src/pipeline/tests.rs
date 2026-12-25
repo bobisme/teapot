@@ -949,6 +949,56 @@ fn an_unchanged_relay_stays_relayed_with_a_stage_that_only_reads() {
     assert_eq!(run.end_state(), Some(FlowState::Complete));
 }
 
+/// bn-3k31k: a flow's scope is read from the store, so a second move, or one
+/// back, is recorded like the first, all before the request is sent on.
+#[test]
+fn every_move_of_the_destination_is_recorded_before_the_request_is_sent() {
+    fn to(edit: &mut RequestEdit<'_>, host: &str) -> StageOutcome {
+        edit.set_destination(Destination {
+            scheme: Scheme::Http,
+            host: host.to_owned(),
+            port: 80,
+        });
+        StageOutcome::Continue
+    }
+    type Move = fn(&mut RequestEdit<'_>) -> StageOutcome;
+    let on: Move = |e| to(e, "b.test");
+    let back: Move = |e| to(e, "h.test");
+    for (second, last) in [(on, "b.test"), (back, "h.test")] {
+        let first = Act {
+            body: false,
+            act: |e| to(e, "a.test"),
+        };
+        let second = Act {
+            body: true,
+            act: second,
+        };
+        let stages = Stages::new(vec![
+            (StageSlot::Rules, Arc::new(first) as Arc<dyn Stage>),
+            (StageSlot::Lua, Arc::new(second) as Arc<dyn Stage>),
+        ]);
+        let mut ex = exchange_with(stages, Arc::new(AllowAll), relayed());
+        let run = drive(&mut ex, b"GET / HTTP/1.1\r\nHost: h.test\r\n\r\n", OK);
+        let captures = run.captures();
+        let sent = captures
+            .iter()
+            .position(|c| matches!(c, CaptureEvent::RequestHead(MessageKind::RequestSent, _)))
+            .expect("sent");
+        let hosts = |captures: &[&CaptureEvent]| -> Vec<String> {
+            captures
+                .iter()
+                .filter_map(|c| match c {
+                    CaptureEvent::Update(u) => u.destination.as_ref().map(|d| d.host.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(hosts(&captures[..sent]), ["h.test", "a.test", last]);
+        assert_eq!(hosts(&captures[sent..]), Vec::<String>::new());
+        assert_eq!(run.dials().first().map(|d| d.host.as_str()), Some(last));
+    }
+}
+
 #[test]
 fn the_flow_records_whether_an_edit_changed_the_destination_or_only_the_content() {
     fn map_remote(edit: &mut RequestEdit<'_>) -> StageOutcome {
@@ -1179,6 +1229,7 @@ fn records_for_a_normal_exchange_carry_the_flow_id_in_order() {
         .iter()
         .map(|r| match r {
             Record::Head(h) => h.kind.as_str(),
+            Record::MessageDone(_) => "done",
             Record::BodyChunk(_) => "chunk",
             Record::Body(_) => "body",
             Record::FlowUpdate(_) => "update",
@@ -1192,6 +1243,8 @@ fn records_for_a_normal_exchange_carry_the_flow_id_in_order() {
         vec![
             "request",
             "update",
+            // bn-3k31k: the request has no body.
+            "done",
             "update",
             "request_sent",
             "response",
@@ -1210,22 +1263,28 @@ fn records_for_a_normal_exchange_carry_the_flow_id_in_order() {
     assert_eq!(counters.counts(), super::capture::CaptureCounts::default());
 }
 
-/// bn-1jv: a response with no body section sends its end time as a
+/// bn-1jv, bn-3k31k: a message with no body section sends its end time as a
 /// `MessageDone`, since no `Body` record carries it; one with a body does not.
 #[test]
-fn a_bodyless_response_records_its_end_time() {
-    let cases: [(&[u8], &[u8], bool); 3] = [
+fn a_bodyless_message_records_its_end_time() {
+    // The request, the response, and which of them has no body.
+    let cases: [(&[u8], &[u8], [bool; 2]); 4] = [
         (
             b"GET / HTTP/1.1\r\nHost: h.test\r\n\r\n",
             b"HTTP/1.1 204 No Content\r\n\r\n",
-            true,
+            [true, true],
         ),
         (
             b"HEAD / HTTP/1.1\r\nHost: h.test\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n",
-            true,
+            [true, true],
         ),
-        (b"GET / HTTP/1.1\r\nHost: h.test\r\n\r\n", OK, false),
+        (b"GET / HTTP/1.1\r\nHost: h.test\r\n\r\n", OK, [true, false]),
+        (
+            b"POST / HTTP/1.1\r\nHost: h.test\r\nContent-Length: 2\r\n\r\nhi",
+            OK,
+            [false, false],
+        ),
     ];
     for (request, response, bodyless) in cases {
         let mut ex = exchange_with(Stages::default(), Arc::new(AllowAll), relayed());
@@ -1235,15 +1294,21 @@ fn a_bodyless_response_records_its_end_time() {
         let mut recorder = FlowRecorder::new(Some(Arc::clone(&sink)), counters);
         record_all(&mut recorder, &run);
         let got = std::mem::take(&mut *sink.got.lock().unwrap_or_else(PoisonError::into_inner));
-        let done = got
-            .iter()
-            .filter(|r| matches!(r, Record::MessageDone(d) if d.kind == MessageKind::Response))
-            .count();
-        let bodies = got
-            .iter()
-            .filter(|r| matches!(r, Record::Body(b) if b.kind == MessageKind::Response))
-            .count();
-        assert_eq!((done, bodies), if bodyless { (1, 0) } else { (0, 1) });
+        for (kind, bodyless) in [MessageKind::Request, MessageKind::Response]
+            .into_iter()
+            .zip(bodyless)
+        {
+            let done = got
+                .iter()
+                .filter(|r| matches!(r, Record::MessageDone(d) if d.kind == kind))
+                .count();
+            let bodies = got
+                .iter()
+                .filter(|r| matches!(r, Record::Body(b) if b.kind == kind))
+                .count();
+            let expected = if bodyless { (1, 0) } else { (0, 1) };
+            assert_eq!((done, bodies), expected, "{kind:?}");
+        }
     }
 }
 

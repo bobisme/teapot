@@ -272,6 +272,7 @@ fn judge_raw(case: &Case) -> Vec<(String, Json)> {
                 flow: Arc::clone(&flow),
                 instructions: 1_000_000,
                 read_only_commands: Arc::from(Vec::<String>::new()),
+                open: None,
             })),
             caller: Caller {
                 script: Some((*script).to_owned()),

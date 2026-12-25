@@ -89,7 +89,7 @@ use mlua::{AnyUserData, Function, Lua, LuaSerdeExt, MultiValue, Table, Thread, U
 
 use crate::api::Role;
 use crate::error::{ErrorKind, Reason, ScriptError, api_error, thrower_at};
-use crate::handoff::OpId;
+use crate::handoff::{Asked, OpId};
 use crate::limits::{Gauge, Limiter, Limits, TopLevel};
 use crate::ops::{
     Job, JobDoneFn, JobError, JobId, JobKind, JobStartFn, OpError, OpRequest, OpResult, OpRunner,
@@ -666,6 +666,25 @@ struct PassiveRun {
     /// with it, so the runner counts the reason (a raised table reaches
     /// the host only as its text).
     refused: Option<OpError>,
+    /// bn-3k31k: the flow has not ended ([`PassiveCall::open`]).
+    open: Option<Asked>,
+}
+
+/// bn-3k31k: what a call on a flow in progress is answered when it reads the
+/// store ([`PassiveCall::open`]): it asked, since the store holds this flow
+/// (and others) as far as they have come, and the call stops there.
+fn open_refusal(request: &OpRequest, open: Option<&Asked>) -> Option<OpError> {
+    let asked = open?;
+    if matches!(request, OpRequest::Sessions(_)) {
+        return None;
+    }
+    asked.note();
+    Some(OpError {
+        code: 1,
+        reason: "flow-in-progress".to_owned(),
+        message: crate::flow::edit::STOPPED.to_owned(),
+        fix: None,
+    })
 }
 
 /// bn-hga0: `None` when a passive call may run `request` (it only reads),
@@ -854,6 +873,7 @@ impl Scheduler {
                 spent: 0,
                 commands: Arc::clone(&call.read_only_commands),
                 refused: None,
+                open: call.open.clone(),
             }),
             _ => None,
         };
@@ -1089,6 +1109,18 @@ impl Scheduler {
             });
             return;
         }
+        let stopped = self
+            .jobs
+            .get(&job)
+            .and_then(|r| r.passive.as_ref())
+            .and_then(|p| open_refusal(&request, p.open.as_ref()));
+        if let Some(error) = stopped {
+            let _ = self.self_tx.send(Msg::Completion {
+                op,
+                result: Err(error),
+            });
+            return;
+        }
         self.stats.ops_started += 1;
         let tx = self.self_tx.clone();
         self.runner.start(
@@ -1247,7 +1279,7 @@ fn passive_call(lua: &Lua, call: &PassiveCall) -> mlua::Result<Function> {
     /// turns into the leads (as JSON) in the same coroutine.
     const LEAD_CALL: &str =
         "local run, flow, collect = ... return function() return collect(run(flow)) end";
-    let flow = crate::flow::flow_object(lua, (*call.flow).clone())?;
+    let flow = crate::flow::edit::open_flow_object(lua, (*call.flow).clone(), call.open.clone())?;
     if let Some(run) = crate::loader::check_handler(lua, &call.script, &call.check) {
         return lua
             .load(CALL)

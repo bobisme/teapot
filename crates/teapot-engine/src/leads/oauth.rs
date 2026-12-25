@@ -109,6 +109,14 @@
 //! ([`super::new_lead`]). A promoted lead's evidence flows are exported with
 //! the OAuth names masked too (`teapot_store::export::findings`).
 //!
+//! # When a flow is read
+//!
+//! As soon as its response head is in and its request has ended: nothing here
+//! reads a response's body, so one that takes long, or never ends, holds
+//! nothing up. A flow held at intercept with no response is passed and read
+//! when it has one (`super::unended`, bn-3k31k). Its pieces then link as if
+//! they had come last.
+//!
 //! # Cost of one run
 //!
 //! | Bound | Value |
@@ -145,6 +153,7 @@ use teapot_store::query::{BodyRead, Decoding, FlowReader, MAX_BODY_READ};
 use teapot_store::record::MessageKind;
 
 use super::cross::{CrossError, safe_word, words_prefix};
+use super::unended::{ENDED, HEAD_IN, Unended};
 use super::{LeadOrigin, LeadSource, Leads, RaiseInput};
 
 /// An authorization request without `state`.
@@ -306,6 +315,8 @@ struct State {
     reader: Option<FlowReader>,
     cursor: u64,
     settled: u64,
+    /// Flows the cursor is past that had no response yet.
+    unended: Unended,
     auths: VecDeque<Authz>,
     next_auth: u64,
     dropped_auths: u64,
@@ -470,6 +481,11 @@ struct Row {
     status: Option<i64>,
     req_type: Option<String>,
     req_size: i64,
+    /// The flow ended.
+    ended: bool,
+    /// Its response head is in and its request has ended: that is all [`look`]
+    /// reads.
+    head_in: bool,
 }
 
 fn text<E: std::fmt::Display>(e: &E) -> CrossError {
@@ -735,8 +751,9 @@ impl OAuth {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Every flow at or below this id has been read and its leads raised.
-    /// Never past the site map's watermark.
+    /// Every flow at or below this id has been read and its leads raised, but
+    /// for one still held with no response. Never past the site map's
+    /// watermark.
     #[must_use]
     pub fn settled(&self) -> u64 {
         self.lock().settled
@@ -781,10 +798,10 @@ impl OAuth {
 }
 
 const ROWS_SQL: &str = "SELECT f.id, f.scheme, f.host, f.port, f.method, f.path, f.query, \
-     f.status, f.req_content_type, coalesce(f.req_size, 0) \
+     f.status, f.req_content_type, coalesce(f.req_size, 0), <ENDED>, <HEAD_IN> \
      FROM flows AS f \
      WHERE f.id > ?1 AND f.id <= ?2 AND f.host IS NOT NULL AND f.method IS NOT NULL \
-       AND f.path IS NOT NULL AND f.state NOT IN ('live', 'intercepted') \
+       AND f.path IS NOT NULL \
        AND f.origin NOT IN (<ACTIVE>) \
        AND NOT EXISTS (SELECT 1 FROM flow_tags AS t WHERE t.flow_id = f.id \
                          AND t.tag IN ('browser-own', 'authz-compare')) \
@@ -795,7 +812,10 @@ fn rows_sql() -> String {
         .iter()
         .map(|o| format!("'{}'", o.as_str()))
         .collect();
-    ROWS_SQL.replace("<ACTIVE>", &active.join(", "))
+    ROWS_SQL
+        .replace("<ACTIVE>", &active.join(", "))
+        .replace("<ENDED>", ENDED)
+        .replace("<HEAD_IN>", HEAD_IN)
 }
 
 fn step(state: &mut State, reader: &FlowReader, leads: &Leads) -> Result<Outcome, CrossError> {
@@ -815,15 +835,47 @@ fn step(state: &mut State, reader: &FlowReader, leads: &Leads) -> Result<Outcome
         settle(state);
         return Err(e);
     }
-    if state.cursor >= bound {
+    let mut pending: Vec<Pending> = Vec::new();
+    if let Err(e) = walk(state, reader, bound, &mut pending, &mut out) {
+        // The flows before are read: their leads wait for the next run, and
+        // the flow that failed is read again.
+        state.retry.extend(pending);
         settle(state);
-        return Ok(out);
+        return Err(e);
+    }
+    // Raised once the batch is read, so a lead's summary has every piece
+    // of its authorization this batch held.
+    let result = raise_all(state, reader, leads, pending, &mut out);
+    settle(state);
+    result.map(|()| out)
+}
+
+/// Reads the flows it passed before that have come further, and the next ones
+/// up to `bound`. What it found before a failed read is in `pending`.
+fn walk(
+    state: &mut State,
+    reader: &FlowReader,
+    bound: u64,
+    pending: &mut Vec<Pending>,
+    out: &mut Outcome,
+) -> Result<(), CrossError> {
+    for (id, seen) in state.unended.next_turn() {
+        match read_rows(reader, id.saturating_sub(1), id)?.first() {
+            Some(row) if !seen.due(row.ended, row.head_in) => {}
+            Some(row) => {
+                out.flows += 1;
+                pending.extend(fold(state, reader, row, out)?);
+            }
+            None => state.unended.remove(id),
+        }
+    }
+    if state.cursor >= bound {
+        return Ok(());
     }
     let from = state.cursor;
     let to = bound.min(from.saturating_add(MAX_WALK));
     let rows = read_rows(reader, from, to)?;
-    out.flows = rows.len();
-    let mut pending: Vec<Pending> = Vec::new();
+    out.flows += rows.len();
     let reached = if rows.len() >= MAX_FLOWS {
         rows.last()
             .map_or(to, |r| u64::try_from(r.id).unwrap_or(to))
@@ -831,30 +883,38 @@ fn step(state: &mut State, reader: &FlowReader, leads: &Leads) -> Result<Outcome
         to
     };
     for row in &rows {
-        let Some(flow) = FlowId::from_rowid(row.id) else {
-            continue;
-        };
-        if reader.id_in_scope(flow).map_err(|e| text(&e))? == Some(true) {
-            match look(state, reader, row, flow, &mut out) {
-                Ok(more) => pending.extend(more),
-                Err(e) => {
-                    // The rows before are read: their leads wait for the
-                    // next run, and this flow is read again.
-                    state.retry.extend(pending);
-                    settle(state);
-                    return Err(e);
-                }
-            }
-        }
-        state.cursor = flow.0;
+        pending.extend(fold(state, reader, row, out)?);
+        state.cursor = u64::try_from(row.id).unwrap_or(state.cursor);
     }
     out.walked = reached.saturating_sub(from);
     state.cursor = reached;
-    // Raised once the batch is read, so a lead's summary has every piece
-    // of its authorization this batch held.
-    let result = raise_all(state, reader, leads, pending, &mut out);
-    settle(state);
-    result.map(|()| out)
+    Ok(())
+}
+
+/// [`look`] at the flow of `row` when it is in scope, and keeps the flow when
+/// it has to come back to it.
+fn fold(
+    state: &mut State,
+    reader: &FlowReader,
+    row: &Row,
+    out: &mut Outcome,
+) -> Result<Vec<Pending>, CrossError> {
+    let Some(flow) = FlowId::from_rowid(row.id) else {
+        return Ok(Vec::new());
+    };
+    let mut found = Vec::new();
+    if reader.id_in_scope(flow).map_err(|e| text(&e))? == Some(true) {
+        if !(row.ended || row.head_in) {
+            state.unended.keep(flow.0, false);
+            return Ok(found);
+        }
+        found = look(state, reader, row, flow, out)?;
+    } else if !row.ended {
+        state.unended.keep_unplaced(flow.0, row.head_in);
+        return Ok(found);
+    }
+    state.unended.remove(flow.0);
+    Ok(found)
 }
 
 /// Moves [`State::settled`]: to the cursor, or below the oldest flow whose
@@ -916,6 +976,8 @@ fn read_rows(reader: &FlowReader, from: u64, to: u64) -> Result<Vec<Row>, CrossE
                 status: r.get(7)?,
                 req_type: r.get(8)?,
                 req_size: r.get(9)?,
+                ended: r.get(10)?,
+                head_in: r.get(11)?,
             })
         })
         .map_err(|e| text(&e))?;

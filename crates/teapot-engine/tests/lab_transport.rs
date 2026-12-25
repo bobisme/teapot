@@ -119,12 +119,15 @@ mod pass_gate_m2;
 mod passive_checks;
 #[path = "lab/passive_cookie_scope.rs"]
 mod passive_cookie_scope;
+// bn-3k31k: flows the runner looks at before they end.
 #[path = "lab/passive_disclosure.rs"]
 mod passive_disclosure;
 #[path = "lab/passive_pack.rs"]
 mod passive_pack;
 #[path = "lab/passive_tokens.rs"]
 mod passive_tokens;
+#[path = "lab/passive_waiting.rs"]
+mod passive_waiting;
 #[path = "lab/passthrough.rs"]
 mod passthrough;
 #[path = "lab/pipeline.rs"]

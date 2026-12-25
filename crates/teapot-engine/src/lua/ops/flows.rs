@@ -15,7 +15,8 @@
 //!   CLI's page does.
 //! - `FlowsGet`: one flow with its bodies, decoded (and the wire bytes when
 //!   a content-coding was removed), read through the store's bounded body
-//!   reader; a body above the reader's limit is [`BodyState::TooLarge`].
+//!   reader; a body above the reader's limit is [`BodyState::TooLarge`], and
+//!   one that is still to come [`BodyState::Pending`] (`no_bytes`).
 //!
 //! Both build each snapshot with [`crate::replay::script_snapshot`]
 //! (bn-gg6g): a script sees a stored flow's request as a replay starts from
@@ -27,7 +28,7 @@
 use asupersync::Cx;
 use teapot_api::registry::CommandError;
 use teapot_core::filter::Filter;
-use teapot_core::flow::{Flow, FlowId};
+use teapot_core::flow::{BodyPresence, Flow, FlowId};
 use teapot_lua::api::flows::MAX_LIMIT;
 use teapot_lua::handoff::BodyState;
 use teapot_lua::ops::{OpError, OpRequest, OpResult, OpValue};
@@ -170,7 +171,6 @@ pub fn get(ctx: &impl ProjectCtx, id: FlowId) -> Result<OpValue, CommandError> {
         &reader,
         &flow,
         MessageKind::Request,
-        flow.request.body.is_some(),
         flow.request.headers.contains(b"content-encoding"),
     )?;
     let response = flow.response.as_ref();
@@ -178,7 +178,6 @@ pub fn get(ctx: &impl ProjectCtx, id: FlowId) -> Result<OpValue, CommandError> {
         &reader,
         &flow,
         MessageKind::Response,
-        response.is_some_and(|r| r.body.is_some()),
         response.is_some_and(|r| r.headers.contains(b"content-encoding")),
     )?;
     Ok(OpValue::Flow(Box::new(crate::replay::script_snapshot(
@@ -189,17 +188,44 @@ pub fn get(ctx: &impl ProjectCtx, id: FlowId) -> Result<OpValue, CommandError> {
     ))))
 }
 
+/// What the record can say of a message's body.
+pub(crate) fn presence(flow: &Flow, kind: MessageKind) -> BodyPresence {
+    match kind {
+        MessageKind::Request => flow.request_body_presence(),
+        _ => flow.response_body_presence(),
+    }
+}
+
+/// The state of a message the store holds no bytes of, `None` when it holds
+/// some (bn-3k31k). No bytes is no body only when the message ended without
+/// one: a flow in progress may still bring it ([`BodyState::Pending`]), and
+/// one that broke off may have had one ([`BodyState::NotRead`]). Every read
+/// of a stored body for a script goes through here.
+pub(crate) fn no_bytes(flow: &Flow, kind: MessageKind) -> Option<BodyState> {
+    let stored = match kind {
+        MessageKind::Request => flow.request.body.is_some(),
+        _ => flow.response.as_ref().is_some_and(|r| r.body.is_some()),
+    };
+    if stored {
+        return None;
+    }
+    Some(match presence(flow, kind) {
+        BodyPresence::Open => BodyState::Pending,
+        BodyPresence::Lost => BodyState::NotRead,
+        BodyPresence::Absent | BodyPresence::Recorded => BodyState::None,
+    })
+}
+
 /// One message's body for a script: decoded, plus the wire bytes when a
 /// content-coding was removed.
 fn body_state(
     reader: &FlowReader,
     flow: &Flow,
     kind: MessageKind,
-    has_body: bool,
     coded: bool,
 ) -> Result<BodyState, CommandError> {
-    if !has_body {
-        return Ok(BodyState::None);
+    if let Some(state) = no_bytes(flow, kind) {
+        return Ok(state);
     }
     let read = |decode: bool| {
         reader

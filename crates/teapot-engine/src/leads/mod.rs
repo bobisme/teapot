@@ -95,6 +95,7 @@ use crate::findings::clean::Cleaner;
 pub mod cross;
 pub mod oauth;
 pub mod progress;
+mod unended;
 
 pub use teapot_core::findings::{DismissScope, LeadSource};
 

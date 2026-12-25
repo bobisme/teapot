@@ -135,6 +135,9 @@ pub struct PassiveCall {
     /// nothing. Script commands are never in it (their job would not be
     /// passive).
     pub read_only_commands: std::sync::Arc<[String]>,
+    /// bn-3k31k: the flow has not ended; `None` for one that has. An
+    /// operation that reads the store counts as a read of it too.
+    pub open: Option<crate::handoff::Asked>,
 }
 
 /// A job for the check state.
