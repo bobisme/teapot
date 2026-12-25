@@ -2994,7 +2994,7 @@ mod tests {
             assert!(said.is_empty() || noise.len() as u64 > 2 * STDERR_TAIL);
             engine.capture.write_all(noise.as_bytes()).expect("noise");
             let state = engine
-                .wait(Duration::from_secs(5))
+                .wait(teapot_test_support::HANG_GUARD)
                 .map(|ready| ready.reply.value.state);
             assert_eq!(state, Ok(StartState::Running), "{said:?}");
             assert!(engine.running(), "{said:?}: the engine was stopped");

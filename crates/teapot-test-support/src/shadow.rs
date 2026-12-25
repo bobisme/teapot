@@ -199,7 +199,7 @@ mod tests {
     }
 
     fn heard(stream: TcpStream) -> String {
-        let mut stream = crate::sock::bounded_within(stream, Duration::from_secs(5));
+        let mut stream = crate::sock::bounded(stream);
         let mut text = String::new();
         let _ = stream.read_to_string(&mut text);
         text

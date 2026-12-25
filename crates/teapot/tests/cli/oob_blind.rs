@@ -70,6 +70,12 @@ use crate::json_schema::check;
 /// gives its own.
 const DECIDE_AT_END: [&str; 6] = ["--points", "query", "--oob-window", "3", "--oob-wait", "30"];
 
+/// bn-221tp: an `--oob-window` that cannot run out while a test runs (an
+/// hour). A test that needs a point still undecided at some moment scans with
+/// it, so no scan, poll or command races the window; the test then closes the
+/// window itself, with [`World::close_windows`].
+const OPEN_WINDOW: &str = "3600";
+
 /// Where the target "lives": the source of every callback but one test's.
 const TARGET: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
 /// The engine's own address toward the server.
@@ -414,21 +420,6 @@ impl World {
             .expect("count")
     }
 
-    /// bn-76hd: `teapot oob poll` once every pending point the tallies
-    /// `blinds` list can be decided (its `decide_after` has passed): the
-    /// poll's tally.
-    fn poll_after(&self, blinds: &[&Value]) -> Value {
-        let latest = blinds
-            .iter()
-            .filter_map(|b| b["inconclusive"].as_array())
-            .flatten()
-            .filter(|i| i["verdict"] == "pending")
-            .map(|i| i["decide_after"].as_str().expect("decide_after"))
-            .max_by_key(|at| OffsetDateTime::parse(at, &Rfc3339).expect("a time"))
-            .expect("a pending point");
-        self.poll_after_time(latest)
-    }
-
     /// bn-76hd: `teapot oob poll` once the engine's clock is past `at`
     /// (RFC 3339): the poll's tally.
     fn poll_after_time(&self, at: &str) -> Value {
@@ -440,6 +431,42 @@ impl World {
         let (exit, polled) = self.json(&["oob", "poll"]);
         assert_eq!(exit, 0, "{polled:#}");
         polled["polled"]["blind"].clone()
+    }
+
+    /// bn-221tp: closes the window of every label sent so far, now: each
+    /// label's recorded window ends at this moment, so a callback already
+    /// made is inside it, and a later one is not. Returns the time after which
+    /// a poll decides every point: now, the most the clock bounds can add
+    /// (the mint's round trip) and the server's storage delay (3 s: its 1 s
+    /// read timeout and 2 s).
+    fn close_windows(&self) -> String {
+        let mut decided = 0;
+        self.with_engine_stopped(|conn| {
+            let now = i64::try_from(OffsetDateTime::now_utc().unix_timestamp_nanos()).expect("ns");
+            let closed = conn
+                .execute(
+                    "UPDATE oob_labels SET blind = json_set(blind, '$.window_ns', \
+                       ?1 - (SELECT min(written_ns) FROM oob_sends s \
+                             WHERE s.label = oob_labels.label)) \
+                     WHERE json_extract(blind, '$.window_ns') IS NOT NULL \
+                       AND EXISTS (SELECT 1 FROM oob_sends s WHERE s.label = oob_labels.label)",
+                    [now],
+                )
+                .expect("the windows");
+            assert!(closed > 0, "no label was sent");
+            let round_trip: i64 = conn
+                .query_row(
+                    "SELECT max(answered_ns - asked_ns) FROM oob_labels",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("the mints");
+            decided = now + round_trip + 1_000 + 3_000_000_000;
+        });
+        OffsetDateTime::from_unix_timestamp_nanos(i128::from(decided))
+            .expect("a time")
+            .format(&Rfc3339)
+            .expect("format")
     }
 
     /// bn-25qzi: stops the engine, runs `edit` on the project's store
@@ -725,7 +752,8 @@ fn a_callback_from_the_target_after_the_send_is_the_blind_checks_finding_and_the
     oob.callbacks_from(TARGET, false);
     let w = World::new(Some(&oob), "");
     // bn-76hd (review th-3jbqc1): a point is decided only once its window
-    // has closed; the scans end at once, so their points are pending.
+    // has closed; the scans' windows are open until the test closes them, so
+    // their points are pending.
     let pending = |scan: &Value| {
         let matched = &scan["oob"]["matched"];
         assert_eq!(matched["findings"], 0, "{scan:#}");
@@ -739,7 +767,6 @@ fn a_callback_from_the_target_after_the_send_is_the_blind_checks_finding_and_the
                 .any(|i| i["verdict"] == "pending" && i["decide_after"].is_string())),
             "{scan:#}"
         );
-        matched.clone()
     };
 
     // SSRF: a URL in the query is fetched.
@@ -751,16 +778,16 @@ fn a_callback_from_the_target_after_the_send_is_the_blind_checks_finding_and_the
     let scan = w.scan(
         &flow,
         "ssrf.oob",
-        &["--points", "query", "--oob-window", "5"],
+        &["--points", "query", "--oob-window", OPEN_WINDOW],
     );
     let (labels, sends, _) = oob_of(&scan);
     assert_eq!(labels, 1, "{scan:#}");
     assert!(sends >= 1, "{scan:#}");
-    let ssrf = pending(&scan);
+    pending(&scan);
     // bn-76hd: one control, sent and recorded before the first payload,
     // never called by this target; the plan counted it with the payloads.
     assert_eq!(scan["oob"]["controls"], 1, "{scan:#}");
-    assert_eq!(scan["oob"]["window_secs"], 5, "{scan:#}");
+    assert_eq!(scan["oob"]["window_secs"], 3600, "{scan:#}");
     assert_eq!(scan["oob"]["matched"]["control"], 0, "{scan:#}");
     assert_eq!(
         scan["plan"]["stages"]["payloads"]["exact_if_silent"], 5,
@@ -782,11 +809,18 @@ fn a_callback_from_the_target_after_the_send_is_the_blind_checks_finding_and_the
     let scan = w.scan(
         &flow,
         "xxe.oob",
-        &["--methods", "all", "--points", "body", "--oob-window", "5"],
+        &[
+            "--methods",
+            "all",
+            "--points",
+            "body",
+            "--oob-window",
+            OPEN_WINDOW,
+        ],
     );
     let (labels, _, _) = oob_of(&scan);
     assert!(labels >= 1, "{scan:#}");
-    let xxe = pending(&scan);
+    pending(&scan);
 
     // Command injection: the lookup of the label's name, and the fetch of
     // its URL.
@@ -794,20 +828,20 @@ fn a_callback_from_the_target_after_the_send_is_the_blind_checks_finding_and_the
     let scan = w.scan(
         &flow,
         "cmdi.oob",
-        &["--points", "query", "--oob-window", "5"],
+        &["--points", "query", "--oob-window", OPEN_WINDOW],
     );
     let (labels, _, _) = oob_of(&scan);
     assert_eq!(labels, 1, "{scan:#}");
-    let cmdi = pending(&scan);
+    pending(&scan);
 
     // Template injection: the ESI include is fetched.
     let flow = w.import("GET", "/app/blind/greet?name=ana", None);
     let scan = w.scan(
         &flow,
         "ssti.oob",
-        &["--points", "query", "--oob-window", "5"],
+        &["--points", "query", "--oob-window", OPEN_WINDOW],
     );
-    let ssti = pending(&scan);
+    pending(&scan);
 
     // The control takes the same payloads and calls nothing: labels and
     // sends, no interaction. The default window is 60 s.
@@ -831,7 +865,7 @@ fn a_callback_from_the_target_after_the_send_is_the_blind_checks_finding_and_the
 
     // The first poll after their windows closed decides them: each check's
     // finding, recorded after its scan ended (late).
-    let tally = w.poll_after(&[&ssrf, &xxe, &cmdi, &ssti]);
+    let tally = w.poll_after_time(&w.close_windows());
     assert!(
         tally["findings"].as_u64().is_some_and(|n| n >= 4),
         "{tally:#}"
@@ -972,11 +1006,11 @@ fn a_callback_after_the_scan_is_a_late_finding_at_the_next_poll() {
         "/app/blind/fetch?url=https%3A%2F%2Fexample.test%2F",
         None,
     );
-    // A window long enough for the callback that comes after the scan.
+    // The window is still open when the callback comes, after the scan.
     let scan = w.scan(
         &flow,
         "ssrf.oob",
-        &["--points", "query", "--oob-window", "5"],
+        &["--points", "query", "--oob-window", OPEN_WINDOW],
     );
     let (labels, _, findings) = oob_of(&scan);
     assert_eq!((labels, findings), (1, 0), "{scan:#}");
@@ -991,7 +1025,7 @@ fn a_callback_after_the_scan_is_a_late_finding_at_the_next_poll() {
     let first = &polled["polled"]["blind"];
     assert_eq!(first["findings"], 0, "{polled:#}");
     assert_eq!(first["pending"], 1, "{polled:#}");
-    let blind_tally = w.poll_after(&[first]);
+    let blind_tally = w.poll_after_time(&w.close_windows());
     assert_eq!(blind_tally["findings"], 1, "{blind_tally:#}");
     assert_eq!(blind_tally["late"], 1, "{blind_tally:#}");
     assert_blind_finding(&w, &oob, "ssrf.oob", Some("http"), true);
@@ -1220,7 +1254,7 @@ fn a_control_called_after_the_payload_keeps_the_point_pending_and_never_gives_a_
     let scan = w.scan(
         &flow,
         "ssrf.oob",
-        &["--points", "query", "--oob-window", "5"],
+        &["--points", "query", "--oob-window", OPEN_WINDOW],
     );
     let matched = &scan["oob"]["matched"];
     assert_eq!(matched["findings"], 0, "{scan:#}");
@@ -1232,7 +1266,7 @@ fn a_control_called_after_the_payload_keeps_the_point_pending_and_never_gives_a_
     assert_eq!(w.findings("ssrf.oob").len(), 0);
     // The queue gets to the control's URLs now.
     assert!(blind::flush() >= 1);
-    let tally = w.poll_after(&[matched]);
+    let tally = w.poll_after_time(&w.close_windows());
     assert_eq!(tally["findings"], 0, "{tally:#}");
     assert_eq!(tally["pending"], 0, "{tally:#}");
     assert!(
@@ -1266,7 +1300,7 @@ fn a_genuine_callback_is_the_finding_at_the_first_poll_after_its_window() {
     let scan = w.scan(
         &flow,
         "ssrf.oob",
-        &["--points", "query", "--oob-window", "5"],
+        &["--points", "query", "--oob-window", OPEN_WINDOW],
     );
     let matched = scan["oob"]["matched"].clone();
     assert_eq!(matched["findings"], 0, "{scan:#}");
@@ -1287,7 +1321,7 @@ fn a_genuine_callback_is_the_finding_at_the_first_poll_after_its_window() {
     assert_eq!(exit, 0, "{status:#}");
     assert_eq!(status["status"]["undecided"], 1, "{status:#}");
     // The first poll after it: the finding, late.
-    let tally = w.poll_after(&[&matched]);
+    let tally = w.poll_after_time(&w.close_windows());
     assert_eq!(tally["findings"], 1, "{tally:#}");
     assert_eq!(tally["late"], 1, "{tally:#}");
     assert_eq!(tally["pending"], 0, "{tally:#}");
@@ -1309,8 +1343,8 @@ fn a_genuine_callback_is_the_finding_at_the_first_poll_after_its_window() {
 }
 
 /// bn-76hd (review cr-34sc1y th-1oib1o): the reviewer's reproducer. The
-/// target queues its callback, so the scan (`--oob-wait 0 --oob-window 5
-/// --fail-on high`) collects before any came. Its point is not decided
+/// target queues its callback, so the scan (`--oob-wait 0 --fail-on
+/// high`, an open window) collects before any came. Its point is not decided
 /// yet (its window is open), so the scan is incomplete (`oob-pending`) and
 /// the gate fails on that (`incomplete`, exit 3), never passes. The
 /// callback that then comes is the finding at the first poll after the
@@ -1334,7 +1368,7 @@ fn a_scan_that_ends_before_its_window_closes_is_incomplete_and_its_gate_fails() 
             "--oob-wait",
             "0",
             "--oob-window",
-            "5",
+            OPEN_WINDOW,
             "--fail-on",
             "high",
         ],
@@ -1348,9 +1382,7 @@ fn a_scan_that_ends_before_its_window_closes_is_incomplete_and_its_gate_fails() 
     assert_eq!(oob_part["undecided"], 1, "{scan:#}");
     assert_eq!(oob_part["matched"]["pending"], 0, "{scan:#}");
     assert_eq!(oob_part["matched"]["findings"], 0, "{scan:#}");
-    // The callback comes now, within the window (bn-2xo4j: at once, not
-    // after the checks below, whose commands a loaded machine can make
-    // outlast the 5 s window).
+    // The callback comes now, within the window.
     assert!(blind::flush() >= 1);
     // The advice says when to poll, and the command.
     let at = oob_part["decide_after"].as_str().expect("decide_after");
@@ -1390,7 +1422,7 @@ fn a_scan_that_ends_before_its_window_closes_is_incomplete_and_its_gate_fails() 
         "{saved:#}"
     );
     // The poll after the decide time records the finding.
-    let tally = w.poll_after_time(at);
+    let tally = w.poll_after_time(&w.close_windows());
     assert_eq!(tally["findings"], 1, "{tally:#}");
     assert_eq!(tally["late"], 1, "{tally:#}");
     assert_eq!(tally["pending"], 0, "{tally:#}");
@@ -2086,7 +2118,7 @@ fn the_mint_answer_narrows_the_clock_bounds_by_the_servers_work() {
     let scan = w.scan(
         &flow,
         "ssrf.oob",
-        &["--points", "query", "--oob-window", "1"],
+        &["--points", "query", "--oob-window", OPEN_WINDOW],
     );
     let t = w.point_times();
     // The server rounds its times down to the microsecond.
@@ -2115,8 +2147,10 @@ fn the_mint_answer_narrows_the_clock_bounds_by_the_servers_work() {
     let spread = (t.arrived - t.asked + us) - (t.replied - t.answered);
     assert_eq!(spread, round_trip + us - (t.replied - t.arrived));
     assert!(spread < round_trip + us);
-    // Window 1 s, storage delay 3 s (1 s read timeout and 2 s).
-    let expect = t.first_send + spread + 1_000_000_000 + 3_000_000_000;
+    // Window an hour ([`OPEN_WINDOW`]: undecided at the scan's end, so the
+    // result gives the time), storage delay 3 s (1 s read timeout and 2 s).
+    let window = 3_600_000_000_000;
+    let expect = t.first_send + spread + window + 3_000_000_000;
     let after = OffsetDateTime::parse(
         scan["oob"]["decide_after"].as_str().expect("decide_after"),
         &Rfc3339,
@@ -2127,7 +2161,7 @@ fn the_mint_answer_narrows_the_clock_bounds_by_the_servers_work() {
         expect,
         "{scan:#}"
     );
-    let one_time = t.first_send + round_trip + us + 1_000_000_000 + 3_000_000_000;
+    let one_time = t.first_send + round_trip + us + window + 3_000_000_000;
     assert_eq!(one_time - expect, t.replied - t.arrived);
 }
 
@@ -2778,17 +2812,13 @@ fn only_an_unfiltered_poll_decides_a_pending_point() {
     let scan = w.scan(
         &flow,
         "ssrf.oob",
-        &["--points", "query", "--oob-window", "1"],
+        &["--points", "query", "--oob-window", OPEN_WINDOW],
     );
     let matched = scan["oob"]["matched"].clone();
     assert_eq!(matched["pending"], 1, "{scan:#}");
     let pending = &matched["inconclusive"][0];
     let label = pending["label"].as_str().expect("label").to_owned();
-    let after = OffsetDateTime::parse(
-        pending["decide_after"].as_str().expect("decide_after"),
-        &Rfc3339,
-    )
-    .expect("a time");
+    let after = OffsetDateTime::parse(&w.close_windows(), &Rfc3339).expect("a time");
     let wait = after - OffsetDateTime::now_utc() + time::Duration::milliseconds(100);
     if wait.is_positive() {
         std::thread::sleep(wait.unsigned_abs());

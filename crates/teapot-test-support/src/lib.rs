@@ -155,6 +155,17 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Once;
+use std::time::Duration;
+
+/// How long a test waits for something that always comes when the code is
+/// right (bn-1x3bv): 30 s, sized for a machine under parallel checks. A
+/// passing run never waits it out, so its length costs nothing.
+///
+/// Not for a wait whose length is what the test checks, nor for one that a
+/// passing run waits out. When the test says that one thing ends a wait (a
+/// stop, a closed gate), keep the product's own limits longer than this
+/// guard: otherwise the limit ends the wait and hides that the thing did not.
+pub const HANG_GUARD: Duration = Duration::from_secs(30);
 
 /// The variable by which a launcher binds a role: `<launcher pid>:<role>`.
 pub const PARENT_ENV: &str = "TEAPOT_ROLE_PARENT";

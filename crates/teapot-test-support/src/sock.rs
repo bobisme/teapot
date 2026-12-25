@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 /// The bound [`bounded`] gives: a hang guard sized for a machine under a
 /// parallel check, not a duration under test. Reads and writes through one
 /// wrapper must be done by then.
-pub const SOCKET_BOUND: Duration = Duration::from_secs(30);
+pub const SOCKET_BOUND: Duration = crate::HANG_GUARD;
 
 /// A stream that takes a read and a write timeout and can be cloned (a
 /// `TcpStream` or a `UnixStream`).

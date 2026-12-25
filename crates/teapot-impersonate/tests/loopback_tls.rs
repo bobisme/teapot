@@ -17,7 +17,8 @@ use teapot_impersonate::{
     ImpersonateClient, Method, Protocol, Request, RequestCancellation, RequestScope,
     TransactionEvidence,
 };
-use teapot_test_support::sock::bounded_within;
+use teapot_test_support::HANG_GUARD;
+use teapot_test_support::sock::{bounded, bounded_within};
 
 /// No phase of these requests runs out of time.
 const LIMITS: teapot_impersonate::PhaseLimits = teapot_impersonate::PhaseLimits {
@@ -80,7 +81,7 @@ fn serve_tls_once(server: Arc<ServerConfig>) -> (SocketAddr, thread::JoinHandle<
     let address = listener.local_addr().expect("TLS listener address");
     let worker = thread::spawn(move || {
         let (stream, _) = listener.accept().expect("accept TLS client");
-        let stream = bounded_within(stream, Duration::from_secs(2));
+        let stream = bounded(stream);
         let connection = ServerConnection::new(server).expect("server connection");
         let mut stream = StreamOwned::new(connection, stream);
         let mut request = Vec::new();
@@ -127,7 +128,7 @@ fn serve_recording_once(server: Arc<ServerConfig>) -> (SocketAddr, thread::JoinH
     let address = listener.local_addr().expect("TLS listener address");
     let worker = thread::spawn(move || {
         let (stream, _) = listener.accept().expect("accept TLS client");
-        let mut stream = bounded_within(stream, Duration::from_secs(5));
+        let mut stream = bounded(stream);
         let mut acceptor = rustls::server::Acceptor::default();
         let accepted = loop {
             acceptor.read_tls(&mut stream).expect("read ClientHello");
@@ -308,7 +309,7 @@ fn capture_client_hello(run: impl FnOnce(SocketAddr)) -> Vec<u8> {
     let capture = thread::spawn(move || {
         let (stream, peer) = listener.accept().expect("accept one TLS connection");
         assert_eq!(peer.ip(), checked_addr.ip());
-        let mut stream = bounded_within(stream, Duration::from_secs(2));
+        let mut stream = bounded(stream);
         let mut record_header = [0_u8; 5];
         stream
             .read_exact(&mut record_header)
@@ -1202,9 +1203,6 @@ fn warm(client: &ImpersonateClient, gate: &AuthorizationGate, address: SocketAdd
     assert_eq!(response.address_evidence, AddressEvidence::FreshCheckedDial);
     assert_eq!(response.body.collect_limited(2).expect("body"), b"ok");
 }
-
-/// How long a test waits for what its lab has already decided.
-const HANG_GUARD: Duration = Duration::from_secs(30);
 
 /// bn-8og9q: eight GETs at once to one HTTP/2 host all succeed over one
 /// connection, and the host never has more streams open than the per-host

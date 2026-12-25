@@ -39,7 +39,8 @@ use super::m6_impersonate::{
     retry_jobs_with_host_limit, retry_jobs_with_time, retry_jobs_with_time_and_host_limit,
     serve_responses_and_count, tcp_replay_client, tcp_replay_client_with_time, unbound,
 };
-use teapot_test_support::sock::{Bounded, bounded_within};
+use teapot_test_support::HANG_GUARD;
+use teapot_test_support::sock::{Bounded, bounded};
 
 #[derive(Debug)]
 struct FakeBrowser {
@@ -192,7 +193,7 @@ fn serve_two_concurrent_challenges(
         let accept = |listener: &TcpListener| {
             let (stream, address) = listener.accept().expect("planned TLS connection");
             assert!(address.ip().is_loopback());
-            let stream = bounded_within(stream, Duration::from_secs(3));
+            let stream = bounded(stream);
             StreamOwned::new(
                 ServerConnection::new(Arc::clone(&config)).expect("TLS connection"),
                 stream,
@@ -288,7 +289,7 @@ fn serve_tls_responses_and_count(
         let mut requests = Vec::new();
         for response in responses {
             let (stream, _) = listener.accept().expect("planned TLS connection");
-            let stream = bounded_within(stream, Duration::from_secs(3));
+            let stream = bounded(stream);
             let connection = ServerConnection::new(Arc::clone(&config)).expect("TLS connection");
             let mut stream = StreamOwned::new(connection, stream);
             let mut request = Vec::new();
@@ -395,7 +396,7 @@ fn fake_browser_second_challenge_drops_clearance_and_stops_host_without_looping(
 
     assert_eq!(fake.calls.load(Ordering::Acquire), 1, "one solve only");
     let requests = requests_rx
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(HANG_GUARD)
         .expect("peer request count");
     peer.join().expect("peer");
     assert_eq!(requests.len(), 2, "one original and one retry");
@@ -513,7 +514,7 @@ fn later_challenge_in_the_same_job_revokes_exact_clearance_without_a_fresh_solve
         "truthful terminal reason is retained: {result}"
     );
     let requests = requests_rx
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(HANG_GUARD)
         .expect("peer request count");
     peer.join().expect("peer");
     assert_eq!(requests.len(), 3, "no fourth request or fresh solve loop");
@@ -594,7 +595,7 @@ fn missing_browser_preserves_blocking_and_does_not_consume_the_host_solve_allowa
         "Unavailable is environmental and does not consume the job's host-wide solve allowance"
     );
     let requests = requests_rx
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(HANG_GUARD)
         .expect("peer request count");
     peer.join().expect("peer");
     assert_eq!(requests.len(), 2, "unavailable browser never retries");
@@ -699,7 +700,7 @@ fn a_plain_http_challenge_starts_no_browser_and_the_report_says_why() {
         "a solve that could never record a clearance never reaches the browser"
     );
     let requests = requests_rx
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(HANG_GUARD)
         .expect("peer request count");
     peer.join().expect("peer");
     assert_eq!(requests.len(), 2, "no retry went out");
@@ -863,7 +864,7 @@ fn original_challenge_reaching_host_limit_is_counted_before_and_prevents_solve_t
         "host stop precedes solve"
     );
     let requests = requests_rx
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(HANG_GUARD)
         .expect("peer request count");
     peer.join().expect("peer");
     assert_eq!(
@@ -954,7 +955,7 @@ fn durable_revoke_failure_stops_host_and_never_claims_the_clearance_was_dropped(
     assert!(error.contains("clearance revocation failed"), "{error}");
     assert!(!error.contains("clearance dropped"), "{error}");
     let requests = requests_rx
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(HANG_GUARD)
         .expect("peer request count");
     peer.join().expect("peer");
     assert_eq!(requests.len(), 2, "one original and one retry");
@@ -1099,7 +1100,7 @@ fn concurrent_same_host_challenges_share_one_solve_and_exactly_one_retry() {
         "only the selected owner receives the shared clearance for retry"
     );
     let requests = requests_rx
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(HANG_GUARD)
         .expect("peer request count");
     peer.join().expect("peer");
     assert_eq!(requests.len(), 3, "two originals and one bounded retry");
@@ -1391,7 +1392,7 @@ fn stopping_the_job_during_a_fake_solve_cleans_up_the_browser_worker() {
         drop(handle);
     });
     let requests = requests_rx
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(HANG_GUARD)
         .expect("challenge request");
     assert_eq!(requests.len(), 1);
     peer.join().expect("peer");
@@ -1674,7 +1675,7 @@ fn serve_challenges_during_a_solve(
         let accept = |listener: &TcpListener| {
             let (stream, address) = listener.accept().expect("planned TLS connection");
             assert!(address.ip().is_loopback());
-            let stream = bounded_within(stream, Duration::from_secs(3));
+            let stream = bounded(stream);
             StreamOwned::new(
                 ServerConnection::new(Arc::clone(&config)).expect("TLS connection"),
                 stream,
@@ -1704,7 +1705,7 @@ fn serve_challenges_during_a_solve(
         first.write_all(challenge).expect("write first challenge");
         first.flush().expect("flush first challenge");
         drop(first);
-        let until = std::time::Instant::now() + Duration::from_secs(5);
+        let until = std::time::Instant::now() + HANG_GUARD;
         while !started() {
             assert!(std::time::Instant::now() < until, "the solve never started");
             std::thread::sleep(Duration::from_millis(5));
@@ -1872,7 +1873,7 @@ fn challenges_while_a_solve_runs_do_not_stop_the_host_and_the_solve_is_used() {
         "every challenged answer is still a blocked answer of the job"
     );
     let requests = requests_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .expect("peer request count");
     peer.join().expect("peer");
     assert_eq!(requests.len(), 5, "four originals, one retry, nothing more");
@@ -1986,7 +1987,7 @@ fn a_failed_solve_keeps_the_host_within_its_challenge_bound_and_then_sends_nothi
         "{later:?}"
     );
     let requests = requests_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .expect("peer request count");
     peer.join().expect("peer");
     assert!(
@@ -2054,7 +2055,7 @@ fn a_job_stopped_during_a_solve_skips_its_retry() {
     assert!(sent.blocked().is_some(), "the original blocked answer");
     assert!(!retried(sent), "no retry after the job stopped");
     let requests = requests_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .expect("peer request count");
     peer.join().expect("peer");
     assert_eq!(requests.len(), 1, "the original only");
@@ -2166,7 +2167,7 @@ fn a_count_stop_while_the_solve_runs_does_not_skip_its_retry() {
         "{later:?}"
     );
     let requests = requests_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .expect("peer request count");
     peer.join().expect("peer");
     assert_eq!(requests.len(), 2, "the original and the retry");
@@ -2327,12 +2328,12 @@ fn an_unsettled_challenge_during_a_solve_counts(unsettled: Unsettled) {
         "{unsettled:?}: the next admission at the threshold is skipped: {next:?}"
     );
     let main = main_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .expect("peer request count");
     main_peer.join().expect("peer");
     if let Some((_, (other_rx, other_peer))) = other {
         let other = other_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(HANG_GUARD)
             .expect("other peer request count");
         other_peer.join().expect("other peer");
         assert_eq!(
@@ -2487,7 +2488,7 @@ fn unsolved_challenge_send(
         (sent, not_cleared)
     });
     let requests = requests_rx
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(HANG_GUARD)
         .expect("peer request count");
     peer.join().expect("peer");
     (

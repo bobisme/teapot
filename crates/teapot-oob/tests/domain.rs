@@ -24,8 +24,9 @@ use teapot_oob::limits::Bound;
 use teapot_oob::server::{self, Config, DomainConfig, HttpsConfig, Limits, Server, StartError};
 use teapot_oob::store::Store;
 use teapot_oob::wire;
+use teapot_test_support::HANG_GUARD;
 use teapot_test_support::pair::udp_tcp_pair;
-use teapot_test_support::sock::{Bounded, bounded_within};
+use teapot_test_support::sock::{Bounded, bounded, bounded_within};
 
 const OK_KEEP: &[u8] =
     b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok";
@@ -279,15 +280,13 @@ fn query(name: &str, qtype: u16) -> Vec<u8> {
 
 fn udp_from(from: IpAddr) -> UdpSocket {
     let socket = UdpSocket::bind(SocketAddr::new(from, 0)).expect("bind");
-    socket
-        .set_read_timeout(Some(Duration::from_millis(1500)))
-        .expect("timeout");
+    socket.set_read_timeout(Some(HANG_GUARD)).expect("timeout");
     socket
 }
 
 /// One UDP exchange from [`TARGET`]; `None` when nothing came back.
 fn udp(to: SocketAddr, msg: &[u8]) -> Option<Vec<u8>> {
-    udp_within(to, msg, Duration::from_millis(1500))
+    udp_within(to, msg, HANG_GUARD)
 }
 
 /// Waits until the server has judged all `sent` queries of `sockets`: each
@@ -2075,7 +2074,7 @@ impl Scripted {
                     continue;
                 };
                 stream.set_nonblocking(false).expect("blocking");
-                let mut stream = bounded_within(stream, Duration::from_secs(2));
+                let mut stream = bounded(stream);
                 let mut len = [0_u8; 2];
                 if stream.read_exact(&mut len).is_err() {
                     continue;

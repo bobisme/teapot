@@ -598,9 +598,9 @@ impl LineReader {
 }
 
 /// How long a test waits for a line of a child it started (its `READY` line,
-/// the first line of its output), when it has no better bound: 30 s, a hang
-/// guard sized for a machine under a parallel check.
-pub const LINE_WAIT: Duration = Duration::from_secs(30);
+/// the first line of its output), when it has no better bound:
+/// [`HANG_GUARD`](crate::HANG_GUARD).
+pub const LINE_WAIT: Duration = crate::HANG_GUARD;
 
 impl LineReader {
     /// The next line, waiting at most [`LINE_WAIT`]: the first line of a
@@ -1440,7 +1440,7 @@ mod tests {
         let reader = LineReader::spawn(child.stdout.take().expect("stdout"));
         let began = Instant::now();
         // On a thread, so that a drain that ignores its bound fails this
-        // test at 5 s instead of hanging it.
+        // test at the guard instead of hanging it.
         let (done, result) = mpsc::channel();
         std::thread::spawn(move || {
             let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1448,11 +1448,11 @@ mod tests {
             }));
             let _ = done.send(failed.map_err(|e| e.downcast::<String>().ok()));
         });
-        let outcome = result.recv_timeout(Duration::from_secs(5));
+        let outcome = result.recv_timeout(crate::HANG_GUARD);
         let _ = child.kill();
         let _ = child.wait();
         let message = outcome
-            .expect("the drain ended within 5 s of a 300 ms bound")
+            .expect("the drain ended at its 300 ms bound")
             .expect_err("a pipe that keeps writing must fail the drain")
             .expect("a formatted message");
         assert!(message.contains("did not reach end of file"), "{message}");
@@ -1680,7 +1680,7 @@ mod tests {
     #[test]
     fn join_within_returns_the_result_and_fails_a_thread_that_does_not_end() {
         let quick = std::thread::spawn(|| 7);
-        assert_eq!(join_within(quick, Duration::from_secs(5), "quick"), 7);
+        assert_eq!(join_within(quick, crate::HANG_GUARD, "quick"), 7);
 
         let (end, wait) = mpsc::channel::<()>();
         let stuck = std::thread::spawn(move || {

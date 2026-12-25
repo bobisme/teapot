@@ -49,7 +49,7 @@ use teapot_store::config::{Config, SECTIONS};
 use teapot_store::open::open_read;
 use teapot_store::project::ProjectDir;
 use teapot_store::writer::WriterConfig;
-use teapot_test_support::sock::bounded_within;
+use teapot_test_support::sock::bounded;
 
 use super::m6_impersonate::{HOST, on_runtime, replay_request, tcp_replay_client, unbound};
 
@@ -206,7 +206,7 @@ fn origin(alpn: &'static [u8]) -> (SocketAddr, thread::JoinHandle<Seen>) {
     let peer = thread::spawn(move || {
         let (stream, remote) = listener.accept().expect("one checked connection");
         assert!(remote.ip().is_loopback());
-        let mut stream = bounded_within(stream, Duration::from_secs(5));
+        let mut stream = bounded(stream);
         let mut acceptor = rustls::server::Acceptor::default();
         let accepted = loop {
             acceptor.read_tls(&mut stream).expect("read ClientHello");

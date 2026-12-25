@@ -3353,7 +3353,7 @@ mod tests {
     }
 
     /// How long a stand-in server waits for a request head (a hang guard).
-    const HEAD_BOUND: Duration = Duration::from_secs(30);
+    const HEAD_BOUND: Duration = teapot_test_support::HANG_GUARD;
     /// A body's idle bound: long, so only a test that means it is cut by it.
     const TEST_IDLE: Duration = HEAD_BOUND;
     const TEST_LIMITS: PhaseLimits = PhaseLimits {
@@ -3510,7 +3510,7 @@ mod tests {
             }
             drop(first);
 
-            let mut fresh = accept_within(&listener, Duration::from_secs(2));
+            let mut fresh = accept_within(&listener, HEAD_BOUND);
             read_request_head(&fresh, HEAD_BOUND).expect("read request after invalidation");
             fresh
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
@@ -3815,7 +3815,7 @@ mod tests {
         });
         assert_eq!(
             done_rx
-                .recv_timeout(Duration::from_secs(2))
+                .recv_timeout(HEAD_BOUND)
                 .unwrap_or_else(|error| {
                     panic!("{framing:?}: worker did not cancel limited response: {error}")
                 })

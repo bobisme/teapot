@@ -1613,7 +1613,7 @@ mod deadline_tests {
             });
             let frame = encode(&welcome, MAX_SERVER_FRAME).expect("welcome");
             peer.write_all(&frame).expect("send welcome");
-            let _ = finished.recv_timeout(Duration::from_secs(3));
+            let _ = finished.recv_timeout(teapot_test_support::HANG_GUARD);
         });
         let hello = Hello::new(ClientKind::Tui, None);
         let deadline = deadline_after(Duration::from_millis(500));

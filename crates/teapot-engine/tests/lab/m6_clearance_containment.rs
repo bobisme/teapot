@@ -58,7 +58,7 @@ use teapot_lab::vnet::VirtualNet;
 use teapot_store::config::challenge::ChallengeConfig;
 use teapot_store::config::upstream::Upstream;
 use teapot_store::config::{Config, SECTIONS};
-use teapot_test_support::pair;
+use teapot_test_support::{HANG_GUARD, pair};
 
 use super::m6_impersonate::{on_runtime, serve_responses_and_count};
 
@@ -268,7 +268,7 @@ fn assert_shared_impersonate_transport() {
         "teapot resolved once; the backend must consume only the checked address"
     );
     let requests = requests_rx
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(HANG_GUARD)
         .expect("counted peer request");
     peer.join().expect("counting peer");
     assert_eq!(requests.len(), 1, "exactly one peer connection: {result:?}");
@@ -342,7 +342,7 @@ fn proxy_path_uses_one_resolution_and_only_the_gate_checked_peer() {
     });
     assert_eq!(queries.queries_for(HOST).len(), 1);
     let requests = requests_rx
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(HANG_GUARD)
         .expect("counted proxy peer request");
     peer.join().expect("proxy peer");
     assert_eq!(requests.len(), 1);

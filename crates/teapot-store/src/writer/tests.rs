@@ -99,10 +99,10 @@ fn synchronous_and_async_callers_share_fifo_admission() {
     let second = make();
     let (sent, received) = std::sync::mpsc::channel();
     let sync = std::thread::spawn(move || {
-        sent.send(second.wait(Duration::from_secs(5)))
+        sent.send(second.wait(teapot_test_support::HANG_GUARD))
             .expect("send");
     });
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + teapot_test_support::HANG_GUARD;
     while shared.stats().waiting_control_jobs != 2 {
         assert!(
             Instant::now() < deadline,
@@ -122,7 +122,7 @@ fn synchronous_and_async_callers_share_fifo_admission() {
     };
     shared.take_control().expect("second slot");
     let second_guard = received
-        .recv_timeout(Duration::from_secs(4))
+        .recv_timeout(teapot_test_support::HANG_GUARD)
         .expect("sync woke")
         .expect("sync admitted");
     shared.take_control().expect("third slot");

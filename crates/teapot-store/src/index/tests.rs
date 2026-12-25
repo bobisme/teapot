@@ -837,13 +837,17 @@ fn a_failed_predecessor_discards_the_prepared_successor_and_retries() {
         },
     )
     .expect("indexer");
-    let receive = || batches.recv_timeout(Duration::from_secs(2)).expect("batch");
+    let receive = || {
+        batches
+            .recv_timeout(teapot_test_support::HANG_GUARD)
+            .expect("batch")
+    };
     let (first, reply) = receive();
     assert_eq!((first.from, first.to), (0, 1));
     // This event is only possible if the second build got as far as
     // selecting its batch size while the first writer reply was held.
     building
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(teapot_test_support::HANG_GUARD)
         .expect("lookahead");
     assert!(batches.try_recv().is_err(), "only one submitted batch");
     let result = apply_batch(&mut conn, &first);
@@ -1020,7 +1024,7 @@ fn capture_queued_before_dispatch_causes_one_durable_constrained_rebuild() {
     sender.watch_commits(&watch);
     store(&sender, &fixture);
     committed
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(teapot_test_support::HANG_GUARD)
         .expect("writer paused");
 
     let (submitted, batches) = std::sync::mpsc::channel();
@@ -1042,13 +1046,13 @@ fn capture_queued_before_dispatch_causes_one_durable_constrained_rebuild() {
         },
     )
     .expect("indexer");
-    let first = batches.recv_timeout(Duration::from_secs(5));
+    let first = batches.recv_timeout(teapot_test_support::HANG_GUARD);
     store(&sender, &fixture);
     resume.send(()).expect("resume writer");
     let (first_from, first_to, _) = first.expect("queued idle batch");
     assert_eq!((first_from, first_to), (0, 5));
     let (retry_from, retry_to, _) = batches
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(teapot_test_support::HANG_GUARD)
         .expect("retried");
     assert_eq!((retry_from, retry_to), (0, 1));
     drain(&writer, &indexer);

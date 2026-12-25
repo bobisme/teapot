@@ -5,7 +5,6 @@ use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
 use std::process::{Command, Output};
-use std::time::Duration;
 
 use serde_json::Value;
 use teapot_testbed::endpoints::orders::OTHER_HELLO;
@@ -15,7 +14,7 @@ use crate::exit_codes::{code, stderr, stdout};
 use crate::interop::{World, json_lines};
 use crate::m6_surface::{Surface, guide_commands, run_line};
 use teapot_test_support::facility::{Facility, has};
-use teapot_test_support::sock::bounded_within;
+use teapot_test_support::sock::bounded;
 
 pub const SURFACE: Surface = Surface {
     bone: "bn-lc16",
@@ -162,7 +161,7 @@ fn config_disables_regular_detection_and_explicit_socks_mode_uses_only_socks() {
     );
     let client =
         TcpStream::connect(engine["listener"].as_str().expect("listener")).expect("connect");
-    let mut client = bounded_within(client, Duration::from_secs(5));
+    let mut client = bounded(client);
     client.write_all(&[5, 1, 0]).expect("greeting");
     client.shutdown(Shutdown::Write).expect("close greeting");
     let mut reply = Vec::new();

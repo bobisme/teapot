@@ -23,7 +23,7 @@ use teapot_test_support::pipe::PipeReader;
 use teapot_testbed::server::Testbed;
 
 use crate::exit_codes::{code, stderr, stdout};
-use teapot_test_support::sock::{Bounded, bounded_within};
+use teapot_test_support::sock::{Bounded, bounded, bounded_within};
 
 /// Hang guard for one wait.
 const GUARD: Duration = Duration::from_secs(45);
@@ -1515,7 +1515,7 @@ fn enforced_tui_role() {
     let listener = TcpListener::bind("10.99.1.1:8080").expect("private origin");
     let origin = std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let mut stream = bounded_within(stream, Duration::from_secs(2));
+            let mut stream = bounded(stream);
             read_head(&mut stream);
             let _ = stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");

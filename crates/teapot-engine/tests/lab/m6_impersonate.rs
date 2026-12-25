@@ -77,7 +77,8 @@ use teapot_store::open::open_read;
 use teapot_store::project::{Acquired, ProjectDir};
 use teapot_store::record::MessageKind;
 use teapot_store::writer::WriterConfig;
-use teapot_test_support::sock::bounded_within;
+use teapot_test_support::HANG_GUARD;
+use teapot_test_support::sock::{bounded, bounded_within};
 use time::OffsetDateTime;
 
 /// The switch is off by default (bn-2s4b); these tests exercise it enabled.
@@ -87,6 +88,11 @@ fn auto_on() -> ChallengeConfig {
         ..ChallengeConfig::default()
     }
 }
+
+/// A product limit that no wait of [`HANG_GUARD`] reaches: the test says that
+/// something else ends the wait, so the limit must not end it first and hide
+/// that it did not (bn-1x3bv).
+const PAST_THE_GUARD: Duration = Duration::from_mins(2);
 
 pub(super) const HOST: &str = "profile.example.test";
 const FIREFOX_UA: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:151.0) Gecko/20100101 Firefox/151.0";
@@ -102,7 +108,7 @@ const REPLAY_TIME: RequestTime = RequestTime {
 /// pass file written just before, longer than [`REPLAY_TIME`]'s 100 ms.
 pub(super) const DORMANT_TIME: RequestTime = RequestTime {
     connect: Duration::from_secs(2),
-    head: Duration::from_secs(30),
+    head: PAST_THE_GUARD,
     body_idle: Duration::from_secs(2),
 };
 
@@ -181,7 +187,7 @@ fn serve_peer(listener: TcpListener) -> (mpsc::Receiver<Vec<u8>>, thread::JoinHa
     let peer = thread::spawn(move || {
         let (stream, address) = listener.accept().expect("one checked connection");
         assert!(address.ip().is_loopback());
-        let mut stream = bounded_within(stream, Duration::from_secs(3));
+        let mut stream = bounded(stream);
         let mut request = Vec::new();
         let mut piece = [0_u8; 1024];
         while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -209,7 +215,7 @@ fn serve_challenge_then_ok(
         ] {
             let (stream, peer_address) = listener.accept().expect("checked connection");
             assert!(peer_address.ip().is_loopback());
-            let mut stream = bounded_within(stream, Duration::from_secs(3));
+            let mut stream = bounded(stream);
             let mut request = Vec::new();
             let mut piece = [0_u8; 1024];
             while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -238,7 +244,7 @@ pub(super) fn serve_responses_and_count(
         for response in responses {
             let (stream, peer_address) = listener.accept().expect("planned connection");
             assert!(peer_address.ip().is_loopback());
-            let mut stream = bounded_within(stream, Duration::from_secs(3));
+            let mut stream = bounded(stream);
             let mut request = Vec::new();
             let mut piece = [0_u8; 1024];
             while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -786,12 +792,8 @@ fn checked_loopback_request_uses_one_resolution_and_the_same_response_pipeline()
         assert!(response.starts_with(b"HTTP/1.1 200"), "{response:?}");
         assert!(response.ends_with(b"\r\n\r\nok"), "{response:?}");
     });
-    let request = String::from_utf8(
-        request_rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("peer request"),
-    )
-    .expect("ASCII request");
+    let request = String::from_utf8(request_rx.recv_timeout(HANG_GUARD).expect("peer request"))
+        .expect("ASCII request");
     assert!(
         request.starts_with("GET /two-phase HTTP/1.1\r\n"),
         "{request}"
@@ -915,7 +917,7 @@ fn first_native_challenge_switches_and_retries_one_job_request_on_loopback() {
         "stored job result carries the notice: {result}"
     );
     let requests = requests_rx
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(HANG_GUARD)
         .expect("two peer requests");
     assert_eq!(requests.len(), 2);
     assert!(requests.iter().all(|request| request.starts_with(b"GET ")));
@@ -932,7 +934,7 @@ fn default_config_challenge_keeps_the_host_native_and_advises_the_switch_command
     let (sent, notices, backend, audits, _) =
         run_challenged_job_request_with(address, "GET", 0, ChallengeConfig::default());
     let requests = requests_rx
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(HANG_GUARD)
         .expect("counted requests");
     peer.join().expect("peer");
 
@@ -984,7 +986,7 @@ fn a_challenge_to_a_browser_without_a_profile_keeps_the_host_native() {
     let (_, notices, backend, audits, _) =
         run_challenged_job_request_as(address, "GET", 0, auto_on(), UNKNOWN_CHROME);
     let requests = requests_rx
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(HANG_GUARD)
         .expect("counted requests");
     peer.join().expect("peer");
 
@@ -1033,7 +1035,7 @@ fn a_challenge_to_contradicting_headers_keeps_the_host_native_and_open() {
         let (_, notices, ended_on, audits, _) =
             run_challenged_job_requests(address, "GET", 0, auto_on(), &clients);
         let requests = requests_rx
-            .recv_timeout(Duration::from_secs(3))
+            .recv_timeout(HANG_GUARD)
             .expect("counted requests");
         peer.join().expect("peer");
 
@@ -1252,7 +1254,7 @@ fn direct_head_challenge_switches_and_retries_exactly_once() {
 
     let (sent, notices, backend, audits, _) = run_challenged_job_request(address, "HEAD", 0);
     let requests = requests_rx
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(HANG_GUARD)
         .expect("counted HEAD requests");
     peer.join().expect("peer");
 
@@ -1282,7 +1284,7 @@ fn backend_switched_challenge_is_counted_before_any_clearance_followup() {
 
     let (sent, notices, backend, audits, counters) = run_challenged_job_request(address, "GET", 0);
     let requests = requests_rx
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(HANG_GUARD)
         .expect("counted requests");
     peer.join().expect("peer");
 
@@ -1312,7 +1314,7 @@ fn state_changing_challenges_switch_and_advise_without_resending_bytes() {
 
         let (sent, notices, backend, audits, _) = run_challenged_job_request(address, method, 0);
         let requests = requests_rx
-            .recv_timeout(Duration::from_secs(3))
+            .recv_timeout(HANG_GUARD)
             .unwrap_or_else(|_| panic!("counted {method} requests"));
         peer.join().expect("peer");
 
@@ -1344,7 +1346,7 @@ fn later_redirect_challenge_switches_and_advise_without_replaying_the_chain() {
 
     let (sent, notices, backend, audits, _) = run_challenged_job_request(address, "GET", 1);
     let requests = requests_rx
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(HANG_GUARD)
         .expect("counted redirect requests");
     peer.join().expect("peer");
 
@@ -1369,7 +1371,7 @@ fn a_non_job_origin_challenge_neither_audits_nor_switches() {
     let peer = thread::spawn(move || {
         let (stream, peer_address) = listener.accept().expect("one checked connection");
         assert!(peer_address.ip().is_loopback());
-        let mut stream = bounded_within(stream, Duration::from_secs(3));
+        let mut stream = bounded(stream);
         let mut request = Vec::new();
         let mut piece = [0_u8; 1024];
         while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -1646,7 +1648,7 @@ fn pass_revocation_after_worker_handoff_cancels_before_peer_connect() {
         "revocation must change the live gate"
     );
     let replayed = result_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(HANG_GUARD)
         .expect("gate cut wins while worker remains paused");
     let hop = replayed.hops.first().expect("one replay hop");
     assert!(matches!(hop.outcome, Outcome::Unknown { .. }), "{hop:?}");
@@ -1717,7 +1719,7 @@ fn authoritative_pass_revocation_before_worker_start_is_dormant_and_zero_peer() 
     );
     pause.release();
     let replayed = result_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(HANG_GUARD)
         .expect("lease cancellation wakes the dormant worker")
         .expect("pre-start revocation has a known-zero stopped hop");
     let hop = replayed.hops.first().expect("one stopped hop");
@@ -2082,7 +2084,7 @@ fn backend_mutation_after_worker_handoff_waits_behind_live_lease() {
         .expect("the still-paused connect ends");
     assert_cut_in_its_connect(sent);
     mutation_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(HANG_GUARD)
         .expect("mutation completes");
     assert_no_peer(&listener);
     pause.release();
@@ -2120,7 +2122,7 @@ fn response_head_releases_clearance_and_backend_mutation_lease_before_slow_body(
     let peer = thread::spawn(move || {
         let (stream, remote) = origin.accept().expect("one checked connection");
         assert!(remote.ip().is_loopback());
-        let stream = bounded_within(stream, Duration::from_secs(3));
+        let stream = bounded(stream);
         let connection = ServerConnection::new(server).expect("server connection");
         let mut tls = StreamOwned::new(connection, stream);
         let mut request = Vec::new();
@@ -2135,7 +2137,7 @@ fn response_head_releases_clearance_and_backend_mutation_lease_before_slow_body(
         tls.flush().expect("flush response head");
         head_tx.send(request).expect("publish response head");
         release_rx
-            .recv_timeout(Duration::from_secs(3))
+            .recv_timeout(HANG_GUARD)
             .expect("release slow response body");
         tls.write_all(b"ok").expect("write response body");
         tls.flush().expect("flush response body");
@@ -2167,7 +2169,7 @@ fn response_head_releases_clearance_and_backend_mutation_lease_before_slow_body(
     let sessions = Sessions::new(clock.clone());
     sessions.bind_listener(inbound.addr(), SessionRef::Anon, ListenerUse::Apply);
     let session_stage = SessionStage::new(sessions).with_clearances(clearances.clone());
-    let settings = ConnSettings::new(Duration::from_secs(2), Duration::from_secs(2));
+    let settings = ConnSettings::new(PAST_THE_GUARD, PAST_THE_GUARD);
     let mut relay = RelayParts::new(Arc::clone(&gate), vec![inbound.addr()]);
     relay.backends = Arc::clone(&backends);
     relay.impersonate = Some(ImpersonateBackend::spawn("chrome-149", &[]).expect("backend"));
@@ -2230,7 +2232,7 @@ fn response_head_releases_clearance_and_backend_mutation_lease_before_slow_body(
     });
 
     let request = head_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(HANG_GUARD)
         .expect("peer published response head");
     assert!(
         request
@@ -2250,7 +2252,7 @@ fn response_head_releases_clearance_and_backend_mutation_lease_before_slow_body(
     });
     assert!(
         mutation_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(HANG_GUARD)
             .expect("response-head evidence releases both mutation barriers"),
         "the exact clearance record was revoked"
     );
@@ -2261,7 +2263,7 @@ fn response_head_releases_clearance_and_backend_mutation_lease_before_slow_body(
 
     release_tx.send(()).expect("release response body");
     let response = result_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(HANG_GUARD)
         .expect("response completes after body release");
     assert!(response.starts_with(b"HTTP/1.1 200"), "{response:?}");
     assert!(response.ends_with(b"\r\n\r\nok"), "{response:?}");
@@ -2293,7 +2295,7 @@ fn finite_clearance_expiry_after_worker_handoff_is_zero_byte_unsent() {
     thread::sleep(Duration::from_millis(300));
 
     let sent = result_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(HANG_GUARD)
         .expect("the exact deadline wakes while checked resolution remains parked");
     let hop = sent.replayed.hops.first().expect("one replay hop");
     assert!(matches!(hop.outcome, Outcome::Unknown { .. }), "{hop:?}");
@@ -2352,7 +2354,7 @@ fn session_job_stop_at_started_barrier_is_unknown_and_never_retried() {
         "the stop snapshot must not publish an exact zero after dispatch won: {stopped:?}"
     );
     let sent = result_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(HANG_GUARD)
         .expect("ticket cut wins while worker remains paused");
     let hop = sent.replayed.hops.first().expect("one replay hop");
     assert!(matches!(hop.outcome, Outcome::Unknown { .. }), "{hop:?}");
@@ -2402,7 +2404,7 @@ fn deadline_after_worker_handoff_is_unknown_and_keeps_the_deadline_tag() {
     });
     pause.wait_until_arrived();
     let replayed = result_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(HANG_GUARD)
         .expect("the deadline wins while the worker stays paused");
     let hop = replayed.hops.first().expect("one replay hop");
     let Outcome::Unknown { reason } = &hop.outcome else {
@@ -2460,7 +2462,7 @@ fn deadline_before_worker_start_is_a_stop_before_the_send() {
     pause.wait_until_arrived();
     // The worker stays at the barrier until the send has ended.
     let result = result_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .expect("the deadline ends the dormant transaction");
     pause.release();
     let Err(teapot_engine::replay::SendError::Stopped(interruption)) = &result else {
@@ -2512,7 +2514,7 @@ fn authoritative_ticket_stop_before_worker_start_is_dormant_and_zero_peer() {
     assert_eq!(stopped.cancelled.len(), 1, "the ticket is stopped now");
     pause.release();
     let replayed = result_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(HANG_GUARD)
         .expect("ticket callback wakes the dormant worker");
     let hop = replayed.hops.first().expect("one replay hop");
     let Outcome::Stopped { interruption } = &hop.outcome else {
@@ -2561,7 +2563,7 @@ fn head_timeout_before_worker_start_is_unsent_not_unknown() {
     pause.wait_until_arrived();
     // The worker stays at the barrier until the engine has given up.
     let result = result_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .expect("the 100 ms head limit ends the dormant transaction");
     pause.release();
     let Err(teapot_engine::replay::SendError::Connect(reason)) = &result else {
@@ -2583,7 +2585,7 @@ fn session_job_logged_out_head_at_response_barrier_is_never_retried() {
     let (request_tx, request_rx) = mpsc::sync_channel(1);
     let peer = thread::spawn(move || {
         let (stream, _) = listener.accept().expect("one checked connection");
-        let mut stream = bounded_within(stream, Duration::from_secs(2));
+        let mut stream = bounded(stream);
         let mut request = Vec::new();
         let mut piece = [0_u8; 1024];
         while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -2644,7 +2646,7 @@ fn session_job_logged_out_head_at_response_barrier_is_never_retried() {
     );
     pause.release();
     let sent = result_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(HANG_GUARD)
         .expect("ticket stop must wake the response-head transaction");
     let hop = sent.replayed.hops.first().expect("one replay hop");
     assert!(matches!(hop.outcome, Outcome::Unknown { .. }), "{hop:?}");
@@ -2664,7 +2666,7 @@ fn session_job_logged_out_head_at_response_barrier_is_never_retried() {
     assert_eq!(sent.replayed.hops.len(), 1, "no retry hop: {sent:?}");
     assert!(
         request_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(HANG_GUARD)
             .expect("peer saw request")
             .starts_with(b"GET /controlled HTTP/1.1\r\n")
     );
@@ -2717,7 +2719,7 @@ fn a_wire_unknown_challenge_is_reported_as_not_cleared() {
         (sent, not_cleared)
     });
     let requests = requests_rx
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(HANG_GUARD)
         .expect("peer request count");
     peer.join().expect("peer");
 
@@ -2742,7 +2744,7 @@ fn response_head_evidence_survives_a_pass_revoke_before_engine_read() {
     let (request_tx, request_rx) = mpsc::sync_channel(1);
     let peer = thread::spawn(move || {
         let (stream, _) = listener.accept().expect("one checked connection");
-        let mut stream = bounded_within(stream, Duration::from_secs(2));
+        let mut stream = bounded(stream);
         let mut request = Vec::new();
         let mut piece = [0_u8; 1024];
         while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -2800,7 +2802,7 @@ fn response_head_evidence_survives_a_pass_revoke_before_engine_read() {
     );
     pause.release();
     let replayed = result_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(HANG_GUARD)
         .expect("pass revoke must wake the response-head transaction");
     let hop = replayed.hops.first().expect("one replay hop");
     assert!(matches!(hop.outcome, Outcome::Unknown { .. }), "{hop:?}");
@@ -2814,7 +2816,7 @@ fn response_head_evidence_survives_a_pass_revoke_before_engine_read() {
     );
     assert!(
         request_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(HANG_GUARD)
             .expect("peer saw request")
             .starts_with(b"GET /controlled HTTP/1.1\r\n")
     );
@@ -2838,7 +2840,7 @@ fn client_disconnect_after_worker_handoff_cancels_before_peer_connect() {
     let mut relay = RelayParts::new(Arc::clone(&gate), vec![inbound.addr()]);
     relay.backends = backend_choice();
     relay.impersonate = Some(backend);
-    let settings = ConnSettings::new(Duration::from_secs(5), Duration::from_secs(5));
+    let settings = ConnSettings::new(PAST_THE_GUARD, PAST_THE_GUARD);
     let ctx = ConnContext::new(clock, Arc::new(resolver), Arc::new(net.clone()), settings)
         .with_relay(relay);
     let disconnect = Arc::new(AtomicBool::new(false));
@@ -2887,7 +2889,7 @@ fn client_disconnect_after_worker_handoff_cancels_before_peer_connect() {
     pause.wait_until_arrived();
     disconnect.store(true, Ordering::Release);
     done_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(HANG_GUARD)
         .expect("client cut wins while worker remains paused");
     assert_no_peer(&listener);
     pause.release();
@@ -2928,7 +2930,7 @@ fn job_stop_after_worker_handoff_has_no_exact_written_state_or_peer_bytes() {
     let (backend, pause) =
         ImpersonateBackend::spawn_wire_paused_for_test("chrome-149").expect("wire-paused backend");
     let backend_hold = Arc::clone(&backend);
-    let settings = ConnSettings::new(Duration::from_secs(2), Duration::from_secs(2));
+    let settings = ConnSettings::new(PAST_THE_GUARD, PAST_THE_GUARD);
     let mut relay = RelayParts::new(Arc::clone(&gate), vec![inbound.addr()]);
     relay.backends = backend_choice();
     relay.impersonate = Some(backend);
@@ -2999,7 +3001,7 @@ fn job_stop_after_worker_handoff_has_no_exact_written_state_or_peer_bytes() {
         "stop before impersonate transport readiness",
     );
     let (response, sent, units) = result_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(HANG_GUARD)
         .expect("stop wakes job relay while worker remains parked");
     assert!(
         response.is_empty(),
@@ -3046,7 +3048,7 @@ fn response_head_flush_proves_action_without_claiming_synthetic_wire_bytes() {
     let (release_tx, release_rx) = mpsc::sync_channel(0);
     let peer = thread::spawn(move || {
         let (stream, _) = listener.accept().expect("one checked connection");
-        let mut stream = bounded_within(stream, Duration::from_secs(3));
+        let mut stream = bounded(stream);
         let mut request = Vec::new();
         let mut piece = [0_u8; 1024];
         while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -3059,7 +3061,7 @@ fn response_head_flush_proves_action_without_claiming_synthetic_wire_bytes() {
             .expect("publish response head");
         request_tx.send(request).expect("publish peer request");
         release_rx
-            .recv_timeout(Duration::from_secs(3))
+            .recv_timeout(HANG_GUARD)
             .expect("release peer body");
     });
 
@@ -3165,9 +3167,7 @@ fn response_head_flush_proves_action_without_claiming_synthetic_wire_bytes() {
 
     assert!(response.starts_with(b"HTTP/1.1 200"), "{response:?}");
     assert_eq!((sent, units), (1, 1), "one job admission was spent");
-    let peer_request = request_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("peer request");
+    let peer_request = request_rx.recv_timeout(HANG_GUARD).expect("peer request");
     assert!(
         record
             .cancelled
@@ -3226,7 +3226,7 @@ fn delayed_response_head_is_unknown_without_invented_sent_bytes() {
     let (release_tx, release_rx) = mpsc::sync_channel(0);
     let peer = thread::spawn(move || {
         let (stream, _) = listener.accept().expect("one dispatched connection");
-        let mut stream = bounded_within(stream, Duration::from_secs(2));
+        let mut stream = bounded(stream);
         let mut request = Vec::new();
         let mut piece = [0_u8; 1024];
         while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -3236,7 +3236,7 @@ fn delayed_response_head_is_unknown_without_invented_sent_bytes() {
         }
         request_tx.send(request).expect("publish request");
         release_rx
-            .recv_timeout(Duration::from_secs(3))
+            .recv_timeout(HANG_GUARD)
             .expect("release delayed peer");
     });
     let clock = LabClock::default().shared();
@@ -3256,7 +3256,7 @@ fn delayed_response_head_is_unknown_without_invented_sent_bytes() {
             .expect("dispatched request has an unknown outcome")
     });
     let wire = request_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(HANG_GUARD)
         .expect("peer saw dispatched request");
     assert!(wire.starts_with(b"GET /controlled HTTP/1.1\r\n"));
     let hop = replayed.hops.first().expect("one replay hop");
@@ -3306,12 +3306,8 @@ fn repeated_header_names_reach_the_peer_in_order() {
             .await
             .expect("repeated headers are sent, not refused")
     });
-    let wire = String::from_utf8(
-        request_rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("peer request"),
-    )
-    .expect("ASCII request");
+    let wire = String::from_utf8(request_rx.recv_timeout(HANG_GUARD).expect("peer request"))
+        .expect("ASCII request");
     peer.join().expect("peer thread");
     let lines: Vec<&str> = wire.split("\r\n").collect();
     let values_of = |name: &str| -> Vec<&str> {
@@ -3335,7 +3331,7 @@ fn session_job_does_not_retry_started_wire_unknown_evidence() {
     let (peer_count_tx, peer_count_rx) = mpsc::sync_channel(1);
     let peer = thread::spawn(move || {
         let (stream, _) = listener.accept().expect("one dispatched connection");
-        let mut stream = bounded_within(stream, Duration::from_secs(2));
+        let mut stream = bounded(stream);
         let mut request = Vec::new();
         let mut piece = [0_u8; 1024];
         while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -3392,9 +3388,7 @@ fn session_job_does_not_retry_started_wire_unknown_evidence() {
     assert!(sent.unknown_retry.is_none(), "{sent:?}");
     assert_eq!(sent.replayed.hops.len(), 1, "no second hop: {sent:?}");
     assert_eq!(
-        peer_count_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("peer count"),
+        peer_count_rx.recv_timeout(HANG_GUARD).expect("peer count"),
         1,
         "wire-unknown Started evidence must not be sent again"
     );
@@ -3408,7 +3402,7 @@ fn logged_out_response_head_with_unknown_body_is_not_retried() {
     let (peer_count_tx, peer_count_rx) = mpsc::sync_channel(1);
     let peer = thread::spawn(move || {
         let (stream, _) = listener.accept().expect("one dispatched connection");
-        let mut stream = bounded_within(stream, Duration::from_secs(2));
+        let mut stream = bounded(stream);
         let mut request = Vec::new();
         let mut piece = [0_u8; 1024];
         while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -3482,9 +3476,7 @@ fn logged_out_response_head_with_unknown_body_is_not_retried() {
     assert!(sent.relogin.is_none(), "{sent:?}");
     assert_eq!(sent.replayed.hops.len(), 1, "no second hop: {sent:?}");
     assert_eq!(
-        peer_count_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("peer count"),
+        peer_count_rx.recv_timeout(HANG_GUARD).expect("peer count"),
         1,
         "wire-unknown ResponseHead evidence must not enter retry or relogin"
     );
@@ -3498,7 +3490,7 @@ fn complete_logged_out_impersonate_response_still_enters_relogin_policy() {
     let (peer_count_tx, peer_count_rx) = mpsc::sync_channel(1);
     let peer = thread::spawn(move || {
         let (stream, _) = listener.accept().expect("one dispatched connection");
-        let mut stream = bounded_within(stream, Duration::from_secs(2));
+        let mut stream = bounded(stream);
         let mut request = Vec::new();
         let mut piece = [0_u8; 1024];
         while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -3549,9 +3541,7 @@ fn complete_logged_out_impersonate_response_still_enters_relogin_policy() {
     assert_eq!(relogin.not_retried.as_deref(), Some("no-login"));
     assert_eq!(sent.replayed.hops.len(), 1, "{sent:?}");
     assert_eq!(
-        peer_count_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("peer count"),
+        peer_count_rx.recv_timeout(HANG_GUARD).expect("peer count"),
         1,
         "no-login policy does not resend the complete logged-out response"
     );
@@ -3567,9 +3557,6 @@ enum BehindHeld {
     /// It waits for a turn, and the job's stop ends it.
     JobStop,
 }
-
-/// How long a test waits for what its controls have already decided.
-const HANG_GUARD: Duration = Duration::from_secs(30);
 
 #[allow(
     clippy::too_many_lines,
@@ -4215,7 +4202,7 @@ fn check_gate_cut(cut: GateCut, warm: bool, reopen: bool) {
         pause.release();
     }
     let sent = done_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .expect("the gated dispatch ends");
     assert_ne!(
         sent,

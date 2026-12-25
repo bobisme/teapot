@@ -930,7 +930,7 @@ fn an_engine_starting_inside_the_grace_is_found() {
     };
     let probe = || Ok::<_, std::io::Error>(Some(holder.clone()));
     let config = DiscoveryConfig {
-        start_grace: Duration::from_secs(5),
+        start_grace: teapot_test_support::HANG_GUARD,
         ..fast()
     };
     let found = discover(&f.paths, &key(PROJECT), ClientKind::Cli, probe, &config).expect("found");
