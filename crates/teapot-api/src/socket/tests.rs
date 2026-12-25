@@ -12,7 +12,7 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex, PoisonError};
 use std::task::{Poll, Waker};
 use std::thread::JoinHandle;
@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use asupersync::Cx;
 use asupersync::runtime::RuntimeBuilder;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -49,6 +50,12 @@ use crate::registry::{
 /// What the handlers share: whether a hanging command was cancelled.
 #[derive(Default)]
 struct Ctx {
+    /// Bytes of the answer of `proxy.status`.
+    status_bytes: AtomicUsize,
+    /// `stop` waits for `release`.
+    hold_stop: AtomicBool,
+    /// Stops that had their effect.
+    stops: AtomicUsize,
     cancelled: AtomicBool,
     started: AtomicBool,
     /// Ends a `test.tail --wait`, as the closed event bus ends `flows tail`.
@@ -166,11 +173,55 @@ impl Handler<Ctx> for Wipe {
     }
 }
 
+/// A command of [`super::server::RESERVED_COMMANDS`], with an answer of
+/// `Ctx::status_bytes`.
+struct Status;
+
+impl Command for Status {
+    type Args = NoArgs;
+    type Output = String;
+    const SPEC: CommandSpec = CommandSpec::new("proxy.status", "Say it runs", "status")
+        .examples(&[Example::new("Status", "teapot proxy status")])
+        .workflow(&[Example::new("Status", "teapot proxy status --json")]);
+}
+
+impl Handler<Ctx> for Status {
+    async fn run(ctx: &Ctx, _args: NoArgs) -> Result<Reply<String>, CommandError> {
+        Ok(Reply::new(
+            "x".repeat(ctx.status_bytes.load(Ordering::SeqCst)),
+        ))
+    }
+}
+
+/// Another: it counts itself, after the test's release if `Ctx::hold_stop`.
+struct Halt;
+
+impl Command for Halt {
+    type Args = NoArgs;
+    type Output = bool;
+    const SPEC: CommandSpec = CommandSpec::new("stop", "Halt", "stop")
+        .examples(&[Example::new("Stop", "teapot stop")])
+        .workflow(&[Example::new("Stop", "teapot stop --json")]);
+}
+
+impl Handler<Ctx> for Halt {
+    async fn run(ctx: &Ctx, _args: NoArgs) -> Result<Reply<bool>, CommandError> {
+        if ctx.hold_stop.load(Ordering::SeqCst) {
+            ctx.started.store(true, Ordering::SeqCst);
+            ctx.release.wait().await;
+        }
+        ctx.stops.fetch_add(1, Ordering::SeqCst);
+        Ok(Reply::new(true))
+    }
+}
+
 fn registry() -> Registry<Ctx> {
     let mut r = Registry::new();
     r.register::<Echo>().expect("echo");
     r.register_streaming::<Tail>().expect("tail");
     r.register::<Wipe>().expect("wipe");
+    r.register::<Status>().expect("status");
+    r.register::<Halt>().expect("stop");
     r
 }
 
@@ -832,9 +883,204 @@ fn idle_and_connection_limits() {
         "the closed connections' places were given back before they closed"
     );
     let mut second = Raw::open(f.paths.socket());
+    second.hello();
+    second.request(1, "test.echo", json!({"text": "x"}), Confirmation::None);
     assert_eq!(error_reason(second.recv()), reason::TOO_MANY_CONNECTIONS);
     first.request(1, "test.echo", json!({"text": "x"}), Confirmation::None);
     assert!(matches!(first.recv(), Some(ServerFrame::Done { .. })));
+    drop(engine);
+}
+
+/// bn-qf6gq: with every connection taken, a reserved command is served, once
+/// a connection; anything else is refused; and connections that take the
+/// reserved places and say nothing are pushed out by the ones that follow.
+#[test]
+fn a_reserved_command_is_served_past_the_limit_whoever_holds_the_places() {
+    let f = fixture(PROJECT);
+    let config = ServerConfig {
+        max_connections: 2,
+        reserved_connections: 2,
+        // Long: only being pushed out frees a silent connection's place here.
+        reserved_timeout: Duration::from_secs(600),
+        handshake_timeout: Duration::from_secs(600),
+        ..ServerConfig::default()
+    };
+    let engine = Engine::start(&f.paths, PROJECT, "inst-1", config);
+    let mut held = [Raw::open(f.paths.socket()), Raw::open(f.paths.socket())];
+    for raw in &mut held {
+        assert!(matches!(raw.hello(), ServerFrame::Welcome(_)));
+    }
+    let status = || {
+        let mut raw = Raw::open(f.paths.socket());
+        assert!(matches!(raw.hello(), ServerFrame::Welcome(_)));
+        // Two in one write: a reserved place is for one request, so the
+        // second is not read.
+        let request = |id| {
+            let frame = ClientFrame::Request(RequestFrame {
+                id,
+                command: "proxy.status".into(),
+                args: json!({}),
+                confirmation: Confirmation::None,
+            });
+            encode(&frame, MAX_CLIENT_FRAME).expect("encode")
+        };
+        raw.stream.restart();
+        raw.stream
+            .write_all(&[request(7), request(8)].concat())
+            .expect("write");
+        assert!(
+            matches!(raw.recv(), Some(ServerFrame::Done { id: 7, .. })),
+            "a reserved command is served"
+        );
+        assert!(raw.recv().is_none(), "once a connection");
+    };
+    status();
+    let mut other = Raw::open(f.paths.socket());
+    other.hello();
+    other.request(1, "test.echo", json!({"text": "x"}), Confirmation::None);
+    assert_eq!(error_reason(other.recv()), reason::TOO_MANY_CONNECTIONS);
+
+    // Many more than the places, half of them past their hello. None is
+    // closed by its client.
+    let mut silent: Vec<Raw> = (0..12)
+        .map(|n| {
+            let mut raw = Raw::open(f.paths.socket());
+            if n % 2 == 0 {
+                raw.hello();
+            }
+            raw
+        })
+        .collect();
+    status();
+    assert_eq!(
+        error_reason(silent[0].recv()),
+        reason::TOO_MANY_CONNECTIONS,
+        "the first silent one was pushed out"
+    );
+    // The connections within the limit never noticed.
+    held[0].request(1, "test.echo", json!({"text": "x"}), Confirmation::None);
+    assert!(matches!(held[0].recv(), Some(ServerFrame::Done { .. })));
+    // A reserved connection is waited for at the engine's end as any other.
+    let report = engine.shut_down().expect("serves");
+    assert_eq!(report.cut_off, 0);
+}
+
+/// More than a socket holds unread.
+const MUCH: usize = 8 << 20;
+
+/// `n` clients in a reserved place that ask for much and never read it.
+fn unread(f: &Fixture, engine: &Engine, n: usize) -> Vec<Raw> {
+    engine.ctx.status_bytes.store(MUCH, Ordering::SeqCst);
+    (0..n)
+        .map(|_| {
+            let mut raw = Raw::open(f.paths.socket());
+            raw.hello();
+            raw.request(1, "proxy.status", json!({}), Confirmation::None);
+            // The reply has begun: the engine is in its write.
+            assert_ne!(raw.reader.fill_buf().expect("a reply").len(), 0);
+            raw
+        })
+        .collect()
+}
+
+/// Review cr-22ae79, th-2vixil: a reply that nobody reads holds no place, and
+/// a stop gets through however many there are.
+#[test]
+fn a_reply_that_is_not_read_does_not_keep_a_stop_out() {
+    let f = fixture(PROJECT);
+    let config = ServerConfig {
+        max_connections: 0,
+        reserved_connections: 2,
+        // Long: only being pushed out frees a place here.
+        reserved_timeout: Duration::from_secs(600),
+        write_timeout: Duration::from_secs(600),
+        ..ServerConfig::default()
+    };
+    let engine = Engine::start(&f.paths, PROJECT, "inst-1", config);
+    let _unread = unread(&f, &engine, 9);
+    for n in 1..=5 {
+        let mut raw = Raw::open(f.paths.socket());
+        raw.hello();
+        raw.request(1, "stop", json!({}), Confirmation::None);
+        assert!(matches!(raw.recv(), Some(ServerFrame::Done { .. })));
+        assert_eq!(engine.ctx.stops.load(Ordering::SeqCst), n);
+    }
+    let report = engine.shut_down().expect("serves");
+    assert!(report.cut_off <= 2, "{report:?}");
+}
+
+/// The time of a reserved place is for the reply too.
+#[test]
+fn a_reply_that_is_not_read_ends_with_the_time_of_its_place() {
+    let f = fixture(PROJECT);
+    let config = ServerConfig {
+        max_connections: 0,
+        reserved_timeout: Duration::from_secs(1),
+        write_timeout: Duration::from_secs(600),
+        ..ServerConfig::default()
+    };
+    let engine = Engine::start(&f.paths, PROJECT, "inst-1", config);
+    let mut raw = unread(&f, &engine, 1).remove(0);
+    // It is closed by the engine, with most of the reply never written. A
+    // poll for the hangup reads nothing, which would let the write go on.
+    let mut hangup = [PollFd::new(&*raw.stream, PollFlags::empty())];
+    let within = Timespec {
+        tv_sec: 30,
+        tv_nsec: 0,
+    };
+    assert_eq!(poll(&mut hangup, Some(&within)), Ok(1), "it was not closed");
+    let mut got = Vec::new();
+    raw.stream.restart();
+    raw.reader.read_to_end(&mut got).expect("the rest");
+    assert!(got.len() < MUCH, "{}", got.len());
+    drop(engine);
+}
+
+/// A stop that runs has its effect, though its place is needed meanwhile.
+#[test]
+fn a_stop_that_runs_is_not_cut_before_its_effect() {
+    let f = fixture(PROJECT);
+    let config = ServerConfig {
+        max_connections: 0,
+        reserved_connections: 1,
+        reserved_timeout: Duration::from_millis(500),
+        ..ServerConfig::default()
+    };
+    let engine = Engine::start(&f.paths, PROJECT, "inst-1", config);
+    engine.ctx.hold_stop.store(true, Ordering::SeqCst);
+    let mut stop = Raw::open(f.paths.socket());
+    stop.hello();
+    stop.request(1, "stop", json!({}), Confirmation::None);
+    wait_for(&engine.ctx.started, "the stop runs");
+    // Another connection wants the place and is served beside it, until its
+    // own time, the same as the stop's, is over.
+    let mut other = Raw::open(f.paths.socket());
+    other.hello();
+    assert_eq!(error_reason(other.recv()), reason::TOO_MANY_CONNECTIONS);
+    assert_eq!(engine.ctx.stops.load(Ordering::SeqCst), 0);
+    engine.ctx.release.fire();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while engine.ctx.stops.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "the stop was cut");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(engine);
+}
+
+/// A silent connection in a reserved place is closed in time by itself.
+#[test]
+fn a_reserved_place_is_given_back_after_its_time() {
+    let f = fixture(PROJECT);
+    let config = ServerConfig {
+        max_connections: 0,
+        reserved_timeout: Duration::from_millis(50),
+        ..ServerConfig::default()
+    };
+    let engine = Engine::start(&f.paths, PROJECT, "inst-1", config);
+    let mut raw = Raw::open(f.paths.socket());
+    raw.hello();
+    assert_eq!(error_reason(raw.recv()), reason::TOO_MANY_CONNECTIONS);
+    assert!(raw.recv().is_none());
     drop(engine);
 }
 

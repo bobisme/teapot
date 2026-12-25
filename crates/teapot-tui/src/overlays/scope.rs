@@ -104,6 +104,9 @@ pub type RetryFn = Box<dyn FnOnce(&mut App) -> Cmd<Msg> + Send>;
 struct Shared {
     /// The scope as the last `scope.list` showed it.
     rows: Vec<ScopeRow>,
+    /// [`SHOW`] waits for its `scope.list`: the list opens with that answer,
+    /// however often it is asked for meanwhile (bn-qf6gq).
+    opening: bool,
     /// A confirmed change, until [`apply`] takes it.
     picked: Option<Pick>,
     /// The last operation number given to an add.
@@ -705,6 +708,7 @@ pub(crate) fn on_done(app: &mut App, done: &CommandDone) -> Cmd<Msg> {
             Cmd::None
         }
         SHOW => {
+            app.scope.lock().opening = false;
             if take_list(app, done) {
                 let list = ScopeList::new(app.scope.clone());
                 app.open(list);
@@ -856,6 +860,9 @@ impl Modal<Msg> for ScopeList {
 
 /// `s`: lists the scope. The list opens when `scope.list` answers.
 pub fn open(app: &mut App) -> Cmd<Msg> {
+    if std::mem::replace(&mut app.scope.lock().opening, true) {
+        return Cmd::None;
+    }
     Cmd::Batch(vec![
         actions::run_call(app, SHOW, list_call()),
         // bn-11e7: the suggestions are read again when the dialog opens.

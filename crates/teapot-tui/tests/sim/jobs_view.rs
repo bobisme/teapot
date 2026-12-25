@@ -51,7 +51,7 @@ use teapot_tui::render_backend::{
 use teapot_tui::views::View;
 use teapot_tui::views::jobs::{MAX_CELL_CHARS, PAGE, Pane, WINDOW};
 
-use super::support::{LARGE, SMALL, assert_snapshot, done, noise_count_reply};
+use super::support::{Held, LARGE, SMALL, assert_snapshot, done, noise_count_reply};
 
 /// The marker a fixture carries in fields the view must never draw.
 const MARKER: &str = "marker-credential-5e1a";
@@ -1071,6 +1071,34 @@ fn the_grid_sorts_by_length_because_the_command_sorts_it() {
         "{}",
         status(&sim)
     );
+}
+
+/// bn-qf6gq: as the lists (`one_read`): one read of the rows at a time, and
+/// one more with the last order.
+#[test]
+fn the_order_of_the_fuzz_rows_is_asked_for_once_more_however_often_it_changes() {
+    let fake = Fake::default();
+    shop(&fake);
+    let (mut sim, _feed) = opened(&fake);
+    key(&mut sim, KeyCode::Tab);
+    sim.key(Key::char('l'));
+    let before = fake.calls("fuzz.results").len();
+    let mut held = Held::new(&mut sim);
+    for _ in 0..41 {
+        held.key(Key::char('s'));
+        assert_eq!(held.in_flight(), 1);
+    }
+    held.answer();
+    assert_eq!(held.in_flight(), 1);
+    held.answer();
+    assert_eq!(held.in_flight(), 0);
+    let calls = fake.calls("fuzz.results");
+    assert_eq!(calls.len(), before + 2);
+    let (sort, desc) = sim.model().jobs().fuzz_order();
+    let last = &calls[calls.len() - 1].args;
+    assert_eq!(last["sort"], serde_json::to_value(sort).expect("sort"));
+    assert_eq!(last["desc"].as_bool().unwrap_or(false), desc);
+    assert_eq!(sim.model().jobs().fuzz_total(), 3, "the rows are shown");
 }
 
 #[test]

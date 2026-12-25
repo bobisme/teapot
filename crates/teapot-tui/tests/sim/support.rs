@@ -15,9 +15,10 @@ use std::sync::{Arc, Mutex};
 use teapot_api::registry::{ArgClass, CommandLine};
 
 use teapot_api::registry::{CommandError, Envelope, Exit, ItemSink};
-use teapot_tui::app::App;
 use teapot_tui::app::client::{Call, CommandClient, SharedClient};
-use teapot_tui::render_backend::{LogBuffer, Screen, Simulator};
+use teapot_tui::app::{App, Msg};
+use teapot_tui::render_backend::program::Model as _;
+use teapot_tui::render_backend::{Cmd, Event, Key, LogBuffer, Screen, Simulator};
 
 /// The large screen (plan 10.1's layout).
 pub const LARGE: (u16, u16) = (160, 48);
@@ -293,5 +294,52 @@ pub fn assert_box_closed(screen: &Screen, title: &str, what: &str) {
             "{what}: row {y} breaks the border:\n{}",
             screen.text()
         );
+    }
+}
+
+/// An app whose tasks are held: a key's reads are in flight until
+/// [`Held::answer`] runs them. The simulator runs a task at once.
+pub struct Held<'a> {
+    app: &'a mut App,
+    in_flight: Vec<Box<dyn FnOnce() -> Msg + Send>>,
+}
+
+impl<'a> Held<'a> {
+    pub fn new(sim: &'a mut Simulator<App>) -> Self {
+        Self {
+            app: sim.model_mut(),
+            in_flight: Vec::new(),
+        }
+    }
+
+    pub fn key(&mut self, key: Key) {
+        self.update(Msg::Event(Event::Key(key)));
+    }
+
+    /// The tasks that run now.
+    pub fn in_flight(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    /// Ends every task that runs now; what their answers start is in flight.
+    pub fn answer(&mut self) {
+        for task in std::mem::take(&mut self.in_flight) {
+            let msg = task();
+            self.update(msg);
+        }
+    }
+
+    fn update(&mut self, msg: Msg) {
+        let cmd = self.app.update(msg);
+        self.take(cmd);
+    }
+
+    fn take(&mut self, cmd: Cmd<Msg>) {
+        match cmd {
+            Cmd::Msg(msg) => self.update(msg),
+            Cmd::Batch(cmds) => cmds.into_iter().for_each(|cmd| self.take(cmd)),
+            Cmd::Task(task) => self.in_flight.push(task),
+            Cmd::None | Cmd::Quit | Cmd::Tick(_) => {}
+        }
     }
 }

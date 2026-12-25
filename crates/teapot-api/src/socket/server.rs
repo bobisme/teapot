@@ -30,6 +30,22 @@
 //! bounded queue and are dropped, with a `gap` frame, when the client falls
 //! behind. A bad frame closes that connection only.
 //!
+//! # Stop always gets through (bn-qf6gq)
+//!
+//! What a connection is for is known only from its request. So a connection
+//! past `max_connections` is not refused at once: it takes one of
+//! [`ServerConfig::reserved_connections`] places, may say hello and send one
+//! request within [`ServerConfig::reserved_timeout`], and is served only when
+//! that is one of [`RESERVED_COMMANDS`]. Its reply is within the same time,
+//! read or not. Then it is
+//! closed. Any other request is refused `too-many-connections`.
+//!
+//! No process can keep the reserved places: when all of them are taken, the
+//! next connection pushes one out, the oldest of the process that
+//! has the most (by the pid the kernel gives). A process that holds them, or
+//! opens connections without end, so takes them from itself. Under playpen
+//! every host process has pid 0 here: then the oldest of all goes.
+//!
 //! # Shutdown (bn-e4pn)
 //!
 //! When `shutdown` completes the server drains before it closes:
@@ -84,13 +100,18 @@ use time::OffsetDateTime;
 use super::dir::{SocketDirError, SocketFile, SocketPaths, check_peer, own_uid, socket_file};
 use super::handshake::{EngineIdentity, accept_hello};
 use super::protocol::{
-    ClientFrame, FrameDecoder, FrameError, MAX_CLIENT_FRAME, MAX_SERVER_FRAME, ServerFrame, decode,
-    encode, reason,
+    ClientFrame, FrameDecoder, FrameError, Hello, MAX_CLIENT_FRAME, MAX_SERVER_FRAME, RequestFrame,
+    ServerFrame, decode, encode, reason,
 };
 use crate::registry::{
     Client, ClientKind, CommandError, CommandLine, Confirmation, ErrorClass, Failure, ItemSink,
     Registry, Request, StreamClosed,
 };
+
+/// The commands served past [`ServerConfig::max_connections`] (module docs,
+/// "Stop always gets through"). Each has its effect at once and keeps
+/// nothing.
+pub const RESERVED_COMMANDS: [&str; 3] = ["stop", "proxy.stop", "proxy.status"];
 
 /// The engine's UTC clock (`teapot-engine`'s `SharedClock`), used to stamp
 /// each request as it is accepted.
@@ -100,8 +121,13 @@ pub type UtcNow = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
     /// Connections served at once; more are answered with
-    /// `too-many-connections` and closed.
+    /// `too-many-connections` and closed, but for [`RESERVED_COMMANDS`].
     pub max_connections: usize,
+    /// Connections past them that may wait to send one of
+    /// [`RESERVED_COMMANDS`].
+    pub reserved_connections: usize,
+    /// Time from accept to the end of the reply to that request.
+    pub reserved_timeout: Duration,
     /// Time from accept to the hello.
     pub handshake_timeout: Duration,
     /// Time a connection may sit with no request running.
@@ -135,6 +161,8 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             max_connections: 64,
+            reserved_connections: 8,
+            reserved_timeout: Duration::from_secs(5),
             handshake_timeout: Duration::from_secs(5),
             idle_timeout: Duration::from_secs(300),
             write_timeout: Duration::from_secs(30),
@@ -386,7 +414,12 @@ impl ControlServer {
                 // Say nothing to a stranger; just close.
                 continue;
             }
-            let Some(slot) = Slot::take(&shared.conns, shared.config.max_connections) else {
+            let conns = &shared.conns;
+            let slot = match Slot::take(conns, shared.config.max_connections) {
+                Some(slot) => Some(slot),
+                None => reserve(cx, conns, shared.config.reserved_connections, pid).await,
+            };
+            let Some(slot) = slot else {
                 refuse_busy(&stream);
                 continue;
             };
@@ -499,11 +532,14 @@ fn is_transient_accept_error(e: &io::Error) -> bool {
 
 /// Tells a client over the connection limit why, without waiting.
 fn refuse_busy(stream: &UnixStream) {
-    let error = CommandError::system(
+    refuse(stream, &busy_error());
+}
+
+fn busy_error() -> CommandError {
+    CommandError::system(
         reason::TOO_MANY_CONNECTIONS,
         "the engine already serves its maximum number of control connections",
-    );
-    refuse(stream, &error);
+    )
 }
 
 /// Sends `error` to a client just accepted and lets the stream close,
@@ -531,21 +567,82 @@ struct Shared<C> {
 }
 
 /// The open connections: how many, and a notice each time one closes (the
-/// drain waits for none).
+/// drain waits for none) or is pushed out of a reserved place.
 #[derive(Default)]
 struct Connections {
     open: AtomicUsize,
+    reserved: Mutex<Reserved>,
     changed: Notify,
 }
 
-impl Connections {
-    fn open(&self) -> usize {
-        self.open.load(Ordering::Acquire)
+/// The connections past `max_connections`.
+#[derive(Default)]
+struct Reserved {
+    open: usize,
+    /// The number of the last one.
+    last: u64,
+    /// Those that can be pushed out, oldest first: number and pid.
+    waiting: Vec<(u64, u32)>,
+    /// Those whose stop runs now: they are left alone until it has its
+    /// effect, and wait again for their reply.
+    acting: Vec<(u64, u32)>,
+}
+
+impl Reserved {
+    /// The process with the most waiting connections; of two with as many,
+    /// the one that has waited longer.
+    fn greediest(&self) -> Option<u32> {
+        let held = |pid: u32| self.waiting.iter().filter(|w| w.1 == pid).count();
+        let pids = self.waiting.iter().rev().map(|w| w.1);
+        pids.max_by_key(|pid| held(*pid))
+    }
+
+    fn leave(&mut self, number: u64) {
+        self.waiting.retain(|w| w.0 != number);
+        self.acting.retain(|w| w.0 != number);
+    }
+
+    /// Moves connection `number` out of the reach of a push, or back.
+    fn act(&mut self, number: u64, begins: bool) {
+        let (from, to) = if begins {
+            (&mut self.waiting, &mut self.acting)
+        } else {
+            (&mut self.acting, &mut self.waiting)
+        };
+        if let Some(at) = from.iter().position(|w| w.0 == number) {
+            to.push(from.remove(at));
+            to.sort_unstable();
+        }
     }
 }
 
-/// One of the `max_connections` places; given back on drop.
-struct Slot(Arc<Connections>);
+impl Connections {
+    fn reserved(&self) -> std::sync::MutexGuard<'_, Reserved> {
+        self.reserved.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn open(&self) -> usize {
+        self.open.load(Ordering::Acquire) + self.reserved().open
+    }
+
+    fn pushed_out(&self, number: u64) -> bool {
+        let reserved = self.reserved();
+        !(reserved.waiting.iter())
+            .chain(&reserved.acting)
+            .any(|w| w.0 == number)
+    }
+
+    fn acts(&self, number: u64) -> bool {
+        self.reserved().acting.iter().any(|w| w.0 == number)
+    }
+}
+
+/// One of the `max_connections` places, or a reserved one with its number;
+/// given back on drop.
+struct Slot {
+    conns: Arc<Connections>,
+    reserved: Option<u64>,
+}
 
 impl Slot {
     fn take(conns: &Arc<Connections>, max: usize) -> Option<Self> {
@@ -555,14 +652,75 @@ impl Slot {
                 (n < max).then_some(n + 1)
             })
             .ok()?;
-        Some(Self(Arc::clone(conns)))
+        Some(Self {
+            conns: Arc::clone(conns),
+            reserved: None,
+        })
     }
+
+    /// A reserved place for a connection of process `pid`. When `places` wait
+    /// already, one is pushed out (module docs). It needs a moment to close,
+    /// so twice the places can be open; past that there is none.
+    fn reserve(conns: &Arc<Connections>, places: usize, pid: u32) -> Option<Self> {
+        let mut reserved = conns.reserved();
+        if reserved.open >= places.saturating_mul(2) {
+            return None;
+        }
+        let greediest = reserved.greediest();
+        if reserved.waiting.len() + reserved.acting.len() >= places
+            && let Some(oldest) = (reserved.waiting.iter()).position(|w| Some(w.1) == greediest)
+        {
+            reserved.waiting.remove(oldest);
+        }
+        reserved.open += 1;
+        reserved.last += 1;
+        let number = reserved.last;
+        reserved.waiting.push((number, pid));
+        drop(reserved);
+        conns.changed.notify_waiters();
+        Some(Self {
+            conns: Arc::clone(conns),
+            reserved: Some(number),
+        })
+    }
+}
+
+/// How long the accept loop waits for a reserved connection to close.
+const RESERVED_ROOM_WAIT: Duration = Duration::from_millis(250);
+
+/// [`Slot::reserve`], waiting a moment for room. Those pushed out close at once
+/// ([`until_pushed_out`]), so a process that opens connections without end is slowed
+/// to that pace and nobody is refused for it.
+async fn reserve(cx: &Cx, conns: &Arc<Connections>, places: usize, pid: u32) -> Option<Slot> {
+    if places == 0 {
+        return None;
+    }
+    if let Some(slot) = Slot::reserve(conns, places, pid) {
+        return Some(slot);
+    }
+    let mut late = pin!(asupersync::time::sleep(cx.now(), RESERVED_ROOM_WAIT));
+    let mut room =
+        pin!((conns.changed).wait_until(|| conns.reserved().open < places.saturating_mul(2)));
+    poll_fn(|tcx| {
+        if room.as_mut().poll(tcx).is_ready() {
+            return Poll::Ready(());
+        }
+        late.as_mut().poll(tcx)
+    })
+    .await;
+    Slot::reserve(conns, places, pid)
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.open.fetch_sub(1, Ordering::AcqRel);
-        self.0.changed.notify_waiters();
+        if let Some(number) = self.reserved {
+            let mut reserved = self.conns.reserved();
+            reserved.leave(number);
+            reserved.open -= 1;
+        } else {
+            self.conns.open.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.conns.changed.notify_waiters();
     }
 }
 
@@ -590,11 +748,7 @@ struct Conn<R, W> {
 
 /// Reads the hello, answers with the welcome, and checks the hello. `None`
 /// when the connection ended or was refused (the refusal already sent).
-async fn handshake<C, R, W>(
-    cx: &Cx,
-    conn: &mut Conn<R, W>,
-    shared: &Shared<C>,
-) -> Option<crate::socket::protocol::Hello>
+async fn handshake<C, R, W>(cx: &Cx, conn: &mut Conn<R, W>, shared: &Shared<C>) -> Option<Hello>
 where
     C: Send + Sync + 'static,
     R: AsyncRead + Unpin + Send,
@@ -643,8 +797,96 @@ where
     Some(hello)
 }
 
+/// Reads the next request. `None` when the connection ended or was refused
+/// (the refusal already sent).
+async fn next_request<R, W>(
+    cx: &Cx,
+    conn: &mut Conn<R, W>,
+    config: &ServerConfig,
+) -> Option<RequestFrame>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    let frame = read_frame(
+        cx,
+        (&mut conn.rd, &mut conn.stopping),
+        &mut conn.decoder,
+        &mut conn.scratch,
+        config.idle_timeout,
+    )
+    .await;
+    let frame = match frame {
+        Ok(frame) => frame,
+        Err(end) => {
+            close_with(cx, &mut conn.wr, config, None, end).await;
+            return None;
+        }
+    };
+    let error = match decode::<ClientFrame>(&frame, MAX_CLIENT_FRAME) {
+        Ok(ClientFrame::Request(r)) => return Some(r),
+        Ok(ClientFrame::Hello(_)) => CommandError::usage(
+            reason::HANDSHAKE_EXPECTED,
+            "a hello may be sent only once, as the first frame",
+        ),
+        Err(e) => e.to_command_error(),
+    };
+    send_error(cx, &mut conn.wr, config, None, &error).await;
+    None
+}
+
+/// The handshake and the one request of the connection that holds reserved
+/// place `number`, if it is one of [`RESERVED_COMMANDS`] and comes
+/// before the time is over or newer connections need the place.
+async fn reserved_request<C, R, W>(
+    cx: &Cx,
+    conn: &mut Conn<R, W>,
+    shared: &Shared<C>,
+    (number, began): (u64, asupersync::types::Time),
+) -> Option<(Hello, RequestFrame)>
+where
+    C: Send + Sync + 'static,
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    let config = &shared.config;
+    let within = config.reserved_timeout.min(config.handshake_timeout);
+    let came = {
+        let mut request = Box::pin(async {
+            let hello = handshake(cx, conn, shared).await?;
+            let request = next_request(cx, conn, config).await?;
+            Some((hello, request))
+        });
+        let mut late = pin!(asupersync::time::sleep(began, within));
+        let mut pushed_out =
+            pin!((shared.conns.changed).wait_until(|| shared.conns.pushed_out(number)));
+        poll_fn(|tcx| {
+            if late.as_mut().poll(tcx).is_ready() {
+                return Poll::Ready(None);
+            }
+            if let Poll::Ready(came) = request.as_mut().poll(tcx) {
+                return Poll::Ready(Some(came));
+            }
+            pushed_out.as_mut().poll(tcx).map(|()| None)
+        })
+        .await
+    };
+    let refused = match came {
+        Some(None) => return None,
+        Some(Some((hello, request))) => {
+            if RESERVED_COMMANDS.contains(&request.command.as_str()) {
+                return Some((hello, request));
+            }
+            Some(request.id)
+        }
+        None => None,
+    };
+    send_error(cx, &mut conn.wr, config, refused, &busy_error()).await;
+    None
+}
+
 /// Serves one accepted connection, holding its place among the
-/// `max_connections`.
+/// `max_connections` (or the reserved ones).
 ///
 /// bn-1upi: the place is given back *before* the socket closes. A client
 /// sees the close (end of stream after an `idle-timeout` frame, say) only
@@ -669,66 +911,90 @@ async fn serve_connection<C: Send + Sync + 'static>(
         scratch: vec![0u8; READ_CHUNK],
         stopping: shared.stopping.subscribe(),
     };
-    Box::pin(serve_conn(cx, &mut conn, shared, conn_no, peer_pid)).await;
+    let reserved = slot.reserved.map(|number| (number, cx.now()));
+    let served = Box::pin(serve_conn(
+        cx, &mut conn, shared, reserved, conn_no, peer_pid,
+    ));
+    match reserved {
+        None => served.await,
+        Some(reserved) => until_pushed_out(shared, reserved, served).await,
+    }
     drop(slot);
     drop(conn);
 }
 
-/// The handshake, then requests until the connection ends. Leaves closing
+/// Serves the connection that holds a reserved place until it ends, its time
+/// is over or newer connections need the place. Then it is dropped wherever it
+/// is, also in the middle of a write to a client that does not read: only a
+/// stop that runs is left to have its effect.
+async fn until_pushed_out<C: Send + Sync + 'static>(
+    shared: &Shared<C>,
+    (number, began): (u64, asupersync::types::Time),
+    mut served: Pin<Box<impl Future<Output = ()> + Send>>,
+) {
+    let mut late = pin!(asupersync::time::sleep(
+        began,
+        shared.config.reserved_timeout
+    ));
+    let mut pushed_out =
+        pin!((shared.conns.changed).wait_until(|| shared.conns.pushed_out(number)));
+    let mut over = false;
+    poll_fn(|tcx| {
+        loop {
+            if served.as_mut().poll(tcx).is_ready() {
+                return Poll::Ready(());
+            }
+            if over {
+                // It had its chance to say that it was pushed out.
+                return if shared.conns.acts(number) {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                };
+            }
+            over = late.as_mut().poll(tcx).is_ready() || pushed_out.as_mut().poll(tcx).is_ready();
+            if !over {
+                return Poll::Pending;
+            }
+        }
+    })
+    .await;
+}
+
+/// The handshake, then requests until the connection ends (one request in a
+/// reserved place). Leaves closing
 /// the socket to the caller ([`serve_connection`]).
 async fn serve_conn<C: Send + Sync + 'static>(
     cx: &Cx,
     conn: &mut Conn<OwnedReadHalf, OwnedWriteHalf>,
     shared: &Shared<C>,
+    reserved: Option<(u64, asupersync::types::Time)>,
     conn_no: u64,
     peer_pid: u32,
 ) {
     let config = &shared.config;
-    let Some(hello) = handshake(cx, conn, shared).await else {
+    let begun = match reserved {
+        None => handshake(cx, conn, shared).await.map(|hello| (hello, None)),
+        Some(reserved) => reserved_request(cx, conn, shared, reserved)
+            .await
+            .map(|(hello, request)| (hello, Some(request))),
+    };
+    let Some((hello, mut first)) = begun else {
         return;
     };
     let client = Client {
         kind: hello.client,
         id: Some(format!("socket-{conn_no}-pid-{peer_pid}")),
     };
-    let Conn {
-        rd,
-        wr,
-        decoder,
-        scratch,
-        stopping,
-    } = conn;
 
     loop {
-        let frame = match read_frame(
-            cx,
-            (&mut *rd, &mut *stopping),
-            decoder,
-            scratch,
-            config.idle_timeout,
-        )
-        .await
-        {
-            Ok(frame) => frame,
-            Err(end) => {
-                close_with(cx, wr, config, None, end).await;
-                return;
-            }
-        };
-        let request = match decode::<ClientFrame>(&frame, MAX_CLIENT_FRAME) {
-            Ok(ClientFrame::Request(r)) => r,
-            Ok(ClientFrame::Hello(_)) => {
-                let error = CommandError::usage(
-                    reason::HANDSHAKE_EXPECTED,
-                    "a hello may be sent only once, as the first frame",
-                );
-                send_error(cx, wr, config, None, &error).await;
-                return;
-            }
-            Err(e) => {
-                send_error(cx, wr, config, None, &e.to_command_error()).await;
-                return;
-            }
+        let request = match first.take() {
+            Some(request) => request,
+            None if reserved.is_some() => return,
+            None => match next_request(cx, conn, config).await {
+                Some(request) => request,
+                None => return,
+            },
         };
         let id = request.id;
         // A typed confirmation stands for a person at a terminal; only the
@@ -747,11 +1013,11 @@ async fn serve_conn<C: Send + Sync + 'static>(
         .confirmed(confirmation);
         match run_request(
             cx,
-            (&mut *rd, &mut *wr),
-            decoder,
-            scratch,
+            (&mut conn.rd, &mut conn.wr),
+            &mut conn.decoder,
+            &mut conn.scratch,
             shared,
-            id,
+            (id, reserved.map(|(number, _)| number)),
             &request,
         )
         .await
@@ -759,7 +1025,7 @@ async fn serve_conn<C: Send + Sync + 'static>(
             RunEnd::Finished => {}
             RunEnd::Gone => return,
             RunEnd::Frame(e) => {
-                send_error(cx, wr, config, Some(id), &e.to_command_error()).await;
+                send_error(cx, &mut conn.wr, config, Some(id), &e.to_command_error()).await;
                 return;
             }
         }
@@ -974,6 +1240,25 @@ enum RunEnd {
     Frame(FrameError),
 }
 
+/// Runs the command. A stop in the reserved place `reserved` is not cut before
+/// its effect is done ([`until_pushed_out`]).
+async fn invoke<C: Send + Sync + 'static>(
+    shared: &Shared<C>,
+    reserved: Option<u64>,
+    request: &Request,
+    sink: &mut SocketSink,
+) -> Result<crate::registry::Envelope, CommandError> {
+    let acting = reserved.filter(|_| request.command != "proxy.status");
+    if let Some(number) = acting {
+        shared.conns.reserved().act(number, true);
+    }
+    let result = shared.registry.invoke(&*shared.ctx, request, sink).await;
+    if let Some(number) = acting {
+        shared.conns.reserved().act(number, false);
+    }
+    result
+}
+
 /// Runs one request: drives the command, writes its items as the client can
 /// take them, watches the client, then writes the `done` frame.
 async fn run_request<C, R, W>(
@@ -982,7 +1267,7 @@ async fn run_request<C, R, W>(
     decoder: &mut FrameDecoder,
     scratch: &mut [u8],
     shared: &Shared<C>,
-    id: u64,
+    (id, reserved): (u64, Option<u64>),
     request: &Request,
 ) -> RunEnd
 where
@@ -1007,7 +1292,7 @@ where
     // The frame being written and how much of it is out.
     let mut writing: Option<(Vec<u8>, usize)> = None;
     let result = {
-        let mut command = pin!(shared.registry.invoke(&*shared.ctx, request, &mut sink));
+        let mut command = pin!(invoke(shared, reserved, request, &mut sink));
         let ended = poll_fn(|tcx| {
             // Watch the client: end of stream or an error means it is gone.
             loop {

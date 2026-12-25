@@ -248,10 +248,11 @@ impl FuzzState {
         self.restart();
     }
 
-    /// Drops what is held (a new order or filter) and goes to the top.
+    /// Drops what is held (a new order or filter) and goes to the top. A read
+    /// in flight stays so: when it returns, the rows wanted then are asked
+    /// for (bn-qf6gq).
     fn restart(&mut self) {
         self.generation += 1;
-        self.loading = false;
         self.window = None;
         self.problem = None;
         let col = self.grid.selected().col;
@@ -823,11 +824,17 @@ fn read_all(app: &mut App) -> Cmd<Msg> {
     read_page(v, &client, None)
 }
 
+/// One read of the list runs at a time (bn-qf6gq): with one in flight nothing
+/// is asked, and its page, of an older generation by then, asks again
+/// ([`take_page`]).
 fn read_page(
     v: &mut JobsView,
     client: &crate::app::client::SharedClient,
     before: Option<u64>,
 ) -> Cmd<Msg> {
+    if v.loading {
+        return Cmd::None;
+    }
     v.loading = true;
     v.asked += 1;
     let generation = v.generation;
@@ -987,7 +994,7 @@ pub fn arrived(app: &mut App) -> Cmd<Msg> {
     };
     let mut cmds = Vec::new();
     for page in pages {
-        take_page(app, page);
+        cmds.push(take_page(app, page));
     }
     for read in details {
         let v = &mut app.jobs;
@@ -1010,12 +1017,12 @@ pub fn arrived(app: &mut App) -> Cmd<Msg> {
     Cmd::Batch(cmds)
 }
 
-fn take_page(app: &mut App, page: load::Page) {
+fn take_page(app: &mut App, page: load::Page) -> Cmd<Msg> {
     let v = &mut app.jobs;
-    if page.generation != v.generation {
-        return;
-    }
     v.loading = false;
+    if page.generation != v.generation {
+        return read_all(app);
+    }
     v.read = true;
     match page.result {
         Ok(listed) => {
@@ -1036,15 +1043,17 @@ fn take_page(app: &mut App, page: load::Page) {
     }
     v.relocate();
     v.reconcile_race_grid();
+    Cmd::None
 }
 
 fn take_results(app: &mut App, read: load::ResultsRead) {
     let running = app.jobs.selected_row().is_some_and(|r| live(&r.state));
     let f = &mut app.jobs.fuzz;
+    f.loading = false;
     if read.generation != f.generation {
+        // `arrived` asks for the window wanted now.
         return;
     }
-    f.loading = false;
     match read.result {
         Ok(results) => {
             f.problem = None;

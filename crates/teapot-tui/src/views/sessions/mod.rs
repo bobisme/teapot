@@ -686,13 +686,18 @@ fn read_sessions(app: &mut App) -> Cmd<Msg> {
     })
 }
 
-/// Reads the matrix from its first page again.
+/// Reads the matrix from its first page again. One read runs at a time
+/// (bn-qf6gq): with one in flight nothing is asked, and its page, of an older
+/// generation by then, asks again ([`take_matrix`]).
 fn read_matrix(app: &mut App) -> Cmd<Msg> {
     let Some(client) = app.client.clone() else {
         return Cmd::None;
     };
     let m = &mut app.sessions.matrix;
     m.generation += 1;
+    if m.state.loading {
+        return Cmd::None;
+    }
     m.state.loading = true;
     m.asked += 1;
     let generation = m.generation;
@@ -825,7 +830,7 @@ pub fn arrived(app: &mut App) -> Cmd<Msg> {
         }
     }
     if let Some(page) = matrix {
-        take_matrix(app, page);
+        cmds.push(take_matrix(app, page));
         cmds.push(follow_pages(app));
     }
     if let Some(read) = macros {
@@ -888,12 +893,12 @@ fn take_sessions(app: &mut App, read: Result<Vec<SessionItem>, String>) {
     }
 }
 
-fn take_matrix(app: &mut App, page: MatrixPage) {
+fn take_matrix(app: &mut App, page: MatrixPage) -> Cmd<Msg> {
     let m = &mut app.sessions.matrix;
-    if page.generation != m.generation {
-        return;
-    }
     m.state.loading = false;
+    if page.generation != m.generation {
+        return read_matrix(app);
+    }
     m.state.read = true;
     match page.result {
         Ok((matrix, advice)) => {
@@ -922,6 +927,7 @@ fn take_matrix(app: &mut App, page: MatrixPage) {
             m.more = false;
         }
     }
+    Cmd::None
 }
 
 fn take_jobs(app: &mut App, read: Result<Vec<u64>, String>) -> Cmd<Msg> {

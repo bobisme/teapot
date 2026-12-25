@@ -240,6 +240,72 @@ impl World {
     }
 }
 
+/// bn-qf6gq: with all 64 control connections of the engine taken, and more
+/// that keep trying, `stop`, `proxy status` and `proxy stop` still work.
+#[test]
+fn stop_gets_through_with_every_control_connection_taken() {
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use teapot_api::registry::ClientKind;
+    use teapot_api::socket::protocol::{ClientFrame, Hello, MAX_CLIENT_FRAME, encode};
+
+    let world = World::new(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    let (_, status) = world.json(&["proxy", "status"]);
+    let socket = status["proxy"]["engine"]["control_socket"]
+        .as_str()
+        .expect("socket")
+        .to_owned();
+    let hello = encode(
+        &ClientFrame::Hello(Hello::new(ClientKind::Socket, None)),
+        MAX_CLIENT_FRAME,
+    )
+    .expect("hello");
+    let hold = || {
+        let mut stream = UnixStream::connect(&socket).expect("connect");
+        stream.write_all(&hello).expect("hello");
+        stream
+    };
+    let _taken: Vec<UnixStream> = (0..64 + 40).map(|_| hold()).collect();
+    let (exit, value) = world.json(&["jobs", "list"]);
+    assert_eq!(exit, 2, "{value:#}");
+    assert_eq!(value["error"]["reason"], "too-many-connections");
+    // One process that opens connections as fast as it can takes the places
+    // only from itself.
+    let flooding = AtomicBool::new(true);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut kept = std::collections::VecDeque::new();
+            while flooding.load(Ordering::Relaxed) {
+                kept.extend(UnixStream::connect(&socket));
+                if kept.len() > 200 {
+                    kept.pop_front();
+                }
+            }
+        });
+        let stops: Vec<(i32, Value)> = (0..5).map(|_| world.json(&["stop"])).collect();
+        flooding.store(false, Ordering::Relaxed);
+        assert!(stops.iter().all(|s| s.0 == 0), "{stops:#?}");
+    });
+    let (exit, value) = world.json(&["stop"]);
+    assert_eq!(
+        (exit, &value["stop"]["running"]),
+        (0, &Value::Bool(true)),
+        "{value:#}"
+    );
+    let (exit, value) = world.json(&["proxy", "status"]);
+    assert_eq!(
+        (exit, &value["proxy"]["running"]),
+        (0, &Value::Bool(true)),
+        "{value:#}"
+    );
+    let (exit, value) = world.json(&["proxy", "stop", "--timeout", "20"]);
+    assert_eq!(
+        (exit, &value["proxy"]["stopped"]),
+        (0, &Value::Bool(true)),
+        "{value:#}"
+    );
+}
+
 impl Drop for World {
     fn drop(&mut self) {
         let _ = self.command(&["proxy", "stop", "--timeout", "10"]).output();

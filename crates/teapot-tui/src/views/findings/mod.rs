@@ -534,7 +534,13 @@ impl FindingsView {
     }
 
     fn reset(&mut self) {
-        self.sections = Default::default();
+        // What is in flight stays so: one read a section at a time.
+        for section in &mut self.sections {
+            *section = Section {
+                loading: section.loading,
+                ..Section::default()
+            };
+        }
         self.selected = 0;
         self.selected_id = None;
         self.moved = false;
@@ -657,11 +663,17 @@ fn read_all(app: &mut App) -> Cmd<Msg> {
 }
 
 /// Reads a page of severity `severity`: the first, or the one after `after`.
+/// One read of a severity runs at a time (bn-qf6gq): with one in flight nothing
+/// is asked, and its page, of an older generation by then, asks again
+/// ([`take_page`]).
 fn read_section(app: &mut App, severity: usize, after: Option<i64>) -> Cmd<Msg> {
     let Some(client) = app.client.clone() else {
         return Cmd::None;
     };
     let v = &mut app.findings;
+    if v.sections[severity].loading {
+        return Cmd::None;
+    }
     v.sections[severity].loading = true;
     v.asked += 1;
     let generation = v.generation;
@@ -761,7 +773,7 @@ pub fn arrived(app: &mut App) -> Cmd<Msg> {
     };
     let mut cmds = Vec::new();
     for page in pages {
-        take_page(app, page);
+        cmds.push(take_page(app, page));
     }
     for read in details {
         let v = &mut app.findings;
@@ -776,13 +788,13 @@ pub fn arrived(app: &mut App) -> Cmd<Msg> {
     Cmd::Batch(cmds)
 }
 
-fn take_page(app: &mut App, page: load::SectionPage) {
+fn take_page(app: &mut App, page: load::SectionPage) -> Cmd<Msg> {
     let v = &mut app.findings;
-    if page.generation != v.generation {
-        return;
-    }
     let section = &mut v.sections[page.severity];
     section.loading = false;
+    if page.generation != v.generation {
+        return read_section(app, page.severity, None);
+    }
     section.read = true;
     match page.result {
         Ok(listed) => {
@@ -804,6 +816,7 @@ fn take_page(app: &mut App, page: load::SectionPage) {
         }
     }
     v.relocate();
+    Cmd::None
 }
 
 fn take_done(app: &mut App, done: Done) -> Cmd<Msg> {

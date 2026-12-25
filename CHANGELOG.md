@@ -98,6 +98,13 @@ x86_64 with glibc. Commands and file formats may change before 1.0.
   token (bn-1yp7x).
 - `token attack --methods all` is refused for what is wrong with it (the plan,
   the scope, a full engine) before it asks for `--yes` (bn-2tajq).
+- `stop`, `proxy stop` and `proxy status` work while every control connection
+  of the engine is taken, whatever holds them. Before, they were refused with
+  `too-many-connections` (bn-qf6gq).
+- In the TUI, a key that changes what a view reads (the filters of Findings,
+  Leads, Jobs and the session matrix, the order of fuzz results) no longer
+  starts a read beside the one that runs. When that one ends, one more asks
+  with the last choice (bn-qf6gq).
 
 ## 0.2.1
 

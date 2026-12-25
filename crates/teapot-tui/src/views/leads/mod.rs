@@ -569,11 +569,17 @@ fn read_all(app: &mut App) -> Cmd<Msg> {
     read_page(v, &client, None)
 }
 
+/// One read of the list runs at a time (bn-qf6gq): with one in flight nothing
+/// is asked, and its page, of an older generation by then, asks again
+/// ([`take_page`]).
 fn read_page(
     v: &mut LeadsView,
     client: &crate::app::client::SharedClient,
     after: Option<i64>,
 ) -> Cmd<Msg> {
+    if v.loading {
+        return Cmd::None;
+    }
     v.loading = true;
     v.asked += 1;
     let generation = v.generation;
@@ -670,7 +676,7 @@ pub fn arrived(app: &mut App) -> Cmd<Msg> {
     };
     let mut cmds = Vec::new();
     for page in pages {
-        take_page(app, page);
+        cmds.push(take_page(app, page));
     }
     for read in details {
         let v = &mut app.leads;
@@ -685,12 +691,12 @@ pub fn arrived(app: &mut App) -> Cmd<Msg> {
     Cmd::Batch(cmds)
 }
 
-fn take_page(app: &mut App, page: load::Page) {
+fn take_page(app: &mut App, page: load::Page) -> Cmd<Msg> {
     let v = &mut app.leads;
-    if page.generation != v.generation {
-        return;
-    }
     v.loading = false;
+    if page.generation != v.generation {
+        return read_all(app);
+    }
     v.read = true;
     match page.result {
         Ok((listed, rules)) => {
@@ -716,6 +722,7 @@ fn take_page(app: &mut App, page: load::Page) {
         }
     }
     v.relocate();
+    Cmd::None
 }
 
 fn take_done(app: &mut App, done: Done) -> Cmd<Msg> {
