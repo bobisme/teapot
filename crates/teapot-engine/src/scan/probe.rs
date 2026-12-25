@@ -92,7 +92,7 @@ use asupersync::Cx;
 use serde::{Deserialize, Serialize};
 use teapot_api::registry::CommandError;
 use teapot_core::baseline::{
-    Baseline, MAX_SAMPLES, Options as BaselineOptions, Region, Sample, Summary,
+    Baseline, Class, MAX_SAMPLES, Options as BaselineOptions, Region, Sample, Summary,
 };
 use teapot_core::challenge::Matcher;
 use teapot_core::decode::{Limits as DecodeLimits, decode_body};
@@ -106,6 +106,7 @@ use teapot_core::session::SessionRef;
 pub use context::{Context, ERROR_SIGNS};
 
 use super::fresh::{LinkStop, MacroLink, Next, Phase, class_of};
+use crate::challenge::Blocked;
 use crate::engine::EngineCtx;
 use crate::jobs::{AdmitError, JobRef, RequestTarget};
 use crate::lua::ops::check::ActiveTarget;
@@ -264,6 +265,9 @@ pub struct Probe {
     pub changes: bool,
     /// A probe (or the baseline) was challenged: nothing is concluded.
     pub blocked: bool,
+    /// bn-34b72: by whom (not serialized).
+    #[serde(skip)]
+    pub by: Option<Blocked>,
     /// Requests written for this point (each one unit).
     pub sent: u32,
     /// The reflections (at most [`MAX_SEEN`]).
@@ -292,6 +296,7 @@ impl Probe {
             errors: false,
             changes: false,
             blocked: false,
+            by: None,
             sent: 0,
             seen: Vec::new(),
             changed: Vec::new(),
@@ -338,7 +343,7 @@ pub struct EndpointBaseline {
     pub flows: Vec<u64>,
     /// A sample was challenged (by the pipeline's verdict or a signature):
     /// nothing is judged against it.
-    pub blocked: bool,
+    pub blocked: Option<Blocked>,
     signs: u32,
 }
 
@@ -415,10 +420,12 @@ impl StageCounts {
     /// the point is gated (`Work::gated`).
     pub const fn record(&mut self, probe: &Probe, gated: bool) {
         self.points += 1;
-        if probe.reacted() {
-            self.reacted += 1;
-        } else if probe.blocked {
+        // bn-34b72: blocked first. A point that reacted before a challenge is
+        // not tested either.
+        if probe.blocked {
             self.blocked += 1;
+        } else if probe.reacted() {
+            self.reacted += 1;
         } else if probe.interrupted.is_some() {
             self.incomplete += 1;
         } else {
@@ -509,7 +516,7 @@ struct Answer {
     status: Option<u16>,
     headers: Headers,
     body: Vec<u8>,
-    blocked: bool,
+    blocked: Option<Blocked>,
 }
 
 fn decoded(headers: &Headers, wire: &[u8]) -> Vec<u8> {
@@ -649,7 +656,7 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
         status: hop.status,
         headers,
         body,
-        blocked: blocked.is_some(),
+        blocked,
     })
 }
 
@@ -708,7 +715,7 @@ async fn send_fresh<R: Resolve + 'static, D: Dial, X>(
                     written,
                 )
                 .await?;
-                let class = class_of(answer.status, answer.blocked);
+                let class = class_of(answer.status, answer.blocked.is_some());
                 if turn.answered(Some(class)) == Next::Control {
                     first = Some((answer, extra));
                 } else {
@@ -730,7 +737,9 @@ async fn send_fresh<R: Resolve + 'static, D: Dial, X>(
                     written,
                 )
                 .await?;
-                if turn.answered(Some(class_of(answer.status, answer.blocked))) != Next::Retry {
+                if turn.answered(Some(class_of(answer.status, answer.blocked.is_some())))
+                    != Next::Retry
+                {
                     return Ok(first);
                 }
             }
@@ -796,7 +805,7 @@ pub async fn baseline<R: Resolve + 'static, D: Dial>(
         };
         match sent {
             Ok(answer) => {
-                let challenged = answer.blocked;
+                let challenged = answer.blocked.is_some();
                 answers.push(answer);
                 // A challenge is not a sample: stop asking.
                 if challenged {
@@ -817,7 +826,10 @@ pub async fn baseline<R: Resolve + 'static, D: Dial>(
     let Ok(baseline) = Baseline::of_with(&list, &options) else {
         return Err((Interrupted::Unknown, written));
     };
-    let blocked = answers.iter().any(|a| a.blocked) || baseline.blocked().is_some();
+    let blocked = answers
+        .iter()
+        .find_map(|a| a.blocked.clone())
+        .or_else(|| baseline.blocked().cloned().map(Blocked::from));
     let signs = answers
         .iter()
         .fold(0, |acc, a| acc | context::error_signs(&a.body));
@@ -945,8 +957,9 @@ fn judge(
     written: &Written,
     answer: &Answer,
 ) -> bool {
-    if answer.blocked {
+    if answer.blocked.is_some() {
         probe.blocked = true;
+        probe.by.clone_from(&answer.blocked);
         return false;
     }
     let found = find(table, written, answer);
@@ -959,8 +972,15 @@ fn judge(
             challenge: Some(matcher),
         },
     );
-    if verdict.is_blocked() {
+    if let Class::Blocked {
+        vendor, signature, ..
+    } = &verdict.class
+    {
         probe.blocked = true;
+        probe.by = Some(Blocked::Challenge {
+            vendor: vendor.clone(),
+            signature: signature.clone(),
+        });
         return false;
     }
     if verdict.is_different() {
@@ -1127,8 +1147,9 @@ pub async fn probe_point<R: Resolve + 'static, D: Dial>(
     markers: &mut Markers,
 ) -> Probe {
     let mut probe = Probe::new(point);
-    if base.blocked {
+    if base.blocked.is_some() {
         probe.blocked = true;
+        probe.by.clone_from(&base.blocked);
         return probe;
     }
     if let Some(fresh) = endpoint.fresh {
@@ -1519,8 +1540,11 @@ mod tests {
         assert!(!probe.silent() && !probe.reacted());
         counts.record(&probe, true);
         assert_eq!((counts.blocked, counts.skipped_silent), (1, 1));
-        probe.blocked = false;
+        // bn-34b72: also one that had reacted before the challenge.
         probe.reflects.push(Context::HtmlText);
+        counts.record(&probe, true);
+        assert_eq!((counts.blocked, counts.reacted), (2, 0));
+        probe.blocked = false;
         assert!(probe.reacted() && payloads_go(true, Some(&probe)));
         let json = serde_json::to_value(&probe).expect("json");
         assert_eq!(json["reflects"][0], "html-text");

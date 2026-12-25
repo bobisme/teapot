@@ -2252,6 +2252,19 @@ impl JobRef {
         }
     }
 
+    /// bn-34b72: `host` answered the scan's ordinary requests and challenged
+    /// only its test requests: the notice offers what helps then. A host that
+    /// was switched keeps its notice (it has the undo).
+    pub fn only_tests_challenged(&self, host: &str) {
+        let host = lanes::canonical_host(host);
+        let mut notices = locked(&self.shared.challenge_notices);
+        for notice in &mut notices.notices {
+            if lanes::canonical_host(&notice.host) == host && !notice.switched() {
+                notice.outcome = crate::challenge::SwitchOutcome::OnlyTests;
+            }
+        }
+    }
+
     /// bn-zpj2: keeps one request the selected backend refused before
     /// sending: counted under its host, with the refusal's own message and
     /// the command that returns the host to native.

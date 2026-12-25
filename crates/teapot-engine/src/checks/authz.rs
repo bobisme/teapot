@@ -140,11 +140,9 @@ use crate::authz::identity::Live;
 use crate::authz::{Cell, CompareEnv, FlowOutcome, Sending, StoreSink, Target, compare_flow_with};
 use crate::engine::EngineCtx;
 use crate::findings::{CheckInfo, CheckReport};
-use crate::jobs::backend_refusals::is_backend_refusal;
 use crate::lua::ops::check::{ActiveOutcome, ActiveRun};
 use crate::replay::Message;
 use crate::scan::run::ScanCheck;
-use crate::upstream::connector::RefusedFor;
 
 /// The check's id (`teapot_lua::api::check::BUILT_IN`).
 pub const ID: &str = "authz.idor";
@@ -569,16 +567,9 @@ pub async fn run(
         baselines: references,
         refused: u32::try_from(refused).unwrap_or(u32::MAX),
         findings,
-        ended: flow.ended,
         target_down: false,
-        // A cell keeps the code only.
-        backend_refused: flow
-            .cells
-            .iter()
-            .any(|c| c.reason.as_deref().is_some_and(is_backend_refusal))
-            .then(RefusedFor::unnamed)
-            .into_iter()
-            .collect(),
+        lost: flow.lost,
+        ended: flow.ended,
         readbacks: 0,
         unread: 0,
         unread_reasons: Vec::new(),
@@ -823,6 +814,7 @@ mod tests {
             sent: 5,
             ended: None,
             confirmed: false,
+            lost: Vec::new(),
         }
     }
 

@@ -141,7 +141,7 @@ pub const AUTO_IMPERSONATE_OFF: &str = "teapot config set challenge.auto-imperso
 
 /// What the impersonate backend can and cannot do, for the first-challenge
 /// advice on a host that stayed native.
-pub const IMPERSONATE_LIMITS: &str = "The impersonate backend is a reachability aid: GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS, request bodies up to the proxy buffer limit (`buffer-limit-bytes`), up to `[jobs] concurrency` requests at once to one host and the rest queued";
+pub const IMPERSONATE_LIMITS: &str = "The impersonate backend is a reachability aid: GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS, request bodies up to the proxy buffer limit (`buffer-limit-bytes`), up to `[jobs] concurrency` requests at once to one host and the rest queued; no `<`, `>` or `\"` in a URL, which a scan's checks need";
 
 /// The command that returns one host from its runtime override to native.
 ///
@@ -201,6 +201,9 @@ pub enum SwitchOutcome {
     /// override clear`, so automatic switching stays off for it until the
     /// engine stops. Reported once, on the first challenge after the clear.
     Cleared,
+    /// bn-34b72: a scan's ordinary requests to the host were answered, and only
+    /// its test requests were challenged. Another fingerprint does not help.
+    OnlyTests,
 }
 
 /// bn-z11rw: a browser version that a request names and that has no
@@ -339,7 +342,7 @@ impl SwitchNotice {
                 impersonate_command(&self.host),
             ),
             SwitchOutcome::Disabled => format!(
-                "{} is behind {} bot protection; the host stayed on native because `challenge.auto-impersonate` is off (the default). To present a browser fingerprint for this host, run `{}` (other hosts' backends are kept) and restart the engine. {}",
+                "{} is behind {} bot protection; the host stayed on native because `challenge.auto-impersonate` is off (the default). To present a browser fingerprint for this host, run `{}` (other hosts' backends are kept) and restart the engine. {}. Or earn a clearance: a scan, a fuzz run or a crawl of an https host tries it in a browser, and `--headed` shows that browser so that you can help",
                 self.host,
                 self.vendor,
                 impersonate_command(&self.host),
@@ -380,6 +383,10 @@ impl SwitchNotice {
                 self.vendor,
                 self.flow
                     .map_or_else(String::new, |id| format!(" (flow {id}, tag `challenge`)")),
+            ),
+            SwitchOutcome::OnlyTests => format!(
+                "{} answered this scan's ordinary requests, and {} challenged only test requests. If it acts on what they contain, a test behind a WAF tests the WAF: to test the site itself, have its owner let your address through, then scan again. The impersonate backend does not change that",
+                self.host, self.vendor
             ),
             SwitchOutcome::OutOfScope => format!(
                 "{} is behind {} bot protection; the host stayed on native because it is no longer in scope",

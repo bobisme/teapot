@@ -31,10 +31,36 @@ x86_64 with glibc. Commands and file formats may change before 1.0.
 - While a command writes to a project with no engine (an import, a backup), other
   commands and `proxy start` fail with the reason `project-busy` and name it.
   Before, they said that an engine was running (bn-292ew).
+- A scan that lost anything to a challenge is `incomplete: blocked-endpoints`:
+  a point, an endpoint or one request of a check. Before, more than half of the
+  endpoints had to be blocked, so a scan that ran none of its checks could be
+  complete. `scan start --wait` then exits 3. The message and `not_tested` say
+  who challenged how many requests and how many check runs that cost
+  (bn-34b72).
+- An endpoint whose own request got no answer to judge by is `unanswered`, and
+  the scan `incomplete: unanswered-endpoints`. Before, it was called `blocked`
+  (bn-34b72).
+- A scan is `incomplete: unanswered-endpoints` too when a probe of a point, or a
+  request of a check, got no whole answer (a timeout, a closed connection) or was
+  refused, for example because the session is paused. Before, it was complete, and
+  `baselines diff` could call a finding gone. It does not count when the check
+  asked for the same again and was answered, or when the missing answer is the
+  evidence of its finding (bn-3hyqs).
+- `progress.work_skipped` says `out-of-scope` for a point whose probe leaves the
+  scope, for example a part of the path that the scope names. Before, it said
+  `ended`. Such a scan is complete (bn-3hyqs).
+- When only a scan's test requests were challenged, the advice is to have the
+  site's owner let your address through, not the impersonate backend
+  (bn-34b72).
+- `probe.blocked` counts a point that reacted before it was challenged; it was
+  in `probe.reacted` (bn-34b72).
+- `baselines diff` does not call a finding gone when its check left payloads out
+  or met a challenge (bn-34b72).
 - Exit code: `crawl start --wait` exits 3 (reason `incomplete`), with its
   report, when the pass, a stop, too many refusals or a failure cut the crawl
   short. Before, it exited 0. A crawl that ends on its own budget still exits
-  0 (bn-1ee6v).
+  0 (bn-1ee6v). A crawl that read no page because the selected upstream backend
+  refused its requests exits 3 too (bn-34b72).
 - `proxy setup` refuses an address the proxy has no address for: an IPv6 one
   while the proxy listens on `0.0.0.0`. Before, the page and `proxy qr` told
   the phone to use `0.0.0.0` (bn-2l728).

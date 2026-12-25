@@ -121,6 +121,17 @@ fn assert_recorded(what: &str, report: &Value, advice: &[Advice], url: &str) {
     }
 }
 
+/// bn-34b72: a crawl that read no page is not a finished one (exit 3).
+fn assert_crawl_incomplete(advice: &[Advice]) {
+    let gate = "incomplete: crawl 1 is incomplete (backend-refused); no page was read";
+    assert!(
+        advice
+            .iter()
+            .any(|a| a.kind == "gate-failed" && a.message.starts_with(gate)),
+        "{advice:?}"
+    );
+}
+
 #[test]
 fn every_job_shows_what_its_backend_refused_and_the_way_out() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -141,6 +152,11 @@ fn every_job_shows_what_its_backend_refused_and_the_way_out() {
     )
     .expect("a crawl that was refused ends");
     assert_recorded("crawl", &crawl, &advice, &seed);
+    assert_eq!(
+        (&crawl["state"], &crawl["pages"]),
+        (&json!("completed"), &json!(0))
+    );
+    assert_crawl_incomplete(&advice);
 
     // Not "nothing found": the scan is incomplete, says why and names the host.
     let (scan, advice) = run(
@@ -155,7 +171,10 @@ fn every_job_shows_what_its_backend_refused_and_the_way_out() {
     assert_eq!(scan["progress"]["endpoints_refused"], 1, "{scan:#}");
     assert!(
         advice.iter().any(|a| a.kind == "gate-failed"
-            && a.message.contains("so 1 endpoint(s) were not tested; ")
+            && a.message
+                .contains("0 of 1 endpoint(s) tested, 0 request(s) sent")
+            && a.message
+                .contains("so 1 endpoint(s) were not tested (1 of 1 check runs")
             && a.message.contains("cannot send through a proxy")
             && a.message.contains("not tested at all: localhost;")),
         "{advice:?}"
@@ -393,8 +412,8 @@ fn an_endpoint_the_backend_refused_in_part_is_partial_and_its_host_is_not_named(
         .find(|a| a.kind == "gate-failed")
         .expect("the gate says it");
     for said in [
-        "the impersonate backend cannot send `\"`, `<` or `>` in a URL, so on 2 point(s) of 2 endpoint(s) these checks did not run, or not in full: xss.reflected;",
-        "(it needs a host name, and the host is an IP address), so 1 endpoint(s) were not tested;",
+        "the impersonate backend cannot send `\"`, `<` or `>` in a URL, so 2 point(s) of 2 endpoint(s) were not fully tested (1 of 5 check runs lost or cut short: xss.reflected);",
+        "(it needs a host name, and the host is an IP address), so 1 endpoint(s) were not tested (1 of 5 check runs",
         "not tested at all: 127.0.0.1;",
     ] {
         assert!(gate.message.contains(said), "{said:?} in {gate:?}");
@@ -425,6 +444,48 @@ fn an_endpoint_the_backend_refused_in_part_is_partial_and_its_host_is_not_named(
     assert!(reason.contains("body is larger than"), "{reason}");
     assert_eq!(long["incomplete"], "backend-refused", "{long:#}");
     engine.stop();
+}
+
+/// bn-34b72: `xss.reflected` leaves its payloads out where the backend refused
+/// the probe that shows which characters come back. Its run sent nothing and
+/// refused nothing, and is no evaluation: a baseline must not call the finding
+/// gone.
+#[cfg(feature = "impersonate")]
+#[test]
+fn a_check_that_left_its_payloads_out_is_not_an_evaluation() {
+    use teapot_store::run_baselines::{Outcome, outcomes};
+    const NAME: &str = "app.example.test";
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let testbed = Testbed::start().expect("testbed");
+    let (project, base) = captured(root, &testbed, &[NAME]);
+    let page = "/app/vuln/xss/html?q=tea";
+    let authority = format!("{NAME}:{}", testbed.http_addr().port());
+    let mut runs = Vec::new();
+    for hosts in [&[][..], &[NAME]] {
+        configure((&project, &base), hosts, "");
+        let engine = Running::start(root, &project);
+        if hosts.is_empty() {
+            assert_eq!(get(engine.started.listener, &authority, page), 200);
+            engine.settle(2);
+        }
+        let args = json!({"target": format!("http://{authority}/app/vuln/xss/html"),
+                          "checks": "xss.reflected", "wait": true});
+        let (scan, _) = call(&engine.started, "scan.start", &args).expect("the scan ends");
+        let conn = teapot_store::open::open_read(&teapot_store::project::ProjectDir::new(&project))
+            .expect("reader");
+        let limits = teapot_core::run_baseline::Limits::DEFAULT;
+        let rows = outcomes(&conn, scan["job"].as_u64().expect("a job"), &limits).expect("rows");
+        let ran = rows
+            .iter()
+            .filter(|row| !matches!(row.outcome, Outcome::Decided(_)));
+        let ran: Vec<Outcome> = ran.map(|row| row.outcome.clone()).collect();
+        runs.push((scan["findings"]["reported"].clone(), ran));
+        engine.stop();
+    }
+    assert_eq!(runs[0].0, 1, "native finds it: {runs:?}");
+    assert!(runs[0].1.iter().all(|o| *o == Outcome::Clean), "{runs:?}");
+    assert_eq!(runs[1], (json!(0), vec![Outcome::Unfinished]), "{runs:?}");
 }
 
 /// One POST through the proxy, answered with 200.

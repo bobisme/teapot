@@ -110,12 +110,14 @@ use teapot_api::commands::scan::{
     CHECK_ERRORS_LISTED, LISTED, ScanCheckError, ScanEndpoint, ScanNotCleared, ScanNotTested,
     ScanPassive, ScanProbe, ScanReport, ScanTarget, ScanUnreachable,
 };
+use teapot_api::registry::CommandError;
 use teapot_core::filter::Filter;
 use teapot_core::findings::{FindingState, Severity, TestKind};
 use teapot_core::flow::FlowId;
 use teapot_core::points::write::{Markers, Ordinals, Weave};
 use teapot_core::points::{Point, PointId};
 use teapot_core::scan::{BASELINE_REQUESTS, PlannedEndpoint, Profile, ScanPlan};
+use teapot_core::scope::OutOfScope;
 use teapot_core::session::SessionRef;
 use teapot_lua::api::check::CheckReg;
 use teapot_lua::api::check_ctx::GivenBaseline;
@@ -124,12 +126,15 @@ use teapot_lua::ops::JobError;
 use teapot_store::findings::{self as store_findings, EndpointTest, FindingQuery};
 
 use super::probe::{self, EndpointProbes, Env, StageCounts, payloads_go};
+use crate::challenge::Blocked;
 use crate::checks::passive::{MAX_REPLAY_FLOWS, ReplayReport, ReplayRequest, replay};
 use crate::clock::Clock as _;
 use crate::engine::EngineCtx;
-use crate::jobs::{JobHandle, JobRef};
+use crate::jobs::{HOST_BLOCKED, JobHandle, JobRef};
 use crate::lua::ops::check::{ActiveOutcome, ActiveRun, ActiveTarget, OnFinding, run_active};
+use crate::sessions::SessionSendError;
 use crate::upstream::connector::RefusedFor;
+use crate::upstream::egress::EGRESS_BLOCKED;
 
 /// The kind of a scan's job (`jobs.kind`).
 pub const JOB_KIND: &str = teapot_api::commands::scan::JOB_KIND;
@@ -146,6 +151,13 @@ pub const SKIP_UNREACHABLE: &str = "unreachable";
 /// The selected upstream backend refused the probes of the endpoint or of the
 /// point (bn-228o).
 pub const SKIP_REFUSED: &str = "refused";
+/// Work not run because the endpoint's own request, or the probe of its point,
+/// brought no answer to judge by (bn-34b72, bn-3hyqs).
+pub const SKIP_UNANSWERED: &str = "unanswered";
+/// Work not run at a point whose probe left the scope: a segment of the path
+/// that the scope names, say (bn-3hyqs). The scope is the operator's word, so
+/// the scan did all it was allowed to.
+pub const SKIP_OUT_OF_SCOPE: &str = OutOfScope::CODE;
 /// Work not run because the job ended first.
 pub const SKIP_ENDED: &str = "ended";
 /// bn-wgw2: work not run because the macro step's fresh build goes to
@@ -341,6 +353,9 @@ struct Progress {
     refused_hosts: BTreeSet<String>,
     /// bn-2dm1e: what the selected backend kept from the scan, by reason.
     untestable: Vec<Untestable>,
+    /// bn-34b72: the challenged hosts, and whether a request with no payload
+    /// was challenged there.
+    challenged: BTreeMap<String, bool>,
     /// bn-3m6r: per target (`host:port`), what the scan left untested
     /// because it stopped answering connects.
     unreachable: BTreeMap<String, Untested>,
@@ -412,18 +427,7 @@ impl Progress {
         self.report.blocked_hosts = self.blocked_hosts.iter().take(LISTED).cloned().collect();
         self.report.refused_hosts = self.refused_hosts.iter().take(LISTED).cloned().collect();
         self.report.refused_hosts_omitted = self.refused_hosts.len().saturating_sub(LISTED) as u64;
-        self.report.not_tested = self
-            .untestable
-            .iter()
-            .map(|row| ScanNotTested {
-                reason: row.why.to_string(),
-                endpoints_untested: row.whole,
-                endpoints: row.endpoints,
-                points: row.points,
-                checks: row.checks.iter().take(LISTED).cloned().collect(),
-                checks_omitted: row.checks.len().saturating_sub(LISTED) as u64,
-            })
-            .collect();
+        self.report.not_tested = self.untestable.iter().map(|row| row.row(c.sent)).collect();
         // bn-dmw5: the challenged hosts the job did not clear, and why.
         let (not_cleared, omitted) = job.challenged_not_cleared();
         let kept = not_cleared.len().min(LISTED);
@@ -541,85 +545,280 @@ pub(crate) fn target_lost(probes: &EndpointProbes) -> bool {
             .any(|p| p.interrupted.as_ref().is_some_and(is_unreachable))
 }
 
-/// What the selected upstream backend kept from an endpoint (bn-228o). It is
-/// not for anything the target did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Refusal {
-    /// All of it: nothing of the endpoint was sent, so it is untested.
-    Whole,
-    /// Some of it (bn-2dm1e): a baseline sample, a probe of some point, or a
-    /// request of a check. A point's probes stop at the first refusal, and its
-    /// checks then run without what the rest would have shown (`xss.reflected`
-    /// leaves out each payload that needs a character no probe saw come back).
-    Part,
+/// Why something of the plan was not tested: a row of `not_tested`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Why {
+    /// The selected upstream backend refused it (bn-228o).
+    Backend(RefusedFor),
+    /// A challenge came instead of the answer, or the sandbox stopped the
+    /// connect (bn-34b72).
+    Blocked(Blocked),
+    /// A request was written and got no whole answer: a timeout, a closed
+    /// connection (bn-3hyqs).
+    NoAnswer,
+    /// Something else refused a request: the reason code (`connect-failed`,
+    /// `session-paused`).
+    Refused(String),
 }
 
-/// Why the selected backend refused the send the probes stopped at, if so.
-fn refused_at(why: Option<&probe::Interrupted>) -> Option<&RefusedFor> {
-    match why {
-        Some(probe::Interrupted::Refused { backend, .. }) => backend.as_deref(),
-        _ => None,
+/// What one request, or several for the same reason, did not bring a run of a
+/// check (bn-34b72, bn-3hyqs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loss {
+    /// Why.
+    pub why: Why,
+    /// How many requests; 0 when only the host's stop met it.
+    pub requests: u64,
+    /// It was not sent: the job had stopped work on the host.
+    pub stopped: bool,
+    /// One of them was the endpoint's own request, with no payload.
+    pub plain: bool,
+}
+
+impl Loss {
+    /// One request.
+    #[must_use]
+    pub const fn one(why: Why, plain: bool) -> Self {
+        Self {
+            why,
+            requests: 1,
+            stopped: false,
+            plain,
+        }
+    }
+
+    /// A request that was not sent because the job had stopped work on its host:
+    /// `stop` has who stopped it.
+    #[must_use]
+    pub fn host_stopped(stop: Option<Blocked>) -> Self {
+        Self {
+            why: Why::host_stopped(stop),
+            requests: 0,
+            stopped: true,
+            plain: false,
+        }
+    }
+
+    /// Adds it to `losses`: one for each reason, each vendor its own.
+    pub fn add_to(self, losses: &mut Vec<Self>) {
+        let Some(seen) = losses.iter_mut().find(|seen| seen.why.same(&self.why)) else {
+            losses.push(self);
+            return;
+        };
+        if let (Why::Backend(all), Why::Backend(why)) = (&mut seen.why, &self.why) {
+            all.join(why);
+        }
+        seen.requests += self.requests;
+        seen.stopped |= self.stopped;
+        seen.plain |= self.plain;
     }
 }
 
-/// One thing the selected backend kept from an endpoint: why, the point, and
-/// the check that did not run in full there. No check: the point's own probes.
-type LeftOut = (RefusedFor, Option<PointId>, Option<String>);
-
-/// What the selected backend kept from the scan for one reason: a row of
-/// `not_tested`.
-struct Untestable {
-    why: RefusedFor,
-    /// Endpoints of which nothing was sent.
-    whole: u64,
-    /// Other endpoints, and their points.
-    endpoints: u64,
-    points: u64,
-    checks: BTreeSet<String>,
-}
-
-/// Adds what one endpoint noted to the scan's rows.
-fn add_left_out(rows: &mut Vec<Untestable>, notes: Vec<LeftOut>, whole: bool) {
-    let mut seen: BTreeMap<usize, BTreeSet<PointId>> = BTreeMap::new();
-    for (why, point, check) in notes {
-        let at = rows.iter().position(|row| row.why.same(&why));
-        let at = at.unwrap_or_else(|| {
-            rows.push(Untestable {
-                why: why.clone(),
-                whole: 0,
-                endpoints: 0,
-                points: 0,
-                checks: BTreeSet::new(),
-            });
-            rows.len() - 1
-        });
-        rows[at].why.join(&why);
-        rows[at].checks.extend(check);
-        seen.entry(at).or_default().extend(point);
+impl Why {
+    /// Why `error` kept a request from being sent.
+    #[must_use]
+    pub fn of(error: &SessionSendError) -> Self {
+        let backend = || error.backend_refusal().cloned().map(Self::Backend);
+        let refused = || Self::Refused(CommandError::from(error).reason().to_owned());
+        let blocked = error.blocked().map(Self::Blocked);
+        blocked.or_else(backend).unwrap_or_else(refused)
     }
-    for (at, points) in seen {
-        if whole {
-            rows[at].whole += 1;
-        } else {
-            rows[at].endpoints += 1;
-            rows[at].points += points.len() as u64;
+
+    /// The job had stopped work on the host, for what `stop` says.
+    fn host_stopped(stop: Option<Blocked>) -> Self {
+        stop.map_or_else(|| Self::Refused(HOST_BLOCKED.to_owned()), Self::Blocked)
+    }
+
+    /// The word of [`ScanNotTested::code`] and of an incomplete scan.
+    const fn code(&self) -> &'static str {
+        match self {
+            Self::Backend(_) => "backend-refused",
+            Self::Blocked(_) => "blocked-endpoints",
+            Self::NoAnswer | Self::Refused(_) => "unanswered-endpoints",
+        }
+    }
+
+    /// The word of work not run for it.
+    const fn skipped(&self) -> &'static str {
+        match self {
+            Self::Backend(_) => SKIP_REFUSED,
+            Self::Blocked(_) => SKIP_BLOCKED,
+            Self::NoAnswer | Self::Refused(_) => SKIP_UNANSWERED,
+        }
+    }
+
+    /// Whether `other` belongs in the same row.
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Backend(a), Self::Backend(b)) => a.same(b),
+            (
+                Self::Blocked(Blocked::Challenge { vendor: a, .. }),
+                Self::Blocked(Blocked::Challenge { vendor: b, .. }),
+            ) => a == b,
+            _ => self == other,
         }
     }
 }
 
-/// What the selected backend refused of the endpoint's probe stage.
-pub(crate) fn refused_by_backend(probes: &EndpointProbes) -> Option<Refusal> {
-    let at_baseline = refused_at(probes.interrupted.as_ref()).is_some();
-    if at_baseline && probes.sent == 0 {
-        return Some(Refusal::Whole);
+/// One thing left out of an endpoint: why, the point, and the check that did
+/// not run in full there. No check: the point's (or the endpoint's) own probes.
+#[derive(Debug)]
+struct LeftOut {
+    why: Why,
+    point: Option<PointId>,
+    check: Option<String>,
+    /// Requests that were challenged in it, or got no answer.
+    requests: u64,
+    /// It was not sent: the job had stopped work on the host.
+    stopped: bool,
+}
+
+/// What was left out of the scan for one reason: a row of `not_tested`.
+struct Untestable {
+    why: Why,
+    requests: u64,
+    stopped: bool,
+    /// Endpoints of which nothing could be judged.
+    whole: u64,
+    /// Other endpoints, and their points.
+    endpoints: u64,
+    points: u64,
+    /// Check runs, and their checks.
+    runs: u64,
+    checks: BTreeSet<String>,
+}
+
+impl Untestable {
+    /// The row, of a scan that sent `sent` requests.
+    fn row(&self, sent: u64) -> ScanNotTested {
+        let requests = self.requests;
+        let stopped = if self.stopped {
+            ", and teapot stopped work on the host"
+        } else {
+            ""
+        };
+        let reason = match &self.why {
+            Why::Backend(why) => why.to_string(),
+            Why::Blocked(Blocked::Challenge { vendor, .. }) => {
+                format!("{vendor} challenged {requests} of {sent} requests{stopped}")
+            }
+            Why::Blocked(Blocked::EgressBlocked) => {
+                format!(
+                    "the sandbox, started narrower than the pass, stopped the connection{stopped}"
+                )
+            }
+            Why::NoAnswer => format!("{requests} of {sent} requests got no whole answer"),
+            Why::Refused(reason) => format!("requests were refused ({reason})"),
+        };
+        ScanNotTested {
+            code: self.why.code().to_owned(),
+            reason,
+            endpoints_untested: self.whole,
+            endpoints: self.endpoints,
+            points: self.points,
+            runs: self.runs,
+            checks: self.checks.iter().take(LISTED).cloned().collect(),
+            checks_omitted: self.checks.len().saturating_sub(LISTED) as u64,
+        }
     }
-    let at_a_point = || {
-        probes
-            .probes
-            .iter()
-            .any(|p| refused_at(p.interrupted.as_ref()).is_some())
-    };
-    (at_baseline || at_a_point()).then_some(Refusal::Part)
+}
+
+/// Adds what one endpoint noted to the scan's rows. `whole`: why nothing of it
+/// could be judged, if so.
+fn add_left_out(rows: &mut Vec<Untestable>, notes: Vec<LeftOut>, whole: Option<&Why>) {
+    type Seen = (BTreeSet<PointId>, BTreeSet<(Option<PointId>, String)>);
+    let mut seen: BTreeMap<usize, Seen> = BTreeMap::new();
+    for note in notes {
+        let at = rows.iter().position(|row| row.why.same(&note.why));
+        let at = at.unwrap_or_else(|| {
+            rows.push(Untestable {
+                why: note.why.clone(),
+                requests: 0,
+                stopped: false,
+                whole: 0,
+                endpoints: 0,
+                points: 0,
+                runs: 0,
+                checks: BTreeSet::new(),
+            });
+            rows.len() - 1
+        });
+        let row = &mut rows[at];
+        if let (Why::Backend(all), Why::Backend(why)) = (&mut row.why, &note.why) {
+            all.join(why);
+        }
+        row.requests += note.requests;
+        row.stopped |= note.stopped;
+        let (points, runs) = seen.entry(at).or_default();
+        points.extend(note.point.clone());
+        if let Some(check) = note.check {
+            row.checks.insert(check.clone());
+            runs.insert((note.point, check));
+        }
+    }
+    for (at, (points, runs)) in seen {
+        let row = &mut rows[at];
+        row.runs += runs.len() as u64;
+        if whole.is_some_and(|why| why.same(&row.why)) {
+            row.whole += 1;
+        } else {
+            row.endpoints += 1;
+            row.points += points.len() as u64;
+        }
+    }
+}
+
+/// Why the endpoint's own request brought nothing its checks can judge by.
+/// `None` when it did, when the job ended, or when the target is down (that is
+/// said elsewhere). `stop`: who stopped the job's work on the host.
+pub(crate) fn nothing_to_judge(probes: &EndpointProbes, stop: Option<Blocked>) -> Option<Why> {
+    if let Some(base) = &probes.base {
+        let all = !probes.probes.is_empty() && probes.probes.iter().all(|p| p.blocked);
+        let first = probes.probes.first().filter(|_| all);
+        let by = base.blocked.clone();
+        return by.or_else(|| first?.by.clone()).map(Why::Blocked);
+    }
+    why_stopped(probes.interrupted.as_ref()?, stop).ok()
+}
+
+/// Why a request of the probe stage brought nothing to judge by. `Err` when that
+/// is said elsewhere, with the word of the work not run for it: the job is over,
+/// or the target is down.
+fn why_stopped(met: &probe::Interrupted, stop: Option<Blocked>) -> Result<Why, &'static str> {
+    use probe::Interrupted as Met;
+    Ok(match met {
+        Met::Refused {
+            backend: Some(why), ..
+        } => Why::Backend(why.as_ref().clone()),
+        Met::Refused {
+            reason,
+            backend: None,
+        } if reason == EGRESS_BLOCKED => Why::Blocked(Blocked::EgressBlocked),
+        Met::Refused {
+            reason,
+            backend: None,
+        } => Why::Refused(reason.clone()),
+        Met::HostBlocked => Why::host_stopped(stop),
+        Met::Unknown => Why::NoAnswer,
+        Met::Paused => Why::Refused("session-paused".to_owned()),
+        Met::TargetUnreachable { .. } => return Err(SKIP_UNREACHABLE),
+        Met::Ended { .. } => return Err(SKIP_ENDED),
+    })
+}
+
+/// Why the probes of a point stopped early, if they did ([`why_stopped`]).
+///
+/// One end is the point's own: a probe that left the scope. The endpoint is in
+/// it, and only the value the probe wrote is not.
+fn cut_at(probe: &probe::Probe, stop: Option<&Blocked>) -> Option<Result<Why, &'static str>> {
+    if let Some(by) = &probe.by {
+        return Some(Ok(Why::Blocked(by.clone())));
+    }
+    let met = probe.interrupted.as_ref()?;
+    if matches!(met, probe::Interrupted::Refused { reason, .. } if reason == OutOfScope::CODE) {
+        return Some(Err(SKIP_OUT_OF_SCOPE));
+    }
+    Some(why_stopped(met, stop.cloned()))
 }
 
 /// The probe's view of a planned endpoint's representative.
@@ -682,7 +881,7 @@ fn given_baseline(probes: &EndpointProbes) -> Option<GivenBaseline> {
     probes.base.as_ref().map(|b| GivenBaseline {
         baseline: Arc::new(b.baseline().clone()),
         flows: b.flows.iter().copied().map(FlowId).collect(),
-        blocked: b.blocked,
+        blocked: b.blocked.is_some(),
     })
 }
 
@@ -881,13 +1080,13 @@ struct Slot {
     skipped: Vec<(String, u64)>,
     /// The job ended inside this pipeline.
     over: bool,
-    /// The endpoint is blocked: a challenged baseline or point.
-    blocked: bool,
+    /// Why nothing of the endpoint could be judged, if so.
+    whole: Option<Why>,
+    /// bn-34b72: a request with no payload of the scan's was challenged.
+    plain_challenged: bool,
     /// bn-3m6r: the endpoint's target stopped answering connects.
     unreachable: bool,
-    /// bn-228o: what the selected backend refused of it.
-    refusal: Option<Refusal>,
-    /// bn-2dm1e: the same in detail.
+    /// bn-2dm1e: what was left out of it.
     left_out: Vec<LeftOut>,
     /// The job stopped work on the endpoint's host.
     host_blocked: bool,
@@ -1101,8 +1300,6 @@ impl Pipeline {
             .interrupted
             .as_ref()
             .is_some_and(probe::Interrupted::ends_stage);
-        let base_blocked = probes.base.as_ref().is_none_or(|b| b.blocked);
-        let all_blocked = !probes.probes.is_empty() && probes.probes.iter().all(|pr| pr.blocked);
         // bn-3m6r: a target that does not answer a connect is not a blocked
         // one: see `target_lost`.
         let never_connected = target_lost(&probes);
@@ -1120,31 +1317,48 @@ impl Pipeline {
                 || job
                     .unreachable_target(&endpoint.host, endpoint.port)
                     .is_some());
-        let refusal = refused_by_backend(&probes).filter(|_| !stage_over && !unreachable);
-        // Why, for the endpoint as a whole or for each point it was refused at.
-        let refused_whole = refused_at(probes.interrupted.as_ref())
-            .cloned()
-            .filter(|_| refusal.is_some());
+        let stop = job.stopped_host(&endpoint.host).map(|stop| stop.blocked);
+        let whole = nothing_to_judge(&probes, stop.clone()).filter(|_| !stage_over && !unreachable);
         let mut left_out: Vec<LeftOut> = Vec::new();
-        match &refused_whole {
-            Some(why) => left_out.push((why.clone(), None, None)),
-            None => left_out.extend(probes.probes.iter().filter_map(|p| {
-                let why = refused_at(p.interrupted.as_ref())?;
-                Some((why.clone(), Some(p.point.clone()), None))
-            })),
+        let mut note = |why: Why, point: Option<PointId>, answered: bool, stopped: bool| {
+            left_out.push(LeftOut {
+                requests: u64::from(answered || why == Why::NoAnswer),
+                why,
+                point,
+                check: None,
+                stopped,
+            });
+        };
+        let host_stopped =
+            |met: Option<&probe::Interrupted>| met == Some(&probe::Interrupted::HostBlocked);
+        if let Some(why) = &whole {
+            note(
+                why.clone(),
+                None,
+                probes.base.as_ref().is_some_and(|b| b.blocked.is_some()),
+                host_stopped(probes.interrupted.as_ref()),
+            );
+        }
+        if !stage_over && !unreachable && probes.base.as_ref().is_some_and(|b| b.blocked.is_none())
+        {
+            for p in &probes.probes {
+                if let Some(Ok(why)) = cut_at(p, stop.as_ref()) {
+                    let stopped = host_stopped(p.interrupted.as_ref());
+                    note(why, Some(p.point.clone()), p.by.is_some(), stopped);
+                }
+            }
         }
         {
             let mut s = locked(&slot);
             s.counts = counts;
             s.over = stage_over;
             s.unreachable = unreachable;
-            s.refusal = refusal;
             s.left_out = left_out;
-            s.blocked = !stage_over
-                && !unreachable
-                && refusal.is_none()
-                && !drifted
-                && (base_blocked || all_blocked);
+            s.plain_challenged = probes.base.as_ref().is_some_and(|b| b.blocked.is_some());
+            // The backend sent some of it first: tested in part (bn-2dm1e).
+            s.whole = whole
+                .clone()
+                .filter(|why| !matches!(why, Why::Backend(_)) || probes.sent == 0);
         }
         // bn-3w0b: the checks start from the step as last built, its base
         // flow the first baseline sample (`ctx.flow`, each send's parent).
@@ -1159,7 +1373,6 @@ impl Pipeline {
                 s.flow = Some(base.0);
             }
         }
-        let blocked = locked(&slot).blocked;
         let baseline = given_baseline(&probes);
         for item in &items {
             if Self::over(&job, target) {
@@ -1179,29 +1392,40 @@ impl Pipeline {
                 skip(&slot, SKIP_UNREACHABLE, 1);
                 continue;
             }
+            let leave_out = |why: Why, requests: u64, stopped: bool| {
+                locked(&slot).left_out.push(LeftOut {
+                    why,
+                    point: item.point.clone(),
+                    check: Some(item.check.clone()),
+                    requests,
+                    stopped,
+                });
+            };
             if job.host_stopped(&endpoint.host) {
                 locked(&slot).host_blocked = true;
+                if let Some(stop) = job.stopped_host(&endpoint.host) {
+                    leave_out(Why::Blocked(stop.blocked), 0, true);
+                }
                 skip(&slot, SKIP_BLOCKED, 1);
                 continue;
             }
             if drifted {
                 skip(&slot, SKIP_ENDPOINT_CHANGED, 1);
+                if let Some(why) = whole.clone() {
+                    leave_out(why, 0, false);
+                }
                 continue;
             }
             let point_probe = item.point.as_ref().and_then(|id| probes.probe(id));
-            let refused_here = point_probe.and_then(|pr| refused_at(pr.interrupted.as_ref()));
-            let leave_out = |why: &RefusedFor| {
-                let note = (why.clone(), item.point.clone(), Some(item.check.clone()));
-                locked(&slot).left_out.push(note);
-            };
-            // Refused at the baseline: no check has anything to judge by.
-            if let Some(why) = refused_whole.as_ref().filter(|_| probes.base.is_none()) {
-                leave_out(why);
-                skip(&slot, SKIP_REFUSED, 1);
-                continue;
-            }
-            if blocked || point_probe.is_some_and(|pr| pr.blocked) {
-                skip(&slot, SKIP_BLOCKED, 1);
+            let cut_here = point_probe.and_then(|p| cut_at(p, stop.as_ref()));
+            // Nothing to judge by, or a challenge at the point.
+            let lost = whole.clone().or_else(|| match &cut_here {
+                Some(Ok(why @ Why::Blocked(_))) => Some(why.clone()),
+                _ => None,
+            });
+            if let Some(why) = lost {
+                skip(&slot, why.skipped(), 1);
+                leave_out(why, 0, false);
                 continue;
             }
             // bn-3ba1: the two skips that are a decision about this item
@@ -1221,14 +1445,18 @@ impl Pipeline {
                 continue;
             }
             if !payloads_go(item.gated, point_probe) {
-                if point_probe.is_some_and(probe::Probe::silent) {
-                    skip(&slot, SKIP_SILENT, 1);
-                    locked(&slot).decided.push(decided(SKIP_SILENT));
-                } else if let Some(why) = refused_here {
-                    leave_out(why);
-                    skip(&slot, SKIP_REFUSED, 1);
-                } else {
-                    skip(&slot, SKIP_ENDED, 1);
+                match cut_here {
+                    Some(Ok(why)) => {
+                        skip(&slot, why.skipped(), 1);
+                        leave_out(why, 0, false);
+                    }
+                    Some(Err(word)) => skip(&slot, word, 1),
+                    None if point_probe.is_some() => {
+                        skip(&slot, SKIP_SILENT, 1);
+                        locked(&slot).decided.push(decided(SKIP_SILENT));
+                    }
+                    // The stage never reached the point.
+                    None => skip(&slot, SKIP_ENDED, 1),
                 }
                 continue;
             }
@@ -1329,15 +1557,16 @@ impl Pipeline {
                     asupersync::time::sleep(cx.now(), QUEUE_ROOM_WAIT).await;
                 }
             };
-            // bn-2dm1e: the check went on without a request it needed, or says
-            // that it lacked what the refused probe would have shown.
-            for why in &outcome.backend_refused {
-                leave_out(why);
-                locked(&slot).refusal.get_or_insert(Refusal::Part);
+            // bn-2dm1e, bn-34b72, bn-3hyqs: the check went on without an answer it
+            // asked for, or says that it lacked what the cut probe would have
+            // shown.
+            for loss in &outcome.lost {
+                leave_out(loss.why.clone(), loss.requests, loss.stopped);
+                locked(&slot).plain_challenged |= loss.plain && matches!(loss.why, Why::Blocked(_));
             }
             let lacked = matches!(&outcome.result, Ok(v) if v["left_out"] == json!(true));
-            if let Some(why) = refused_here.filter(|_| lacked) {
-                leave_out(why);
+            if let Some(Ok(why)) = cut_here.filter(|_| lacked) {
+                leave_out(why, 0, false);
             }
             let ended = outcome.ended.is_some();
             // bn-3m6r: a send of the run was skipped because the target is
@@ -1391,6 +1620,11 @@ impl Pipeline {
                 "findings": 0,
                 "error": error,
             });
+            // bn-34b72: it ran, and did not see all it needed: not a clean
+            // evaluation, so a baseline does not call its finding gone.
+            if lacked || !outcome.lost.is_empty() {
+                detail["partial"] = json!(true);
+            }
             // bn-3bhm: what a second-order check read back, and left unread
             // (`unread` above 0: not a clean evaluation).
             // bn-283t: a blind check's label, why it has none, and the sends
@@ -1645,9 +1879,9 @@ impl Scheduler<'_> {
             reported_ids,
             errors,
             slot_over,
-            slot_blocked,
+            slot_whole,
+            plain_challenged,
             slot_unreachable,
-            slot_refusal,
             left_out,
             host_blocked,
             flow,
@@ -1668,9 +1902,9 @@ impl Scheduler<'_> {
                 std::mem::take(&mut s.reported),
                 std::mem::take(&mut s.errors),
                 s.over,
-                s.blocked,
+                s.whole.take(),
+                s.plain_challenged,
                 s.unreachable,
-                s.refusal,
                 std::mem::take(&mut s.left_out),
                 s.host_blocked,
                 s.flow,
@@ -1720,31 +1954,50 @@ impl Scheduler<'_> {
         // A pipeline the job's end cancelled is as much an end as a stop it
         // saw itself: its remaining items are counted as not run.
         let over = slot_over || !finished;
-        let blocked = slot_blocked && !over;
         if over {
             p.over = true;
         }
         p.counts.add_counts(&counts);
-        if blocked {
-            p.report.progress.endpoints_blocked += 1;
-        }
         for (reason, by) in &skipped {
             p.skip(reason, *by);
         }
         let unreachable = slot_unreachable && !not_run;
-        let refusal = slot_refusal.filter(|_| !over && !not_run && !unreachable);
-        if let Some(refusal) = refusal {
-            add_left_out(&mut p.untestable, left_out, refusal == Refusal::Whole);
-        }
-        match refusal {
-            Some(Refusal::Whole) => {
-                p.report.progress.endpoints_refused += 1;
-                p.refused_hosts
-                    .insert(crate::jobs::lanes::canonical_host(&endpoint.host));
+        let items = u64::try_from(self.work[i].len()).unwrap_or(u64::MAX);
+        let left_out = if over || not_run || unreachable {
+            Vec::new()
+        } else {
+            left_out
+        };
+        // bn-34b72: also blocked when the challenge came after the probes and
+        // no check ran.
+        let none_ran = ran == 0
+            && items > 0
+            && skipped
+                .iter()
+                .any(|(why, by)| why == SKIP_BLOCKED && *by == items);
+        let whole = slot_whole.filter(|_| !left_out.is_empty()).or_else(|| {
+            let met = left_out.iter().find(|n| matches!(n.why, Why::Blocked(_)));
+            met.filter(|_| none_ran).map(|n| n.why.clone())
+        });
+        let partly = |code: &str| whole.is_none() && left_out.iter().any(|n| n.why.code() == code);
+        let progress = &mut p.report.progress;
+        progress.endpoints_partly_refused += u64::from(partly("backend-refused"));
+        progress.endpoints_partly_blocked += u64::from(partly("blocked-endpoints"));
+        let host = crate::jobs::lanes::canonical_host(&endpoint.host);
+        match &whole {
+            Some(Why::Backend(_)) => {
+                progress.endpoints_refused += 1;
+                p.refused_hosts.insert(host.clone());
             }
-            Some(Refusal::Part) => p.report.progress.endpoints_partly_refused += 1,
+            Some(Why::Blocked(_)) => progress.endpoints_blocked += 1,
+            Some(Why::NoAnswer | Why::Refused(_)) => progress.endpoints_unanswered += 1,
             None => {}
         }
+        if left_out.iter().any(|n| n.why.code() == "blocked-endpoints") {
+            *p.challenged.entry(host).or_default() |= plain_challenged;
+        }
+        let partial = !left_out.is_empty();
+        add_left_out(&mut p.untestable, left_out, whole.as_ref());
         if unreachable {
             p.report.progress.endpoints_unreachable += 1;
             let key = crate::jobs::unreachable::target_key(&endpoint.host, endpoint.port);
@@ -1760,7 +2013,6 @@ impl Scheduler<'_> {
                 .map(|(_, by)| *by)
                 .sum::<u64>();
         }
-        let items = u64::try_from(self.work[i].len()).unwrap_or(u64::MAX);
         p.skip(SKIP_ENDED, items.saturating_sub(settled));
         p.report.progress.work_ran += ran;
         // bn-14rc: each failed run is named (check id and reason), in plan
@@ -1798,18 +2050,15 @@ impl Scheduler<'_> {
         if not_run {
             p.set_endpoint(i, "not-run", 0);
         } else {
-            let state = if unreachable {
-                "unreachable"
-            } else if blocked {
-                "blocked"
-            } else if refusal == Some(Refusal::Whole) {
-                "refused"
-            } else if over || refusal.is_some() {
-                "partial"
-            } else {
-                "done"
+            let state = match &whole {
+                _ if unreachable => "unreachable",
+                Some(Why::Blocked(_)) => "blocked",
+                Some(Why::Backend(_)) => "refused",
+                Some(Why::NoAnswer | Why::Refused(_)) => "unanswered",
+                None if over || partial => "partial",
+                None => "done",
             };
-            if !unreachable && (!over || blocked) {
+            if !unreachable && !over {
                 p.report.progress.endpoints_done += 1;
             }
             p.set_endpoint(i, state, ran);
@@ -1893,6 +2142,7 @@ pub async fn run_in_job(
         blocked_hosts: BTreeSet::new(),
         refused_hosts: BTreeSet::new(),
         untestable: Vec::new(),
+        challenged: BTreeMap::new(),
         unreachable: BTreeMap::new(),
         over: false,
         link: macro_link.clone(),
@@ -1961,6 +2211,9 @@ pub async fn run_in_job(
             .run(&mut p, &mut reported, &mut finding_ids, live)
             .await;
         p.report.findings.reported = reported;
+        for (host, _) in p.challenged.iter().filter(|(_, plain)| !**plain) {
+            job.only_tests_challenged(host);
+        }
         // bn-1u5ys: the sessions whose tokens the shared token reader
         // refused, with its word: a partial identity is said, never clean.
         if let Some(identities) = sched.identities.get() {
@@ -2073,7 +2326,22 @@ pub fn conclude(report: &mut ScanReport, state: &str) {
     state.clone_into(&mut report.state);
     let planned = report.plan.endpoints;
     let taken = report.progress.endpoints_done;
-    let blocked = report.progress.endpoints_blocked;
+    let progress = &report.progress;
+    let skipped = |word: &str| {
+        let mut rows = progress.work_skipped.iter();
+        rows.any(|s| s.reason == word && s.count > 0)
+    };
+    // The rows say it, and so do the counters and the skipped work: a report
+    // stored by an older version has rows with no code (all of them refusals of
+    // the backend), or none at all (review th-2aeh2q of cr-39o2bp).
+    let lost = |code: &str, skip: &str, counted: u64| {
+        let row = |row: &ScanNotTested| {
+            row.code == code || (row.code.is_empty() && code == "backend-refused")
+        };
+        report.not_tested.iter().any(row) || skipped(skip) || counted > 0
+    };
+    let refused = progress.endpoints_refused + progress.endpoints_partly_refused;
+    let blocked = progress.endpoints_blocked + progress.endpoints_partly_blocked;
     let incomplete = match state {
         // bn-3m6r: a target that stopped answering is the first thing to
         // say: "stopped" would blame the operator.
@@ -2084,15 +2352,26 @@ pub fn conclude(report: &mut ScanReport, state: &str) {
         {
             Some("target-unreachable".to_owned())
         }
-        // bn-228o: an endpoint the backend refused, whole or in part, is not
-        // (fully) tested, whatever became of the others.
-        "completed"
-            if report.progress.endpoints_refused > 0
-                || report.progress.endpoints_partly_refused > 0 =>
-        {
+        // bn-228o, bn-34b72: what was left out shows, however little it is.
+        "completed" if lost("backend-refused", SKIP_REFUSED, refused) => {
             Some("backend-refused".to_owned())
         }
-        "completed" if taken < planned && report.settings.active => Some("stopped".to_owned()),
+        "completed" if lost("blocked-endpoints", SKIP_BLOCKED, blocked) => {
+            Some("blocked-endpoints".to_owned())
+        }
+        "completed"
+            if lost(
+                "unanswered-endpoints",
+                SKIP_UNANSWERED,
+                progress.endpoints_unanswered,
+            ) =>
+        {
+            Some("unanswered-endpoints".to_owned())
+        }
+        // bn-3hyqs: work not run "because the job ended" in a job that did not.
+        "completed" if report.settings.active && (taken < planned || skipped(SKIP_ENDED)) => {
+            Some("stopped".to_owned())
+        }
         // bn-283t: labels were minted and their callbacks not collected.
         "completed"
             if report
@@ -2110,9 +2389,6 @@ pub fn conclude(report: &mut ScanReport, state: &str) {
         // count.
         "completed" if report.oob.as_ref().is_some_and(|o| o.undecided > 0) => {
             Some(crate::oob_blind::PENDING.to_owned())
-        }
-        "completed" if blocked.saturating_mul(2) > planned && planned > 0 => {
-            Some("blocked-endpoints".to_owned())
         }
         "completed" if report.settings.passive && report.passive.is_none() => {
             Some("passive-unavailable".to_owned())
@@ -2182,60 +2458,166 @@ mod tests {
     use std::ops::ControlFlow;
 
     use super::{
-        ActiveOutcome, EndpointProbes, JobError, PointId, QUEUE_ROOM_TRIES, Refusal, RefusedFor,
-        add_left_out, check_error_word, queue_retry_decision, refused_by_backend, target_lost,
-        width_of,
+        ActiveOutcome, Blocked, EndpointProbes, JobError, LeftOut, PointId, QUEUE_ROOM_TRIES,
+        RefusedFor, SKIP_ENDED, SKIP_OUT_OF_SCOPE, SKIP_UNREACHABLE, Why, add_left_out,
+        check_error_word, cut_at, nothing_to_judge, queue_retry_decision, target_lost, width_of,
     };
     use crate::upstream::connector::RefusalReason;
     use teapot_core::flow::connection::UpstreamBackend;
 
-    /// bn-2dm1e: "refused" says that nothing of the endpoint was sent. One
-    /// answered request before the refusal makes it a part, and another end
-    /// than a refusal of the backend makes it neither.
+    /// bn-34b72: what an endpoint's own request met says why nothing of it was
+    /// judged: a challenge, the backend, or no answer. Never one for another.
     #[test]
-    fn an_endpoint_is_refused_whole_only_when_nothing_of_it_was_sent() {
-        let why = |chars: &str| {
-            let reason = RefusalReason::url(&chars.chars().collect());
-            RefusedFor::of(UpstreamBackend::Impersonate, &reason)
+    fn an_endpoint_with_nothing_to_judge_says_why() {
+        use crate::scan::probe::Interrupted;
+        let ended = |why: Interrupted| {
+            let probes = EndpointProbes {
+                flow: 1,
+                baseline: None,
+                probes: Vec::new(),
+                sent: 0,
+                interrupted: Some(why),
+                base: None,
+            };
+            nothing_to_judge(&probes, Some(cloudflare("cf")))
         };
-        let ended = |backend: Option<RefusedFor>, sent: u64| EndpointProbes {
-            flow: 1,
-            baseline: None,
-            probes: Vec::new(),
-            sent,
-            interrupted: Some(crate::scan::probe::Interrupted::Refused {
-                reason: "backend-refused".to_owned(),
+        let refused = |reason: &str, backend: Option<RefusedFor>| {
+            ended(Interrupted::Refused {
+                reason: reason.to_owned(),
                 backend: backend.map(Box::new),
-            }),
-            base: None,
+            })
         };
-        let refused = |sent| refused_by_backend(&ended(Some(why("<")), sent));
-        assert_eq!(refused(0), Some(Refusal::Whole));
-        assert_eq!(refused(1), Some(Refusal::Part));
-        // Refused for something else than the backend.
-        assert_eq!(refused_by_backend(&ended(None, 0)), None);
-        assert_eq!(refused_by_backend(&ended(None, 1)), None);
+        let code = |why: Option<Why>| why.map(|why| why.code());
+        assert_eq!(
+            code(refused("backend-refused", Some(url("<")))),
+            Some("backend-refused")
+        );
+        assert_eq!(
+            code(refused("egress-blocked", None)),
+            Some("blocked-endpoints")
+        );
+        // The endpoint's own request is what the scan was to test.
+        for why in [
+            refused("out-of-scope", None),
+            refused("connect-failed", None),
+            ended(Interrupted::Unknown),
+            ended(Interrupted::Paused),
+        ] {
+            assert_eq!(code(why), Some("unanswered-endpoints"));
+        }
+        assert_eq!(
+            code(ended(Interrupted::HostBlocked)),
+            Some("blocked-endpoints")
+        );
+        let over = Interrupted::Ended {
+            reason: "budget".to_owned(),
+        };
+        assert_eq!(ended(over), None);
+    }
 
-        // One row for a reason, whatever the characters; each point once.
-        let mut rows = Vec::new();
+    /// bn-3hyqs: every way the probe of a point can stop has its word: a loss, or
+    /// the word of the work not run where the reason is said elsewhere.
+    #[test]
+    fn a_point_whose_probe_stopped_says_why() {
+        use crate::scan::probe::Interrupted;
+        let point = serde_json::json!({
+            "point": "p1:query:q", "location": "query", "class": "query", "reflects": [],
+            "unescaped": [], "errors": false, "changes": false, "blocked": false, "sent": 1,
+            "seen": [], "changed": [], "error_signs": [], "skipped": [], "flows": [],
+        });
+        let mut probe: crate::scan::probe::Probe = serde_json::from_value(point).expect("a probe");
+        assert_eq!(cut_at(&probe, None), None);
+        let refused = |reason: &str, backend: Option<RefusedFor>| Interrupted::Refused {
+            reason: reason.to_owned(),
+            backend: backend.map(Box::new),
+        };
+        let down = Interrupted::TargetUnreachable {
+            host: "app.test".to_owned(),
+            port: 80,
+        };
+        let over = Interrupted::Ended {
+            reason: "budget".to_owned(),
+        };
+        for (met, word) in [
+            (
+                refused("backend-refused", Some(url("<"))),
+                Ok("backend-refused"),
+            ),
+            (refused("egress-blocked", None), Ok("blocked-endpoints")),
+            (refused("connect-failed", None), Ok("unanswered-endpoints")),
+            (
+                refused("endpoint-changed", None),
+                Ok("unanswered-endpoints"),
+            ),
+            (Interrupted::Unknown, Ok("unanswered-endpoints")),
+            (Interrupted::Paused, Ok("unanswered-endpoints")),
+            (Interrupted::HostBlocked, Ok("blocked-endpoints")),
+            (refused("out-of-scope", None), Err(SKIP_OUT_OF_SCOPE)),
+            (down, Err(SKIP_UNREACHABLE)),
+            (over, Err(SKIP_ENDED)),
+        ] {
+            probe.interrupted = Some(met.clone());
+            let stop = cloudflare("cf");
+            let said = cut_at(&probe, Some(&stop)).map(|said| said.map(|why| why.code()));
+            assert_eq!(said, Some(word), "{met:?}");
+        }
+        // Nobody known stopped the host: still a loss.
+        probe.interrupted = Some(Interrupted::HostBlocked);
+        let said = cut_at(&probe, None).map(|said| said.map(|why| why.code()));
+        assert_eq!(said, Some(Ok("unanswered-endpoints")));
+    }
+
+    fn cloudflare(signature: &str) -> Blocked {
+        Blocked::Challenge {
+            vendor: "cloudflare".to_owned(),
+            signature: signature.to_owned(),
+        }
+    }
+
+    fn url(chars: &str) -> RefusedFor {
+        let reason = RefusalReason::url(&chars.chars().collect());
+        RefusedFor::of(UpstreamBackend::Impersonate, &reason)
+    }
+
+    /// bn-2dm1e, bn-34b72: one row for a reason, whatever the characters or the
+    /// signature; each point and each check run once.
+    #[test]
+    fn what_was_left_out_is_one_row_for_each_reason() {
         let point = |n: u8| -> Option<PointId> {
             serde_json::from_value(serde_json::json!(format!("p1:query:q{n}"))).ok()
         };
-        let check = |id: &str| Some(id.to_owned());
+        let note =
+            |why: &Why, point: Option<PointId>, check: Option<&str>, requests: u64| LeftOut {
+                why: why.clone(),
+                point,
+                check: check.map(str::to_owned),
+                requests,
+                stopped: false,
+            };
+        let mut rows = Vec::new();
+        let (a, b) = (Why::Backend(url("<>")), Why::Backend(url("\\")));
         let notes = vec![
-            (why("<>"), point(1), None),
-            (why("<>"), point(1), check("xss.reflected")),
-            (why("\\"), point(2), check("path.traversal")),
+            note(&a, point(1), None, 0),
+            note(&a, point(1), Some("xss.reflected"), 0),
+            note(&a, point(1), Some("xss.reflected"), 0),
+            note(&b, point(2), Some("traversal.file"), 0),
         ];
-        add_left_out(&mut rows, notes, false);
-        add_left_out(&mut rows, vec![(why("`"), None, None)], true);
-        assert_eq!(rows.len(), 1);
-        let row = &rows[0];
-        assert_eq!((row.whole, row.endpoints, row.points), (1, 1, 2));
-        assert_eq!(row.checks.len(), 2);
+        add_left_out(&mut rows, notes, None);
+        let whole = Why::Backend(url("`"));
+        add_left_out(&mut rows, vec![note(&whole, None, None, 0)], Some(&whole));
+        let (c, d) = (Why::Blocked(cloudflare("a")), Why::Blocked(cloudflare("b")));
+        let notes = vec![
+            note(&c, point(1), Some("sqli.error"), 2),
+            note(&d, point(1), Some("sqli.time"), 1),
+        ];
+        add_left_out(&mut rows, notes, None);
+        let said: Vec<String> = rows.iter().map(|row| row.row(1100).describe(241)).collect();
         assert_eq!(
-            row.why.to_string(),
-            "the impersonate backend cannot send `<`, `>`, a backslash or a backquote in a URL"
+            said,
+            [
+                "the impersonate backend cannot send `<`, `>`, a backslash or a backquote in a URL, so 1 endpoint(s) were not tested, and 2 point(s) of 1 endpoint(s) were not fully tested (2 of 241 check runs lost or cut short: traversal.file, xss.reflected)",
+                "cloudflare challenged 3 of 1100 requests, so 1 point(s) of 1 endpoint(s) were not fully tested (2 of 241 check runs lost or cut short: sqli.error, sqli.time)",
+            ]
         );
     }
 
@@ -2277,7 +2659,7 @@ mod tests {
             findings: Vec::new(),
             ended: None,
             target_down: false,
-            backend_refused: Vec::new(),
+            lost: Vec::new(),
             readbacks: 0,
             unread: 0,
             unread_reasons: Vec::new(),
@@ -2293,7 +2675,7 @@ mod tests {
             findings: vec![42],
             ended: None,
             target_down: false,
-            backend_refused: Vec::new(),
+            lost: Vec::new(),
             readbacks: 0,
             unread: 0,
             unread_reasons: Vec::new(),

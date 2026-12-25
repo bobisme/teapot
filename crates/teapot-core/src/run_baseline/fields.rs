@@ -71,6 +71,7 @@ pub const INCOMPLETE: &[&str] = &[
     "backend-refused",
     "stopped",
     "blocked-endpoints",
+    "unanswered-endpoints",
     "passive-unavailable",
     "passive-queue-overload",
     "passive-history",

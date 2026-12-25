@@ -223,9 +223,10 @@ A scan that cannot finish inside the units left even when nothing reacts is
 refused whole (ceiling-reached).
 
 With --wait the exit is 3 when the scan is incomplete (stopped, a pass stop, the
-budget before the plan finished, more than half the endpoints blocked, or
-passive replay could not check all selected history) or, with --fail-on
-SEVERITY, when an open finding of this scan is that severity or worse.
+budget before the plan finished, a challenge, a refusing backend or no answer
+kept any of it from being tested, or passive replay could not check all selected
+history) or, with --fail-on SEVERITY, when an open finding of this scan is that
+severity or worse.
 
 In CI, --wait --baseline NAME --fail-on new compares the finished run with the
 saved baseline NAME as `teapot baselines diff` does (the baseline is checked

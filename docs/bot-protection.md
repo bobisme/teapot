@@ -123,6 +123,41 @@ any result as an observation of that exchange. Manual clearance is scoped to
 its exact host and recorded identity. The target owner can allowlist an
 authorized test source.
 
+### What a scan says of a challenge
+
+A scan that lost anything to a challenge is `incomplete: blocked-endpoints`,
+and `scan start --wait` exits 3. There is no threshold: one request of one check
+counts. The message says how much it was, once for each vendor:
+
+```text
+cloudflare challenged 1 of 1102 requests, so 1 point(s) of 1 endpoint(s) were
+not fully tested (1 of 241 check runs lost or cut short: sqli.boolean)
+```
+
+An endpoint of which nothing could be judged is `blocked`, one that lost a part
+is `partial`, and `not_tested` lists the same in the JSON result.
+
+A request that got no whole answer counts in the same way, with a reason of its
+own, `unanswered-endpoints`: some protections close the connection instead of
+answering, and teapot cannot tell that from a crash or a slow line.
+
+```text
+2 of 1102 requests got no whole answer, so 1 point(s) of 1 endpoint(s) were not
+fully tested (2 of 241 check runs lost or cut short: sqli.error, xss.reflected)
+```
+
+It does not count when the check asked for the same again and was answered, or
+when it reports a finding with that request as its evidence.
+
+What helps depends on what was challenged, and the advice says which it was:
+
+- Only test requests, while the scan's ordinary ones were answered. If the
+  protection acts on what the tests contain, a test behind a WAF tests the WAF.
+  To test the site itself, have its owner let your address through, then scan
+  again. The impersonate backend does not change that.
+- Ordinary requests too. Earn a clearance or use the impersonate backend. If the
+  challenges came after many requests, a lower `--rate` may do.
+
 ### What the impersonate backend can and cannot send
 
 The impersonate backend is a reachability aid. It rebuilds each request with a
@@ -356,15 +391,17 @@ Such a job never reads as "nothing found":
   endpoint's state is `refused`: nothing of it was sent. The message names the
   hosts of these endpoints, and `refused_hosts` lists them.
 - The message says once for each reason what was not tested, for example:
-  "the impersonate backend cannot send `"`, `<` or `>` in a URL, so on 3
-  point(s) of 2 endpoint(s) these checks did not run, or not in full:
-  xss.reflected".
+  "the impersonate backend cannot send `"`, `<` or `>` in a URL, so 3 point(s)
+  of 2 endpoint(s) were not fully tested (4 of 24 check runs lost or cut short:
+  xss.reflected)".
   `not_tested` has the same in the JSON result.
 - An endpoint where the backend sent some requests and refused others, a probe
   of one point or a request of a check, is `partial`: not all of it was tested.
   The scan is incomplete for the same reason. Expect this on most hosts set to
   impersonate: the scan probes each point with `<` and `>`, and the backend
   refuses them in a path or a query. Scan such a host with native where you can.
+- A crawl that read no page because of refusals is incomplete too:
+  `crawl start --wait` exits 3. One that read some pages is not.
 - A fuzz run that could send nothing at all ends with exit 4 (`send-refused`).
 
 A teapot built without the impersonate backend refuses a host that is set to

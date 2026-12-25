@@ -520,6 +520,8 @@ fn scan_report(job: u64) -> ScanReport {
             endpoints_unreachable: 0,
             endpoints_refused: 0,
             endpoints_partly_refused: 0,
+            endpoints_partly_blocked: 0,
+            endpoints_unanswered: 0,
             work_ran: 17,
             work_skipped: vec![ReasonCount {
                 reason: "silent".to_owned(),

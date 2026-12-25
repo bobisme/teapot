@@ -204,6 +204,8 @@ fn summary_fields(command: &str) -> Option<&'static [&'static str]> {
             "progress.endpoints_unreachable",
             "progress.endpoints_refused",
             "progress.endpoints_partly_refused",
+            "progress.endpoints_partly_blocked",
+            "progress.endpoints_unanswered",
             "plan.endpoints",
             "plan.requests.at_most",
             "plan.units",
@@ -233,7 +235,9 @@ fn not_tested(env: &Envelope, value: &mut serde_json::Map<String, Value>) {
     let rows = env.value.get("not_tested").cloned().unwrap_or_default();
     let rows: Vec<ScanNotTested> = serde_json::from_value(rows).unwrap_or_default();
     if !rows.is_empty() {
-        let lines: Vec<String> = rows.iter().map(ScanNotTested::describe).collect();
+        let planned = env.value.pointer("/plan/work").and_then(Value::as_u64);
+        let planned = planned.unwrap_or_default();
+        let lines: Vec<String> = rows.iter().map(|row| row.describe(planned)).collect();
         value.insert("not_tested".to_owned(), Value::String(lines.join("\n")));
     }
 }
@@ -555,9 +559,10 @@ mod tests {
             value: json!({
                 "job": 4, "state": "completed", "incomplete": "backend-refused",
                 "progress": {"endpoints_refused": 1, "endpoints_partly_refused": 2},
+                "plan": {"work": 241},
                 "not_tested": [
                     {"reason": "the lab backend cannot send `<` in a URL",
-                     "endpoints": 2, "points": 3, "checks": ["xss.reflected"]},
+                     "endpoints": 2, "points": 3, "runs": 4, "checks": ["xss.reflected"]},
                     {"reason": "the lab backend refused requests (no name)",
                      "endpoints_untested": 1},
                 ],
@@ -569,7 +574,7 @@ mod tests {
         assert_eq!(summary.value["progress.endpoints_partly_refused"], 2);
         assert_eq!(
             summary.value["not_tested"],
-            "the lab backend cannot send `<` in a URL, so on 3 point(s) of 2 endpoint(s) these checks did not run, or not in full: xss.reflected\n\
+            "the lab backend cannot send `<` in a URL, so 3 point(s) of 2 endpoint(s) were not fully tested (4 of 241 check runs lost or cut short: xss.reflected)\n\
              the lab backend refused requests (no name), so 1 endpoint(s) were not tested"
         );
     }

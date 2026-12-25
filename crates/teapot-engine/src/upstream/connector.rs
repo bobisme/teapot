@@ -461,15 +461,6 @@ pub struct RefusedFor {
 pub(crate) const NOT_PART: &str = "the selected upstream backend is not part of this teapot";
 
 impl RefusedFor {
-    /// Some backend, for a caller that kept only the refusal's code.
-    pub(crate) fn unnamed() -> Self {
-        Self {
-            backend: "selected upstream".to_owned(),
-            why: "see `backend_refused`",
-            chars: BTreeSet::new(),
-        }
-    }
-
     pub(crate) fn new(backend: UpstreamBackend, why: &'static str) -> Self {
         Self {
             backend: backend.to_string(),

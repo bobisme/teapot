@@ -31,12 +31,15 @@
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use teapot_api::registry::{ClientKind, CollectItems, CommandError, Confirmation, Envelope, Exit};
+use teapot_api::registry::{
+    Advice, ClientKind, CollectItems, CommandError, Confirmation, Envelope, Exit,
+};
 use teapot_api::socket::client::{ClientConfig, Connection};
 use teapot_api::socket::protocol::Hello;
 use teapot_core::dirs::Env;
@@ -2044,7 +2047,7 @@ fn a_reproduction_under_a_session_keeps_its_credential_as_every_flow_of_it_does(
 // when it accepted one. Overlap is read there, at the peer, never from a
 // thread's stamp; and the scan's own rows are read from its report.
 
-use crate::scan_timing::{Peer, overlapped};
+use crate::scan_timing::{Peer, Reply, overlapped};
 
 /// The peer's address as a scan target: every flow under `/peer/`.
 fn peer_target(peer: &Peer) -> String {
@@ -2239,6 +2242,390 @@ fn a_host_that_challenges_every_answer_is_stopped_after_three_and_at_most_width_
     }
     assert_eq!(report["complete"], false, "{report}");
     assert_eq!(report["incomplete"], "blocked-endpoints", "{report}");
+    lab.stop();
+}
+
+/// The gate's message and the advice on the challenged host of a waited scan of
+/// `peer`, with its report.
+fn challenged_scan(lab: &Lab, peer: &Peer) -> (Value, String, Vec<Advice>) {
+    gated_scan(lab, peer, "lab.once")
+}
+
+/// [`challenged_scan`] with `checks`.
+fn gated_scan(lab: &Lab, peer: &Peer, checks: &str) -> (Value, String, Vec<Advice>) {
+    let args = json!({"target": peer_target(peer), "checks": checks, "wait": true,
+                      "no_solve": true});
+    let envelope = lab.call("scan.start", &args).expect("the scan ran");
+    let said = |kind: &str| -> Vec<Advice> {
+        let of = envelope.advice.iter().filter(|a| a.kind == kind);
+        of.cloned().collect()
+    };
+    let gate = said("gate-failed").into_iter().map(|a| a.message).collect();
+    let host = said("challenge-backend");
+    (envelope.value, gate, host)
+}
+
+/// bn-34b72: a challenge that met one payload of one check is not nothing: the
+/// scan is incomplete, says so as the one run it is, and a baseline does not
+/// take the run for an evaluation. Ordinary requests were answered, so the way
+/// out is the site's owner, not another fingerprint.
+#[test]
+fn one_challenged_payload_leaves_the_scan_incomplete_and_reads_like_one() {
+    let lab = Lab::start_with(&[("lab", CHECKS)], "\n[jobs]\nrate = 1000\n");
+    let peer = Peer::start_with_delay(Duration::ZERO);
+    peer_flows(&lab, &peer, &["a", "b"]);
+    peer.answer_by(|target, _| match target {
+        "/peer/a?q=o1" => Reply::Challenge,
+        _ => Reply::Page,
+    });
+    let (report, gate, host) = challenged_scan(&lab, &peer);
+    assert_eq!(report["incomplete"], "blocked-endpoints", "{report}");
+    assert_eq!(report["complete"], false, "{report}");
+    assert_eq!(
+        report["progress"]["work_ran"], 2,
+        "every check ran: {report}"
+    );
+    let states = |state: &str| {
+        let rows = report["endpoints"].as_array().expect("rows");
+        rows.iter().filter(|row| row["state"] == state).count()
+    };
+    assert_eq!((states("partial"), states("done")), (1, 1), "{report}");
+    assert_eq!(
+        report["progress"]["endpoints_partly_blocked"], 1,
+        "{report}"
+    );
+    assert!(
+        gate.contains("2 of 2 endpoint(s) tested, 14 request(s) sent; cloudflare challenged 1 of 14 requests, so 1 point(s) of 1 endpoint(s) were not fully tested (1 of 2 check runs lost or cut short: lab.once);"),
+        "{gate}"
+    );
+    assert_eq!(host.len(), 1, "{host:?}");
+    assert!(
+        host[0]
+            .message
+            .contains("a test behind a WAF tests the WAF"),
+        "{host:?}"
+    );
+    assert_eq!(host[0].command, None, "{host:?}");
+
+    let conn = open_read(&ProjectDir::new(&lab.project)).expect("reader");
+    let job = report["job"].as_u64().expect("a job");
+    let limits = teapot_core::run_baseline::Limits::DEFAULT;
+    let outcomes = teapot_store::run_baselines::outcomes(&conn, job, &limits).expect("outcomes");
+    let whole = |o: &&teapot_store::run_baselines::WorkOutcome| {
+        o.outcome == teapot_store::run_baselines::Outcome::Clean
+    };
+    assert_eq!(
+        (outcomes.len(), outcomes.iter().filter(whole).count()),
+        (2, 1)
+    );
+    lab.stop();
+}
+
+/// bn-34b72: one challenged page beside others that were scanned, and one that
+/// gave no answer at all: each says its own reason, once.
+#[test]
+fn a_challenged_page_and_one_with_no_answer_have_reasons_of_their_own() {
+    let lab = Lab::start_with(&[("lab", CHECKS)], "\n[jobs]\nrate = 1000\n");
+    let peer = Peer::start_with_delay(Duration::ZERO);
+    peer_flows(&lab, &peer, &["a", "b", "c", "d"]);
+    peer.answer_by(|target, _| match target {
+        t if t.starts_with("/peer/b") => Reply::Challenge,
+        t if t.starts_with("/peer/c") => Reply::Cut,
+        _ => Reply::Page,
+    });
+    let (report, gate, host) = challenged_scan(&lab, &peer);
+    assert_eq!(report["incomplete"], "blocked-endpoints", "{report}");
+    let progress = &report["progress"];
+    assert_eq!(progress["endpoints_blocked"], 1, "{report}");
+    assert_eq!(progress["endpoints_unanswered"], 1, "{report}");
+    assert_eq!(progress["work_ran"], 2, "{report}");
+    let state = |path: &str| {
+        let rows = report["endpoints"].as_array().expect("rows");
+        let row = rows.iter().find(|row| row["template"] == path);
+        row.map(|row| row["state"].clone())
+    };
+    assert_eq!(state("/peer/b"), Some(json!("blocked")), "{report}");
+    assert_eq!(state("/peer/c"), Some(json!("unanswered")), "{report}");
+    for said in [
+        "2 of 4 endpoint(s) tested",
+        "cloudflare challenged 1 of 16 requests, so 1 endpoint(s) were not tested (1 of 4 check runs lost or cut short: lab.once);",
+        "1 of 16 requests got no whole answer, so 1 endpoint(s) were not tested (1 of 4 check runs",
+    ] {
+        assert!(gate.contains(said), "{said:?} in {gate}");
+    }
+    // The page itself is challenged: that is not a matter of test payloads.
+    assert_eq!(host.len(), 1, "{host:?}");
+    assert!(!host[0].message.contains("tests the WAF"), "{host:?}");
+
+    // No answer alone has a word of its own.
+    peer.answer_by(|target, _| match target {
+        t if t.starts_with("/peer/c") => Reply::Cut,
+        _ => Reply::Page,
+    });
+    let (report, _, host) = challenged_scan(&lab, &peer);
+    assert_eq!(report["incomplete"], "unanswered-endpoints", "{report}");
+    assert!(host.is_empty(), "{host:?}");
+    lab.stop();
+}
+
+const UNFINISHED: teapot_store::run_baselines::Outcome =
+    teapot_store::run_baselines::Outcome::Unfinished;
+
+/// What scan `report` stored of its check runs, for a baseline.
+fn evaluated(lab: &Lab, report: &Value) -> Vec<teapot_store::run_baselines::Outcome> {
+    let conn = open_read(&ProjectDir::new(&lab.project)).expect("reader");
+    let job = report["job"].as_u64().expect("a job");
+    let limits = teapot_core::run_baseline::Limits::DEFAULT;
+    let rows = teapot_store::run_baselines::outcomes(&conn, job, &limits).expect("outcomes");
+    rows.into_iter().map(|row| row.outcome).collect()
+}
+
+/// bn-3hyqs (th-3j05z9 of cr-39o2bp): the page is answered, and the probe of its
+/// one point is not. The check that waits for a reaction there did not run, and
+/// the scan says so; before, it was complete.
+#[test]
+fn a_point_whose_probe_got_no_answer_leaves_the_scan_incomplete() {
+    let lab = Lab::start_with(&[("lab", CHECKS)], "\n[jobs]\nrate = 1000\n");
+    let peer = Peer::start_with_delay(Duration::ZERO);
+    peer_flows(&lab, &peer, &["a"]);
+    peer.answer_by(|target, _| match target {
+        "/peer/a?q=1" => Reply::Page,
+        _ => Reply::Cut,
+    });
+    let (report, gate, host) = gated_scan(&lab, &peer, "lab.gated");
+    assert_eq!(report["incomplete"], "unanswered-endpoints", "{report}");
+    assert_eq!(report["endpoints"][0]["state"], "partial", "{report}");
+    assert_eq!(report["progress"]["work_ran"], 0, "{report}");
+    let skipped = json!([{"reason": "unanswered", "count": 1}]);
+    assert_eq!(report["progress"]["work_skipped"], skipped, "{report}");
+    assert!(
+        gate.contains("1 of 4 requests got no whole answer, so 1 point(s) of 1 endpoint(s) were not fully tested (1 of 1 check runs lost or cut short: lab.gated);"),
+        "{gate}"
+    );
+    assert!(host.is_empty(), "{host:?}");
+    assert_eq!(evaluated(&lab, &report), [], "nothing was decided");
+    lab.stop();
+}
+
+/// The scope names a part of the path: a probe of that part leaves it. That is
+/// the operator's word and no loss: the scan is complete and says why the check
+/// did not run at that point.
+#[test]
+fn a_point_that_the_scope_holds_fixed_is_said_and_is_no_loss() {
+    let script = r#"local t = require("teapot")
+t.check.active{
+  id = "lab.path", title = "Needs a reaction in the path", severity = "info", payloads = 1,
+  points = { "path" }, needs_reaction = true,
+  run = function(ctx) ctx:send(ctx.point:with("p1")) return {} end,
+}
+"#;
+    let lab = Lab::start_with(&[("lab", script)], "\n[jobs]\nrate = 1000\n");
+    let peer = Peer::start_with_delay(Duration::ZERO);
+    peer_flows(&lab, &peer, &["a"]);
+    lab.ok("scope.remove", &json!({"target": "127.0.0.1"}));
+    lab.ok(
+        "scope.add",
+        &json!({"target": "127.0.0.1", "path": "/peer/*"}),
+    );
+    let report = scan_peer(&lab, &peer, "lab.path", &json!({}));
+    assert_eq!(report["complete"], true, "{report}");
+    let skipped = report["progress"]["work_skipped"].as_array();
+    let skipped = skipped.expect("rows");
+    assert!(
+        skipped.contains(&json!({"reason": "out-of-scope", "count": 1})),
+        "{report}"
+    );
+    lab.stop();
+}
+
+/// bn-3hyqs: a run whose request got no answer did not see what it asked for,
+/// whatever became of the target. It did when it asked again and was answered,
+/// and when to get no answer is what proves its finding; a finding of another
+/// request does not speak for this one.
+#[test]
+fn a_run_without_an_answer_is_lost_unless_it_asks_again_or_that_is_its_proof() {
+    let script = r#"local t = require("teapot")
+local function check(id, run)
+  t.check.active{ id = id, title = id, severity = "info", payloads = 4,
+                  points = { "query" }, run = run }
+end
+check("lab.lost", function(ctx) ctx:send(ctx.point:with("cut")) return {} end)
+check("lab.again", function(ctx)
+  for _ = 1, 3 do
+    if ctx:send(ctx.point:with("cut once")).class == "answered" then return {} end
+  end
+end)
+check("lab.proof", function(ctx)
+  local r = ctx:send(ctx.point:with("cut"))
+  ctx:report{ confidence = "firm", evidence = { r }, detail = { died = r.class } }
+end)
+check("lab.beside", function(ctx)
+  local r = ctx:send(ctx.point:with("fine"))
+  ctx:send(ctx.point:with("cut"))
+  ctx:report{ confidence = "firm", evidence = { r }, detail = { status = r.status } }
+end)
+for id, screen in pairs({ ["lab.timed"] = false, ["lab.screened"] = true }) do
+  t.check.active{
+    id = id, title = id, severity = "info", timing = true, payloads = 2, points = { "query" },
+    run = function(ctx)
+      for _, payload in ipairs({ "cut", "timing-a" }) do
+        ctx:timing{ control = "timing-c", screen = screen,
+                    delays = { { ctx.point:with(payload), 1 }, { "timing-b", 2 } } }
+      end
+    end,
+  }
+end
+"#;
+    let lab = Lab::start_with(&[("lab", script)], "\n[jobs]\nrate = 1000\n");
+    let peer = Peer::start_with_delay(Duration::ZERO);
+    peer_flows(&lab, &peer, &["a"]);
+    let first = std::sync::atomic::AtomicBool::new(true);
+    peer.answer_by(move |target, _| match target.split_once("q=") {
+        Some((_, "cut")) => Reply::Cut,
+        Some((_, q)) if q.starts_with("cut") => {
+            if first.swap(false, Ordering::SeqCst) {
+                Reply::Cut
+            } else {
+                Reply::Page
+            }
+        }
+        _ => Reply::Page,
+    });
+    for (check, findings, lost) in [
+        ("lab.lost", 0, true),
+        ("lab.again", 0, false),
+        ("lab.proof", 1, false),
+        ("lab.beside", 1, true),
+        // The measurement that was cut decided nothing; the next one did.
+        ("lab.timed", 0, true),
+        ("lab.screened", 0, true),
+    ] {
+        let (report, gate, _) = gated_scan(&lab, &peer, check);
+        assert_eq!(
+            report["findings"]["reported"], findings,
+            "{check}: {report}"
+        );
+        assert_eq!(report["complete"], !lost, "{check}: {report}");
+        let runs = evaluated(&lab, &report);
+        assert_eq!(runs.contains(&UNFINISHED), lost, "{check}: {runs:?}");
+        if lost {
+            assert_eq!(report["incomplete"], "unanswered-endpoints", "{report}");
+            let sent = &report["sent"];
+            let said = format!(
+                "1 of {sent} requests got no whole answer, so 1 point(s) of 1 endpoint(s) were not fully tested (1 of 1 check runs lost or cut short: {check});"
+            );
+            assert!(gate.contains(&said), "{said:?} in {gate}");
+        }
+    }
+    lab.stop();
+}
+
+/// th-1qts9r of cr-39o2bp: two protections in front of one host. Each has its own
+/// row with its own requests, whichever check run met them.
+#[test]
+fn two_vendors_that_challenge_one_run_are_two_rows() {
+    let script = r#"local t = require("teapot")
+t.check.active{
+  id = "lab.two", title = "Sends three", severity = "info", payloads = 3, points = { "query" },
+  run = function(ctx)
+    for _, q in ipairs({ "v1", "v2", "v3" }) do ctx:send(ctx.point:with(q)) end
+    return {}
+  end,
+}
+"#;
+    let lab = Lab::start_with(&[("lab", script)], "\n[jobs]\nrate = 1000\n");
+    let peer = Peer::start_with_delay(Duration::ZERO);
+    peer_flows(&lab, &peer, &["a"]);
+    peer.answer_by(|target, _| match target {
+        "/peer/a?q=v1" => Reply::Challenge,
+        "/peer/a?q=v3" => Reply::Forbidden(DATADOME),
+        _ => Reply::Page,
+    });
+    let (report, _, _) = gated_scan(&lab, &peer, "lab.two");
+    let rows = report["not_tested"].as_array().expect("rows");
+    let said: Vec<&str> = rows.iter().filter_map(|r| r["reason"].as_str()).collect();
+    assert_eq!(
+        said,
+        [
+            "cloudflare challenged 1 of 9 requests",
+            "datadome challenged 1 of 9 requests"
+        ],
+        "{report}"
+    );
+    lab.stop();
+}
+
+/// A page of another vendor's challenge, which shows alice's identity
+/// ([`authz_a_challenge_is_a_loss_whatever_the_cells_reason`]).
+const DATADOME: &str = "<html><body><p>alice-4711, please enable JS</p>\
+<script src=\"https://ct.captcha-delivery.com/c.js\"></script></body></html>";
+
+/// th-qzbb9c and th-1qts9r of cr-39o2bp: `authz.idor` compares alice's page as bob
+/// and as nobody. bob is challenged, on a page that shows alice's identity: his
+/// cell says so (`other-identity`), and the challenge is a loss all the same. A
+/// challenge of one of alice's own answers is one request, not one for each
+/// session compared with it.
+#[test]
+fn authz_a_challenge_is_a_loss_whatever_the_cells_reason() {
+    let lab = Lab::start_with(&[("lab", CHECKS)], "\n[jobs]\nrate = 1000\n");
+    let peer = Peer::start_with_delay(Duration::ZERO);
+    for user in ["alice", "bob"] {
+        let args =
+            json!({"name": user, "domain": ["127.0.0.1"], "cookie": [format!("sid={user}")]});
+        lab.ok("sessions.create", &args);
+        let identity = format!("{user}-4711");
+        lab.ok("sessions.set", &json!({"name": user, "identity": identity}));
+    }
+    let url = format!("http://{}/peer/a?q=1", peer.addr());
+    let sent = lab.ok(
+        "requests.send",
+        &json!({"method": "GET", "url": url, "session": "alice"}),
+    );
+    let flow = sent["flow"].as_u64().expect("a flow").to_string();
+    let scan = || {
+        let args = json!({"target": flow, "checks": "authz.idor", "sessions": "alice,bob",
+                          "wait": true, "no_solve": true});
+        lab.call("scan.start", &args).expect("the scan ran").value
+    };
+    let reasons = |report: &Value| -> Vec<Value> {
+        let rows = report["not_tested"].as_array().cloned().unwrap_or_default();
+        rows.iter().map(|row| row["reason"].clone()).collect()
+    };
+    let as_user = |head: &str, user: &str| head.contains(&format!("sid={user}"));
+
+    peer.answer_by(move |_, head| {
+        if as_user(head, "bob") {
+            Reply::Forbidden(DATADOME)
+        } else {
+            Reply::Page
+        }
+    });
+    let report = scan();
+    let job = report["job"].as_u64().expect("job");
+    let cell = format!(
+        "SELECT class || ' ' || reason FROM authz_results WHERE job = {job} AND session = 'bob'"
+    );
+    assert_eq!(lab.text(&cell), "blocked other-identity", "{report}");
+    assert_eq!(report["incomplete"], "blocked-endpoints", "{report}");
+    let one = [json!("datadome challenged 1 of 8 requests")];
+    assert_eq!(reasons(&report), one, "{report}");
+    assert!(evaluated(&lab, &report).contains(&UNFINISHED), "{report}");
+
+    let asked = std::sync::atomic::AtomicU32::new(0);
+    peer.answer_by(move |_, head| {
+        if as_user(head, "alice") && asked.fetch_add(1, Ordering::SeqCst) == 2 {
+            Reply::Challenge
+        } else {
+            Reply::Page
+        }
+    });
+    let report = scan();
+    let reasons = reasons(&report);
+    let one = |r: &Value| {
+        r.as_str()
+            .is_some_and(|r| r.starts_with("cloudflare challenged 1 of "))
+    };
+    assert!(reasons.len() == 1 && one(&reasons[0]), "{report}");
     lab.stop();
 }
 

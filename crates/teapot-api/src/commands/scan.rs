@@ -59,7 +59,7 @@
 //! | 1 | usage: a bad filter, profile, class, check id, `--fail-on` without `--wait`, no `--yes` off a terminal (every scan that sends), nothing to scan |
 //! | 1 | usage: `--fail-on new` without `--baseline`, `--baseline` or `--allow-unevaluated` without `--fail-on new`, a baseline that does not exist or cannot be read (`unknown-baseline`, `invalid-baseline-name`, or the reader's reason); checked before the scan starts, so nothing is sent |
 //! | 1 | `no-history`: a URL with no flow under it; the fix is `crawl start` |
-//! | 3 | `--wait`: reason `findings` (an open finding of this scan at or above `--fail-on`) or `incomplete` (stopped, a pass stop, the budget before the plan finished, more than half the endpoints blocked) |
+//! | 3 | `--wait`: reason `findings` (an open finding of this scan at or above `--fail-on`) or `incomplete` (stopped, a pass stop, the budget before the plan finished, any work lost to a challenge, a refusing backend or no answer) |
 //! | 3 | `--wait --baseline NAME --fail-on new`: one `gate-failed` entry per cause, in this order: `new-findings`, `incomplete`, `incomparable` (see "CI baselines") |
 //! | 4 | out of scope, `ceiling-reached`, the window, a pass stop |
 //!
@@ -557,8 +557,9 @@ pub struct ScanEndpoint {
     pub ran: u64,
     /// `planned`, `running`, `done`, `blocked` (its baseline or every probe
     /// was challenged), `refused` (the selected upstream backend refused all
-    /// of it, so nothing was sent), `unreachable`, `partial` (ended early, or
-    /// the backend refused some of its requests) or `not-run`.
+    /// of it, so nothing was sent), `unanswered` (its own request got no
+    /// answer to judge by), `unreachable`, `partial` (ended early, or some of
+    /// its requests were challenged, refused or not answered) or `not-run`.
     pub state: String,
 }
 
@@ -581,8 +582,17 @@ pub struct ScanCheckError {
 pub struct ScanProgress {
     /// Endpoints all of whose work was taken (run or skipped).
     pub endpoints_done: u64,
-    /// Endpoints whose baseline, or every probed point, was blocked.
+    /// Endpoints of which nothing could be judged, because a challenge met the
+    /// baseline, every probed point or every check.
     pub endpoints_blocked: u64,
+    /// Endpoints where a challenge met some points or some requests of a
+    /// check: tested only in part. Absent when none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub endpoints_partly_blocked: u64,
+    /// Endpoints whose own request got no whole answer, or was refused by
+    /// something else than the backend: not tested. Absent when none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub endpoints_unanswered: u64,
     /// Endpoints of a target that stopped answering connects (bn-3m6r):
     /// not (fully) tested.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -601,7 +611,10 @@ pub struct ScanProgress {
     /// Work items not run, by reason: `silent` (the probe saw no reaction
     /// and the check needs one), `blocked`, `unreachable` (the target stopped
     /// answering connects), `refused` (the selected upstream backend refused
-    /// the probes of the endpoint or of the point), `check-method` (the check
+    /// the probes of the endpoint or of the point), `unanswered` (the
+    /// endpoint's own request, or a probe of the point, got no answer to judge
+    /// by), `out-of-scope` (a probe of the point leaves the scope: a part of the
+    /// path that the scope names), `check-method` (the check
     /// does not take the endpoint's method), `ended` (the job ended first),
     /// `point-changed` (a macro step's latest build has no point that is
     /// the planned field, bn-1899), `endpoint-changed` (a macro step's
@@ -617,7 +630,8 @@ pub struct ScanProgress {
 pub struct ScanProbe {
     /// Points given to the stage.
     pub points: u64,
-    /// Points that reflected, errored or changed the answer.
+    /// Points that reflected, errored or changed the answer, and were not
+    /// blocked.
     pub reacted: u64,
     /// Points judged silent.
     pub silent: u64,
@@ -880,14 +894,24 @@ pub struct ScanTarget {
 /// The most checks [`ScanNotTested::describe`] names.
 const CHECKS_NAMED: usize = 10;
 
-/// What the selected upstream backend kept the scan from testing, for one
-/// reason.
+/// What the scan did not test, for one reason: a challenge, a refusal of the
+/// selected upstream backend, or no answer.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ScanNotTested {
-    /// What the backend cannot do, as a sentence: `the impersonate backend
-    /// cannot send <characters> in a URL`.
+    /// `blocked-endpoints` (a challenge), `backend-refused` or
+    /// `unanswered-endpoints`.
+    #[serde(default)]
+    pub code: String,
+    /// Why, as a sentence: `cloudflare challenged 3 of 1100 requests`, `2 of
+    /// 1100 requests got no whole answer`, `requests were refused
+    /// (session-paused)`, `the impersonate backend cannot send <characters> in a
+    /// URL`.
     pub reason: String,
-    /// Endpoints of which nothing was sent for this reason.
+    /// Check runs (a check at a point) that did not run for it, or not in
+    /// full; `plan.work` has them all.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub runs: u64,
+    /// Endpoints of which nothing could be judged for this reason.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub endpoints_untested: u64,
     /// Other endpoints that were tested only in part.
@@ -905,42 +929,44 @@ pub struct ScanNotTested {
 }
 
 impl ScanNotTested {
-    /// One line: why, and what was not tested.
+    /// One line: why, and what was not tested of `planned` check runs.
     #[must_use]
-    pub fn describe(&self) -> String {
+    pub fn describe(&self, planned: u64) -> String {
+        let named: Vec<&str> = self
+            .checks
+            .iter()
+            .take(CHECKS_NAMED)
+            .map(String::as_str)
+            .collect();
+        let more = match (self.checks.len() - named.len()) as u64 + self.checks_omitted {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
         let mut lost = Vec::new();
-        if self.endpoints_untested > 0 {
+        let (whole, endpoints, points) = (self.endpoints_untested, self.endpoints, self.points);
+        if whole > 0 {
+            lost.push(format!("{whole} endpoint(s) were not tested"));
+        }
+        if points > 0 {
             lost.push(format!(
-                "{} endpoint(s) were not tested",
-                self.endpoints_untested
+                "{points} point(s) of {endpoints} endpoint(s) were not fully tested"
             ));
+        } else if endpoints > 0 {
+            lost.push(format!("{endpoints} endpoint(s) were not fully tested"));
         }
-        if self.endpoints > 0 {
-            let place = if self.points > 0 {
-                format!("{} point(s) of {} endpoint(s)", self.points, self.endpoints)
-            } else {
-                format!("{} endpoint(s)", self.endpoints)
-            };
-            let named: Vec<&str> = self
-                .checks
-                .iter()
-                .take(CHECKS_NAMED)
-                .map(String::as_str)
-                .collect();
-            let more = match (self.checks.len() - named.len()) as u64 + self.checks_omitted {
-                0 => String::new(),
-                more => format!(" and {more} more"),
-            };
-            lost.push(if named.is_empty() {
-                format!("{place} were not fully probed")
-            } else {
-                format!(
-                    "on {place} these checks did not run, or not in full: {}{more}",
-                    named.join(", ")
-                )
-            });
-        }
-        format!("{}, so {}", self.reason, lost.join(", and "))
+        let runs = match self.runs {
+            0 if named.is_empty() => String::new(),
+            // A row stored before runs were counted.
+            0 => format!(
+                " (these checks did not run, or not in full: {}{more})",
+                named.join(", ")
+            ),
+            runs => format!(
+                " ({runs} of {planned} check runs lost or cut short: {}{more})",
+                named.join(", ")
+            ),
+        };
+        format!("{}, so {}{runs}", self.reason, lost.join(", and "))
     }
 }
 
@@ -1126,12 +1152,15 @@ pub struct ScanReport {
     /// (minimised reproductions, bn-zjj3), `done`.
     pub stage: String,
     /// True when the plan ran to its end: every endpoint taken and no stop,
-    /// budget or pass ended it, at most half the endpoints blocked, no
-    /// passive check expired in the queue, and every blind point was
+    /// budget or pass ended it, nothing lost to a challenge, a refusing
+    /// backend or no answer (`not_tested`), no passive check expired in the queue, and every blind point was
     /// decided.
     pub complete: bool,
     /// Why it is not complete: `stopped`, `pass-stop`, `budget`,
-    /// `refused-limit`, `failed`, `interrupted`, `blocked-endpoints`,
+    /// `refused-limit`, `failed`, `interrupted`, `blocked-endpoints` (a
+    /// challenge met some of it; see `not_tested`), `unanswered-endpoints`
+    /// (a request got no whole answer, or something else than the backend refused
+    /// it: an endpoint's own, a probe's, or a check's that it did not ask again),
     /// `target-unreachable` (a target stopped answering connects; see
     /// `unreachable`), `backend-refused` (the selected upstream backend
     /// refused an endpoint, whole or in part; see `refused_hosts`,
@@ -1190,9 +1219,9 @@ pub struct ScanReport {
     /// those past the listed `endpoints` (the first 50). Omitted when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused_hosts: Vec<String>,
-    /// What the selected upstream backend kept the scan from testing: one row
-    /// for each reason, with the checks that did not run in full. Omitted when
-    /// none.
+    /// What the scan did not test, one row for each reason: who challenged it
+    /// or what the backend refused, and the checks that did not run in full.
+    /// Omitted when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_tested: Vec<ScanNotTested>,
     /// Hosts beyond the ones listed in `refused_hosts`. Omitted when none.
@@ -1356,7 +1385,7 @@ impl Command for ScanStart {
          (plan.wall; also in the status of a running scan), and sends nothing. A scan that cannot finish inside the units \
          left even when nothing reacts is refused whole (ceiling-reached). With --wait the exit is 3 \
          when the scan is incomplete (stopped, a pass stop, the budget before the plan finished, \
-         more than half the endpoints blocked, or passive replay could not check all selected \
+         a challenge, a refusing backend or no answer kept any of it from being tested, or passive replay could not check all selected \
          history) or, with --fail-on SEVERITY, when an open finding of \
          this scan is that severity or worse. In CI, --wait --baseline NAME --fail-on new \
          compares the finished run with the saved baseline NAME as `teapot baselines diff` \

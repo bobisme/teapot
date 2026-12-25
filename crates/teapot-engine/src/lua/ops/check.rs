@@ -71,7 +71,7 @@
 //!
 //! Owner: bn-2hj1 (M5, notes/m5-layout.md).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use asupersync::Cx;
@@ -87,6 +87,7 @@ use teapot_core::flow::body::Completeness;
 use teapot_core::flow::{Destination, FlowId, Headers, Origin, Request, WireBytes};
 use teapot_core::points::{self, Address, Location, Point, write};
 use teapot_core::scan::{Profile, READBACK_PER_RUN};
+use teapot_core::scope::OutOfScope;
 use teapot_core::session::SessionRef;
 use teapot_core::shape::{Input, Shape};
 use teapot_lua::api::check::CheckReg;
@@ -101,14 +102,15 @@ use teapot_lua::ops::{
     Caller, Job, JobError, JobId, JobKind, JobResult, OpError, OpRequest, OpResult, OpValue,
 };
 
+use crate::challenge::{Blocked, HostStop};
 use crate::engine::EngineCtx;
 use crate::findings::{CheckInfo, CheckReport, FindingWrite, point_ref};
 use crate::jobs::{AdmitError, JobEnded, JobRef, ProbeError, RequestTarget, TimingLane};
 use crate::replay::{Message, Outcome, Send, SendError};
+use crate::scan::run::{Loss, Why};
 use crate::scan::timing::{self, Interrupted, Measurement, Outcome as TimingOutcome, Probe};
 use crate::sessions::{SendOptions, SessionRequest, SessionSend, SessionSendError};
 use crate::stop::{StopReason, WorkKind};
-use crate::upstream::connector::RefusedFor;
 use crate::upstream::dial::Dial;
 use crate::upstream::resolve::Resolve;
 
@@ -622,9 +624,9 @@ pub struct ActiveOutcome {
     /// bn-3m6r: a send of the run was skipped because the job found the
     /// target down (`host-unreachable`): the run did not test the endpoint.
     pub target_down: bool,
-    /// bn-2dm1e: why the selected upstream backend refused requests of the
-    /// run, each reason once: the check did not see all it asked for.
-    pub backend_refused: Vec<RefusedFor>,
+    /// bn-2dm1e, bn-34b72, bn-3hyqs: what the run asked for and did not get, one
+    /// for each reason and vendor.
+    pub lost: Vec<Loss>,
     /// bn-3bhm: read-back pages admitted (`ctx:readback`).
     pub readbacks: u32,
     /// bn-3bhm: read-back pages known and not read: a run with any is not
@@ -718,8 +720,13 @@ struct RunState {
     ended: Option<JobEnded>,
     /// bn-3m6r: a send was skipped as `host-unreachable`.
     target_down: bool,
-    /// bn-2dm1e: why the selected upstream backend refused sends.
-    backend_refused: Vec<RefusedFor>,
+    /// bn-2dm1e, bn-34b72: what the run asked for and did not get.
+    lost: Vec<Loss>,
+    /// bn-3hyqs: what it asked for and has no answer to yet
+    /// ([`RunState::asked`]).
+    unanswered: BTreeMap<Asked, Unanswered>,
+    /// `ctx:timing` measurements begun.
+    measurements: u32,
     /// bn-bgg0: `ctx:timing` probes admitted (against `TIMING_PROBES`).
     timing: u32,
     /// bn-2evr: the last `not-in-check` the run was answered with.
@@ -739,6 +746,30 @@ struct RunState {
     carrying: Option<Carried>,
 }
 
+/// bn-3hyqs: what a check asks for: the same again is the same entry.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Asked {
+    /// A payload, and how it is written: `jwt`, `document`, `append`.
+    Payload(Vec<u8>, [bool; 3]),
+    /// The run's path-fetch control.
+    Control,
+    /// `ctx:baseline`.
+    Baseline,
+    /// The run's measurement of this number.
+    Timing(u32),
+    /// A page read back, by its target.
+    Page(Vec<u8>),
+}
+
+/// bn-3hyqs: a request with no answer so far.
+struct Unanswered {
+    why: Why,
+    /// How often it was asked.
+    requests: u64,
+    /// The last flow that asked.
+    flow: Option<FlowId>,
+}
+
 /// bn-76hd: the labels one send carries, recorded as its sends
 /// (`crate::oob_blind::record_send`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -751,17 +782,99 @@ struct Carried {
 }
 
 impl RunState {
-    /// A send that was refused after its admission; bn-2dm1e: and why, when the
-    /// selected backend did it.
-    fn refused_send(&mut self, error: &SessionSendError) {
-        self.refused += 1;
-        let Some(why) = error.backend_refusal() else {
-            return;
-        };
-        match self.backend_refused.iter_mut().find(|seen| seen.same(why)) {
-            Some(seen) => seen.join(why),
-            None => self.backend_refused.push(why.clone()),
+    /// bn-3hyqs: how the check's request `what` ended: `r`, and why it is no
+    /// answer when it is none.
+    ///
+    /// A request with no answer is a loss. The target may have died of the
+    /// payload, a filter may have dropped the connection, or the line was slow:
+    /// nobody can tell from here, and the check did not see what the payload did,
+    /// so it cannot say that there is nothing. Two things make it none:
+    ///
+    /// - the check asks for the same again and gets it: one lost packet does not
+    ///   make a scan incomplete;
+    /// - the check reports a finding with that request as its evidence: to get no
+    ///   answer was the proof ([`admit_report`]). A finding of another request
+    ///   does not speak for this one.
+    ///
+    /// A measurement (`ctx:timing`) that ends without its verdict for a missing
+    /// answer has decided nothing, however well a slow payload would explain it.
+    fn asked(&mut self, what: Asked, r: &CheckResponse, lost: Option<Why>) {
+        if let Some(why) = lost {
+            let before = self.unanswered.get(&what).map_or(0, |seen| seen.requests);
+            let entry = Unanswered {
+                why,
+                requests: before + 1,
+                flow: r.flow,
+            };
+            self.unanswered.insert(what, entry);
+        } else if r.class == ResponseClass::Answered {
+            self.unanswered.remove(&what);
         }
+    }
+
+    /// A send of `kind` that was refused after its admission; why it is no answer
+    /// ([`Got`]).
+    fn refused_send(&mut self, error: &SessionSendError, kind: Kind) -> Option<Why> {
+        self.refused += 1;
+        match Why::of(error) {
+            Why::Blocked(by) => {
+                self.blocked(Some(&by), kind);
+                None
+            }
+            why @ Why::Backend(_) => {
+                Loss::one(why, false).add_to(&mut self.lost);
+                None
+            }
+            // The payload left the scope, which is the operator's word: the check
+            // did all it was allowed to (`SKIP_OUT_OF_SCOPE`).
+            Why::Refused(reason)
+                if reason == OutOfScope::CODE && !matches!(kind, Kind::Baseline) =>
+            {
+                None
+            }
+            why => Some(why),
+        }
+    }
+
+    /// The job skipped a request for `reason`: the target is down, or `stop`
+    /// ended its work on the host.
+    fn skipped(&mut self, reason: &str, stop: Option<HostStop>) {
+        if reason == crate::jobs::unreachable::HOST_UNREACHABLE {
+            self.target_down = true;
+        } else {
+            Loss::host_stopped(stop.map(|stop| stop.blocked)).add_to(&mut self.lost);
+        }
+    }
+
+    /// The name of the measurement that begins.
+    const fn measure(&mut self) -> Asked {
+        self.measurements += 1;
+        Asked::Timing(self.measurements)
+    }
+
+    /// What the run did not get in the end.
+    fn losses(&mut self) -> Vec<Loss> {
+        let mut losses = std::mem::take(&mut self.lost);
+        for seen in std::mem::take(&mut self.unanswered).into_values() {
+            let requests = seen.requests;
+            let loss = Loss::one(seen.why, false);
+            Loss { requests, ..loss }.add_to(&mut losses);
+        }
+        losses
+    }
+
+    /// bn-34b72: notes that a send of `kind` was `blocked`, when it was.
+    fn blocked(&mut self, blocked: Option<&Blocked>, kind: Kind) {
+        if let Some(by) = blocked {
+            let plain = matches!(kind, Kind::Baseline);
+            Loss::one(Why::Blocked(by.clone()), plain).add_to(&mut self.lost);
+        }
+    }
+
+    /// A send of `kind` came back as `flow`, answered or `blocked`.
+    fn answered(&mut self, flow: Option<FlowId>, blocked: Option<&Blocked>, kind: Kind) {
+        self.own(flow);
+        self.blocked(blocked, kind);
     }
 
     fn own(&mut self, flow: Option<FlowId>) {
@@ -947,7 +1060,7 @@ pub async fn run_active(cx: &Cx, engine: &EngineCtx, run: ActiveRun) -> ActiveOu
         findings: std::mem::take(&mut st.findings),
         ended: st.ended.take(),
         target_down: st.target_down,
-        backend_refused: std::mem::take(&mut st.backend_refused),
+        lost: st.losses(),
         readbacks: st.readbacks,
         unread: st.unread,
         unread_reasons: std::mem::take(&mut st.unread_reasons),
@@ -1110,6 +1223,7 @@ async fn send(cx: &Cx, engine: &EngineCtx, call: &Active, edit: &PointEdit) -> O
         }),
         None => Ok(message),
     };
+    let asked = Asked::Payload(edit.payload.clone(), [edit.jwt, edit.document, edit.append]);
     if let Some(link) = &run.target.macro_link {
         // bn-3w0b: the request with the current values, the payload written
         // at the point of the same id (it wins over a value there).
@@ -1119,7 +1233,7 @@ async fn send(cx: &Cx, engine: &EngineCtx, call: &Active, edit: &PointEdit) -> O
             let at = fresh_point(&run.target, target, point)?;
             controlled(written(target, at, edit, &point.value)?, at)
         };
-        let answer = Box::pin(via_link(
+        let (r, lost) = Box::pin(via_link(
             cx,
             engine,
             call,
@@ -1129,8 +1243,9 @@ async fn send(cx: &Cx, engine: &EngineCtx, call: &Active, edit: &PointEdit) -> O
             label,
             Kind::Payload,
         ))
-        .await;
-        return answer.map(|r| OpValue::Check(CheckValue::Response(Box::new(r))));
+        .await?;
+        state(call).asked(asked, &r, lost);
+        return response(r);
     }
     let message = match written(&run.target, point, edit, &point.value)
         .and_then(|message| controlled(message, point))
@@ -1142,7 +1257,7 @@ async fn send(cx: &Cx, engine: &EngineCtx, call: &Active, edit: &PointEdit) -> O
         }
     };
     state(call).attempts += 1;
-    let answer = Box::pin(send_message(
+    let (r, lost) = Box::pin(send_message(
         cx,
         engine,
         call,
@@ -1152,8 +1267,9 @@ async fn send(cx: &Cx, engine: &EngineCtx, call: &Active, edit: &PointEdit) -> O
         Kind::Payload,
         None,
     ))
-    .await;
-    answer.map(|r| OpValue::Check(CheckValue::Response(Box::new(r))))
+    .await?;
+    state(call).asked(asked, &r, lost);
+    response(r)
 }
 
 /// bn-3w0b: the reason of `ctx:timing` in a `--macro-each request` scan,
@@ -1179,11 +1295,11 @@ async fn via_link(
     make: &(dyn Fn(&ActiveTarget) -> Result<Message, Box<CheckResponse>> + Sync),
     label: String,
     kind: Kind,
-) -> Result<CheckResponse, OpError> {
+) -> Result<Got, OpError> {
     use crate::scan::fresh::{Next, Phase, class_of};
     let run = &call.run;
     let mut turn = link.turn(key);
-    let mut first: Option<CheckResponse> = None;
+    let mut first: Option<Got> = None;
     loop {
         let target = match link
             .target(cx, engine, &run.job, run.session.as_ref())
@@ -1195,26 +1311,31 @@ async fn via_link(
             // nothing sent, and the check goes on.
             Err(crate::scan::fresh::LinkStop::Drifted(drift)) => {
                 state(call).refused += 1;
-                return Ok(CheckResponse::refused(drift.reason, drift.message));
+                let why = Why::Refused(drift.reason.to_owned());
+                let r = CheckResponse::refused(drift.reason, drift.message);
+                return Ok((r, Some(why)));
             }
             Err(stop) => return Err(link_stopped(call, stop)),
         };
         let (message, kind) = match turn.phase() {
             Phase::Send => match make(&target) {
                 Ok(message) => (message, kind),
+                // A write that the point cannot take, or that the build has no
+                // point for: the check's own matter, counted as refused.
                 Err(refusal) => {
                     state(call).refused += 1;
-                    return Ok(*refusal);
+                    return Ok((*refusal, None));
                 }
             },
             Phase::Control => match target.original() {
                 Some(message) => (message, Kind::Baseline),
                 None => {
                     return Ok(first.take().unwrap_or_else(|| {
-                        CheckResponse::refused(
+                        let r = CheckResponse::refused(
                             NO_BASELINE,
                             "the endpoint's request cannot be rebuilt for a control",
-                        )
+                        );
+                        (r, None)
                     }));
                 }
             },
@@ -1230,9 +1351,9 @@ async fn via_link(
             None,
         ))
         .await?;
-        let class = match r.class {
-            ResponseClass::Answered => Some(class_of(r.status, false)),
-            ResponseClass::Blocked => Some(class_of(r.status, true)),
+        let class = match r.0.class {
+            ResponseClass::Answered => Some(class_of(r.0.status, false)),
+            ResponseClass::Blocked => Some(class_of(r.0.status, true)),
             ResponseClass::Unknown | ResponseClass::Refused => None,
         };
         match turn.answered(class) {
@@ -1538,6 +1659,8 @@ async fn timing_target(
         .map_err(|stop| match stop {
             // bn-wgw2: not the planned endpoint: refused as data, nothing held.
             crate::scan::fresh::LinkStop::Drifted(drift) => {
+                let why = Why::Refused(drift.reason.to_owned());
+                Loss::one(why, false).add_to(&mut state(call).lost);
                 timing_refused(call, drift.reason, drift.message)
             }
             stop => Err(link_stopped(call, stop)),
@@ -1578,6 +1701,7 @@ async fn timing(
         Ok(lane) => lane,
         Err(ended_or_refused) => return ended_or_refused,
     };
+    let what = state(call).measure();
     // bn-36jp: the screen, on the held lane. A fast answer lets the lane go
     // at once; a slow one goes on into the measurement with the lane still
     // held (never let go and taken again).
@@ -1588,7 +1712,9 @@ async fn timing(
             delay: delays[0],
             cap,
         };
-        if let Some(result) = Box::pin(screen.send(cx, engine, call, &target, &label)).await? {
+        if let Some(result) =
+            Box::pin(screen.send(cx, engine, call, &target, &label, what.clone())).await?
+        {
             lane.release();
             return Ok(OpValue::Check(CheckValue::Timing(Box::new(result))));
         }
@@ -1611,7 +1737,7 @@ async fn timing(
             wait: timing::wait_for(asked, cap),
         };
         // An ended job returns here with `?`: the lane is dropped with it.
-        let r = Box::pin(send_message(
+        let (r, lost) = Box::pin(send_message(
             cx,
             engine,
             call,
@@ -1622,6 +1748,7 @@ async fn timing(
             Some(on),
         ))
         .await?;
+        state(call).asked(what.clone(), &r, lost);
         let disturbed = lane.relayed_seen() > seen;
         match r.class {
             ResponseClass::Answered => {
@@ -1630,14 +1757,10 @@ async fn timing(
             }
             ResponseClass::Blocked => measurement.interrupt(Interrupted::Blocked),
             ResponseClass::Unknown => measurement.interrupt(Interrupted::NoAnswer),
-            ResponseClass::Refused => {
-                let word = r.refused.unwrap_or_default();
-                measurement.interrupt(if word == crate::jobs::lanes::LANE_EXPIRED {
-                    Interrupted::LaneExpired
-                } else {
-                    Interrupted::Refused(word)
-                });
-            }
+            ResponseClass::Refused => measurement.interrupt(match r.refused {
+                Some(word) if word == crate::jobs::lanes::LANE_EXPIRED => Interrupted::LaneExpired,
+                word => Interrupted::Refused(word.unwrap_or_default()),
+            }),
         }
     }
     lane.release();
@@ -1686,6 +1809,8 @@ async fn take_lane(
             Err(Err(error))
         }
         Err(AdmitError::Skipped(skipped)) => {
+            let stop = call.run.job.stopped_host(&at.host);
+            state(call).skipped(skipped.reason, stop);
             Err(timing_refused(call, skipped.reason, skipped.message))
         }
     }
@@ -1710,13 +1835,14 @@ impl Screen<'_> {
         call: &Active,
         target: &ActiveTarget,
         label: &str,
+        what: Asked,
     ) -> Result<Option<TimingResult>, OpError> {
         state(call).attempts += 1;
         let on = OnLane {
             lane: self.lane,
             wait: timing::wait_for(self.delay, self.cap),
         };
-        let r = Box::pin(send_message(
+        let (r, lost) = Box::pin(send_message(
             cx,
             engine,
             call,
@@ -1727,6 +1853,7 @@ impl Screen<'_> {
             Some(on),
         ))
         .await?;
+        state(call).asked(what, &r, lost);
         Ok(timing::screen_passes(&r, self.delay))
     }
 }
@@ -1754,6 +1881,19 @@ enum Kind {
     Readback,
 }
 
+/// What a check sees of its request, and (bn-3hyqs) why it is no answer:
+/// [`Why::NoAnswer`] or [`Why::Refused`]. A challenge and a refusal of the
+/// backend are noted where they are met, each request once.
+type Got = (CheckResponse, Option<Why>);
+
+/// A request with no answer, and no flow of it to show.
+fn no_answer(reason: &str, message: &str) -> Got {
+    let mut r = CheckResponse::refused(reason, message);
+    r.class = ResponseClass::Unknown;
+    r.refused = None;
+    (r, Some(Why::NoAnswer))
+}
+
 /// bn-bgg0: a probe on a held timing lane, and how long it waits.
 #[derive(Clone, Copy)]
 struct OnLane<'a> {
@@ -1770,7 +1910,7 @@ async fn admit_one(
     label: &str,
     target: &RequestTarget,
     on_lane: Option<OnLane<'_>>,
-) -> Result<Result<crate::jobs::Admission, CheckResponse>, OpError> {
+) -> Result<Result<crate::jobs::Admission, Got>, OpError> {
     let job = &call.run.job;
     let admitted = match on_lane {
         None => job
@@ -1787,11 +1927,13 @@ async fn admit_one(
             Err(error)
         }
         Err(ProbeError::Admit(AdmitError::Skipped(skipped))) => {
+            let stop = job.stopped_host(&target.host);
             let mut st = state(call);
             st.refused += 1;
-            st.target_down |= skipped.reason == crate::jobs::unreachable::HOST_UNREACHABLE;
+            st.skipped(skipped.reason, stop);
             drop(st);
-            Ok(Err(CheckResponse::refused(skipped.reason, skipped.message)))
+            let r = CheckResponse::refused(skipped.reason, skipped.message);
+            Ok(Err((r, None)))
         }
         // bn-bgg0: the lane ended: by a stop of the job (its end), or by
         // its hold's time (data: nothing was sent).
@@ -1801,7 +1943,9 @@ async fn admit_one(
                 state(call).ended = Some(ended);
                 return Err(error);
             }
-            Ok(Err(CheckResponse::refused(lapsed.reason, lapsed.message)))
+            let why = Why::Refused(lapsed.reason.to_owned());
+            let r = CheckResponse::refused(lapsed.reason, lapsed.message);
+            Ok(Err((r, Some(why))))
         }
     }
 }
@@ -1891,7 +2035,7 @@ async fn send_message(
     label: String,
     kind: Kind,
     on_lane: Option<OnLane<'_>>,
-) -> Result<CheckResponse, OpError> {
+) -> Result<Got, OpError> {
     let run = &call.run;
     let job = &run.job;
     let destination = &target.destination;
@@ -1950,33 +2094,31 @@ async fn send_message(
             let e = CommandError::from(&error);
             let what = format!("check {}", run.check.id);
             admission.refused(e.reason(), &what);
-            state(call).refused_send(&error);
+            let lost = state(call).refused_send(&error, kind);
             if cut_before_writing(&error) {
                 // bn-tte3: a timing probe whose deadline came before its
                 // request was written (a wait for the session's CSRF turn,
                 // the dial): nothing was sent, so it is settled as every
                 // stop before the first byte is (refused, the host's turn
                 // given back). The measurement reads it as no answer.
-                let mut r = CheckResponse::refused(
+                return Ok(no_answer(
                     e.reason(),
                     "the timing probe's deadline passed before its request was written; nothing was sent",
-                );
-                r.class = ResponseClass::Unknown;
-                r.refused = None;
-                return Ok(r);
+                ));
             }
             if let Some(blocked) = error.blocked() {
                 job.record_block(&request_target.host, Some(&blocked));
                 let mut r = CheckResponse::refused(blocked.reason(), blocked.describe());
                 r.class = ResponseClass::Blocked;
                 r.blocked = Some(blocked.reason().to_owned());
-                return Ok(r);
+                return Ok((r, None));
             }
             let reason = match &error {
                 SessionSendError::Paused { .. } => "session-paused".to_owned(),
                 _ => e.reason().to_owned(),
             };
-            return Ok(CheckResponse::refused(reason, e.message().to_owned()));
+            let r = CheckResponse::refused(reason, e.message().to_owned());
+            return Ok((r, lost));
         }
     };
     admission.sent();
@@ -1990,12 +2132,9 @@ async fn send_message(
     engine.replay.committed().await;
     let Some(hop) = answered.replayed.hops.into_iter().next() else {
         job.error();
-        let mut r = CheckResponse::refused("outcome-unknown", "the send recorded no hop");
-        r.class = ResponseClass::Unknown;
-        r.refused = None;
-        return Ok(r);
+        return Ok(no_answer("outcome-unknown", "the send recorded no hop"));
     };
-    state(call).own(hop.flow);
+    state(call).answered(hop.flow, blocked.as_ref(), kind);
     if let Some(written) = &written {
         Box::pin(record_carried(cx, engine, call, hop.flow, written, before)).await;
     }
@@ -2009,7 +2148,8 @@ async fn send_message(
                 .to_owned(),
         );
     }
-    Ok(r)
+    let lost = (r.class == ResponseClass::Unknown).then_some(Why::NoAnswer);
+    Ok((r, lost))
 }
 
 /// bn-3gsw1: the reading right before a send of `kind` that carries a
@@ -2242,11 +2382,12 @@ async fn control_first(
                 ))
                 .await
             }
-            Err(refusal) => Ok(*refusal),
+            Err(refusal) => Ok((*refusal, None)),
         }
     };
     state(call).carrying = Some(payload);
-    let answer = answer?;
+    let (answer, lost) = answer?;
+    state(call).asked(Asked::Control, &answer, lost);
     let unanswered = (answer.class != ResponseClass::Answered).then(|| {
         answer
             .refused
@@ -2415,6 +2556,7 @@ async fn baseline(cx: &Cx, engine: &EngineCtx, call: &Active) -> OpResult {
         });
     };
     let mut samples = Vec::new();
+    let mut missed = None;
     for _ in 0..wanted {
         let label = format!("scan {} baseline", run.check.id);
         let r = if let Some(link) = &run.target.macro_link {
@@ -2452,11 +2594,17 @@ async fn baseline(cx: &Cx, engine: &EngineCtx, call: &Active) -> OpResult {
             ))
             .await?
         };
-        if matches!(r.class, ResponseClass::Answered | ResponseClass::Blocked) {
-            samples.push(r);
+        if matches!(r.0.class, ResponseClass::Answered | ResponseClass::Blocked) {
+            samples.push(r.0);
+        } else {
+            missed = Some(r);
         }
     }
     if samples.is_empty() {
+        // One sample is a baseline; none is not (bn-3hyqs).
+        if let Some((r, lost)) = missed {
+            state(call).asked(Asked::Baseline, &r, lost);
+        }
         return Err(OpError {
             code: 1,
             reason: NO_BASELINE.to_owned(),
@@ -2619,7 +2767,7 @@ async fn readback(
             request: Box::new(page.request),
             body: None,
         };
-        let r = Box::pin(send_message(
+        let (r, lost) = Box::pin(send_message(
             cx,
             engine,
             call,
@@ -2630,6 +2778,10 @@ async fn readback(
             None,
         ))
         .await?;
+        // What the sender refuses of a read-back is a rule of its own, and
+        // counts as unread (`unread_reason`).
+        let lost = lost.filter(|why| *why == Why::NoAnswer);
+        state(call).asked(Asked::Page(page.target.clone()), &r, lost);
         // Only the whole current page is read: a 304, a 206, a redirect or
         // an error shows nothing of what was stored.
         if r.class == ResponseClass::Answered
@@ -2761,6 +2913,9 @@ fn admit_report(
             note: serde_json::json!({}),
         })
         .collect();
+    // bn-3hyqs: a request that got no answer and proves the finding by it.
+    let cited = |flow: Option<FlowId>| flow.is_some() && evidence.iter().any(|e| e.flow == flow);
+    st.unanswered.retain(|_, seen| !cited(seen.flow));
     let write = run.on_finding.clone().map(OnFinding::begin);
     drop(st);
     Ok((evidence, write))

@@ -258,6 +258,7 @@ fn a_run_that_errored_was_cut_or_refused_is_not_clean() {
         r#"{"check": "a", "error": "error"}"#,
         r#"{"check": "b", "cut": true, "error": null}"#,
         r#"{"check": "c", "refused": 1, "error": null}"#,
+        r#"{"check": "d", "refused": 0, "partial": true, "error": null}"#,
         CLEAN,
     ] {
         tested(&conn, 1, A, None, detail);
@@ -276,6 +277,7 @@ fn a_run_that_errored_was_cut_or_refused_is_not_clean() {
             ("a", false),
             ("b", false),
             ("c", false),
+            ("d", false),
             ("lab.gated", true)
         ]
     );

@@ -95,10 +95,11 @@ use teapot_store::budget::CaptureHandle;
 use teapot_store::query::{BodyRead, FlowReader, ListOptions, Order, QueryError, SortKey};
 use teapot_store::record::MessageKind;
 
-use crate::challenge::Blocked;
+use crate::challenge::{Blocked, HostStop};
 use crate::clock::SharedClock;
 use crate::jobs::{AdmitError, JobEnded, JobRef, RequestTarget};
 use crate::replay::{Message, Outcome, Send};
+use crate::scan::run::{Loss, Why};
 use crate::sessions::{SendOptions, SessionRequest, SessionSend, SessionSendError};
 use crate::stop::WorkKind;
 use crate::upstream::dial::Dial;
@@ -507,16 +508,16 @@ enum Sent {
     NoAnswer,
     /// Cut by a stop while in flight.
     Stopped,
-    /// Refused before a byte was written: no unit.
-    Refused(String),
+    /// Refused before a byte was written: no unit; and why, as a loss.
+    Refused(String, Why),
     /// The session is paused.
     Paused,
     /// bn-1lsm: written, the answer was logged-out and the sender paused the
     /// session (logged out again after its login and one retry, or no login
     /// it can run in a job): the answer is not the session's to judge.
     PausedBySend,
-    /// The job stopped work on the host.
-    HostBlocked,
+    /// The job stopped work on the host, and why.
+    HostBlocked(Option<HostStop>),
     /// bn-3m6r: the job found the target down (connect failures in a row).
     HostUnreachable,
     /// The job is over.
@@ -531,42 +532,67 @@ struct Missed {
     /// The request was written (it counts as sent).
     written: bool,
     ended: Option<JobEnded>,
+    /// bn-34b72, bn-3hyqs: what the compare lost with it; `None` when the job's
+    /// end or a target that is down says it.
+    lost: Option<Box<Loss>>,
 }
 
 impl Sent {
+    fn refused(reason: &str) -> Self {
+        Self::Refused(reason.to_owned(), Why::Refused(reason.to_owned()))
+    }
+
     /// The answer, or what the cell says instead. `reference`: a reference
     /// send, whose unknown outcome makes the flow `reference-not-ok`.
     fn answer(self, job: &JobRef, reference: bool) -> Result<Box<Answer>, Missed> {
-        let missed = |class, reason: &str, written| Missed {
+        let missed = |class, reason: &str, written, lost: Option<Why>| Missed {
             class,
             reason: reason.to_owned(),
             written,
             ended: None,
+            lost: lost.map(|why| Box::new(Loss::one(why, true))),
         };
+        let paused = || Some(Why::Refused(reasons::SESSION_PAUSED.to_owned()));
         Err(match self {
             Self::Answer(a) => return Ok(a),
-            Self::NoAnswer if reference => missed("skipped", reasons::REFERENCE_NOT_OK, true),
-            Self::NoAnswer => missed("skipped", reasons::NO_ANSWER, true),
-            Self::Stopped => Missed {
-                ended: job.ending().map(|state| JobEnded {
+            Self::NoAnswer => {
+                let word = if reference {
+                    reasons::REFERENCE_NOT_OK
+                } else {
+                    reasons::NO_ANSWER
+                };
+                missed("skipped", word, true, Some(Why::NoAnswer))
+            }
+            Self::Stopped => {
+                let ended = job.ending().map(|state| JobEnded {
                     id: job.id().0,
                     state,
                     reason: "stopped".to_owned(),
                     message: "a stop cut the send in flight".to_owned(),
-                }),
-                ..missed("skipped", reasons::STOPPED, true)
-            },
-            Self::Refused(reason) => missed("blocked", &reason, false),
-            Self::Paused => missed("skipped", reasons::SESSION_PAUSED, false),
-            // bn-1lsm: the request (and the login, and the retry) went.
-            Self::PausedBySend => missed("skipped", reasons::SESSION_PAUSED, true),
-            Self::HostBlocked => missed("skipped", reasons::HOST_BLOCKED, false),
-            Self::HostUnreachable => {
-                missed("skipped", crate::jobs::unreachable::HOST_UNREACHABLE, false)
+                });
+                let lost = ended.is_none().then_some(Why::NoAnswer);
+                Missed {
+                    ended,
+                    ..missed("skipped", reasons::STOPPED, true, lost)
+                }
             }
+            Self::Refused(reason, why) => missed("blocked", &reason, false, Some(why)),
+            Self::Paused => missed("skipped", reasons::SESSION_PAUSED, false, paused()),
+            // bn-1lsm: the request (and the login, and the retry) went.
+            Self::PausedBySend => missed("skipped", reasons::SESSION_PAUSED, true, paused()),
+            Self::HostBlocked(stop) => Missed {
+                lost: Some(Box::new(Loss::host_stopped(stop.map(|stop| stop.blocked)))),
+                ..missed("skipped", reasons::HOST_BLOCKED, false, None)
+            },
+            Self::HostUnreachable => missed(
+                "skipped",
+                crate::jobs::unreachable::HOST_UNREACHABLE,
+                false,
+                None,
+            ),
             Self::Ended(ended) => Missed {
                 ended: Some(ended),
-                ..missed("skipped", reasons::JOB_ENDED, false)
+                ..missed("skipped", reasons::JOB_ENDED, false, None)
             },
         })
     }
@@ -639,6 +665,43 @@ pub struct FlowOutcome {
     /// bn-3twn: a confirming reference was taken and every cell judged
     /// again with it ([`Sending::confirm`]).
     pub confirmed: bool,
+    /// bn-34b72, bn-3hyqs: what the compare asked for and did not get, noted at
+    /// each request, once. Never read back from a cell: its reason may be the
+    /// identity pass's word, and one reference answer is behind every cell
+    /// (reviews th-qzbb9c, th-1qts9r of cr-39o2bp).
+    pub lost: Vec<Loss>,
+}
+
+impl FlowOutcome {
+    /// Notes a challenge in place of the answer `a`, whoever sees it: the
+    /// sender, or the classifier with the same signatures.
+    fn challenged(&mut self, a: &Answer, matcher: &Matcher) {
+        let by = a.blocked.clone().or_else(|| {
+            let found = matcher.classify(a.status.unwrap_or(0), &a.headers, &a.body);
+            found.map(Blocked::from)
+        });
+        if let Some(by) = by {
+            Loss::one(Why::Blocked(by), true).add_to(&mut self.lost);
+        }
+    }
+
+    /// Notes what a send that gave no answer lost.
+    fn missed(&mut self, missed: &mut Missed) {
+        self.sent += u64::from(missed.written);
+        self.ended = missed.ended.take();
+        if let Some(loss) = missed.lost.take() {
+            loss.add_to(&mut self.lost);
+        }
+    }
+
+    /// Notes a session that was not sent as because of `reason`, when that is a
+    /// loss: a paused session is, one that has no credentials for the
+    /// destination is how it was set up.
+    fn not_sent(&mut self, reason: &str) {
+        if reason == reasons::SESSION_PAUSED {
+            Loss::one(Why::Refused(reason.to_owned()), true).add_to(&mut self.lost);
+        }
+    }
 }
 
 /// The decoded body, at most [`MAX_COMPARE_BODY`] bytes, and whether it is
@@ -684,7 +747,7 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
     role: &str,
 ) -> Sent {
     let Ok((message, destination)) = &target.request else {
-        return Sent::Refused(reasons::UNSENDABLE.to_owned());
+        return Sent::refused(reasons::UNSENDABLE);
     };
     let request_target = RequestTarget::new(
         destination.scheme.as_str(),
@@ -703,7 +766,9 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
         Err(AdmitError::Skipped(s)) if s.reason == crate::jobs::unreachable::HOST_UNREACHABLE => {
             return Sent::HostUnreachable;
         }
-        Err(AdmitError::Skipped(_)) => return Sent::HostBlocked,
+        Err(AdmitError::Skipped(_)) => {
+            return Sent::HostBlocked(job.stopped_host(&request_target.host));
+        }
     };
     let strip = env.sender.sessions().anon_strips();
     let mut send = Send::replay(
@@ -736,9 +801,9 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
             if let Some(blocked) = error.blocked() {
                 job.record_block(&request_target.host, Some(&blocked));
             }
-            return match error {
+            return match &error {
                 SessionSendError::Paused { .. } => Sent::Paused,
-                _ => Sent::Refused(e.reason().to_owned()),
+                _ => Sent::Refused(e.reason().to_owned(), Why::of(&error)),
             };
         }
     };
@@ -1052,6 +1117,7 @@ pub async fn compare_flow_with<R: Resolve + 'static, D: Dial>(
         sent: 0,
         ended: None,
         confirmed: false,
+        lost: Vec::new(),
     };
     let Some(reference) = &target.reference else {
         out.cells = candidates
@@ -1072,6 +1138,7 @@ pub async fn compare_flow_with<R: Resolve + 'static, D: Dial>(
         return out;
     }
     if let Some(why) = before_send(env.sender.sessions(), reference, None) {
+        out.not_sent(why);
         all(&mut out, "skipped", why);
         return out;
     }
@@ -1087,12 +1154,12 @@ pub async fn compare_flow_with<R: Resolve + 'static, D: Dial>(
                 if let Some(id) = a.flow {
                     out.references.push(id);
                 }
+                out.challenged(&a, &env.matcher);
                 answers.push(*a);
             }
-            Err(missed) => {
-                out.sent += u64::from(missed.written);
+            Err(mut missed) => {
+                out.missed(&mut missed);
                 all(&mut out, missed.class, &missed.reason);
-                out.ended = missed.ended;
                 return out;
             }
         }
@@ -1118,6 +1185,7 @@ pub async fn compare_flow_with<R: Resolve + 'static, D: Dial>(
         }
         let destination = target.request.as_ref().ok().map(|(_, d)| d);
         if let Some(why) = before_send(env.sender.sessions(), candidate, destination) {
+            out.not_sent(why);
             out.cells.push(Cell::skipped(name, why));
             continue;
         }
@@ -1127,13 +1195,13 @@ pub async fn compare_flow_with<R: Resolve + 'static, D: Dial>(
         {
             Ok(a) => {
                 out.sent += 1;
+                out.challenged(&a, &env.matcher);
                 // Judged once every candidate answered (`judge_all`).
                 answered.push((out.cells.len(), *a));
                 Cell::skipped(name, reasons::NO_ANSWER)
             }
-            Err(missed) => {
-                out.sent += u64::from(missed.written);
-                out.ended = missed.ended;
+            Err(mut missed) => {
+                out.missed(&mut missed);
                 Cell::not_judged(name, missed.class, &missed.reason)
             }
         };
@@ -1175,6 +1243,7 @@ pub async fn compare_flow_with<R: Resolve + 'static, D: Dial>(
                 }
                 // A challenged or refused confirmation proves nothing: the
                 // cells stay as judged.
+                out.challenged(&a, &env.matcher);
                 if a.blocked.is_none() && is_success(a.status) {
                     answers.push(*a);
                     out.confirmed = true;
@@ -1197,10 +1266,7 @@ pub async fn compare_flow_with<R: Resolve + 'static, D: Dial>(
                     );
                 }
             }
-            Err(missed) => {
-                out.sent += u64::from(missed.written);
-                out.ended = missed.ended;
-            }
+            Err(mut missed) => out.missed(&mut missed),
         }
     }
     out
@@ -1380,6 +1446,7 @@ pub async fn run<R: Resolve + 'static, D: Dial>(
                 sent: 0,
                 ended: Some(ended),
                 confirmed: false,
+                lost: Vec::new(),
             }
         } else {
             // Boxed: one flow's sends make a large future.

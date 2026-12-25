@@ -1405,8 +1405,21 @@ async fn start(ctx: &EngineCtx, args: CrawlStartArgs) -> Result<Reply<CrawlRepor
 /// bn-1ee6v: what a waited crawl says that did not end by itself: the pass,
 /// a stop, the refusals or a failure cut it short, so its report is not of
 /// the whole site. A budget of its own is an end it was given.
+///
+/// bn-34b72: nor is a crawl whole that read no page because the selected
+/// backend refused its requests, though it came to its end. (A browser crawl
+/// counts teapot's own refusal as a page, so what was sent is asked too.)
 fn cut_short(id: u64, report: &CrawlReport) -> Option<String> {
     let state = report.state.as_str();
+    let ended = ["completed", "budget"].contains(&state);
+    let nothing = report.pages == 0 || report.units == 0;
+    if ended && nothing && !report.backend_refused.is_empty() {
+        return Some(format!(
+            "crawl {id} is incomplete (backend-refused); no page was read: the selected upstream \
+             backend refused {} request(s)",
+            report.backend_refused.iter().map(|r| r.count).sum::<u64>()
+        ));
+    }
     if ["completed", "budget", "planned", "running", "ending"].contains(&state) {
         return None;
     }

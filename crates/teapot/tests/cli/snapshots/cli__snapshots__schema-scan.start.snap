@@ -833,7 +833,7 @@ expression: pretty(schema)
             "type": "integer"
           },
           "state": {
-            "description": "`planned`, `running`, `done`, `blocked` (its baseline or every probe\nwas challenged), `refused` (the selected upstream backend refused all\nof it, so nothing was sent), `unreachable`, `partial` (ended early, or\nthe backend refused some of its requests) or `not-run`.",
+            "description": "`planned`, `running`, `done`, `blocked` (its baseline or every probe\nwas challenged), `refused` (the selected upstream backend refused all\nof it, so nothing was sent), `unanswered` (its own request got no\nanswer to judge by), `unreachable`, `partial` (ended early, or some of\nits requests were challenged, refused or not answered) or `not-run`.",
             "type": "string"
           },
           "template": {
@@ -1014,7 +1014,7 @@ expression: pretty(schema)
         "type": "object"
       },
       "ScanNotTested": {
-        "description": "What the selected upstream backend kept the scan from testing, for one\nreason.",
+        "description": "What the scan did not test, for one reason: a challenge, a refusal of the\nselected upstream backend, or no answer.",
         "properties": {
           "checks": {
             "description": "The checks that did not run there, or not in full (the first 50).",
@@ -1029,6 +1029,11 @@ expression: pretty(schema)
             "minimum": 0,
             "type": "integer"
           },
+          "code": {
+            "default": "",
+            "description": "`blocked-endpoints` (a challenge), `backend-refused` or\n`unanswered-endpoints`.",
+            "type": "string"
+          },
           "endpoints": {
             "description": "Other endpoints that were tested only in part.",
             "format": "uint64",
@@ -1036,7 +1041,7 @@ expression: pretty(schema)
             "type": "integer"
           },
           "endpoints_untested": {
-            "description": "Endpoints of which nothing was sent for this reason.",
+            "description": "Endpoints of which nothing could be judged for this reason.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -1048,8 +1053,14 @@ expression: pretty(schema)
             "type": "integer"
           },
           "reason": {
-            "description": "What the backend cannot do, as a sentence: `the impersonate backend\ncannot send <characters> in a URL`.",
+            "description": "Why, as a sentence: `cloudflare challenged 3 of 1100 requests`, `2 of\n1100 requests got no whole answer`, `requests were refused\n(session-paused)`, `the impersonate backend cannot send <characters> in a\nURL`.",
             "type": "string"
+          },
+          "runs": {
+            "description": "Check runs (a check at a point) that did not run for it, or not in\nfull; `plan.work` has them all.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
@@ -1458,7 +1469,7 @@ expression: pretty(schema)
             "type": "integer"
           },
           "reacted": {
-            "description": "Points that reflected, errored or changed the answer.",
+            "description": "Points that reflected, errored or changed the answer, and were not\nblocked.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -1503,13 +1514,19 @@ expression: pretty(schema)
             "type": "integer"
           },
           "endpoints_blocked": {
-            "description": "Endpoints whose baseline, or every probed point, was blocked.",
+            "description": "Endpoints of which nothing could be judged, because a challenge met the\nbaseline, every probed point or every check.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
           "endpoints_done": {
             "description": "Endpoints all of whose work was taken (run or skipped).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "endpoints_partly_blocked": {
+            "description": "Endpoints where a challenge met some points or some requests of a\ncheck: tested only in part. Absent when none.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -1522,6 +1539,12 @@ expression: pretty(schema)
           },
           "endpoints_refused": {
             "description": "Endpoints of which nothing was sent, because the selected upstream\nbackend refused it all: not tested. Absent when none.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "endpoints_unanswered": {
+            "description": "Endpoints whose own request got no whole answer, or was refused by\nsomething else than the backend: not tested. Absent when none.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -1539,7 +1562,7 @@ expression: pretty(schema)
             "type": "integer"
           },
           "work_skipped": {
-            "description": "Work items not run, by reason: `silent` (the probe saw no reaction\nand the check needs one), `blocked`, `unreachable` (the target stopped\nanswering connects), `refused` (the selected upstream backend refused\nthe probes of the endpoint or of the point), `check-method` (the check\ndoes not take the endpoint's method), `ended` (the job ended first),\n`point-changed` (a macro step's latest build has no point that is\nthe planned field, bn-1899), `endpoint-changed` (a macro step's\nbuild goes to another endpoint than the planned one, so not even the\nbaseline was sent, bn-wgw2).",
+            "description": "Work items not run, by reason: `silent` (the probe saw no reaction\nand the check needs one), `blocked`, `unreachable` (the target stopped\nanswering connects), `refused` (the selected upstream backend refused\nthe probes of the endpoint or of the point), `unanswered` (the\nendpoint's own request, or a probe of the point, got no answer to judge\nby), `out-of-scope` (a probe of the point leaves the scope: a part of the\npath that the scope names), `check-method` (the check\ndoes not take the endpoint's method), `ended` (the job ended first),\n`point-changed` (a macro step's latest build has no point that is\nthe planned field, bn-1899), `endpoint-changed` (a macro step's\nbuild goes to another endpoint than the planned one, so not even the\nbaseline was sent, bn-wgw2).",
             "items": {
               "$ref": "#/$defs/ReasonCount"
             },
@@ -1649,7 +1672,7 @@ expression: pretty(schema)
             "type": "integer"
           },
           "complete": {
-            "description": "True when the plan ran to its end: every endpoint taken and no stop,\nbudget or pass ended it, at most half the endpoints blocked, no\npassive check expired in the queue, and every blind point was\ndecided.",
+            "description": "True when the plan ran to its end: every endpoint taken and no stop,\nbudget or pass ended it, nothing lost to a challenge, a refusing\nbackend or no answer (`not_tested`), no passive check expired in the queue, and every blind point was\ndecided.",
             "type": "boolean"
           },
           "ended": {
@@ -1690,7 +1713,7 @@ expression: pretty(schema)
             "type": "array"
           },
           "incomplete": {
-            "description": "Why it is not complete: `stopped`, `pass-stop`, `budget`,\n`refused-limit`, `failed`, `interrupted`, `blocked-endpoints`,\n`target-unreachable` (a target stopped answering connects; see\n`unreachable`), `backend-refused` (the selected upstream backend\nrefused an endpoint, whole or in part; see `refused_hosts`,\n`progress` and `backend_refused`), `running`,\n`passive-history`, `passive-unavailable`, `passive-queue-overload`,\n`oob-unpolled` (the blind checks'\ncallbacks were not collected), `oob-pending` (a blind point was not\ndecided yet: its window had not closed; `oob.decide_after`, then\n`teapot oob poll`); null when complete.",
+            "description": "Why it is not complete: `stopped`, `pass-stop`, `budget`,\n`refused-limit`, `failed`, `interrupted`, `blocked-endpoints` (a\nchallenge met some of it; see `not_tested`), `unanswered-endpoints`\n(a request got no whole answer, or something else than the backend refused\nit: an endpoint's own, a probe's, or a check's that it did not ask again),\n`target-unreachable` (a target stopped answering connects; see\n`unreachable`), `backend-refused` (the selected upstream backend\nrefused an endpoint, whole or in part; see `refused_hosts`,\n`progress` and `backend_refused`), `running`,\n`passive-history`, `passive-unavailable`, `passive-queue-overload`,\n`oob-unpolled` (the blind checks'\ncallbacks were not collected), `oob-pending` (a blind point was not\ndecided yet: its window had not closed; `oob.decide_after`, then\n`teapot oob poll`); null when complete.",
             "type": [
               "string",
               "null"
@@ -1721,7 +1744,7 @@ expression: pretty(schema)
             "description": "Points skipped for their method, and the command that includes them."
           },
           "not_tested": {
-            "description": "What the selected upstream backend kept the scan from testing: one row\nfor each reason, with the checks that did not run in full. Omitted when\nnone.",
+            "description": "What the scan did not test, one row for each reason: who challenged it\nor what the backend refused, and the checks that did not run in full.\nOmitted when none.",
             "items": {
               "$ref": "#/$defs/ScanNotTested"
             },

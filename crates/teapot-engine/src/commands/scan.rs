@@ -53,9 +53,9 @@ use serde_json::json;
 use teapot_api::commands::crawl::ReasonCount;
 use teapot_api::commands::scan::{
     LISTED, MethodSkips, OOB_WAIT_MAX, OOB_WINDOW_DEFAULT, OOB_WINDOW_MAX, STALL_AFTER_SECS,
-    ScanFindings, ScanNotTested, ScanOob, ScanPlanned, ScanProbe, ScanProgress, ScanReadback,
-    ScanReport, ScanSelection, ScanSettings, ScanStart, ScanStartArgs, ScanStatus, ScanStatusArgs,
-    ScanStop, ScanStopArgs, ScanWaiting, ScanWall, reasons,
+    ScanFindings, ScanOob, ScanPlanned, ScanProbe, ScanProgress, ScanReadback, ScanReport,
+    ScanSelection, ScanSettings, ScanStart, ScanStartArgs, ScanStatus, ScanStatusArgs, ScanStop,
+    ScanStopArgs, ScanWaiting, ScanWall, reasons,
 };
 use teapot_api::commands::sessions::{SessionSource, SessionUsed};
 use teapot_api::registry::{
@@ -2086,7 +2086,8 @@ const REFUSED_HOSTS_NAMED: usize = 10;
 fn refused_text(report: &ScanReport) -> String {
     // Each clause follows one before it.
     let mut clauses = vec![String::new()];
-    clauses.extend(report.not_tested.iter().map(ScanNotTested::describe));
+    let planned = report.plan.work;
+    clauses.extend((report.not_tested.iter()).map(|row| row.describe(planned)));
     let hosts = &report.refused_hosts;
     if !hosts.is_empty() {
         let list: Vec<_> = hosts
@@ -2153,13 +2154,16 @@ fn gated(
             // bn-3rvui: the job could not track every target it met.
             lost.push_str("; the list of unreachable targets may be partial");
         }
+        // Gone through is not tested: what nothing could be judged of is out.
+        let p = &report.progress;
+        let untested = p.endpoints_blocked + p.endpoints_refused + p.endpoints_unanswered;
+        let tested = p.endpoints_done.saturating_sub(untested);
         reply = reply.fail_gate(
             reasons::INCOMPLETE,
             format!(
-                "scan {id} is incomplete ({}); {} of {} endpoint(s) done, {} request(s) sent{lost}; its \
+                "scan {id} is incomplete ({}); {tested} of {} endpoint(s) tested, {} request(s) sent{lost}; its \
                  findings so far are kept",
                 report.incomplete.as_deref().unwrap_or("unknown"),
-                report.progress.endpoints_done,
                 report.plan.endpoints,
                 report.sent
             ),
@@ -2997,20 +3001,24 @@ mod tests {
     /// those of the refused endpoints, never the job's bounded record.
     #[test]
     fn the_gate_says_what_was_not_tested_and_why_and_names_the_hosts() {
+        use teapot_api::commands::scan::ScanNotTested;
         let mut report = empty(&completed_row());
         assert_eq!(refused_text(&report), "");
-        let reason = "the impersonate backend cannot send `<` or `>` in a URL";
+        let reason = "cloudflare challenged 1 of 1096 requests";
+        report.plan.work = 241;
         report.not_tested = vec![ScanNotTested {
             reason: reason.to_owned(),
-            endpoints: 2,
-            points: 3,
-            checks: vec!["ssti.eval".to_owned(), "xss.reflected".to_owned()],
+            endpoints: 1,
+            points: 1,
+            runs: 1,
+            checks: vec!["sqli.boolean".to_owned()],
             ..ScanNotTested::default()
         }];
+        // One lost run reads like one.
         assert_eq!(
             refused_text(&report),
             format!(
-                "; {reason}, so on 3 point(s) of 2 endpoint(s) these checks did not run, or not in full: ssti.eval, xss.reflected"
+                "; {reason}, so 1 point(s) of 1 endpoint(s) were not fully tested (1 of 241 check runs lost or cut short: sqli.boolean)"
             )
         );
 
@@ -3022,12 +3030,97 @@ mod tests {
         report.refused_hosts_omitted = 3;
         let many = refused_text(&report);
         for said in [
-            "so 1 endpoint(s) were not tested, and on 3 point(s)",
-            "lab.c09 and 43 more; not tested at all: h00.example.test, ",
+            "so 1 endpoint(s) were not tested, and 1 point(s) of 1 endpoint(s) were not fully",
+            "lab.c09 and 43 more); not tested at all: h00.example.test, ",
             "h09.example.test and 43 more",
         ] {
             assert!(many.contains(said), "{said:?} in {many}");
         }
+    }
+
+    /// bn-34b72: any challenge that cost something leaves a scan incomplete;
+    /// what is stored of an older one speaks by its skipped work.
+    #[test]
+    fn a_scan_that_a_challenge_or_no_answer_cost_a_run_is_not_complete() {
+        use teapot_api::commands::crawl::ReasonCount;
+        use teapot_api::commands::scan::ScanNotTested;
+        let row = |code: &str| ScanNotTested {
+            code: code.to_owned(),
+            ..ScanNotTested::default()
+        };
+        let mut report = empty(&completed_row());
+        report.plan.endpoints = 100;
+        report.progress.endpoints_done = 100;
+        conclude(&mut report, "completed");
+        assert_eq!(report.incomplete, None);
+        for code in [
+            "unanswered-endpoints",
+            "blocked-endpoints",
+            "backend-refused",
+        ] {
+            // The worst first, whatever the order of the rows.
+            report.not_tested.push(row(code));
+            conclude(&mut report, "completed");
+            assert_eq!(report.incomplete.as_deref(), Some(code));
+        }
+        report.not_tested.clear();
+        report.progress.work_skipped = vec![ReasonCount {
+            reason: "blocked".to_owned(),
+            count: 1,
+        }];
+        conclude(&mut report, "completed");
+        assert_eq!(report.incomplete.as_deref(), Some("blocked-endpoints"));
+    }
+
+    /// th-2aeh2q and th-xj2y98 of cr-39o2bp: what a report of an older version says
+    /// it lost makes it incomplete still, and names the checks: a row with no code,
+    /// or a counter alone. So does work "not run because the job ended" in a job
+    /// that did not (bn-3hyqs).
+    #[test]
+    fn a_report_stored_by_an_older_version_stays_incomplete() {
+        use teapot_api::commands::crawl::ReasonCount;
+        use teapot_api::commands::scan::ScanNotTested;
+        let row = completed_row();
+        let status = |change: &dyn Fn(&mut ScanReport)| {
+            let mut report = empty(&row);
+            report.settings.active = true;
+            report.plan.endpoints = 1;
+            report.progress.endpoints_done = 1;
+            change(&mut report);
+            let stored = JobRow {
+                result: serde_json::to_value(report).ok(),
+                ..row.clone()
+            };
+            let report = shown(&stored, None, &Known::EMPTY);
+            assert_eq!(report.complete, report.incomplete.is_none());
+            (report.incomplete.clone(), refused_text(&report))
+        };
+        assert_eq!(status(&|_| {}), (None, String::new()));
+        let refused = serde_json::json!({"reason": "the impersonate backend cannot send `<` in a URL",
+                             "endpoints": 1, "points": 1, "checks": ["xss.reflected"]});
+        let refused = serde_json::from_value::<ScanNotTested>(refused).expect("an old row");
+        let (incomplete, said) = status(&|report| report.not_tested = vec![refused.clone()]);
+        assert_eq!(incomplete.as_deref(), Some("backend-refused"));
+        assert!(
+            said.ends_with(
+                "were not fully tested (these checks did not run, or not in full: xss.reflected)"
+            ),
+            "{said}"
+        );
+        let word = |change: &dyn Fn(&mut teapot_api::commands::scan::ScanProgress)| {
+            status(&|report| change(&mut report.progress)).0
+        };
+        let refused = Some("backend-refused".to_owned());
+        assert_eq!(word(&|p| p.endpoints_refused = 1), refused);
+        assert_eq!(word(&|p| p.endpoints_partly_refused = 1), refused);
+        let blocked = word(&|p| p.endpoints_blocked = 1);
+        assert_eq!(blocked.as_deref(), Some("blocked-endpoints"));
+        let ended = ReasonCount {
+            reason: "ended".to_owned(),
+            count: 1,
+        };
+        let ended = word(&|p| p.work_skipped = vec![ended.clone()]);
+        assert_eq!(ended.as_deref(), Some("stopped"));
     }
 
     #[test]

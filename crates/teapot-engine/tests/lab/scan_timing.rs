@@ -253,9 +253,32 @@ pub struct Peer {
     /// The port a dead peer holds, taken from the accept thread by
     /// `wait_dead`. Kept here so it is held until the peer is dropped.
     held: Option<RefusedPort>,
+    rule: Arc<Mutex<Rule>>,
 }
 
+/// How the peer answers a request (bn-34b72).
+#[derive(Clone, PartialEq, Eq)]
+pub enum Reply {
+    /// Its page, as `q` says.
+    Page,
+    /// The bot-protection challenge.
+    Challenge,
+    /// A 403 with this HTML page.
+    Forbidden(&'static str),
+    /// Half an answer: it closes the connection.
+    Cut,
+}
+
+/// The reply to a request, by its target and its whole head.
+pub type Rule = Arc<dyn Fn(&str, &str) -> Reply + Send + Sync>;
+
 impl Peer {
+    /// bn-34b72: from now on the peer answers by `rule` (after the flows to
+    /// scan were captured).
+    pub fn answer_by(&self, rule: impl Fn(&str, &str) -> Reply + Send + Sync + 'static) {
+        *self.rule.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(rule);
+    }
+
     fn start() -> Self {
         Self::start_with(Duration::ZERO, false, None, 1.0, None)
     }
@@ -327,6 +350,13 @@ impl Peer {
         let log = Arc::new(Mutex::new(Log::default()));
         let done = Arc::new(AtomicBool::new(false));
         let (l, d) = (Arc::clone(&log), Arc::clone(&done));
+        let rule: Rule = if challenge {
+            Arc::new(|_, _| Reply::Challenge)
+        } else {
+            Arc::new(|_, _| Reply::Page)
+        };
+        let rule = Arc::new(Mutex::new(rule));
+        let rules = Arc::clone(&rule);
         let accept = std::thread::spawn(move || {
             let mut accepted = 0_usize;
             loop {
@@ -349,8 +379,9 @@ impl Peer {
                     (log.conns.len() - 1, during)
                 };
                 let l = Arc::clone(&l);
+                let rule = Arc::clone(&rules.lock().unwrap_or_else(PoisonError::into_inner));
                 std::thread::spawn(move || {
-                    serve(stream, &l, conn, delay, challenge, scale, jitter);
+                    serve(stream, &l, conn, delay, &rule, scale, jitter);
                 });
                 accepted += 1;
                 if die_after.is_some_and(|n| accepted >= n) {
@@ -368,6 +399,7 @@ impl Peer {
             done,
             accept: Some(accept),
             held: None,
+            rule,
         }
     }
 
@@ -496,7 +528,7 @@ fn serve(
     log: &Mutex<Log>,
     (conn, during): (usize, Vec<usize>),
     delay: Duration,
-    challenge: bool,
+    rule: &Rule,
     scale: f64,
     jitter: Option<Jitter>,
 ) {
@@ -516,6 +548,7 @@ fn serve(
     let text = String::from_utf8_lossy(&head).into_owned();
     let target = text.split(' ').nth(1).unwrap_or_default().to_owned();
     let q = q_of(&target);
+    let reply = rule(&target, &text);
     let at = {
         let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
         let n = log.visits.len();
@@ -526,7 +559,7 @@ fn serve(
             during,
             start: Instant::now(),
             answered: None,
-            challenged: challenge,
+            challenged: reply == Reply::Challenge,
         });
         n
     };
@@ -560,7 +593,7 @@ fn serve(
         }
         return;
     }
-    if q.starts_with("!cut") {
+    if q.starts_with("!cut") || reply == Reply::Cut {
         answered();
         over();
         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc");
@@ -570,7 +603,7 @@ fn serve(
     std::thread::sleep(delay.max(sleep_of(&q).mul_f64(scale)) + late);
     answered();
     over();
-    if challenge {
+    if reply == Reply::Challenge {
         // The bot-protection shape the scan's matcher classes as blocked
         // (the testbed's own challenge page, bn-nrr8).
         let body = b"<!doctype html><html><head><title>Just a moment...</title></head>\
@@ -583,6 +616,15 @@ Connection: close\r\n\r\n",
             body.len()
         );
         let _ = stream.write_all(body);
+        return;
+    }
+    if let Reply::Forbidden(page) = reply {
+        let _ = write!(
+            stream,
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
+Connection: close\r\n\r\n{page}",
+            page.len()
+        );
         return;
     }
     let body = b"{\"results\":0}";

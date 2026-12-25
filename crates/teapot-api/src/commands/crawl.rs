@@ -29,7 +29,8 @@
 //! (`session-logged-out`) answers exit 2 with the evidence; a crawl that
 //! ends on its own budget answers 0 with the state in the result. One that
 //! the pass, a stop, too many refusals or a failure cut short answers its
-//! result and exit 3 ([`INCOMPLETE`], bn-1ee6v), as `scan start` does. A
+//! result and exit 3 ([`INCOMPLETE`], bn-1ee6v), as `scan start` does; so does
+//! one that read no page because the selected backend refused its requests. A
 //! browser crawl whose browser runs without its sandbox ends `failed` with
 //! `browser-sandbox-off` (or `browser-sandbox-unavailable`) and the sandbox
 //! report; it is never run another way.
@@ -463,7 +464,7 @@ pub struct CrawlSettings {
 }
 
 /// The gate a waited crawl fails (exit 3) when something other than its own
-/// budget cut it short.
+/// budget cut it short, or the selected backend refused all it asked for.
 pub const INCOMPLETE: &str = "incomplete";
 
 /// A crawl: what `crawl start`, `crawl status` and `crawl stop` answer, and

@@ -233,6 +233,7 @@ pub fn outcomes(
            AND coalesce(json_extract(detail, '$.cut'), 0) = 0 \
            AND coalesce(json_extract(detail, '$.refused'), 0) = 0 \
            AND coalesce(json_extract(detail, '$.unread'), 0) = 0 \
+           AND coalesce(json_extract(detail, '$.partial'), 0) = 0 \
          FROM endpoint_tests WHERE job = ?1 AND kind = 'scanned' ORDER BY id LIMIT ?2",
     )?;
     let rows = stmt
@@ -284,6 +285,7 @@ fn tests_of(
            AND coalesce(json_extract(detail, '$.cut'), 0) = 0 \
            AND coalesce(json_extract(detail, '$.refused'), 0) = 0 \
            AND coalesce(json_extract(detail, '$.unread'), 0) = 0 \
+           AND coalesce(json_extract(detail, '$.partial'), 0) = 0 \
          FROM endpoint_tests WHERE job = ?1 AND kind = 'scanned' \
            AND json_extract(detail, '$.skipped') IS NULL ORDER BY id LIMIT ?2",
     )?;
