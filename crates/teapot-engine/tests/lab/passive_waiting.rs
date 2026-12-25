@@ -220,6 +220,10 @@ fn start(root: &Path) -> (Running, PathBuf) {
 }
 
 /// Waits for `done`; `what` names it when it never comes.
+///
+/// The runner publishes its counts at the end of a look, after the findings
+/// and leads are in the store, and the OAuth rules read a flow before it does
+/// (bn-39blc). So a count is waited for too, never read right after a row.
 fn until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + GUARD;
     while !done() {
@@ -386,9 +390,11 @@ fn a_stream_holds_up_no_later_flow_and_gives_what_its_body_holds_when_it_ends() 
     // The later flow is judged, though who waits for the checks still waits
     // for the stream: most flows end soon.
     until("the later flow's finding", || traces(&project) == ["/now"]);
-    until("only the stream waits", || engine.passive().waiting == 1);
-    let s = engine.passive();
-    assert_eq!((s.decided, s.backlog), (0, 0), "{s:?}");
+    until("only the stream waits", || {
+        let s = engine.passive();
+        (s.waiting, s.backlog) == (1, 0)
+    });
+    assert_eq!(engine.passive().decided, 0);
     // Not for ever.
     engine
         .started
@@ -528,7 +534,7 @@ fn a_response_that_takes_long_to_start_holds_up_no_later_flow() {
     });
     get(engine.started.listener, &origin.host(), "/now");
     until("the later flow's finding", || traces(&project) == ["/now"]);
-    assert_eq!(engine.passive().waiting, 1);
+    until("only the first waits", || engine.passive().waiting == 1);
     origin.release("/mute/a");
     mute.join().expect("client");
     until("the verdict", || engine.passive().waiting == 0);
@@ -1053,7 +1059,7 @@ fn a_replay_says_which_flows_had_not_ended_and_finds_nothing_in_what_is_open() {
     get(engine.started.listener, &origin.host(), "/plain");
     until("only the stream waits", || {
         let s = engine.passive();
-        (s.newest, s.waiting) == (2, 1)
+        (s.newest, s.waiting, s.backlog) == (2, 1, 0)
     });
     let report = run_replay(&engine.started, "", 100, false);
     assert_eq!((report.checked, report.open_flows), (2, 1), "{report:?}");
@@ -1110,7 +1116,8 @@ fn the_oauth_rules_do_not_wait_for_a_body_they_never_read() {
     until("the lead", || {
         paths(&project, "leads", "rule", "oauth.token-in-url") == ["/go/a"]
     });
-    assert_eq!(engine.passive().waiting, 1, "its body is still open");
+    // Its body is still open.
+    until("the flow waits", || engine.passive().waiting == 1);
     origin.release("/go/a");
     go.join().expect("client");
     engine.stop();
