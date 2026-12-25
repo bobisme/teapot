@@ -56,6 +56,8 @@ struct Peer {
     /// The stream that sent last.
     last: u32,
     initial_window: u64,
+    /// `SETTINGS_MAX_HEADER_LIST_SIZE` of teapot.
+    header_list: Option<u32>,
     connection_window: u64,
     sent: u64,
     /// Streams with nothing to say for now.
@@ -76,6 +78,9 @@ struct Peer {
     later: Vec<Frame>,
     goaway: Option<u32>,
     reader: Option<Waker>,
+    /// Takes nothing that teapot writes; and who waits for that.
+    deaf: bool,
+    unheard: Option<Waker>,
 }
 
 #[derive(Clone)]
@@ -160,6 +165,9 @@ impl Peer {
                 for at in (0..len).step_by(6) {
                     if payload[at..at + 2] == [0, 4] {
                         self.initial_window = u64::from(word(at + 2));
+                    }
+                    if payload[at..at + 2] == [0, 6] {
+                        self.header_list = Some(word(at + 2));
                     }
                 }
             }
@@ -253,10 +261,14 @@ impl AsyncRead for Wire {
 impl AsyncWrite for Wire {
     fn poll_write(
         self: Pin<&mut Self>,
-        _: &mut Context<'_>,
+        cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         let mut peer = locked(&self.0);
+        if peer.deaf {
+            peer.unheard = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
         peer.received.extend_from_slice(bytes);
         while peer.take_frame() {}
         if let Some(reader) = peer.reader.take() {
@@ -1142,3 +1154,5 @@ fn a_read_that_was_given_up_lets_nothing_past_the_bounds() {
         });
     }
 }
+
+mod header_list;

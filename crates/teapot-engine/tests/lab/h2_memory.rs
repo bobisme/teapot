@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use asupersync::Cx;
-use asupersync::http::h2::{ErrorCode, Header};
+use asupersync::bytes::Bytes;
+use asupersync::http::h2::frame::{ContinuationFrame, HeadersFrame, SettingsFrame};
+use asupersync::http::h2::{ErrorCode, Frame, Header};
 use asupersync::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use asupersync::time::sleep;
 use asupersync::tls::TlsAcceptor;
@@ -17,6 +19,7 @@ use teapot_engine::clock::SharedClock;
 use teapot_engine::dispatch::{ConnContext, ConnSettings};
 use teapot_engine::engine::NoResolver;
 use teapot_engine::h2::driver::{AllowAll, Driver, Event, Limits, NoopRecorder};
+use teapot_engine::h2::raw;
 use teapot_engine::pipeline::provenance::ListenerRole;
 use teapot_engine::relay::http1::{ConnInfo, RelayParts, serve_http1};
 use teapot_engine::tls::client_config::{TrustSettings, UpstreamTls};
@@ -399,4 +402,73 @@ fn endless_informational_responses_are_no_response() {
             assert!(error.contains("no response head within 3 s"), "{error}");
         }
     }
+}
+
+/// bn-1j3ob: the flow names teapot's limit and does not blame the server, and the next
+/// request goes over the same connection.
+#[test]
+fn a_flow_shows_that_the_headers_were_more_than_teapot_takes() {
+    let requests = vec![
+        (get("/large"), Duration::ZERO),
+        (get("/small"), Duration::ZERO),
+    ];
+    let (replies, flows) = one_by_one(b"h2", requests, MINUTE, |mut tls, _| {
+        Box::pin(async move {
+            let mut out = Vec::new();
+            for settings in [SettingsFrame::new(Vec::new()), SettingsFrame::ack()] {
+                let raw = raw::encode(&Frame::Settings(settings)).expect("frame");
+                out.extend_from_slice(raw.bytes());
+            }
+            tls.write_all(&out).await.expect("SETTINGS");
+            let mut preface = [0; 24];
+            tls.read_exact(&mut preface).await.expect("preface");
+            loop {
+                let mut head = [0; 9];
+                if tls.read_exact(&mut head).await.is_err() {
+                    return;
+                }
+                let len = u32::from_be_bytes([0, head[0], head[1], head[2]]);
+                let mut payload = vec![0; len as usize];
+                tls.read_exact(&mut payload).await.expect("payload");
+                if head[3] != 1 {
+                    continue;
+                }
+                let id = u32::from_be_bytes([head[5], head[6], head[7], head[8]]);
+                // Five fields of 14,000 bytes for the first request of a connection, so
+                // the second shows that it came over the same.
+                let mut block = vec![0x88];
+                for _ in 0..if id == 1 { 5 } else { 0 } {
+                    block.extend([0x00, 1, b'x', 0x7f, 0xb1, 0x6c]);
+                    block.resize(block.len() + 14_000, b'v');
+                }
+                let count = block.len().div_ceil(16_000);
+                let mut out = Vec::new();
+                for (n, part) in block.chunks(16_000).enumerate() {
+                    let part = Bytes::copy_from_slice(part);
+                    let last = n + 1 == count;
+                    let frame = if n == 0 {
+                        Frame::Headers(HeadersFrame::new(id, part, true, last))
+                    } else {
+                        Frame::Continuation(ContinuationFrame {
+                            stream_id: id,
+                            header_block: part,
+                            end_headers: last,
+                        })
+                    };
+                    out.extend_from_slice(raw::encode(&frame).expect("frame").bytes());
+                }
+                tls.write_all(&out).await.expect("response");
+            }
+        })
+    });
+    assert!(replies[0].contains("HTTP/1.1 502"), "{}", replies[0]);
+    assert!(replies[1].contains("HTTP/1.1 200"), "{}", replies[1]);
+    let error = flows[0].error.as_deref().expect("a reason");
+    let why = "the response had more header bytes than teapot takes over HTTP/2: 70207, and the \
+               limit is 65536";
+    assert!(error.contains(why), "{error}");
+    for wrong in ["compression", "unknown", "protocol", "the server"] {
+        assert!(!error.contains(wrong), "{error}");
+    }
+    assert_eq!(flows[1].state, FlowState::Complete, "{:?}", flows[1].error);
 }

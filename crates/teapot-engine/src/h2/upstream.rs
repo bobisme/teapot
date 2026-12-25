@@ -102,6 +102,11 @@ pub(crate) enum Failure {
         STARVED.as_secs()
     )]
     SlowClient,
+    /// bn-1j3ob: teapot's limit, not an error of the server.
+    #[error(
+        "the response had more header bytes than teapot takes over HTTP/2: {bytes}, and the limit is {limit} (each field counts 32 more than its name and value)"
+    )]
+    HeadersTooLarge { bytes: usize, limit: u32 },
     /// bn-23vf: the browser's sandbox gate refused the connection's I/O
     /// (`crate::browser::gate`; the driver's [`Driver::gate_cut`]).
     #[error(
@@ -2763,6 +2768,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
                 last_stream_id,
                 code,
             }),
+            StreamEnd::HeadersTooLarge { bytes, limit } => {
+                Err(Failure::HeadersTooLarge { bytes, limit })
+            }
             // bn-23vf: the gate's cut of the connection.
             StreamEnd::Interrupted { .. } if self.driver.gate_cut() => Err(Failure::SandboxGate),
             StreamEnd::Interrupted { reason, .. } | StreamEnd::Refused { reason } => {

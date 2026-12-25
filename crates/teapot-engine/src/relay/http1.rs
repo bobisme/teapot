@@ -2307,6 +2307,7 @@ where
                     },
                 };
             }
+            error @ h2_wire::Failure::HeadersTooLarge { .. } => (error.to_string(), None),
             error => (error.to_string(), Some("outcome-unknown")),
         };
         if let Some(tag) = tag {

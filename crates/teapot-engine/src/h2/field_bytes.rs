@@ -40,6 +40,11 @@ impl FieldDecoder {
         }
     }
 
+    /// Drops a block that was not decoded, as its connection ends.
+    pub(super) fn forget(&mut self) {
+        self.block = Vec::new();
+    }
+
     // Consume even sections discarded by the stream state machine. They may
     // install indexed entries used by a later stream.
     pub(super) fn finish(
@@ -50,7 +55,9 @@ impl FieldDecoder {
         let mut opaque = BTreeMap::new();
         let mut size = 0usize;
         let mut index = 0;
-        let result = self.decoder.decode_with_cb(&self.block, |name, value| {
+        // Not kept until the next block, which may never come.
+        let block = std::mem::take(&mut self.block);
+        let result = self.decoder.decode_with_cb(&block, |name, value| {
             size = size.saturating_add(32 + name.len() + value.len());
             if size > limit as usize {
                 return false;

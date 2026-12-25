@@ -2433,6 +2433,9 @@ fn h2_read_error(error: h2::Failure) -> Read {
         },
         h2::Failure::Stopped(stop) => Read::Stopped(*stop),
         h2::Failure::Withheld(reason) => Read::Withheld(reason),
+        error @ h2::Failure::HeadersTooLarge { .. } => Read::Unknown(format!(
+            "{error}; proxy.h2-max-header-list-bytes sets it for replays"
+        )),
         error => Read::Unknown(error.to_string()),
     }
 }

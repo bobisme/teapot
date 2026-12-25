@@ -54,6 +54,18 @@ not add up to that, and quiet times are not saved up for later.
 
 Resets have a limit of their own, `proxy.h2-max-resets-per-second` (100).
 
+A response with more than 64 KiB of headers or trailers over HTTP/2 ends, and its
+flow's error names the limit. Other requests on the connection go on. Each field
+counts its name, its value and 32 bytes. For replays
+`proxy.h2-max-header-list-bytes` sets the limit; for proxied requests it is fixed,
+and the setting applies to what clients send.
+
+The connection to the server still ends if one block of headers is over 1 MiB
+decoded, over four times the limit on the wire (256 KiB at most), split into more
+than 64 CONTINUATION frames (`proxy.h2-max-continuation-frames` for replays) or
+not complete in time, or if a server sends more than 100 blocks over the limit in
+a second.
+
 ## Slow clients on a shared HTTP/2 connection
 
 Requests to one host share an HTTP/2 connection, also those of different

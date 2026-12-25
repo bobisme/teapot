@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use asupersync::bytes::Bytes;
-use asupersync::http::h2::frame::{HeadersFrame, SettingsFrame};
+use asupersync::http::h2::frame::{ContinuationFrame, HeadersFrame, SettingsFrame};
 use asupersync::http::h2::{Frame, connection::CLIENT_PREFACE};
 use hallpass::StateDir;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
@@ -51,6 +51,16 @@ struct Peer {
 
 impl Peer {
     fn start() -> Self {
+        Self::serving(|listener, config| {
+            let (h2, _) = listener.accept().expect("accept recorded H2 replay");
+            let first = serve_h2(h2, Arc::clone(&config), 0);
+            let (h1, _) = listener.accept().expect("accept --http1 replay");
+            let second = serve_h1(h1, config);
+            vec![first, second]
+        })
+    }
+
+    fn serving(serve: fn(&TcpListener, Arc<ServerConfig>) -> Vec<Observed>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind TLS peer");
         let addr = listener.local_addr().expect("peer address");
         let pki = LabPki::new(89, SystemClock::shared()).expect("lab PKI");
@@ -59,13 +69,7 @@ impl Peer {
             .expect("server TLS");
         config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let config = Arc::new(config);
-        let thread = std::thread::spawn(move || {
-            let (h2, _) = listener.accept().expect("accept recorded H2 replay");
-            let first = serve_h2(h2, Arc::clone(&config));
-            let (h1, _) = listener.accept().expect("accept --http1 replay");
-            let second = serve_h1(h1, config);
-            vec![first, second]
-        });
+        let thread = std::thread::spawn(move || serve(&listener, config));
         Self { addr, thread }
     }
 
@@ -101,7 +105,8 @@ fn read_frame(stream: &mut impl Read) -> (u8, u8, u32, Vec<u8>) {
     (head[3], head[4], stream_id, payload)
 }
 
-fn serve_h2(stream: TcpStream, config: Arc<ServerConfig>) -> Observed {
+/// The response has `large` fields of 14 KB.
+fn serve_h2(stream: TcpStream, config: Arc<ServerConfig>, large: usize) -> Observed {
     let mut stream = tls(stream, config);
     let mut preface = [0_u8; CLIENT_PREFACE.len()];
     stream
@@ -133,10 +138,22 @@ fn serve_h2(stream: TcpStream, config: Arc<ServerConfig>) -> Observed {
         (b":status".as_slice(), b"200".as_slice()),
         (b"content-length".as_slice(), b"0".as_slice()),
     ]);
-    write_frame(
-        &mut stream,
-        &Frame::Headers(HeadersFrame::new(stream_id, Bytes::from(block), true, true)),
-    );
+    let first = HeadersFrame::new(stream_id, Bytes::from(block), true, large == 0);
+    write_frame(&mut stream, &Frame::Headers(first));
+    for n in 1..=large {
+        let mut block = vec![0x00, 1, b'x', 0x7f, 0xb1, 0x6c];
+        block.resize(6 + 14_000, b'v');
+        let more = ContinuationFrame {
+            stream_id,
+            header_block: Bytes::from(block),
+            end_headers: n == large,
+        };
+        write_frame(&mut stream, &Frame::Continuation(more));
+    }
+    if large > 0 {
+        // Until it is refused, so that closing does not lose what was sent.
+        while read_frame(&mut stream).0 != 0x3 {}
+    }
     Observed::Http2
 }
 
@@ -418,4 +435,28 @@ fn recorded_h2_defaults_to_h2_and_http1_override_reaches_the_peer_and_store() {
     );
     drop(reader);
     engine.stop();
+}
+
+/// bn-1j3ob: the setting is a replay's, so its error names it.
+#[test]
+fn a_replay_names_the_setting_for_too_many_header_bytes() {
+    let peer = Peer::serving(|listener, config| {
+        let (h2, _) = listener.accept().expect("accept the replay");
+        vec![serve_h2(h2, config, 5)]
+    });
+    let tmp = tempfile::tempdir().expect("fixture");
+    let project = seed_project(tmp.path(), peer.addr.port());
+    let engine = Running::start(tmp.path(), &project, peer.addr.port());
+    let reply = engine.replay(false);
+    assert_eq!(peer.finish(), [Observed::Http2]);
+    engine.stop();
+    let reader = FlowReader::open(&ProjectDir::new(&project)).expect("flow reader");
+    let flow = reader.get(FlowId(2)).expect("read").expect("a flow");
+    let error = flow.error.as_deref().expect("a reason");
+    for part in [
+        "more header bytes than teapot takes over HTTP/2: 70254, and the limit is 65536",
+        "proxy.h2-max-header-list-bytes sets it for replays",
+    ] {
+        assert!(error.contains(part), "{error}\n{reply:?}");
+    }
 }

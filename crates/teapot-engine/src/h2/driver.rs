@@ -21,7 +21,7 @@ use asupersync::bytes::Bytes;
 use asupersync::http::h2::connection::{CLIENT_PREFACE, ReceivedFrame, RstStreamRateLimit};
 use asupersync::http::h2::frame::{ContinuationFrame, PingFrame, WindowUpdateFrame};
 use asupersync::http::h2::{
-    Connection, ConnectionState, ErrorCode, Frame, H2Error, Header, Settings,
+    Connection, ConnectionState, ErrorCode, Frame, H2Error, Header, Setting, Settings,
 };
 use asupersync::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use asupersync::types::Time;
@@ -37,6 +37,21 @@ use teapot_core::flow::Headers;
 
 const MAX_GOAWAY_DEBUG: usize = 256;
 const MAX_HEADER_BLOCK_BYTES: usize = 256 * 1024;
+/// Most bytes of a server's header list that are decoded, also if teapot takes fewer
+/// (bn-1j3ob).
+///
+/// Every block changes the HPACK table of its connection, so one that is too large has
+/// to be decoded to its end: only then can its stream end alone. This is four times the
+/// most that teapot's limit can be set to and that a browser advertises, so it is past
+/// what a server sends in good faith. Beyond it the connection ends: one byte of a block
+/// can stand for 4 KiB of the table, so without a bound a block would become 1 GiB.
+///
+/// `shared_room` (bn-1i0dv) does not count these bytes. They do not wait for a client: a
+/// block is decoded, judged and dropped in one step without an `await`, before the reset
+/// is written, which can take as long as the server likes to not read. So there are at
+/// most as many at a time as worker threads, however many connections a server has. How
+/// often is bounded by `Limits::max_resets_per_second`.
+const MAX_DECODED_LIST: u32 = 1024 * 1024;
 /// Largest plaintext terminal-frame bundle released through one transport
 /// write. Larger races are refused before their `END_STREAM` frames move.
 pub(crate) const MAX_RACE_RELEASE_BYTES: usize = 256 * 1024;
@@ -138,12 +153,20 @@ impl Limits {
         };
         settings.enable_push = false;
         settings.max_concurrent_streams = self.max_concurrent_streams;
-        settings.max_header_list_size = self.max_header_list_bytes;
+        settings.max_header_list_size = self.max_decoded_list(role);
         settings.initial_window_size = self.initial_window_bytes;
         settings.max_frame_size = 16 * 1024;
         settings.continuation_timeout_ms =
             u64::try_from(self.continuation_timeout.as_millis()).unwrap_or(u64::MAX);
         settings
+    }
+
+    /// Where decoding a header list stops, which ends the connection.
+    fn max_decoded_list(self, role: Role) -> u32 {
+        match role {
+            Role::Server => self.max_header_list_bytes,
+            Role::Client => self.max_header_list_bytes.max(MAX_DECODED_LIST),
+        }
     }
 
     fn max_header_block_bytes(self) -> usize {
@@ -304,6 +327,14 @@ pub enum StreamEnd {
     Refused {
         /// Gate reason.
         reason: String,
+    },
+    /// The server sent a larger head, informational response or trailers than teapot
+    /// takes; teapot reset the stream.
+    HeadersTooLarge {
+        /// Size of the header list (RFC 9113 section 6.5.2).
+        bytes: usize,
+        /// [`Limits::max_header_list_bytes`].
+        limit: u32,
     },
 }
 
@@ -1947,9 +1978,38 @@ where
             return Ok(self.pending.pop_front());
         }
         self.track_header_raw(&decoded.raw);
+        drop(decoded.raw);
         let capacity_changed = self.bounded_streaming.is_some()
             && matches!(&decoded.frame, Frame::WindowUpdate(_) | Frame::Settings(_));
-        let result = self.process_frame(decoded.frame);
+        let block_ends = match &decoded.frame {
+            Frame::Headers(head) => head.end_headers,
+            Frame::Continuation(more) => more.end_headers,
+            _ => false,
+        };
+        let mut result = self.process_frame(decoded.frame);
+        // Judged here, and what is refused dropped, before anything can wait for the
+        // peer (cr-32zygt). A client's list never is too large here: decoding it stops
+        // at the limit.
+        let mut too_large = None;
+        if let Ok(Some(ReceivedFrame::Headers {
+            stream_id, headers, ..
+        })) = &result
+        {
+            let bytes = headers.iter().map(Header::size).sum::<usize>();
+            let limit = self.limits.max_header_list_bytes;
+            if bytes > limit as usize {
+                too_large = Some(StreamEnd::HeadersTooLarge { bytes, limit });
+                let refused = H2Error::stream(*stream_id, ErrorCode::Cancel, "header list");
+                result = Err(refused);
+            }
+        }
+        // Not before the block ends: its frames are counted there.
+        if block_ends && !matches!(result, Ok(Some(ReceivedFrame::Headers { .. }))) {
+            self.header_block = None;
+            if let Some(decoder) = &mut self.field_decoder {
+                decoder.forget();
+            }
+        }
         if (matches!(result, Ok(Some(ReceivedFrame::Reset { .. })))
             || result.as_ref().is_err_and(|error| {
                 error.stream_id.is_some() && error.code != ErrorCode::FlowControlError
@@ -1978,12 +2038,13 @@ where
                 }
                 self.flush_with(deadline, None).await?;
                 self.streams.remove(&stream_id);
+                let malformed = StreamEnd::Interrupted {
+                    code: Some(error.code),
+                    reason: error.message,
+                };
                 return Ok(Some(Event::End {
                     stream_id,
-                    outcome: StreamEnd::Interrupted {
-                        code: Some(error.code),
-                        reason: error.message,
-                    },
+                    outcome: too_large.unwrap_or(malformed),
                 }));
             }
             Err(error) => {
@@ -2030,7 +2091,7 @@ where
                 _ => None,
             };
             let opaque = decoder
-                .finish(fields, self.limits.max_header_list_bytes)
+                .finish(fields, self.limits.max_decoded_list(self.role))
                 .map_err(|()| H2Error::compression("could not retain exact field bytes"))?;
             if let Some(block) = &mut self.header_block {
                 block.opaque_values = opaque;
@@ -2436,6 +2497,15 @@ where
                     if let Some(credit) = budget.pay() {
                         break credit;
                     }
+                }
+                (Some(Frame::Settings(mut frame)), _) => {
+                    // The core knows where decoding stops; a server is told the limit.
+                    for setting in &mut frame.settings {
+                        if let Setting::MaxHeaderListSize(size) = setting {
+                            *size = self.limits.max_header_list_bytes;
+                        }
+                    }
+                    break Frame::Settings(frame);
                 }
                 (Some(frame), _) => break frame,
                 (None, budget) => return budget.as_mut()?.pay(),
