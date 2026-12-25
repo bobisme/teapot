@@ -718,7 +718,9 @@ fn headed_without_a_url_arms_the_initial_page_before_user_navigation() {
     let mut session = Session::start(spec);
     let mut armed = false;
     let mut launched = None;
-    for _ in 0..600 {
+    let started = SystemClock::shared();
+    let deadline = started.monotonic() + BACKSTOP;
+    while started.monotonic() < deadline {
         while let Some(event) = session.try_next() {
             match event {
                 SessionEvent::Launched(value) => launched = Some(value),
@@ -819,7 +821,9 @@ fn a_cancelled_session_ends_a_headed_browser() {
     let root = spec.launch.profile.root().to_owned();
     let mut session = Session::start(spec);
     let mut pid = None;
-    for _ in 0..600 {
+    let started = SystemClock::shared();
+    let deadline = started.monotonic() + BACKSTOP;
+    while started.monotonic() < deadline {
         if let Some(SessionEvent::Launched(l)) = session.try_next() {
             pid = Some(l.pid);
             break;

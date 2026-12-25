@@ -227,6 +227,10 @@ impl World {
     }
 
     /// The engine is gone: lock free, socket removed.
+    ///
+    /// bn-2umrd: once the engine under playpen has let the lock go, its
+    /// launcher takes it for a moment, to remove what a dead engine leaves. It
+    /// alone may still hold it here, and ends right after.
     fn assert_gone(&self, engine: &Value) {
         let socket = PathBuf::from(engine["control_socket"].as_str().expect("socket"));
         assert!(
@@ -234,15 +238,22 @@ impl World {
             "socket {} left",
             socket.display()
         );
-        assert_eq!(
-            EngineLock::holder(&self.dir().lock_path()).expect("lock readable"),
-            None,
-            "the lock is still held"
-        );
+        let mut holder = self.lock_holder();
+        if let Some(launcher) = &holder
+            && launcher.instance == "enforce-launcher-cleanup"
+        {
+            teapot_test_support::procs::wait_gone(launcher.pid, GUARD).expect("the launcher ends");
+            holder = self.lock_holder();
+        }
+        assert_eq!(holder, None, "the lock is still held");
         let pid = engine["pid"].as_u64().expect("pid");
         wait_for("the engine process to exit", || {
             !Path::new(&format!("/proc/{pid}")).exists()
         });
+    }
+
+    fn lock_holder(&self) -> Option<teapot_store::lock::Holder> {
+        EngineLock::holder(&self.dir().lock_path()).expect("lock readable")
     }
 
     /// A fake playpen in `bin`: `--version`, `run --help`, `doctor` (ok or
