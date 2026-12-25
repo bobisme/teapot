@@ -101,12 +101,13 @@ use teapot_core::crawl::{
 };
 use teapot_core::decode::{Limits as DecodeLimits, decode_body};
 use teapot_core::discover::{self, Discovery};
-use teapot_core::flow::{Completeness, FlowId, Origin};
+use teapot_core::flow::{Completeness, FlowId, Headers, Origin};
 use teapot_core::html::Url;
 use teapot_core::html::{self, Enctype, Limits as HtmlLimits};
 use teapot_core::names::canonical::{WireHost, canonicalize_authority};
 use teapot_core::redact::RecordedUrl;
 use teapot_core::session::SessionRef;
+use teapot_core::sniff::may_render_html;
 
 use crate::challenge::HostVerdict;
 use crate::commands::requests::{base_request, parse_url};
@@ -385,14 +386,20 @@ impl Kind {
 
 /// The kind of a body from the item's hint and the content type (and a
 /// look at the first byte when there is none).
-fn kind_of(expect: Expect, content_type: Option<&[u8]>, first: Option<u8>) -> Kind {
-    let ct = content_type.map_or_else(String::new, |c| {
+///
+/// A page is one a browser may render ([`may_render_html`]), whatever type
+/// stands first (bn-fgdv8). But a body that is JSON or a script first is read as
+/// that unless it begins like markup: read as a page, what it names would be
+/// lost. `first` is where the body begins ([`first_shown`]).
+fn kind_of(expect: Expect, headers: &Headers, first: Option<u8>) -> Kind {
+    let ct = headers.get(b"content-type").map_or_else(String::new, |c| {
         String::from_utf8_lossy(c).to_ascii_lowercase()
     });
-    let ct = ct.split(';').next().unwrap_or_default().trim();
-    let html = ct == "text/html" || ct == "application/xhtml+xml";
+    let ct = ct.split([';', ',']).next().unwrap_or_default().trim();
     let json = ct == "application/json" || ct.ends_with("+json");
     let script = ct.contains("javascript") || ct == "text/ecmascript";
+    let markup = first == Some(b'<');
+    let html = may_render_html(headers) && (markup || !(json || script));
     match expect {
         Expect::Robots => Kind::Robots,
         Expect::Sitemap { index_depth } => Kind::Sitemap { index_depth },
@@ -401,13 +408,20 @@ fn kind_of(expect: Expect, content_type: Option<&[u8]>, first: Option<u8>) -> Ki
         _ if html => Kind::Html,
         _ if json => Kind::Json,
         _ if script => Kind::Script,
-        _ if ct.is_empty() => match first {
+        // No type, or none a browser can use: it looks at the body too.
+        _ if !ct.contains('/') || ct == "*/*" => match first {
             Some(b'<') => Kind::Html,
             Some(b'{' | b'[') => Kind::Json,
             _ => Kind::Nothing,
         },
         _ => Kind::Nothing,
     }
+}
+
+/// The first byte of `body` that is not blank, behind a UTF-8 byte order mark.
+fn first_shown(body: &[u8]) -> Option<u8> {
+    let body = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body);
+    body.trim_ascii_start().first().copied()
 }
 
 /// The body of a `POST` form item, and its content type.
@@ -1068,25 +1082,20 @@ async fn step<R: Resolve + 'static, D: Dial, S: teapot_core::crawl::InScope>(
         return Step::Next;
     };
     let wire = answer.response_body.as_deref().unwrap_or_default();
-    let kind = kind_of(
-        item.expect,
-        response.headers.get(b"content-type"),
-        wire.first().copied(),
-    );
-    if tally.watch && (kind != Kind::Html || wire.is_empty()) {
-        tally.seed_read = Some(SeedRead::NotHtml);
-    }
-    if kind == Kind::Nothing || wire.is_empty() {
+    let sent = kind_of(item.expect, &response.headers, first_shown(wire));
+    if sent == Kind::Nothing || wire.is_empty() {
+        if tally.watch {
+            tally.seed_read = Some(SeedRead::NotHtml);
+        }
         return Step::Next;
     }
-    let cap = kind.cap();
     // An HTML body is decoded up to the parser's hard bound, not only the
     // head the parser reads: the rest is judged for links and forms
     // (`html::judge_tail`), a cap limits what is kept, never what is judged.
-    let reach = if kind == Kind::Html {
-        html::HARD_MAX_BYTES.max(cap)
+    let reach = if sent == Kind::Html || may_render_html(&response.headers) {
+        html::HARD_MAX_BYTES.max(sent.cap())
     } else {
-        cap
+        sent.cap()
     };
     let decoded = decode_body(
         &response.headers,
@@ -1100,6 +1109,12 @@ async fn step<R: Resolve + 'static, D: Dial, S: teapot_core::crawl::InScope>(
         Ok(d) if !d.codings.is_empty() => (d.data.as_slice(), d.is_complete()),
         _ => (wire, true),
     };
+    // A compressed body shows only now how it begins (th-1a60vg).
+    let kind = kind_of(item.expect, &response.headers, first_shown(bytes));
+    if tally.watch && kind != Kind::Html {
+        tally.seed_read = Some(SeedRead::NotHtml);
+    }
+    let cap = kind.cap();
     let stream_whole = complete && answer.response_complete == Completeness::Complete;
     let whole = stream_whole && bytes.len() <= cap;
     if !whole {
@@ -1259,28 +1274,80 @@ mod tests {
 
     #[test]
     fn the_kind_follows_the_hint_then_the_content_type() {
-        let html = Some(&b"text/html; charset=utf-8"[..]);
-        let json = Some(&b"application/problem+json"[..]);
-        assert_eq!(kind_of(Expect::Page, html, None), Kind::Html);
-        assert_eq!(kind_of(Expect::Page, json, None), Kind::Json);
-        assert_eq!(
-            kind_of(Expect::Page, Some(b"text/javascript"), None),
-            Kind::Script
-        );
-        assert_eq!(kind_of(Expect::Script, None, Some(b'v')), Kind::Script);
-        assert_eq!(kind_of(Expect::Script, html, None), Kind::Html);
-        assert_eq!(kind_of(Expect::Robots, html, None), Kind::Robots);
-        assert_eq!(
-            kind_of(Expect::Sitemap { index_depth: 1 }, None, None),
-            Kind::Sitemap { index_depth: 1 }
-        );
-        assert_eq!(kind_of(Expect::Page, None, Some(b'<')), Kind::Html);
-        assert_eq!(kind_of(Expect::Page, None, Some(b'[')), Kind::Json);
-        assert_eq!(
-            kind_of(Expect::Page, Some(b"image/png"), None),
-            Kind::Nothing
-        );
-        assert_eq!(kind_of(Expect::Page, None, Some(0x89)), Kind::Nothing);
+        let kind = |expect, types: &[&str], first: Option<u8>| {
+            let mut headers = Headers::new();
+            for value in types {
+                headers.push("Content-Type", *value);
+            }
+            kind_of(expect, &headers, first)
+        };
+        let html = &["text/html; charset=utf-8"][..];
+        let list = &["text/plain, text/html"][..];
+        let sitemap = Expect::Sitemap { index_depth: 1 };
+        for (expect, types, first, is) in [
+            (Expect::Page, html, None, Kind::Html),
+            (
+                Expect::Page,
+                &["application/problem+json"],
+                None,
+                Kind::Json,
+            ),
+            (Expect::Page, &["text/javascript"], None, Kind::Script),
+            (Expect::Script, &[], Some(b'v'), Kind::Script),
+            (Expect::Script, html, None, Kind::Html),
+            (Expect::Robots, html, None, Kind::Robots),
+            (sitemap, &[], None, Kind::Sitemap { index_depth: 1 }),
+            (Expect::Page, &[], Some(b'<'), Kind::Html),
+            (Expect::Page, &[], Some(b'['), Kind::Json),
+            (Expect::Page, &["image/png"], None, Kind::Nothing),
+            (Expect::Page, &[], Some(0x89), Kind::Nothing),
+            // bn-fgdv8: several types, in one field or in fields of their own.
+            (Expect::Page, list, Some(0x1f), Kind::Html),
+            (Expect::Script, list, None, Kind::Html),
+            (Expect::Page, &["image/png", "text/html"], None, Kind::Html),
+            (
+                Expect::Page,
+                &["text/plain; a=\"b, text/html\""],
+                Some(b'<'),
+                Kind::Nothing,
+            ),
+            // JSON or a script first: that, unless it begins like markup.
+            (
+                Expect::Page,
+                &["application/json, text/html"],
+                Some(b'{'),
+                Kind::Json,
+            ),
+            (
+                Expect::Page,
+                &["application/json, text/html"],
+                Some(b'<'),
+                Kind::Html,
+            ),
+            (Expect::Page, &["application/json, a/b"], None, Kind::Json),
+            (
+                Expect::Script,
+                &["text/javascript, text/html"],
+                Some(b'v'),
+                Kind::Script,
+            ),
+            (
+                Expect::Script,
+                &["text/javascript, text/html"],
+                Some(b'<'),
+                Kind::Html,
+            ),
+            // No type a browser can use.
+            (Expect::Page, &["foo"], Some(b'<'), Kind::Html),
+            (Expect::Page, &["*/*"], Some(b'{'), Kind::Json),
+            (Expect::Page, &["foo"], Some(b'a'), Kind::Nothing),
+        ] {
+            assert_eq!(
+                kind(expect, types, first),
+                is,
+                "{expect:?} {types:?} {first:?}"
+            );
+        }
     }
 
     #[test]

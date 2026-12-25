@@ -838,6 +838,55 @@ mod tests {
 
     use super::*;
 
+    /// A pipe that says how many bytes were read of it whenever its reader asks
+    /// for more. A reader has stored or sent on what it read by then.
+    struct Asked<R> {
+        pipe: R,
+        taken: usize,
+        asks: mpsc::Sender<usize>,
+    }
+
+    impl<R: Read> Read for Asked<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let _ = self.asks.send(self.taken);
+            let n = self.pipe.read(buf)?;
+            self.taken += n;
+            Ok(n)
+        }
+    }
+
+    /// A child that prints `text` and stays, its pipe, and a wait until the
+    /// reader of that pipe holds the whole text.
+    ///
+    /// On a busy machine a new `sh` may take seconds to print (bn-1dlmq). So a
+    /// test of a short deadline starts it after this wait.
+    fn prints_and_stays(text: &'static str) -> (std::process::Child, impl Read + Send, impl Fn()) {
+        let mut child = Command::new("sh")
+            .args(["-c", "printf %s \"$1\"; exec sleep 60", "sh", text])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("sh runs");
+        let (asks, asked) = mpsc::channel();
+        let pipe = Asked {
+            pipe: child.stdout.take().expect("stdout"),
+            taken: 0,
+            asks,
+        };
+        let held = move || {
+            let deadline = Instant::now() + LINE_WAIT;
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let taken = asked.recv_timeout(left).expect("the child prints");
+                if taken >= text.len() {
+                    break;
+                }
+            }
+        };
+        (child, pipe, held)
+    }
+
     /// A child that writes at once and exits.
     fn writes_and_exits() -> std::process::Child {
         Command::new("sh")
@@ -892,14 +941,9 @@ mod tests {
     /// A pipe that something still holds open is a failure, not a hang.
     #[test]
     fn drain_is_bounded_when_the_pipe_stays_open() {
-        let mut child = Command::new("sh")
-            .args(["-c", "printf partial; exec sleep 30"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("sh runs");
-        let mut reader = PipeReader::spawn(child.stdout.take().expect("stdout"));
+        let (mut child, pipe, held) = prints_and_stays("partial");
+        let mut reader = PipeReader::spawn(pipe);
+        held();
         let began = Instant::now();
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             reader.drain_within(Duration::from_millis(200));
@@ -918,24 +962,19 @@ mod tests {
     }
 
     /// A child that writes, then stops writing without exiting. A blocking
-    /// `read` loop would wait the 30 s of the sleep (or forever); the chunk
+    /// `read` loop would wait as long as the sleep (or forever); the chunk
     /// reader reports the timeout at the deadline, and the text so far.
     #[test]
     fn chunk_reader_times_out_on_a_child_that_stops_writing() {
-        let mut child = Command::new("sh")
-            .args(["-c", "printf partial; exec sleep 30"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("sh runs");
-        let reader = ChunkReader::spawn(child.stdout.take().expect("stdout"));
+        let (mut child, pipe, held) = prints_and_stays("partial");
+        let reader = ChunkReader::spawn(pipe);
+        held();
         let began = Instant::now();
-        let deadline = began + Duration::from_millis(300);
         assert_eq!(
-            reader.recv_until(deadline),
+            reader.recv_until(began + LINE_WAIT),
             Chunk::Data(b"partial".to_vec())
         );
+        let deadline = Instant::now() + Duration::from_millis(300);
         assert_eq!(reader.recv_until(deadline), Chunk::TimedOut);
         let _ = child.kill();
         let _ = child.wait();
@@ -953,14 +992,9 @@ mod tests {
         // After end of file a second drain is empty and instant.
         assert_eq!(reader.drain(Duration::from_millis(1)), Vec::<u8>::new());
 
-        let mut child = Command::new("sh")
-            .args(["-c", "printf partial; exec sleep 30"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("sh runs");
-        let reader = ChunkReader::spawn(child.stdout.take().expect("stdout"));
+        let (mut child, pipe, held) = prints_and_stays("partial");
+        let reader = ChunkReader::spawn(pipe);
+        held();
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = reader.drain(Duration::from_millis(200));
         }));
@@ -1298,20 +1332,15 @@ mod tests {
 
     /// A child that prints a line and half of another, then stops without
     /// exiting. The whole line comes; the half does not (a half line is no
-    /// line), and the wait ends at the deadline, not at the sleep's 30 s.
+    /// line), and the wait ends at the deadline, not at the sleep's end.
     #[test]
     fn line_reader_times_out_on_a_child_that_stops_mid_line() {
-        let mut child = Command::new("sh")
-            .args(["-c", "printf 'first\\nhalf'; exec sleep 30"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("sh runs");
-        let reader = LineReader::spawn(child.stdout.take().expect("stdout"));
+        let (mut child, pipe, held) = prints_and_stays("first\nhalf");
+        let reader = LineReader::spawn(pipe);
+        held();
         let began = Instant::now();
-        let deadline = began + Duration::from_millis(300);
-        assert_eq!(reader.recv_until(deadline), Line::Text("first".to_owned()));
+        assert_eq!(reader.expect_line("the whole line"), "first");
+        let deadline = Instant::now() + Duration::from_millis(300);
         assert_eq!(reader.recv_until(deadline), Line::TimedOut);
         assert!(began.elapsed() < Duration::from_secs(10), "bounded");
 

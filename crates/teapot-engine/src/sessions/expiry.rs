@@ -447,10 +447,11 @@ fn target_path(flow: &Flow) -> Option<String> {
 
 /// A page answer: HTML or JSON, not a script, style sheet or image.
 fn is_page(response: &Response) -> bool {
-    response.headers.get(b"content-type").is_some_and(|ct| {
-        let ct = String::from_utf8_lossy(ct).to_ascii_lowercase();
-        ct.contains("html") || ct.contains("json")
-    })
+    teapot_core::sniff::may_render_html(&response.headers)
+        || response
+            .headers
+            .get(b"content-type")
+            .is_some_and(|ct| ct.windows(4).any(|w| w.eq_ignore_ascii_case(b"json")))
 }
 
 fn authenticated_page(flow: &Flow, destination: &Destination, marks: &Marks) -> bool {

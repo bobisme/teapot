@@ -332,6 +332,7 @@ mod tests {
     }
 
     /// What the module answers: the type, and whether a browser may render HTML.
+    /// The second is also what teapot's own `may_render_html` says (bn-fgdv8).
     fn media_type(types: &[&[u8]]) -> (String, bool) {
         let lua = mlua::Lua::new();
         (crate::loader::check_setup(LIBRARY))(&lua).expect("setup");
@@ -343,10 +344,14 @@ mod tests {
                 .map(|v| lua.create_string(v).expect("a string"));
             lua.create_sequence_from(values).expect("a list")
         };
-        (
-            module.call_function("of", list()).expect("a type"),
-            module.call_function("html", list()).expect("an answer"),
-        )
+        let html = module.call_function("html", list()).expect("an answer");
+        let mut headers = teapot_core::flow::Headers::new();
+        for value in types {
+            headers.push("Content-Type", *value);
+        }
+        let own = teapot_core::sniff::may_render_html(&headers);
+        assert_eq!(own, html, "may_render_html and media_type.html differ");
+        (module.call_function("of", list()).expect("a type"), html)
     }
 
     #[test]
@@ -359,6 +364,7 @@ mod tests {
             (&[b" Text/HTML ;charset=utf-8"], "text/html", true),
             (&[b"application/xhtml+xml"], "application/xhtml+xml", true),
             (&[b"text/htmlx"], "text/htmlx", false),
+            (&[b"\x0btext/html\x0b"], "text/html", true),
             // A list, whatever stands first, last or nowhere.
             (&[b"text/plain, text/html"], "text/plain", true),
             (&[b"text/html, text/plain"], "text/html", true),
@@ -374,6 +380,11 @@ mod tests {
             (&[b"text/plain; note=\"text/html\""], "text/plain", false),
             (&[b"text/plain; a=\"b, text/html\""], "text/plain", false),
             (&[b"text/plain; a=\"\\\", text/html\""], "text/plain", false),
+            (
+                &[b"text/plain; a=\"\\\", text/html;b\""],
+                "text/plain",
+                false,
+            ),
             (&[b"text/plain; a=\"b\\\\\", text/html"], "text/plain", true),
             (&[b"text/plain; a=\"\xe9,\", text/html"], "text/plain", true),
             // A quote that nothing closes takes the rest of its field.

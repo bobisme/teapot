@@ -28,6 +28,7 @@ use base64::engine::general_purpose::{STANDARD_PAD_INDIFFERENT, URL_SAFE_PAD_IND
 use super::charset::{Charset, bom, decode_text};
 use super::{ImageFormat, Kind, SNIFF_WINDOW, Sniff};
 use crate::codec_text::{CodecError, jwt};
+use crate::flow::Headers;
 
 /// The longest JWT or base64 body looked at.
 const MAX_TOKEN: usize = 16 * 1024;
@@ -304,6 +305,62 @@ fn xml_declaration_doubtful(body: &[u8]) -> bool {
     };
     let value = rest[1..].split(quote).next().unwrap_or_default();
     !ASCII_COMPATIBLE.contains(&value.trim())
+}
+
+/// Whether a browser may render the body of a message with these headers as
+/// HTML: any type that any of its `Content-Type` fields names is `text/html` or
+/// `application/xhtml+xml` (bn-fgdv8).
+///
+/// Of a list (`text/plain, text/html`) or of several fields a browser takes the
+/// last type it can read (WHATWG Fetch, "extract a MIME type"), others the
+/// first. So a caller looks at a page too many rather than at one too few.
+/// Quoted text goes by as a whole: `text/plain; note="a, text/html"` is no page,
+/// and a quote that nothing closes takes the rest of its field.
+///
+/// `media_type.html` of the bundled checks (`media-type.lua` in teapot-lua)
+/// answers the same question; one table of cases there tests both. How a body
+/// is *read* is [`readable_body`]'s to say, which takes one plain type or none.
+#[must_use]
+pub fn may_render_html(headers: &Headers) -> bool {
+    headers.get_all(b"content-type").any(names_html)
+}
+
+/// Whether a member of the list in `field` is a type of HTML.
+fn names_html(field: &[u8]) -> bool {
+    // The blanks of a pattern's `\s`, a vertical tab among them.
+    let blank = |b: &u8| b.is_ascii_whitespace() || *b == 0x0b;
+    let mut rest = Some(field);
+    while let Some(list) = rest {
+        let start = list.iter().position(|b| !blank(b)).unwrap_or(list.len());
+        let named = list[start..]
+            .split(|b| matches!(b, b';' | b',') || blank(b))
+            .next()
+            .unwrap_or_default();
+        if named.eq_ignore_ascii_case(b"text/html")
+            || named.eq_ignore_ascii_case(b"application/xhtml+xml")
+        {
+            return true;
+        }
+        rest = after_comma(list);
+    }
+    false
+}
+
+/// What stands behind the first comma of `list` that is not in quoted text.
+fn after_comma(list: &[u8]) -> Option<&[u8]> {
+    let mut quoted = false;
+    let mut bytes = list.iter().enumerate();
+    while let Some((at, b)) = bytes.next() {
+        match b {
+            b'"' => quoted = !quoted,
+            b'\\' if quoted => {
+                bytes.next();
+            }
+            b',' if !quoted => return list.get(at + 1..),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The kind a `Content-Type` alone claims.

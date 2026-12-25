@@ -286,6 +286,36 @@ fn with_no_redirect_the_first_authenticated_page_is_the_probe() {
     assert_eq!(got.rule_from, Some(RuleFrom::LoginPage));
 }
 
+/// bn-fgdv8: a page is one a browser may render, whatever type stands first; a
+/// word in a parameter is no type.
+#[test]
+fn a_page_with_several_types_is_a_probe_when_a_browser_may_render_it() {
+    let login = login(200, None);
+    let marks = marks(&login);
+    let page = |types: &[&str]| {
+        let types: Vec<_> = types.iter().map(|t| ("Content-Type", *t)).collect();
+        let cookie = [("Cookie", "sid=sess-0001-9b8c7d6e")];
+        flow(7, "GET", "/app/account", &cookie, 200, &types)
+    };
+    for (types, probed) in [
+        (&["text/plain, text/html"][..], true),
+        (&["text/plain", "text/html"], true),
+        (&["application/json"], true),
+        (&["text/plain; note=\"a, text/html\""], false),
+        (&["text/plain"], false),
+    ] {
+        let got = run(Input {
+            flow: &login,
+            marks: &marks,
+            login_page: Some("/app/login"),
+            earlier: &[],
+            later: &[page(types)],
+            known: &[],
+        });
+        assert_eq!(got.probe.is_some(), probed, "{types:?}");
+    }
+}
+
 #[test]
 fn a_stored_logged_out_answer_to_the_probe_page_gives_the_compared_rule() {
     let login = login(302, Some("/app/account"));

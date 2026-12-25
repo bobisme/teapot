@@ -25,7 +25,7 @@ use crate::blob::BlobConfig;
 use crate::open::open_read;
 use crate::project::{Acquired, ProjectDir};
 use crate::record::{
-    Annotation, AnnotationChange, BodyEnd, FlowEnd, FlowStart, MessageHead, Record,
+    Annotation, AnnotationChange, BodyEnd, FlowEnd, FlowStart, MessageDone, MessageHead, Record,
 };
 use crate::writer::{Writer, WriterConfig};
 
@@ -291,7 +291,9 @@ fn fold_to_end(dir: &ProjectDir, conn: &mut Connection, flows: usize) {
         ..FollowerConfig::default().limits()
     };
     loop {
-        let (batch, _) = builder.build(None, limits).expect("build");
+        let (batch, _) = builder
+            .build(None, limits, T0, Instant::now())
+            .expect("build");
         if batch.is_empty() {
             break;
         }
@@ -478,7 +480,9 @@ fn child_fold() {
     };
     let mut n = 0u32;
     loop {
-        let (batch, _) = builder.build(None, limits).expect("build");
+        let (batch, _) = builder
+            .build(None, limits, T0, Instant::now())
+            .expect("build");
         if batch.is_empty() {
             break; // skip-guard: the fold ends when no batch is left
         }
@@ -1257,7 +1261,9 @@ fn a_batch_costs_the_writer_4_plus_r_plus_2k_plus_2p_statements() {
         ..FollowerConfig::default().limits()
     };
     let mut measure = |conn: &mut Connection| {
-        let (batch, _) = builder.build(None, limits).expect("build");
+        let (batch, _) = builder
+            .build(None, limits, T0, Instant::now())
+            .expect("build");
         let r = batch.refused_prior.len();
         let (k, p) = (batch.nodes(), batch.params());
         log.lock().expect("log").clear();
@@ -1278,6 +1284,148 @@ fn a_batch_costs_the_writer_4_plus_r_plus_2k_plus_2p_statements() {
     assert_eq!(measure(&mut conn), (2010, 1, 1, 3, 13));
     let node = node(&conn, 1).expect("node").expect("node 1");
     assert_eq!((node.count, node.refused), (2200, 10));
+}
+
+/// bn-1z2hk: a request whose end is not recorded may still bring a body, and
+/// the names in it are part of its shape. It is waited for, not for ever.
+#[test]
+fn an_open_request_is_folded_with_its_body_and_holds_the_map_up_for_a_moment_only() {
+    let (_tmp, dir, acquired) = project();
+    let writer = start_writer(&dir, &acquired);
+    let tx = writer.sender();
+    let form = [
+        ("Host", &b"shop.example"[..]),
+        ("Content-Type", b"application/x-www-form-urlencoded"),
+    ];
+    let post = |target| {
+        flow(
+            request("POST", target, &form, None),
+            Some(response(200, "text/plain")),
+        )
+    };
+    let done = |id, kind| {
+        send(
+            &tx,
+            Record::MessageDone(MessageDone {
+                flow: id,
+                kind,
+                done_at: T0,
+            }),
+        );
+    };
+    // Ended without a body: ready with its response head.
+    let ended = store_open(&tx, &post("/ended"));
+    done(ended, MessageKind::Request);
+    // Two that are open, and one behind them, stored as an older teapot did,
+    // with no end of its request.
+    let open = store_open(&tx, &post("/orders"));
+    let stream = store_open(&tx, &post("/stream"));
+    store(&tx, &get("/after/1", 200));
+    committed(&writer);
+
+    let mut builder = Builder::open_read(&dir).expect("builder");
+    let limits = FollowerConfig::default().limits();
+    // What a look at `at` after the response heads folds: each template with
+    // the names of its parameters, and the flow it waits for.
+    let mut look = |at: Duration, back: bool| {
+        let now = if back { T0 - at } else { T0 + at };
+        let (batch, _) = builder
+            .build(None, limits, now, Instant::now())
+            .expect("build");
+        let folded: Vec<(String, Vec<String>)> = batch
+            .nodes
+            .iter()
+            .map(|n| {
+                let names = n.params.iter().map(|p| p.name.clone());
+                (n.template.clone(), names.collect())
+            })
+            .collect();
+        (folded, batch.waiting_on)
+    };
+    let row = |template: &str, names: &[&str]| {
+        let names = names.iter().map(|n| (*n).to_owned()).collect();
+        (template.to_owned(), names)
+    };
+    let short = Duration::from_millis(1);
+    let nearly = PATIENCE.saturating_sub(short);
+    let first = vec![row("/ended", &[])];
+    for at in [Duration::ZERO, nearly] {
+        assert_eq!(look(at, false), (first.clone(), Some(open.0)), "{at:?}");
+    }
+    // Both waited since their own heads: past that, neither holds up the rest.
+    // Nor does either with the clock set back.
+    let after = row("/after/{id}", &["{id}@2"]);
+    let mut heads = ["/ended", "/orders", "/stream"]
+        .map(|t| row(t, &[]))
+        .to_vec();
+    heads.push(after.clone());
+    assert_eq!(look(PATIENCE, false), (heads.clone(), None));
+    assert_eq!(look(Duration::from_secs(3600), true), (heads, None));
+
+    // The body of the first comes in time, and its name is in the shape. The
+    // second is a body that has begun.
+    let body = Body::complete_bytes(b"qty=2".to_vec());
+    let end = BodyEnd::from_body(open, MessageKind::Request, &body, Some(T0), None).expect("body");
+    send(&tx, Record::Body(Box::new(end)));
+    committed(&writer);
+    let mut folded = vec![row("/ended", &[]), row("/orders", &["qty"])];
+    assert_eq!(look(short, false), (folded.clone(), Some(stream.0)));
+    let conn = crate::open::open_write(&dir, &acquired.lock).expect("open");
+    let begun = "UPDATE messages SET body_observed = 0 WHERE kind = 'request' AND flow_id = ?1";
+    conn.execute(begun, [i64_of(stream.0)]).expect("begun");
+    assert_eq!(look(short, false), (folded.clone(), Some(stream.0)));
+    folded.extend([row("/stream", &[]), after]);
+    assert_eq!(look(PATIENCE, false), (folded, None));
+    writer.shutdown().expect("writer");
+}
+
+/// th-2o4ci2: a wall clock that stands still does not hold the map either. The
+/// wait for the response head is another one, and as long as it takes.
+#[test]
+fn an_open_request_holds_the_map_up_for_a_moment_only_when_the_wall_clock_stands_still() {
+    let (_tmp, dir, acquired) = project();
+    let writer = start_writer(&dir, &acquired);
+    let tx = writer.sender();
+    let host = [("Host", &b"shop.example"[..])];
+    let post = |target, head| flow(request("POST", target, &host, None), head);
+    let answer = || Some(response(200, "text/plain"));
+    let slow = store_open(&tx, &post("/slow", None));
+    let open = store_open(&tx, &post("/open", answer()));
+    store(&tx, &get("/after/1", 200));
+    committed(&writer);
+
+    let mut builder = Builder::open_read(&dir).expect("builder");
+    let limits = FollowerConfig::default().limits();
+    let start = Instant::now();
+    // The wall clock reads the same at every look.
+    let now = T0 + Duration::from_secs(1);
+    let mut look = |after: Duration| {
+        let tick = start + after;
+        let (batch, _) = builder.build(None, limits, now, tick).expect("build");
+        ((batch.folded, batch.waiting_on), batch)
+    };
+    let short = Duration::from_millis(1);
+    let nearly = PATIENCE.saturating_sub(short);
+    // No response head yet: no patience ends that wait.
+    for after in [Duration::ZERO, PATIENCE * 3] {
+        assert_eq!(look(after).0, (0, Some(slow.0)), "{after:?}");
+    }
+    let head = MessageHead::from_response(slow, MessageKind::Response, &response(200, "a/b"));
+    send(&tx, Record::Head(Box::new(head)));
+    committed(&writer);
+    // Nor was any of it used up by then: its request has its time from here.
+    let head_in = PATIENCE * 4;
+    assert_eq!(look(head_in).0, (0, Some(slow.0)));
+    assert_eq!(look(head_in + nearly).0, (0, Some(slow.0)));
+    // Then the next one has its own, and what stands behind it is folded.
+    let next = head_in + PATIENCE;
+    let (told, batch) = look(next);
+    assert_eq!(told, (1, Some(open.0)));
+    writer.shutdown().expect("writer");
+    let mut conn = crate::open::open_write(&dir, &acquired.lock).expect("open");
+    apply_batch(&mut conn, &batch).expect("apply");
+    assert_eq!(look(next + nearly).0, (0, Some(open.0)));
+    assert_eq!(look(next + PATIENCE).0, (2, None));
 }
 
 #[test]

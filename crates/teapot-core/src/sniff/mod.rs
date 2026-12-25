@@ -24,8 +24,8 @@ use serde::Serialize;
 
 pub use charset::{Charset, Text, decode_text};
 pub use detect::{
-    ContentType, Doubt, Readable, encoding_doubtful, graphql_root_fields, parse_content_type,
-    readable_body, sniff,
+    ContentType, Doubt, Readable, encoding_doubtful, graphql_root_fields, may_render_html,
+    parse_content_type, readable_body, sniff,
 };
 
 use crate::flow::Headers;

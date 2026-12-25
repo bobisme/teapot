@@ -304,6 +304,52 @@ fn hits(path: &str) -> usize {
         .count()
 }
 
+/// The pages of several types (`/types/...`, bn-fgdv8): each links to
+/// `/types/from-<name>`.
+const TYPED: &[(&str, &[&str], bool)] = &[
+    ("list", &["text/plain, text/html"], true),
+    ("fields", &["text/plain", "text/html"], true),
+    ("json-first", &["application/json, text/html"], true),
+    ("quoted", &["text/plain; note=\"a, text/html\""], false),
+    ("plain", &["text/plain"], false),
+    // No type a browser can use: it looks at the body.
+    ("no-type", &["foo"], true),
+    ("any-type", &["*/*"], true),
+    // th-1a60vg: a page that begins with blanks or a mark, or is compressed.
+    ("json-first-blank", &["application/json, text/html"], true),
+    ("script-first-bom", &["text/javascript, text/html"], true),
+    ("no-type-bom", &["foo"], true),
+    ("untyped-blank", &[], true),
+    ("json-first-gzip", &["application/json, text/html"], true),
+    ("script-first-gzip", &["text/javascript, text/html"], true),
+];
+
+fn typed_page(target: &str) -> Vec<u8> {
+    use std::io::Write as _;
+
+    let page = |(name, types, _): &(&str, &[&str], bool)| {
+        let mut head: Vec<_> = types.iter().map(|t| ("Content-Type", *t)).collect();
+        let page = format!("<html><body><a href=\"/types/from-{name}\">next</a></body></html>");
+        let body = match name.rsplit('-').next() {
+            Some("blank") => format!("\r\n\t {page}").into_bytes(),
+            Some("bom") => format!("\u{feff}\n{page}").into_bytes(),
+            Some("gzip") => {
+                head.push(("Content-Encoding", "gzip"));
+                let mut gzip =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                gzip.write_all(page.as_bytes()).expect("gzip");
+                gzip.finish().expect("gzip")
+            }
+            _ => page.into_bytes(),
+        };
+        response("200 OK", &head, &body)
+    };
+    TYPED
+        .iter()
+        .find(|(name, ..)| target.strip_prefix("/types/") == Some(name))
+        .map_or_else(|| html("<html><body>nothing here</body></html>"), page)
+}
+
 /// The origin's pages for the mode guess (`/guess/...`).
 fn guess_page(target: &str) -> Vec<u8> {
     match target {
@@ -374,6 +420,9 @@ fn hostile(target: &str) -> Vec<u8> {
         .push(target.to_owned());
     if target.starts_with("/guess/") {
         return guess_page(target);
+    }
+    if target.starts_with("/types/") {
+        return typed_page(target);
     }
     match target {
         "/many" => response("200 OK", &[("Content-Type", "text/html")], &MANY),
@@ -1777,6 +1826,24 @@ fn a_static_page_and_a_json_seed_pick_http_with_their_reasons() {
     assert!(guess_of(json).facts.is_none());
     assert_eq!(hits("/guess/static-a"), 1);
     assert_eq!(hits("/guess/json-a"), 1);
+}
+
+/// bn-fgdv8: a browser takes the last type it can read, so the links of a page
+/// are followed when any of its types is HTML.
+#[test]
+fn the_links_of_a_page_a_browser_may_render_are_followed_whatever_type_stands_first() {
+    let ran = run(27, |cx, ctl| async move {
+        for (name, ..) in TYPED {
+            let seed = format!("http://{HOSTILE}/types/{name}");
+            crawl(&cx, &ctl, &seed, None, 50).await;
+        }
+    });
+    drop(ran);
+    for (name, types, followed) in TYPED {
+        assert_eq!(hits(&format!("/types/{name}")), 1, "{types:?}");
+        let next = hits(&format!("/types/from-{name}"));
+        assert_eq!(next, usize::from(*followed), "{types:?}");
+    }
 }
 
 #[test]

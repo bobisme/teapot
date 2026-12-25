@@ -43,8 +43,16 @@
 //!   status and no content type, also when it completes later: a live site
 //!   map may lack the status of a flow folded while held (a rebuild has
 //!   it). So an operator holding one request never stalls the site map;
-//! - **live** with its response head in and its request body ended (a long
-//!   WebSocket, a streamed response): folded while it runs, with its status.
+//! - **live** with its response head in and its request ended (a long
+//!   WebSocket, a streamed response): folded while it runs, with its status;
+//! - **live** with its response head in for [`PATIENCE`] and its request still
+//!   open (bn-1z2hk): folded from its head alone, like a held one. The names in
+//!   a body are part of the shape, so its body is waited for, but a stream open
+//!   in both directions may have no end. Whether a request has ended is what
+//!   was recorded of it, its body or its end without one: an HTTP/2 head does
+//!   not say that none comes. (The proxy ends a request in the store before it
+//!   records a response head, also one the server answered early, so none of
+//!   its own flows waits here.)
 //!
 //! A live flow still waiting on its upstream is not ready and stops the
 //! batch before it ([`FollowerStatus::waiting_on`], which never names a held
@@ -52,6 +60,11 @@
 //! bounded by the engine's own timeouts: `[proxy] upstream-connect-timeout-secs`
 //! (lookup, attempts and TLS) and `upstream-response-timeout-secs` (request
 //! written to response head); then the flow ends in `error` and is folded.
+//! Flows whose request is open wait side by side, each from its own response
+//! head, so together they hold the map back no longer than one. A wall clock
+//! that stands still would hold it for ever, so the follower also counts
+//! [`PATIENCE`] on a clock that only runs forward, from when it first waited on
+//! a flow with its head in: then one after another (th-2o4ci2).
 //!
 //! # What is folded
 //!
@@ -174,8 +187,12 @@ use crate::open::{self, OpenError};
 use crate::project::ProjectDir;
 use crate::query::{BodyRead, FlowReader};
 use crate::queue::{Intake, Sender};
-use crate::record::MessageKind;
+use crate::record::{MessageKind, to_nanos};
 use crate::writer::{Control, WriterJob};
+
+/// How long after its response head a flow whose request is still open is
+/// waited for (module docs, "Watermark and crashes").
+pub const PATIENCE: Duration = Duration::from_secs(5);
 
 /// What is stored in place of a sensitive sample: the export mask
 /// (`crate::export::redact::MASK`), as text.
@@ -837,7 +854,10 @@ struct FlowRow {
     method: Option<Vec<u8>>,
     target: Option<Vec<u8>>,
     headers: Option<Vec<u8>>,
+    /// Its body is recorded, or that it ended without one.
     request_done: bool,
+    /// When the response head of a live flow came.
+    answered_at: Option<i64>,
     has_body: bool,
     /// bn-10kq: tagged [`AUTHZ_COMPARE_TAG`]: sent by `authz compare` as a
     /// candidate or a reference, so not its session's own traffic.
@@ -865,11 +885,22 @@ impl FlowRow {
     }
 
     /// Module docs, "Watermark and crashes": final; held; or live with its
-    /// response head in and its request body ended.
-    fn ready(&self) -> bool {
+    /// response head in and its request ended, or waited for long enough:
+    /// by the head's time, or `waited` out by the builder's own clock.
+    fn ready(&self, now: i64, waited: bool) -> bool {
         self.is_final()
             || self.held()
-            || (self.status.is_some() && self.request_done && self.method.is_some())
+            || (self.status.is_some()
+                && self.method.is_some()
+                && (self.request_done || waited || !self.just_answered(now)))
+    }
+
+    /// Whether the response head came within [`PATIENCE`] before `now`. Not
+    /// when it lies ahead: a clock set back must not hold the map up.
+    fn just_answered(&self, now: i64) -> bool {
+        self.answered_at
+            .and_then(|at| u128::try_from(now.saturating_sub(at)).ok())
+            .is_some_and(|since| since < PATIENCE.as_nanos())
     }
 
     fn excluded(&self) -> bool {
@@ -901,9 +932,11 @@ const FLOWS_SQL: &str = "SELECT f.id, f.state, f.origin, f.scheme, f.host, f.por
      EXISTS (SELECT 1 FROM flow_tags WHERE flow_id = f.id AND tag = 'browser-own'), \
      EXISTS (SELECT 1 FROM flow_tags WHERE flow_id = f.id AND tag = 'challenge'), \
      m.method, m.target, m.headers, \
-     (m.id IS NOT NULL AND (m.body_hash IS NOT NULL OR m.body_observed IS NULL)), \
+     (m.body_hash IS NOT NULL OR m.body_done_at IS NOT NULL), \
      (m.body_hash IS NOT NULL AND coalesce(m.body_captured, 0) > 0), \
-     EXISTS (SELECT 1 FROM flow_tags WHERE flow_id = f.id AND tag = 'authz-compare') \
+     EXISTS (SELECT 1 FROM flow_tags WHERE flow_id = f.id AND tag = 'authz-compare'), \
+     CASE f.state WHEN 'live' THEN (SELECT coalesce(r.headers_done_at, r.started_at) \
+     FROM messages AS r WHERE r.flow_id = f.id AND r.kind = 'response') END \
      FROM flows AS f LEFT JOIN messages AS m ON m.flow_id = f.id AND m.kind = 'request' \
      WHERE f.id > ?1 ORDER BY f.id LIMIT ?2";
 
@@ -932,6 +965,7 @@ fn read_rows(conn: &Connection, from: u64, limit: usize) -> rusqlite::Result<Vec
                 request_done: r.get(16)?,
                 has_body: r.get(17)?,
                 compared: r.get(18)?,
+                answered_at: r.get(19)?,
             })
         },
     )?;
@@ -943,6 +977,8 @@ fn read_rows(conn: &Connection, from: u64, limit: usize) -> rusqlite::Result<Vec
 /// through [`Follower`].
 pub struct Builder {
     reader: FlowReader,
+    /// The flow it waits on for the end of its request, and since when.
+    waits: Option<(i64, Instant)>,
 }
 
 impl std::fmt::Debug for Builder {
@@ -963,6 +999,7 @@ impl Builder {
     pub fn new(conn: Connection, blobs: BlobStore) -> Self {
         Self {
             reader: FlowReader::new(conn, blobs),
+            waits: None,
         }
     }
 
@@ -993,14 +1030,23 @@ impl Builder {
     /// SQLite errors.
     pub fn next_batch(&mut self, scope: Option<Arc<Scope>>) -> rusqlite::Result<SitemapBatch> {
         let cfg = FollowerConfig::default();
-        self.build(scope, cfg.limits()).map(|(b, _)| b)
+        self.build(
+            scope,
+            cfg.limits(),
+            OffsetDateTime::now_utc(),
+            Instant::now(),
+        )
+        .map(|(b, _)| b)
     }
 
     fn build(
         &mut self,
         scope: Option<Arc<Scope>>,
         limits: Limits,
+        now: OffsetDateTime,
+        tick: Instant,
     ) -> rusqlite::Result<(SitemapBatch, BuildInfo)> {
+        let now = to_nanos(now);
         let (from, newest, rows) = {
             // A short read transaction: rows only, no blob reads.
             let tx = self.reader.connection().unchecked_transaction()?;
@@ -1022,8 +1068,13 @@ impl Builder {
             if started && (body_bytes >= limits.body_bytes || batch.params() >= limits.params) {
                 break;
             }
-            if !row.ready() {
+            let since = self.waits.filter(|w| w.0 == row.id).map(|w| w.1);
+            let waited = since.is_some_and(|at| tick.saturating_duration_since(at) >= PATIENCE);
+            if !row.ready(now, waited) {
                 batch.waiting_on = Some(u64_of(row.id));
+                if row.status.is_some() && since.is_none() {
+                    self.waits = Some((row.id, tick));
+                }
                 break;
             }
             if row.excluded() {
@@ -1861,9 +1912,12 @@ impl Run {
             self.checked_keys = true;
         }
         self.refresh_backlog()?;
-        let (batch, info) = self
-            .builder
-            .build(self.scope.scope(), self.config.limits())?;
+        let (batch, info) = self.builder.build(
+            self.scope.scope(),
+            self.config.limits(),
+            OffsetDateTime::now_utc(),
+            Instant::now(),
+        )?;
         {
             let mut s = self.shared.status();
             s.watermark = batch.from;
