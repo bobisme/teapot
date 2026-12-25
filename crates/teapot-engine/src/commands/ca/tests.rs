@@ -1322,6 +1322,178 @@ fn file_removal_acts_only_on_the_matching_certificate() {
     );
 }
 
+/// Review cr-1novcc, th-zltdu4: each step of the script that fails, alone or
+/// with the one after it. Nothing is called removed, the certificate or what
+/// came in its place survives, and every file left aside is named.
+#[test]
+fn file_removal_names_what_a_failed_step_leaves_and_never_calls_it_removed() {
+    type Case<'a> = (&'a [(&'a str, &'a str)], bool, usize);
+    const SUDO: (&str, &str) = ("sudo", "#!/bin/sh\nexec \"$@\"\n");
+    const FAIL: &str = "#!/bin/sh\nexit 1\n";
+    const PRETEND: &str = "#!/bin/sh\nexit 0\n";
+    const MOVE_AND_FAIL: &str = "#!/bin/sh\nPATH=\"$REAL_PATH\" mv \"$@\"\nexit 1\n";
+    // Another certificate comes once ours was read (as in the test below).
+    const SWAP: &str = "#!/bin/sh\nPATH=\"$REAL_PATH\" openssl \"$@\"; rc=$?\ncase \"$*\" in *-fingerprint*) [ -e \"$THEIRS\" ] && PATH=\"$REAL_PATH\" mv \"$THEIRS\" \"$OURS\";; esac\nexit $rc\n";
+    if !trust_tools_here(&["openssl", "bash"]) {
+        return;
+    }
+    let host = TestHost::with_ca();
+    let root = host.store().load().expect("root");
+    let real = std::env::var("PATH").unwrap_or_default();
+    // The shims, whether the name still has a file, and how many are aside.
+    let cases: [Case; 9] = [
+        (&[("rm", FAIL)], false, 1),
+        (&[("rm", PRETEND)], false, 1),
+        (&[("mktemp", FAIL)], true, 0),
+        (&[("mktemp", PRETEND)], true, 0),
+        (&[("mv", FAIL)], true, 0),
+        (&[("mv", FAIL), ("rm", FAIL)], true, 1),
+        (&[("mv", MOVE_AND_FAIL)], false, 1),
+        (&[("openssl", SWAP), ("ln", FAIL)], false, 1),
+        (&[("openssl", SWAP), ("rm", FAIL)], true, 1),
+    ];
+    for (n, (shims, stays, aside)) in cases.into_iter().enumerate() {
+        let dir = host.dir.path().join(format!("failing-{n}"));
+        let (bin, trust) = (dir.join("bin"), dir.join("trust"));
+        fs::create_dir_all(&bin).expect("bin");
+        fs::create_dir(&trust).expect("trust");
+        let (file, theirs) = (trust.join("ours.crt"), dir.join("theirs.pem"));
+        fs::write(&file, root.cert_pem()).expect("ours");
+        fs::write(&theirs, other_root(&host).cert_pem()).expect("theirs");
+        for (name, text) in std::iter::once(&SUDO).chain(shims) {
+            let path = bin.join(name);
+            fs::write(&path, text).expect("script");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("mode");
+        }
+        let command = super::removal::remove_files(
+            &[file.display().to_string()],
+            &super::Root::from_der(root.cert_der().as_ref()),
+        );
+        let out = std::process::Command::new("bash")
+            .args(["-c", &command])
+            .env("PATH", format!("{}:{real}", bin.display()))
+            .env("REAL_PATH", &real)
+            .env("THEIRS", &theirs)
+            .env("OURS", &file)
+            .output()
+            .expect("bash");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let case = format!("{shims:?}: {text}");
+        assert!(!text.contains("removed file"), "{case}");
+        assert!(text.contains("UNKNOWN: "), "{case}");
+        assert_eq!(file.exists(), stays, "{case}");
+        let left: Vec<String> = fs::read_dir(&trust)
+            .expect("trust")
+            .map(|e| e.expect("entry").path())
+            .filter(|path| *path != file)
+            .map(|path| path.display().to_string())
+            .collect();
+        assert_eq!(left.len(), aside, "{left:?}: {case}");
+        assert!(
+            left.iter().all(|path| text.contains(path)),
+            "{left:?}: {case}"
+        );
+    }
+}
+
+/// bn-1k1oh: who can write in the directory puts a link to another one at the
+/// name the file is moved aside to. Root moves nothing into that one.
+#[test]
+fn file_removal_moves_nothing_through_a_link_at_the_name_aside() {
+    if !trust_tools_here(&["openssl", "bash"]) {
+        return;
+    }
+    let host = TestHost::with_ca();
+    let root = host.store().load().expect("root");
+    let dir = host.dir.path().join("linked");
+    let (bin, elsewhere) = (dir.join("bin"), dir.join("elsewhere"));
+    fs::create_dir_all(&bin).expect("bin");
+    fs::create_dir(&elsewhere).expect("elsewhere");
+    let file = dir.join("ours.crt");
+    fs::write(&file, root.cert_pem()).expect("ours");
+    for (name, text) in [
+        ("sudo", "#!/bin/sh\nexec \"$@\"\n"),
+        (
+            "mktemp",
+            "#!/bin/sh\nt=\"$(PATH=\"$REAL_PATH\" mktemp \"$@\")\" && ln -sfn \"$ELSEWHERE\" \"$t\" && echo \"$t\"\n",
+        ),
+    ] {
+        let path = bin.join(name);
+        fs::write(&path, text).expect("script");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("mode");
+    }
+    let real = std::env::var("PATH").unwrap_or_default();
+    let command = super::removal::remove_files(
+        &[file.display().to_string()],
+        &super::Root::from_der(root.cert_der().as_ref()),
+    );
+    let out = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(&command)
+        .env("PATH", format!("{}:{real}", bin.display()))
+        .env("REAL_PATH", &real)
+        .env("ELSEWHERE", &elsewhere)
+        .output()
+        .expect("bash");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let moved = fs::read_dir(&elsewhere).expect("elsewhere").count();
+    assert_eq!(moved, 0, "root moved a file into it: {text}");
+    assert!(text.contains("removed file: "), "{text}");
+    assert!(!file.exists(), "{text}");
+}
+
+/// bn-1k1oh: another program puts its certificate at the name right after
+/// the file was read as ours. That one stays, under its name.
+#[test]
+fn file_removal_keeps_a_file_that_came_in_place_of_the_one_it_read() {
+    if !trust_tools_here(&["openssl", "bash"]) {
+        return;
+    }
+    let host = TestHost::with_ca();
+    let root = host.store().load().expect("root");
+    let dir = host.dir.path().join("swapped");
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).expect("bin");
+    let (file, theirs) = (dir.join("ours.crt"), dir.join("theirs.pem"));
+    fs::write(&file, root.cert_pem()).expect("ours");
+    let other = other_root(&host).cert_pem().to_owned();
+    fs::write(&theirs, &other).expect("theirs");
+    let script = |name: &str, text: &str| {
+        let path = bin.join(name);
+        fs::write(&path, text).expect("script");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("mode");
+    };
+    script("sudo", "#!/bin/sh\nexec \"$@\"\n");
+    // The fingerprint is the last thing read of a file: then the other one
+    // comes, once.
+    script(
+        "openssl",
+        "#!/bin/sh\nPATH=\"$REAL_PATH\" openssl \"$@\"; rc=$?\ncase \"$*\" in *-fingerprint*) [ -e \"$THEIRS\" ] && mv \"$THEIRS\" \"$OURS\";; esac\nexit $rc\n",
+    );
+    let real = std::env::var("PATH").unwrap_or_default();
+    let command = super::removal::remove_files(
+        &[file.display().to_string()],
+        &super::Root::from_der(root.cert_der().as_ref()),
+    );
+    let out = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(&command)
+        .env("PATH", format!("{}:{real}", bin.display()))
+        .env("REAL_PATH", &real)
+        .env("THEIRS", &theirs)
+        .env("OURS", &file)
+        .output()
+        .expect("bash");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(fs::read_to_string(&file).ok(), Some(other), "{text}");
+    assert!(text.contains("the file changed meanwhile"), "{text}");
+    assert_eq!(
+        fs::read_dir(&dir).expect("dir").count(),
+        2,
+        "nothing is left aside"
+    );
+}
+
 #[test]
 fn nss_removal_acts_only_on_the_matching_certificate_under_every_name() {
     if !trust_tools_here(&["openssl", "certutil", "bash"]) {

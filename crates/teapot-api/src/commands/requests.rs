@@ -584,8 +584,8 @@ pub struct LookupEvidence {
     /// The engine instance that held the send.
     pub engine: String,
     /// True when that engine instance is the one running for the project
-    /// now.
-    pub engine_running: bool,
+    /// now; null when teapot cannot tell.
+    pub engine_running: Option<bool>,
 }
 
 /// The pass a referenced operation's units were debited against (bn-6e58).

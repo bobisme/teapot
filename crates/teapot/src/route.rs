@@ -509,10 +509,11 @@ pub fn select(
         Ok(Some(engine)) => return Ok(engine),
         Ok(None) => {}
         // bn-292ew: `doctor` is the command to look with, and only reads: its
-        // `engine` check says what holds the project. Not for an engine on
-        // another host: this one's report would say nothing of it.
+        // `engine` check says what holds the project. `projects list` only
+        // reads too, and marks the project (bn-37n0h). Not for an engine on
+        // another host: this one's answer would say nothing of it.
         Err(error)
-            if info.name() == "doctor"
+            if ["doctor", "projects.list"].contains(&info.name())
                 && engines.detached().is_some()
                 && UNREACHED.contains(&error.reason()) => {}
         Err(error) => return Err(error),

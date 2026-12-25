@@ -600,6 +600,63 @@ fn remove_tree_at(
     remove_held_dir(parent, name, dir)
 }
 
+/// A directory held open with the one above it, so that what is checked of it
+/// is what is removed (bn-1k1oh).
+pub(crate) struct HeldDir {
+    parent: std::os::fd::OwnedFd,
+    name: std::ffi::OsString,
+    dir: std::os::fd::OwnedFd,
+}
+
+impl HeldDir {
+    /// Opens the directory at `path`; its last name may not be a link.
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        let (Some(above), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(io::Error::other("a path with no directory above it"));
+        };
+        let flags = dir_open_flags() - rustix::fs::OFlags::NOFOLLOW;
+        let above = if above.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            above
+        };
+        let parent = rustix::fs::open(above, flags, rustix::fs::Mode::empty())?;
+        let dir = open_dir_at(&parent, name)?;
+        Ok(Self {
+            parent,
+            name: name.to_owned(),
+            dir,
+        })
+    }
+
+    /// Who owns it.
+    pub(crate) fn owner(&self) -> io::Result<u32> {
+        Ok(rustix::fs::fstat(&self.dir)?.st_uid)
+    }
+
+    /// The directory above it, and it.
+    pub(crate) fn handles(&self) -> (std::os::fd::BorrowedFd<'_>, std::os::fd::BorrowedFd<'_>) {
+        use std::os::fd::AsFd as _;
+        (self.parent.as_fd(), self.dir.as_fd())
+    }
+
+    /// Whether its name in the held directory above it, and `path`, still
+    /// name it.
+    pub(crate) fn in_place(&self, path: &Path) -> io::Result<bool> {
+        let held = rustix::fs::fstat(&self.dir)?;
+        let flags = rustix::fs::AtFlags::SYMLINK_NOFOLLOW;
+        let named = rustix::fs::statat(&self.parent, &self.name, flags)?;
+        let by_path = rustix::fs::statat(rustix::fs::CWD, path, flags)?;
+        Ok(same_inode(&held, &named) && same_inode(&held, &by_path))
+    }
+
+    /// Removes it with all it holds. Nothing outside it is reached, and
+    /// nothing on another file system is entered.
+    pub(crate) fn remove(self) -> io::Result<()> {
+        remove_tree_at(&self.parent, &self.name, &self.dir)
+    }
+}
+
 /// What a profile's `outer` record says.
 fn parse_outer(text: &str) -> Option<Outer> {
     let (token, dir) = text.split_once('\n')?;
@@ -2100,6 +2157,35 @@ mod tests {
             }]
         );
         assert!(root.join("extra_lock").exists(), "left as it was");
+    }
+
+    /// bn-1k1oh: what comes at the name after the check is not removed.
+    #[test]
+    fn a_held_directory_is_removed_and_one_that_came_in_its_place_is_not() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let path = base.path().join("store");
+        let make = |text: &str| {
+            fs::create_dir_all(path.join("sub")).expect("dir");
+            fs::write(path.join("sub/file"), text).expect("file");
+        };
+        make("one");
+        let held = HeldDir::open(&path).expect("open");
+        assert!(held.in_place(&path).expect("look"));
+        held.remove().expect("remove");
+        assert!(!path.exists());
+
+        make("one");
+        let held = HeldDir::open(&path).expect("open");
+        fs::rename(&path, base.path().join("moved")).expect("move");
+        make("two");
+        assert!(!held.in_place(&path).expect("look"));
+        held.remove().expect_err("another directory has the name");
+        let kept = fs::read_to_string(path.join("sub/file")).expect("kept");
+        assert_eq!(kept, "two");
+
+        let link = base.path().join("link");
+        std::os::unix::fs::symlink(&path, &link).expect("link");
+        assert!(HeldDir::open(&link).is_err(), "a link is not opened");
     }
 
     /// bn-2jf84 (cr-19kodb round 3): a wide tree is removed in linear time.

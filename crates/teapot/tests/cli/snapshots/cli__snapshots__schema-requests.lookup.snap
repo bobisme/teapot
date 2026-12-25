@@ -367,8 +367,11 @@ expression: pretty(schema)
             "type": "string"
           },
           "engine_running": {
-            "description": "True when that engine instance is the one running for the project\nnow.",
-            "type": "boolean"
+            "description": "True when that engine instance is the one running for the project\nnow; null when teapot cannot tell.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "last_recorded": {
             "description": "The last transition recorded: `recorded` (before admission),\n`dispatching` (admitted; the dial may have started), `refused`,\n`completed` or `failed`.",
@@ -399,8 +402,7 @@ expression: pretty(schema)
           "recorded_at",
           "units_admitted",
           "dial",
-          "engine",
-          "engine_running"
+          "engine"
         ],
         "type": "object"
       },

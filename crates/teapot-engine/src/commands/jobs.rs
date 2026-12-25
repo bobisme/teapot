@@ -822,7 +822,7 @@ fn job_accounting(
         Ok(validated) => validated,
         Err(message) => return invalid_charge_record(row, pass, used, &message),
     };
-    let unreadable = |message: String| LookupAccounting {
+    let unreadable = |pass: &LookupPass, message: String| LookupAccounting {
         established: false,
         why: Some("receipt-error".to_owned()),
         message,
@@ -849,30 +849,46 @@ fn job_accounting(
             unused: None,
         },
     };
-    let loaded = match receipts.load(std::path::Path::new(pass_path)) {
+    let loaded = match receipts.load(std::path::Path::new(pass_path), pass_id) {
         Ok(loaded) if loaded.id() == pass_id => loaded,
         Ok(loaded) => {
-            return unreadable(format!(
-                "{pass_path} is now pass `{}`, not `{pass_id}` that the job was charged under",
-                loaded.id()
-            ));
+            return unreadable(
+                &pass,
+                format!(
+                    "{pass_path} is now pass `{}`, not `{pass_id}` that the job was charged under",
+                    loaded.id()
+                ),
+            );
         }
         Err(error) => {
-            return unreadable(format!(
-                "the pass the job was charged under cannot be read: {error}"
-            ));
+            return unreadable(
+                &pass,
+                format!("the pass the job was charged under cannot be read: {error}"),
+            );
         }
+    };
+    let pass = LookupPass {
+        path: (loaded.path()).map_or_else(|| pass.path.clone(), |now| now.display().to_string()),
+        ..pass
     };
     let ledger = match receipts.ledger(&loaded) {
         Ok(ledger) => ledger,
-        Err(error) => return unreadable(format!("hallpass could not check the receipts: {error}")),
+        Err(error) => {
+            return unreadable(
+                &pass,
+                format!("hallpass could not check the receipts: {error}"),
+            );
+        }
     };
     let mut receipts = match job_receipts(ledger, &project, reference) {
         Ok(receipts) => receipts,
         Err(adoption) => {
-            return unreadable(format!(
-                "hallpass receipts are inconclusive after ledger adoption at sequence {adoption}; reconcile every reference from the run record before trusting job accounting"
-            ));
+            return unreadable(
+                &pass,
+                format!(
+                    "hallpass receipts are inconclusive after ledger adoption at sequence {adoption}; reconcile every reference from the run record before trusting job accounting"
+                ),
+            );
         }
     };
     let mut findings = AccountingFindings::default();
@@ -1887,7 +1903,9 @@ impl Handler<Offline> for JobsLookup {
         ctx: &Offline,
         args: JobsLookupArgs,
     ) -> impl Future<Output = Result<Reply<JobLookup>, CommandError>> + Send {
-        std::future::ready(lookup_job(ctx, &args, &Evidence::Local(&HallpassSpender)))
+        let project = super::projects::existing(ctx).ok();
+        let receipts = Evidence::offline(&HallpassSpender, project.as_ref());
+        std::future::ready(lookup_job(ctx, &args, &receipts))
     }
 }
 
@@ -1932,8 +1950,36 @@ requests = 10
         used: u64,
         stored: impl FnOnce(JobCharge, JobCharge) -> Vec<JobCharge>,
     ) -> LookupAccounting {
+        accounting_of(high_water, used, stored, None)
+    }
+
+    /// The pass that was in `old` is in `now`, with its ledger or (`!whole`)
+    /// without.
+    fn moved_pass(old: &std::path::Path, now: &std::path::Path, whole: bool) -> std::path::PathBuf {
+        std::fs::rename(old, now).expect("the move");
+        let pass = now.join("engagement.pass.toml");
+        for entry in std::fs::read_dir(now).expect("the new place") {
+            let path = entry.expect("entry").path();
+            if !whole && path != pass && path.is_file() {
+                std::fs::remove_file(path).expect("take the ledger away");
+            }
+        }
+        pass
+    }
+
+    /// `moved`: the project was moved after the charges, with its ledger or
+    /// without ([`moved_pass`]), and the lookup knows the pass it has now.
+    #[allow(clippy::too_many_lines)] // One job with its charges, then its lookup.
+    fn accounting_of(
+        high_water: u64,
+        used: u64,
+        stored: impl FnOnce(JobCharge, JobCharge) -> Vec<JobCharge>,
+        moved: Option<bool>,
+    ) -> LookupAccounting {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let pass_path = tmp.path().join("engagement.pass.toml");
+        let old = tmp.path().join("old");
+        std::fs::create_dir(&old).expect("directory");
+        let pass_path = old.join("engagement.pass.toml");
         std::fs::write(&pass_path, JOBS_PASS).expect("pass");
         std::fs::set_permissions(&pass_path, std::fs::Permissions::from_mode(0o600)).expect("mode");
         let loaded = hallpass::load(&pass_path).expect("load");
@@ -2020,12 +2066,28 @@ requests = 10
         let row = store::get_reference(&conn, "nightly")
             .expect("lookup")
             .expect("row");
-        job_accounting(
-            &conn,
-            &row,
-            Some(row.counters.units),
-            &Evidence::Local(&spender),
-        )
+        let receipts = moved.map_or(Evidence::Local(&spender), |whole| {
+            let now = moved_pass(&old, &tmp.path().join("now"), whole);
+            Evidence::Project(&spender, Some(now))
+        });
+        job_accounting(&conn, &row, Some(row.counters.units), &receipts)
+    }
+
+    /// bn-37n0h, review cr-1novcc (th-6qucys): the job of a project that was
+    /// moved is accounted by the pass it has now, and that pass is named, also
+    /// when its receipts cannot be checked.
+    #[test]
+    fn lookup_of_a_moved_project_names_the_pass_it_checked() {
+        for whole in [true, false] {
+            let accounting = accounting_of(1, 1, |correct, _| vec![correct], Some(whole));
+            let case = format!("{whole}: {accounting:?}");
+            assert_eq!(accounting.established, whole, "{case}");
+            assert_eq!(accounting.units.charged, whole.then_some(1), "{case}");
+            let why = (!whole).then_some("receipt-error");
+            assert_eq!(accounting.why.as_deref(), why, "{case}");
+            let pass = accounting.pass.as_ref().expect("a pass");
+            assert!(pass.path.ends_with("/now/engagement.pass.toml"), "{case}");
+        }
     }
 
     #[test]

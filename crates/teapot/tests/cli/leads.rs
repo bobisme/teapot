@@ -1293,10 +1293,14 @@ fn with_an_engine_wait_returns_once_the_rules_ran_and_says_how_far_behind_they_w
     let behind = rules_advice(&v);
     assert_eq!(behind.len(), 1, "{v:#}");
     assert_eq!(behind[0]["type"], "lead-rules-behind");
-    assert_eq!(
-        behind[0]["message"],
-        "the lead rules were still 1 flow behind after 1 s (the per-flow lead rules had not reached flow 3): the list holds the leads raised so far"
-    );
+    // The flow holds up both stages, but the per-flow rules only for their
+    // `PATIENCE`; the site map waits for its response head. Which of them is
+    // named is a matter of how long the test took to come here (bn-3r1ng).
+    let message = behind[0]["message"].as_str().expect("message");
+    let named = ["the per-flow lead rules", "the site map"].map(|stage| {
+        format!("the lead rules were still 1 flow behind after 1 s ({stage} had not reached flow 3): the list holds the leads raised so far")
+    });
+    assert!(named.iter().any(|m| m == message), "{message}");
     assert_eq!(
         command_of(&v, "next").as_deref(),
         Some("teapot leads list --wait --wait-timeout 1")

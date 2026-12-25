@@ -147,6 +147,17 @@ x86_64 with glibc. Commands and file formats may change before 1.0.
 - A reload of an OAuth callback that carries a token and no `state` raises no
   second `oauth.no-state` lead, unless it may answer a later authorization
   (bn-15xzj).
+- `requests lookup` without an engine no longer says that an engine stopped
+  when it cannot tell: `evidence.engine_running` is null then (bn-2frw4).
+- The commands `ca removal` prints never delete a certificate file that another
+  program put in place of teapot's while they ran, and `projects remove` never
+  removes a directory that came in place of the one it checked (bn-1k1oh).
+- `projects list` lists the projects also when no engine answers for the
+  current one, and says what holds it. An unreadable project directory is
+  named with its permissions, not with `teapot doctor`, which fails the same
+  way (bn-37n0h).
+- `requests lookup` and `jobs lookup` without an engine find the receipts of a
+  project that was moved, with the pass it has now (bn-37n0h).
 
 ## 0.2.1
 

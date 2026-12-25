@@ -876,7 +876,7 @@ fn a_lookup_at_the_old_path_believes_a_copy_only_while_it_holds_every_charge() {
     let spender = StateDirSpender(state(&rig.base));
     let receipts = Evidence::Local(&spender);
     let look = |path: &Path, reference: &str| {
-        let pass = receipts.load(path).expect("the pass loads");
+        let pass = receipts.load(path, "moved").expect("the pass loads");
         assert_eq!(pass.id(), "moved");
         let debits = receipts.ledger(&pass).map(|ledger| ledger.debits.len());
         let found = receipts.receipt(&pass, reference);
@@ -902,5 +902,16 @@ fn a_lookup_at_the_old_path_believes_a_copy_only_while_it_holds_every_charge() {
 
     // Nothing is left there.
     fs::remove_dir_all(rig.base.join("p")).expect("remove the copy");
-    assert!(receipts.load(&recorded).is_err());
+    assert!(receipts.load(&recorded, "moved").is_err());
+
+    // bn-37n0h: the project's own pass answers then, but no other pass does.
+    let project = ProjectDir::new(rig.base.join("moved"));
+    let config = format!("[pass]\npath = \"passes/{FILE}\"\n");
+    fs::write(project.config_path(), config).expect("config");
+    let receipts = Evidence::offline(&spender, Some(&project));
+    let pass = receipts.load(&recorded, "moved").expect("the own pass");
+    assert_eq!(pass.path(), Some(now.join(FILE).as_path()));
+    let found = receipts.receipt(&pass, "after").expect("a receipt");
+    assert_eq!(found.matches.len(), 1);
+    assert!(receipts.load(&recorded, "another").is_err());
 }

@@ -120,6 +120,18 @@ pub enum LockError {
     },
 }
 
+impl LockError {
+    /// This error of a lock that was reached another way than by its `path`.
+    pub(crate) fn named(self, path: PathBuf) -> Self {
+        match self {
+            Self::Held { holder, .. } => Self::Held { path, holder },
+            Self::HeldUnknown { .. } => Self::HeldUnknown { path },
+            Self::NotAFile { .. } => Self::NotAFile { path },
+            Self::Io { source, .. } => Self::Io { path, source },
+        }
+    }
+}
+
 /// The held engine lock. Dropping it releases the lock.
 #[derive(Debug)]
 pub struct EngineLock {

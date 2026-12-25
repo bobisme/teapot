@@ -1439,6 +1439,37 @@ mod tests {
 
     use super::*;
 
+    /// bn-37n0h: an engine that lost its lock file still holds the project
+    /// directory, so the launcher leaves its socket alone, whichever of the
+    /// two places it holds; when nobody holds them the socket goes.
+    #[test]
+    fn the_cleanup_leaves_the_socket_of_an_engine_without_its_lock_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let project = |name: &str| {
+            let root = tmp.path().join(name);
+            std::fs::create_dir(&root).expect("directory");
+            let dir = ProjectDir::new(root);
+            drop(dir.acquire("make").expect("project"));
+            dir
+        };
+        let (own, copy) = (project("own"), project("copy"));
+        let runtime = tmp.path().join("run");
+        let key = ProjectKey::parse(&"0".repeat(32)).expect("key");
+        let paths = SocketPaths::new(&runtime, &key).expect("paths");
+        std::fs::create_dir_all(paths.dir()).expect("socket directory");
+        std::fs::write(paths.socket(), "").expect("socket");
+        for held in [&own, &copy] {
+            let engine = held.acquire("engine").expect("acquire");
+            std::fs::remove_file(held.lock_path()).expect("the lock file");
+            assert_eq!(cleanup(&own, &copy, &paths), None);
+            assert!(paths.socket().exists(), "removed a running engine's socket");
+            drop(engine);
+        }
+        let line = cleanup(&own, &copy, &paths).expect("a line");
+        assert!(line.contains("removed the control socket"), "{line}");
+        assert!(!paths.dir().exists());
+    }
+
     /// Answers [`Probe`] questions from fields.
     struct Fake {
         linux: bool,

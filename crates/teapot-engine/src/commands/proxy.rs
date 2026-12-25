@@ -733,11 +733,20 @@ pub struct FoundEngine {
 /// The engine lock cannot be read (exit 2); bn-3czy: also `engine pipe`'s.
 #[must_use]
 pub fn lock_unreadable(e: &LockError) -> CommandError {
-    CommandError::system(
+    let error = CommandError::system(
         "lock-unreadable",
         format!("cannot tell whether an engine runs: {e}"),
-    )
-    .with_fix("teapot doctor")
+    );
+    match e {
+        // `doctor` fails the same way there.
+        LockError::Io { path, source } if source.kind() == std::io::ErrorKind::PermissionDenied => {
+            error.with_fix(CommandLine::with_classed(
+                "check the permissions of {}",
+                &[(ArgClass::Filter, &path.display())],
+            ))
+        }
+        _ => error.with_fix("teapot doctor"),
+    }
 }
 
 /// The project ID of a project whose engine runs, read from its database.

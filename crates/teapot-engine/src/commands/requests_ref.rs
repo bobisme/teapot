@@ -72,6 +72,7 @@ use teapot_api::registry::{Advice, AdviceLevel, CommandError, ErrorClass, Handle
 use teapot_store::annotate::Connection;
 use teapot_store::budget::{CaptureHandle, GcError};
 use teapot_store::lock::EngineLock;
+use teapot_store::project::ProjectDir;
 use teapot_store::send_refs::{self as store, Accounting, RefCharge, RefError, RefHop, RefState};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -421,10 +422,43 @@ fn not_recorded(reference: &str, what: &str, error: &CommandError) -> Advice {
 
 // ---- Lookup ----------------------------------------------------------------------
 
+/// The engine that runs for the project now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Running {
+    /// This instance.
+    Engine(String),
+    /// None.
+    No,
+    /// The project is held, or may be, and by whom cannot be read (bn-2frw4).
+    Unknown,
+}
+
+impl Running {
+    /// As the project's locks say it, read with no engine.
+    fn of(dir: &ProjectDir) -> Self {
+        match EngineLock::holder(&dir.lock_path()) {
+            Ok(Some(holder)) => Self::Engine(holder.instance),
+            // An engine whose lock file was taken away still holds the
+            // directory.
+            Ok(None) if matches!(dir.root_held(), Ok(false)) => Self::No,
+            Ok(None) | Err(_) => Self::Unknown,
+        }
+    }
+
+    /// Whether `engine` is it; `None` when that is not known.
+    fn is(&self, engine: &str) -> Option<bool> {
+        match self {
+            Self::Engine(running) => Some(running == engine),
+            Self::No => Some(false),
+            Self::Unknown => None,
+        }
+    }
+}
+
 /// Who may hold a send now: the running engine's instance, and whether a
 /// recorded send of `engine` is running in this process.
 struct Holder<'a> {
-    running: Option<String>,
+    running: Running,
     in_flight: &'a dyn Fn(&str) -> bool,
     /// bn-6e58: reads hallpass's receipts (the engine's spender, or
     /// hallpass with the environment's state directory offline).
@@ -494,12 +528,12 @@ fn ids(flows: &[LookupFlow]) -> String {
 fn verdict(
     row: &store::SendRef,
     flows: &[LookupFlow],
-    engine_running: bool,
+    engine_running: Option<bool>,
     in_flight: bool,
 ) -> (&'static str, String) {
     let since = |at: Option<i64>| at.map_or_default(time_text);
     let reason = row.reason.as_deref().unwrap_or_default();
-    let ended = if engine_running {
+    let ended = if engine_running == Some(true) {
         "ended the send"
     } else {
         "stopped"
@@ -536,13 +570,28 @@ fn verdict(
                 ids(flows)
             ),
         ),
-        RefState::Recorded | RefState::Dispatching if engine_running && in_flight => (
-            "in-progress",
+        RefState::Recorded | RefState::Dispatching if engine_running.is_none() => (
+            "uncertain",
             format!(
-                "the running engine is sending it now (last recorded: {}); look it up again",
-                row.state.as_str()
+                "last recorded as {} by engine {}; teapot cannot tell whether that engine still runs, so it may be sending it now{}; look it up again",
+                row.state.as_str(),
+                row.engine,
+                if flows.is_empty() {
+                    String::new()
+                } else {
+                    format!("; flow {} of it is stored", ids(flows))
+                }
             ),
         ),
+        RefState::Recorded | RefState::Dispatching if engine_running == Some(true) && in_flight => {
+            (
+                "in-progress",
+                format!(
+                    "the running engine is sending it now (last recorded: {}); look it up again",
+                    row.state.as_str()
+                ),
+            )
+        }
         RefState::Recorded => (
             "uncertain",
             format!(
@@ -583,7 +632,7 @@ fn lookup(
         .map_err(|e| ref_error(&e))?
         .ok_or_else(|| unknown_ref(reference))?;
     let flows = flow_list(conn, &row).map_err(|e| ref_error(&e))?;
-    let engine_running = holder.running.as_deref() == Some(row.engine.as_str());
+    let engine_running = holder.running.is(&row.engine);
     let dial = match row.state {
         RefState::Recorded => "not-started",
         RefState::Refused if row.dispatching_at.is_none() => "not-started",
@@ -970,7 +1019,7 @@ fn accounting(
             unused: None,
         },
     };
-    let loaded = match receipts.load(std::path::Path::new(pass_path)) {
+    let loaded = match receipts.load(std::path::Path::new(pass_path), pass_id) {
         Ok(loaded) if loaded.id() == pass_id => loaded,
         Ok(loaded) => {
             return unreadable(format!(
@@ -983,6 +1032,10 @@ fn accounting(
                 "the pass the send was charged under cannot be read, so its receipts cannot be checked: {e}"
             ));
         }
+    };
+    let pass = LookupPass {
+        path: (loaded.path()).map_or_else(|| pass.path.clone(), |now| now.display().to_string()),
+        ..pass.clone()
     };
     let mut found = Findings::default();
     let mut debits = check_recorded(row, receipts, &loaded, &mut found);
@@ -1031,7 +1084,7 @@ impl Handler<EngineCtx> for RequestsLookup {
         let flying = |engine: &str| is_in_flight(engine, &reference);
         let receipts = ctx.allocator.spender();
         let holder = Holder {
-            running: Some(instance),
+            running: Running::Engine(instance),
             in_flight: &flying,
             receipts: Evidence::new(receipts.as_ref(), ctx.gate.broker()),
         };
@@ -1048,17 +1101,63 @@ impl Handler<Offline> for RequestsLookup {
         // that holds the project now (one starting as this runs) is not
         // known to be in flight, so it reads as uncertain with
         // `engine_running` true.
-        let running = existing(ctx).ok().and_then(|dir| {
-            // An error is not known to be free: an engine may be running
-            // (held with an unreadable record, or a probe error; bn-3t691).
-            EngineLock::holder(&dir.lock_path())
-                .map_or_else(|_| Some(String::new()), |holder| holder.map(|h| h.instance))
-        });
+        let project = existing(ctx).ok();
+        let running = project.as_ref().map_or(Running::No, Running::of);
         let holder = Holder {
             running,
             in_flight: &|_| false,
-            receipts: Evidence::Local(&crate::allocator::HallpassSpender),
+            receipts: Evidence::offline(&crate::allocator::HallpassSpender, project.as_ref()),
         };
         ready(reader(ctx).and_then(|conn| lookup(&conn, &args.reference, &holder)))
+    }
+}
+
+#[cfg(test)]
+mod running_tests {
+    use super::*;
+
+    /// bn-2frw4: a project held with an unreadable record, or with its lock
+    /// file taken away, does not say that the engine of a send stopped.
+    #[test]
+    fn a_held_project_whose_holder_cannot_be_read_is_not_a_stopped_engine() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ProjectDir::new(tmp.path());
+        let lock = dir.acquire("engine-a").expect("acquire");
+        assert_eq!(Running::of(&dir), Running::Engine("engine-a".to_owned()));
+        std::fs::write(dir.lock_path(), b"").expect("clear the record");
+        assert_eq!(Running::of(&dir), Running::Unknown);
+        std::fs::remove_file(dir.lock_path()).expect("take the lock file away");
+        assert_eq!(Running::of(&dir), Running::Unknown);
+        drop(lock);
+        assert_eq!(Running::of(&dir), Running::No);
+
+        assert_eq!(Running::Unknown.is("engine-a"), None);
+        for state in [RefState::Recorded, RefState::Dispatching] {
+            let row = store::SendRef {
+                reference: "order-7".to_owned(),
+                run: None,
+                state,
+                engine: "engine-a".to_owned(),
+                recorded_at: 0,
+                dispatching_at: None,
+                ended_at: None,
+                units_admitted: 1,
+                units_used: None,
+                reason: None,
+                hops: Vec::new(),
+                accounting: None,
+                charges: Vec::new(),
+            };
+            let (word, message) = verdict(&row, &[], None, false);
+            assert_eq!(word, "uncertain");
+            assert!(
+                message.contains("cannot tell whether that engine still runs")
+                    && !message.contains("stopped")
+                    && !message.contains("never admitted"),
+                "{message}"
+            );
+            let (_, stopped) = verdict(&row, &[], Some(false), false);
+            assert!(stopped.contains("which stopped before"), "{stopped}");
+        }
     }
 }

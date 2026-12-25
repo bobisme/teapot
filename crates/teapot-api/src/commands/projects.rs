@@ -97,7 +97,8 @@ pub struct ProjectEntry {
     pub path: String,
     /// True for the project this command found for the current directory.
     pub current: bool,
-    /// Why the id is missing, when it is.
+    /// Why the id is missing, when it is, or, for the current project, what
+    /// holds it when no engine of it answers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
 }

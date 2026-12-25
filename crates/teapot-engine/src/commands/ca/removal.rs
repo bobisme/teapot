@@ -90,9 +90,16 @@ fn nss_remove(db: Literal, nick: &str, root: &Root) -> String {
 }
 
 /// Removes each of `files` only when it holds exactly this root, and says
-/// whether the file is gone afterwards. The check and the delete run in one
-/// root shell (`sudo sh -c`), which reads the file by full SHA-256 and deletes
-/// it only on a match, so nothing can change the file between the two.
+/// whether the file is gone afterwards. One root shell (`sudo sh -c`) reads
+/// the file by full SHA-256; on a match it moves the file aside in its
+/// directory, reads what it moved, and deletes that only when it matches too.
+/// It says `DELETED` only when that file is gone, and names every file that a
+/// step that failed leaves behind (review cr-1novcc, th-zltdu4): Debian's tool
+/// reads only `*.crt`, but p11-kit reads any file in its anchor directory. So
+/// a file another program puts at the name meanwhile is never deleted: when it
+/// was the one moved it gets its name back, or, when that is taken again,
+/// stays aside and is named (bn-1k1oh). `-T`: neither name is ever a directory to move
+/// into, so a link put at one cannot send the file elsewhere as root.
 pub(super) fn remove_files(files: &[String], root: &Root) -> String {
     let list = files
         .iter()
@@ -101,10 +108,24 @@ pub(super) fn remove_files(files: &[String], root: &Root) -> String {
         .join(" ");
     let c = &root.sha256;
     let script = teapot_api::shell::word(&format!(
-        "{FILE_FN}; st=\"$(teapot_file_fp \"$1\")\"; if [ \"$st\" = 'PRESENT:{c}' ]; then rm -f -- \"$1\"; echo DELETED; else echo \"$st\"; fi"
+        "{FILE_FN}; teapot_gone() {{ rm -f -- \"$1\" && [ ! -e \"$1\" ] && [ ! -L \"$1\" ]; }}; \
+         st=\"$(teapot_file_fp \"$1\")\"; [ \"$st\" = 'PRESENT:{c}' ] || {{ echo \"$st\"; exit; }}; \
+         trap '' HUP INT TERM; \
+         t=\"$(mktemp \"$(dirname -- \"$1\")/.teapot-removal.XXXXXX\")\" && [ -n \"$t\" ] || {{ echo \"UNKNOWN:mktemp failed${{t:+ and may have left $t}}\"; exit; }}; \
+         mv -fT -- \"$1\" \"$t\" || {{ \
+         if [ -s \"$t\" ]; then echo \"UNKNOWN:mv failed, and what it moved is kept as $t\"; \
+         elif teapot_gone \"$t\"; then echo 'UNKNOWN:the file could not be moved aside'; \
+         else echo \"UNKNOWN:the file could not be moved aside, and an empty file is left as $t\"; fi; exit; }}; \
+         if [ \"$(teapot_file_fp \"$t\")\" = 'PRESENT:{c}' ]; then \
+         if teapot_gone \"$t\"; then echo DELETED; \
+         else echo \"UNKNOWN:it could not be deleted and is now $t, where it may still be trusted\"; fi; \
+         elif ln -T -- \"$t\" \"$1\" 2>/dev/null; then \
+         if teapot_gone \"$t\"; then echo 'UNKNOWN:the file changed meanwhile and was left'; \
+         else echo \"UNKNOWN:the file changed meanwhile and was left, and a second name of it is left as $t\"; fi; \
+         else echo \"UNKNOWN:the file changed meanwhile and is kept as $t\"; fi"
     ));
     format!(
-        "for f in {list}; do if [ ! -e \"$f\" ]; then echo \"not present: $f\"; continue; fi; out=\"$(sudo sh -c {script} sh \"$f\")\"; case \"$out\" in DELETED) if [ -e \"$f\" ]; then echo \"FAILED, STILL PRESENT: $f\"; else echo \"removed file: $f\"; fi;; PRESENT:*) echo \"skipped, holds another certificate: $f\";; *) echo \"UNKNOWN: $f ($out)\";; esac; done"
+        "for f in {list}; do if [ ! -e \"$f\" ]; then echo \"not present: $f\"; continue; fi; out=\"$(sudo sh -c {script} sh \"$f\")\"; case \"$out\" in DELETED) if [ -e \"$f\" ] || [ -L \"$f\" ]; then echo \"FAILED, STILL PRESENT: $f\"; else echo \"removed file: $f\"; fi;; PRESENT:*) echo \"skipped, holds another certificate: $f\";; *) echo \"UNKNOWN: $f ($out)\";; esac; done"
     )
 }
 

@@ -38,7 +38,7 @@ use std::io::{self, Write as _};
 use std::os::unix::fs::{
     DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
 };
-use std::os::unix::io::AsRawFd as _;
+use std::os::unix::io::{AsRawFd as _, BorrowedFd};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -222,6 +222,29 @@ impl ProjectDir {
             return Err(held());
         }
         Ok(lock.with_locked_root(Arc::new(root)))
+    }
+
+    /// [`ProjectDir::lock_offline`] of the directories that are open as `root`
+    /// and `store`, whatever this project's path names by now: both locks, the
+    /// lock file's and the project directory's, are taken through these
+    /// handles, so they are the ones an engine in these very directories holds
+    /// (review cr-1novcc, th-2zyfay). Errors name this project's path.
+    ///
+    /// # Errors
+    ///
+    /// As [`ProjectDir::lock_offline`].
+    pub fn lock_offline_held(
+        &self,
+        root: BorrowedFd<'_>,
+        store: BorrowedFd<'_>,
+        who: &str,
+    ) -> Result<EngineLock, LockError> {
+        let by_handle = |fd: BorrowedFd<'_>| format!("/proc/self/fd/{}", fd.as_raw_fd()).into();
+        let held = Self {
+            root: by_handle(root),
+            store: by_handle(store),
+        };
+        (held.lock_offline(who)).map_err(|e| e.named(self.lock_path()))
     }
 
     /// Refuses a project directory that something holds, before anything is

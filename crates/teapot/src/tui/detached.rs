@@ -11,7 +11,6 @@ use teapot_engine::commands::proxy::{self, DetachedEngine, find_engine, find_eng
 use teapot_engine::enforce::launcher::{
     PASS_ACCOUNTING_UNSUPPORTED, PASS_NOT_ENFORCEABLE, no_enforce_command,
 };
-use teapot_store::lock::EngineLock;
 use teapot_store::project::ProjectDir;
 use teapot_tui::app::attach::Endpoint;
 
@@ -51,15 +50,17 @@ impl Reached {
         let Some(launcher) = self.reaper.as_ref().filter(|_| self.owned) else {
             return error;
         };
-        if let Ok(Some(holder)) = EngineLock::holder(&self.dir.lock_path())
+        // As `teapot proxy stop` looks for it: also without its lock file.
+        let config = DiscoveryConfig::default();
+        if let Ok(Some(holder)) = proxy::project_holder(&self.dir, &self.env, &config, None)
             && holder.instance == self.endpoint.instance
         {
             return error.with_note(
                 "the engine this TUI started was left running: attach to it with teapot, or stop it with teapot proxy stop",
             );
         }
-        // The lock file may be gone or replaced while the engine runs on
-        // (th-120416): only the end of its process shows that it is gone. An
+        // Its lock file and its socket, or the project ID, may be gone while
+        // it runs on: only the end of its process shows that it is gone. An
         // engine that is stopping frees its lock just before that.
         match launcher.ended(deadline_after(Duration::from_secs(1))) {
             Some(Ok(())) => error,
@@ -70,7 +71,7 @@ impl Reached {
                 let pid = launcher.pid();
                 error
                     .with_note(&format!(
-                        "the engine this TUI started may still run, and teapot proxy stop may not find it: its launcher is process {pid}; before you stop that process, check by its start time and command that it is still this teapot"
+                        "the engine this TUI started may still run, but nothing answers for it, so teapot proxy stop cannot stop it: its launcher is process {pid}; before you stop that process, check by its start time and command that it is still this teapot"
                     ))
                     .with_fix(CommandLine::with_classed(
                         "ps -o pid,lstart,args -p {}",
@@ -231,6 +232,7 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use teapot_core::child::{DETACHED_ENV, INSTANCE_ENV};
+    use teapot_store::lock::EngineLock;
     use teapot_tui::app::attach::Endpoint;
 
     fn project(tmp: &Path) -> (ProjectDir, Env) {
@@ -547,17 +549,24 @@ mod tests {
         assert_eq!(error.message(), "no client ID");
     }
 
-    /// bn-1t75w (th-120416): without its lock file the engine looks gone, and
-    /// `teapot proxy stop` does not find it. It is said to be gone only when
-    /// its process has ended; until then the error names its launcher, and its fix
-    /// only looks at that process (th-1gsftv).
+    /// bn-1t75w (th-120416), bn-37n0h: without its lock file the engine is
+    /// found by its socket. Without that too it looks gone, and `teapot proxy
+    /// stop` does not find it. It is said to be gone only when its process has
+    /// ended; until then the error names its launcher, and its fix only looks
+    /// at that process (th-1gsftv).
     #[test]
-    fn a_failed_attach_names_the_process_when_the_lock_file_is_gone() {
+    fn a_failed_attach_names_the_process_when_the_engine_cannot_be_found() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut reached = start_own(tmp.path()).expect("the engine is up");
         std::fs::remove_file(reached.dir.lock_path()).expect("the lock file");
         let refused = || CommandError::system("attach-failed", "no client ID");
         let error = reached.attach_failed(refused());
+        assert!(error.message().contains("left running"), "{error}");
+        let socket = reached.endpoint.socket.clone();
+        let aside = socket.with_extension("aside");
+        std::fs::rename(&socket, &aside).expect("the socket");
+        let error = reached.attach_failed(refused());
+        std::fs::rename(&aside, &socket).expect("the socket");
         assert!(runs(&reached), "stopped: {error}");
         assert!(error.message().contains("may still run"), "{error}");
         let pid = reached.reaper.as_ref().expect("owned").pid();

@@ -31,6 +31,7 @@ use std::future::{Future, ready};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use teapot_api::registry::{ArgClass, CommandLine};
+use teapot_api::socket::discovery::DiscoveryConfig;
 
 use teapot_api::commands::projects::{
     ProjectBackup, ProjectEntry, ProjectInfo, ProjectInit, ProjectRemoved, ProjectsBackup,
@@ -53,6 +54,7 @@ use teapot_store::schema;
 use teapot_store::verify::{self, VerifyError, VerifyOptions};
 
 use super::Offline;
+use crate::browser::profile::HeldDir;
 use crate::engine::EngineCtx;
 
 /// The most projects `projects list` reads: a user's data directory is not
@@ -361,13 +363,40 @@ fn entry(dir: &ProjectDir, current: bool) -> ProjectEntry {
     }
 }
 
+/// What holds `dir`, when something does and no engine of it answers.
+fn unreached(dir: &ProjectDir) -> Option<String> {
+    let config = DiscoveryConfig {
+        start_grace: std::time::Duration::ZERO,
+        ..DiscoveryConfig::default()
+    };
+    let why = match super::proxy::project_holder(dir, &process_env(), &config, None) {
+        Ok(None) => return None,
+        Ok(Some(holder)) => match super::proxy::busy_with(dir, &holder) {
+            Some(why) => why,
+            None => {
+                return Some(format!(
+                    "an engine (pid {}, instance {}) holds this project, but it does not answer",
+                    holder.pid, holder.instance
+                ));
+            }
+        },
+        Err(why) => why,
+    };
+    Some(why.message().to_owned())
+}
+
 fn list(ctx: &impl ProjectCtx) -> Result<Reply<Vec<ProjectEntry>>, CommandError> {
     let current = located(ctx)?.dir;
     let current_path =
         fs::canonicalize(current.root()).unwrap_or_else(|_| current.root().to_owned());
     let mut entries = Vec::new();
-    if current.exists() {
-        entries.push(entry(&current, true));
+    // A held directory is a project whose store went away under its engine.
+    if current.exists() || current.root_held().unwrap_or(false) {
+        let mut entry = entry(&current, true);
+        if !ctx.engine_running() {
+            entry.problem = unreached(&current).or(entry.problem);
+        }
+        entries.push(entry);
     }
     if let Ok(data) = dirs::data_dir(&process_env()) {
         let projects = project_children(&data.join("projects"));
@@ -555,6 +584,14 @@ fn show(ctx: &impl ProjectCtx) -> Result<Reply<ProjectInfo>, CommandError> {
 
 // ---- remove -------------------------------------------------------------------
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once in [`remove`] when the store is open and checked, before its
+    /// locks are taken (th-2zyfay: the swap tests).
+    static AFTER_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn remove(
     ctx: &impl ProjectCtx,
     args: &ProjectsRemoveArgs,
@@ -570,15 +607,30 @@ fn remove(
             format!("{} is not a directory; not removing it", store.display()),
         ));
     }
-    if meta.uid() != rustix::process::getuid().as_raw() {
-        return Err(CommandError::refused(
+    let failed = |e: std::io::Error| {
+        CommandError::system("remove-failed", format!("{}: {e}", store.display()))
+    };
+    let owned_by = |owner: u32| {
+        if owner == rustix::process::getuid().as_raw() {
+            return Ok(());
+        }
+        Err(CommandError::refused(
             "project-not-owned",
             format!(
                 "{} belongs to another user; not removing it",
                 store.display()
             ),
-        ));
-    }
+        ))
+    };
+    owned_by(meta.uid())?;
+    let held = HeldDir::open(store).map_err(failed)?;
+    owned_by(held.owner().map_err(failed)?)?;
+    #[cfg(test)]
+    AFTER_OPEN.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook();
+        }
+    });
     let id = read_id_and_version(&dir).ok().and_then(|(id, _)| id);
     let result = ProjectRemoved {
         path: text(dir.root()),
@@ -597,9 +649,17 @@ fn remove(
         }));
     }
     // Held while the directory goes, so no engine can start in it meanwhile.
-    let _lock = dir.lock_offline("remove").map_err(|e| lock_error(&e))?;
-    fs::remove_dir_all(store)
-        .map_err(|e| CommandError::system("remove-failed", format!("{}: {e}", store.display())))?;
+    // Both locks are reached through the held directories: the path may name
+    // another project by now, whose locks say nothing of this one.
+    let (root, held_store) = held.handles();
+    let _lock = (dir.lock_offline_held(root, held_store, "remove")).map_err(|e| lock_error(&e))?;
+    // And the project that was asked for is this one.
+    if !held.in_place(store).map_err(failed)? {
+        return Err(failed(std::io::Error::other(
+            "another directory came in its place; not removing it",
+        )));
+    }
+    held.remove().map_err(failed)?;
     Ok(Reply::new(result).next("teapot projects init"))
 }
 
@@ -1164,6 +1224,81 @@ pub(crate) mod tests {
         assert_eq!(done.value["dry_run"], false);
         assert!(!dir.join(".teapot").exists());
         assert!(dir.exists(), "the directory itself stays");
+    }
+
+    /// Every file below `dir`, with its length (the lock file's aside).
+    fn files(dir: &Path) -> Vec<(PathBuf, u64)> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(dir)
+            .expect("a directory")
+            .map(|e| e.expect("entry"))
+        {
+            let path = entry.path();
+            if entry.file_type().expect("type").is_dir() {
+                found.extend(files(&path));
+            } else if path.file_name().is_some_and(|name| name != "lock") {
+                found.push((path, entry.metadata().expect("metadata").len()));
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// Review cr-1novcc, th-2zyfay: another project comes to the path once the
+    /// store is open, by a rename of the root or by a link above it. With an
+    /// engine in the open one its own lock refuses the removal, not the lock
+    /// at the path; with none, the path does. Neither store loses a file.
+    #[test]
+    fn remove_takes_the_locks_of_the_store_it_opened_not_of_one_at_its_path() {
+        for (by_link, engine) in [(false, true), (true, true), (false, false), (true, false)] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let at = |name: &str| tmp.path().join(name);
+            for place in ["one", "two"] {
+                fs::create_dir(at(place)).expect("directory");
+                init(&at(place).join("acme"));
+            }
+            std::os::unix::fs::symlink(at("one"), at("link")).expect("link");
+            let (asked, opened, other) = if by_link {
+                (at("link/acme"), at("one/acme"), at("two/acme"))
+            } else {
+                (at("one/acme"), at("one/old"), at("one/acme"))
+            };
+            let before = [files(&at("one/acme")).len(), files(&at("two/acme")).len()];
+            let running = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let (slot, engine_in) = (std::rc::Rc::clone(&running), opened.clone());
+            let base = tmp.path().to_owned();
+            AFTER_OPEN.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    if by_link {
+                        fs::remove_file(base.join("link")).expect("unlink");
+                        std::os::unix::fs::symlink(base.join("two"), base.join("link"))
+                            .expect("link");
+                    } else {
+                        fs::rename(base.join("one/acme"), base.join("one/old")).expect("rename");
+                        fs::rename(base.join("two/acme"), base.join("one/acme")).expect("rename");
+                    }
+                    if engine {
+                        let held = ProjectDir::new(&engine_in).acquire("engine-a");
+                        *slot.borrow_mut() = Some(held.expect("the engine starts"));
+                    }
+                }));
+            });
+            let error = call_with(&asked, "projects.remove", json!({}), Confirmation::Yes)
+                .expect_err("another project is at the path");
+            let case = format!("link: {by_link}, engine: {engine}: {error}");
+            if engine {
+                assert_eq!(error.reason(), "engine-running", "{case}");
+                assert!(error.message().contains("engine-a"), "{case}");
+                // skip-guard: text the error must not hold, no host path
+                assert!(!error.message().contains("/proc/"), "{case}");
+            } else {
+                assert_eq!(error.reason(), "remove-failed", "{case}");
+            }
+            let after = [files(&opened).len(), files(&other).len()];
+            assert_eq!(before, after, "{case}");
+            assert!(ProjectDir::new(&opened).exists() && ProjectDir::new(&other).exists());
+            drop(running.borrow_mut().take());
+        }
     }
 
     #[test]

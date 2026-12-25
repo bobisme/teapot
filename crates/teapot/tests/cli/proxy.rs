@@ -1751,6 +1751,24 @@ fn changes_reach_an_engine_without_its_lock_file() {
 /// bn-292ew: `doctor` prints its whole report, with the failed `engine`
 /// check, for a project it cannot reach the holder of.
 fn doctor_reports_the_holder(world: &World) {
+    // bn-37n0h: `projects list` only reads too, and marks this project, also
+    // when its store is gone.
+    let (exit, listed) = world.json(&["projects", "list"]);
+    assert_eq!(exit, 0, "{listed:#}");
+    let entries = listed["projects"].as_array().expect("projects");
+    let current = (entries.iter()).find(|e| e["current"] == true);
+    let current = current.unwrap_or_else(|| panic!("the current project: {listed:#}"));
+    assert_eq!(
+        current["id"].is_string(),
+        world.dir().exists(),
+        "{current:#}"
+    );
+    let problem = current["problem"].as_str().expect("a problem");
+    assert!(
+        problem.contains("something holds this project"),
+        "{problem}"
+    );
+
     let out = world.run(&["doctor", "--json"]);
     assert_eq!(code(&out), 3, "{}{}", stdout(&out), stderr(&out));
     let report: Value = serde_json::from_str(stdout(&out).trim()).expect("JSON");
@@ -1764,6 +1782,34 @@ fn doctor_reports_the_holder(world: &World) {
         engine.to_string().contains("something holds this project"),
         "{engine:#}"
     );
+}
+
+/// Review cr-1novcc, th-g20uao: with its lock file whole and only its control
+/// socket gone, the engine that holds the project is named in the list.
+#[test]
+fn projects_list_names_an_engine_that_cannot_be_reached() {
+    let world = World::new();
+    let engine = world.start_detached(&[]);
+    let socket = PathBuf::from(engine["control_socket"].as_str().expect("socket"));
+    let aside = world.root().join("aside");
+    fs::rename(&socket, &aside).expect("the socket");
+    let (exit, listed) = world.json(&["projects", "list"]);
+    fs::rename(&aside, &socket).expect("the socket");
+    assert_eq!(exit, 0, "{listed:#}");
+    let entries = listed["projects"].as_array().expect("projects");
+    let current = (entries.iter()).find(|e| e["current"] == true);
+    let problem = current.and_then(|e| e["problem"].as_str());
+    let problem = problem.unwrap_or_else(|| panic!("a problem: {listed:#}"));
+    let pid = engine["pid"].as_u64().expect("pid");
+    assert!(problem.contains(&format!("pid {pid}")), "{problem}");
+    assert!(problem.contains("does not answer"), "{problem}");
+    let (_, listed) = world.json(&["projects", "list"]);
+    assert!(
+        !listed.to_string().contains("does not answer"),
+        "{listed:#}"
+    );
+    assert_eq!(world.stop()["instance"], engine["instance"]);
+    world.assert_no_leftovers();
 }
 
 /// bn-292ew (review cr-3ru8im, th-1kbpn6): while a command writes with no
@@ -1967,6 +2013,8 @@ fn an_unreadable_project_directory_is_not_a_free_one() {
             error["error"]["reason"], "lock-unreadable",
             "{args:?}: {error:#}"
         );
+        let fix = error["error"]["fix"].as_str().expect("a fix");
+        assert!(fix.starts_with("check the permissions of /"), "{fix}");
     }
     assert!(world.dir().exists(), "the live store was removed");
     assert_eq!(world.stop()["instance"], engine["instance"]);

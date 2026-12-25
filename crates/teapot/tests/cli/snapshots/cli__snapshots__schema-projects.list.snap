@@ -222,7 +222,7 @@ expression: pretty(schema)
             "type": "string"
           },
           "problem": {
-            "description": "Why the id is missing, when it is.",
+            "description": "Why the id is missing, when it is, or, for the current project, what\nholds it when no engine of it answers.",
             "type": [
               "string",
               "null"
