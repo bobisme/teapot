@@ -94,7 +94,8 @@ use crate::replay::hold::{self, Phase, Rendezvous};
 use crate::replay::send::H2Race;
 use crate::replay::{Outcome, SendError};
 use crate::sessions::{
-    CheckedSend, SendOptions, SessionRequest, SessionSend, SessionSendError, SessionSent,
+    CheckedSend, Refusable, SendOptions, SessionRequest, SessionSend, SessionSendError,
+    SessionSent, note_refusal, refused_example,
 };
 use crate::stop::WorkKind;
 use crate::upstream::dial::Dial;
@@ -675,6 +676,8 @@ async fn race_with_reserved<R: Resolve + 'static, D: Dial>(
         );
     }
     let mut units = units.expect("every race unit source is resolved before dial");
+    // bn-228o: a raced send has no job of its own to record a refusal in.
+    let refusable: Vec<Refusable> = checked.iter().map(|c| refused_example(c.send())).collect();
     // Connect, stage, release. HTTP/1 has N connections and one rendezvous;
     // HTTP/2 has N slots coordinated onto one fresh connection whose encoded
     // END_STREAM frames share one write.
@@ -688,6 +691,7 @@ async fn race_with_reserved<R: Resolve + 'static, D: Dial>(
         }
         drop(units);
         let outputs = together_h2(cx, runs, &group).await;
+        note_refusals(job, refusable, &outputs);
         relayed_during = lane.relayed_seen().saturating_sub(relayed_before);
         settle_h2(job, &first, &group, admissions, outputs, relayed_during, n)
     } else {
@@ -699,6 +703,7 @@ async fn race_with_reserved<R: Resolve + 'static, D: Dial>(
         }
         drop(units);
         let outputs = together(cx, runs, &rendezvous).await;
+        note_refusals(job, refusable, &outputs);
         relayed_during = lane.relayed_seen().saturating_sub(relayed_before);
         settle(
             job,
@@ -727,6 +732,19 @@ pub(crate) const fn release_may_have_left(released: usize, ambiguous: usize) -> 
 
 /// One request's run: its exchange, in a rendezvous.
 type Run<'a> = Pin<Box<dyn Future<Output = Result<SessionSent, SessionSendError>> + Send + 'a>>;
+
+/// Keeps what the selected backend refused in the job's record.
+fn note_refusals(
+    job: &JobRef,
+    refusable: Vec<Refusable>,
+    outputs: &[Result<SessionSent, SessionSendError>],
+) {
+    for (refusable, output) in refusable.into_iter().zip(outputs) {
+        if let Err(SessionSendError::Send(error)) = output {
+            note_refusal(job, refusable, error);
+        }
+    }
+}
 
 /// Sets what makes a request a race's and checks it (module docs, step 2).
 fn check_all<R: Resolve + 'static, D: Dial>(

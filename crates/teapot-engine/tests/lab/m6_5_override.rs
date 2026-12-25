@@ -212,7 +212,10 @@ type Sender = SessionSend<ScriptedResolver, TcpDialer>;
 const SMALL_BODY_LIMIT: u64 = 4;
 
 fn assert_override_refusal(error: &SendError) {
-    let SendError::BackendRefused { code, message, fix } = error else {
+    let SendError::BackendRefused {
+        code, message, fix, ..
+    } = error
+    else {
         panic!("not a backend refusal: {error:?}");
     };
     assert_eq!(*code, "backend-refused");

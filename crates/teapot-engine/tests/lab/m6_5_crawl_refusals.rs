@@ -510,7 +510,11 @@ fn the_retry_after_a_switch_is_refused_and_recorded_with_the_clear_command() {
     assert_eq!(group.host, HOST);
     assert_eq!(group.count, 1);
     assert_eq!(group.examples[0].method, "GET");
-    for needle in ["must not contain a backslash", "nothing was sent", CLEAR] {
+    for needle in [
+        "it cannot send a backslash in a URL",
+        "nothing was sent",
+        CLEAR,
+    ] {
         assert!(
             group.message.contains(needle),
             "{needle:?} in {}",

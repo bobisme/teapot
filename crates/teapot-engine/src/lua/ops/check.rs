@@ -108,6 +108,7 @@ use crate::replay::{Message, Outcome, Send, SendError};
 use crate::scan::timing::{self, Interrupted, Measurement, Outcome as TimingOutcome, Probe};
 use crate::sessions::{SendOptions, SessionRequest, SessionSend, SessionSendError};
 use crate::stop::{StopReason, WorkKind};
+use crate::upstream::connector::RefusedFor;
 use crate::upstream::dial::Dial;
 use crate::upstream::resolve::Resolve;
 
@@ -621,6 +622,9 @@ pub struct ActiveOutcome {
     /// bn-3m6r: a send of the run was skipped because the job found the
     /// target down (`host-unreachable`): the run did not test the endpoint.
     pub target_down: bool,
+    /// bn-2dm1e: why the selected upstream backend refused requests of the
+    /// run, each reason once: the check did not see all it asked for.
+    pub backend_refused: Vec<RefusedFor>,
     /// bn-3bhm: read-back pages admitted (`ctx:readback`).
     pub readbacks: u32,
     /// bn-3bhm: read-back pages known and not read: a run with any is not
@@ -714,6 +718,8 @@ struct RunState {
     ended: Option<JobEnded>,
     /// bn-3m6r: a send was skipped as `host-unreachable`.
     target_down: bool,
+    /// bn-2dm1e: why the selected upstream backend refused sends.
+    backend_refused: Vec<RefusedFor>,
     /// bn-bgg0: `ctx:timing` probes admitted (against `TIMING_PROBES`).
     timing: u32,
     /// bn-2evr: the last `not-in-check` the run was answered with.
@@ -745,6 +751,19 @@ struct Carried {
 }
 
 impl RunState {
+    /// A send that was refused after its admission; bn-2dm1e: and why, when the
+    /// selected backend did it.
+    fn refused_send(&mut self, error: &SessionSendError) {
+        self.refused += 1;
+        let Some(why) = error.backend_refusal() else {
+            return;
+        };
+        match self.backend_refused.iter_mut().find(|seen| seen.same(why)) {
+            Some(seen) => seen.join(why),
+            None => self.backend_refused.push(why.clone()),
+        }
+    }
+
     fn own(&mut self, flow: Option<FlowId>) {
         if let Some(flow) = flow
             && self.own.len() < MAX_OWN_FLOWS
@@ -928,6 +947,7 @@ pub async fn run_active(cx: &Cx, engine: &EngineCtx, run: ActiveRun) -> ActiveOu
         findings: std::mem::take(&mut st.findings),
         ended: st.ended.take(),
         target_down: st.target_down,
+        backend_refused: std::mem::take(&mut st.backend_refused),
         readbacks: st.readbacks,
         unread: st.unread,
         unread_reasons: std::mem::take(&mut st.unread_reasons),
@@ -1930,7 +1950,7 @@ async fn send_message(
             let e = CommandError::from(&error);
             let what = format!("check {}", run.check.id);
             admission.refused(e.reason(), &what);
-            state(call).refused += 1;
+            state(call).refused_send(&error);
             if cut_before_writing(&error) {
                 // bn-tte3: a timing probe whose deadline came before its
                 // request was written (a wait for the session's CSRF turn,

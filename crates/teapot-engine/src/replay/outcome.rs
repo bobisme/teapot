@@ -32,7 +32,7 @@ use crate::gate::refusal::Refusal;
 use crate::gate::window::Refused;
 use crate::relay::loop_guard::LOOP_DETECTED;
 use crate::stop::Interruption;
-use crate::upstream::connector::{ConnectError, ConnectErrorKind};
+use crate::upstream::connector::{ConnectError, ConnectErrorKind, NOT_PART, RefusedFor};
 use crate::upstream::egress::EGRESS_BLOCKED;
 
 /// The tag on a flow whose request was written or may have been emitted but
@@ -370,6 +370,8 @@ pub enum SendError {
         /// `teapot upstream override clear HOST` for a runtime override,
         /// `teapot upstream backend unset KEY` for a config entry.
         fix: Option<CommandLine>,
+        /// bn-2dm1e: why, as a report groups it.
+        why: Box<RefusedFor>,
     },
     /// The connection could not be made (nothing refused it: unreachable,
     /// unresolved, timed out, TLS failed). Nothing was written.
@@ -389,6 +391,8 @@ pub(crate) struct BackendRefusal {
     pub fix: Option<CommandLine>,
     /// The client's: only why, in fixed words.
     pub client: &'static str,
+    /// bn-2dm1e: why, as a report groups it.
+    pub why: RefusedFor,
 }
 
 impl BackendRefusal {
@@ -398,10 +402,13 @@ impl BackendRefusal {
     /// A job's client may be a hostile page, so its text is
     /// [`RefusalReason::client`](crate::upstream::connector::RefusalReason).
     pub(crate) fn of(kind: &ConnectErrorKind) -> Option<Self> {
+        let mut why = None;
         let (code, route, client) = match kind {
             ConnectErrorKind::BackendRefused { reason, route } => {
+                why = Some(RefusedFor::of(route.backend, reason));
                 (BACKEND_REFUSED, route, reason.client())
             }
+            ConnectErrorKind::BackendUnavailable(_, route) => (BACKEND_REFUSED, route, NOT_PART),
             ConnectErrorKind::NativeRequired { route, .. } => (
                 "native-required",
                 route,
@@ -414,6 +421,7 @@ impl BackendRefusal {
             message: crate::text::display_safe(&kind.to_string()).into_owned(),
             fix: route.recovery_line(),
             client,
+            why: why.unwrap_or_else(|| RefusedFor::new(route.backend, client)),
         })
     }
 }
@@ -431,6 +439,14 @@ impl SendError {
     /// (exit 2).
     pub(super) fn connect(error: &ConnectError) -> Self {
         let message = crate::text::display_safe(&error.to_string()).into_owned();
+        if let Some(refusal) = BackendRefusal::of(&error.kind) {
+            return Self::BackendRefused {
+                code: refusal.code,
+                message,
+                fix: refusal.fix,
+                why: Box::new(refusal.why),
+            };
+        }
         match &error.kind {
             ConnectErrorKind::OutOfScope(refusal) => Self::Gate(refusal.clone()),
             // bn-24i0: a refused upstream proxy address is a refusal too.
@@ -441,16 +457,6 @@ impl SendError {
                     .map_or(ADDRESS_REFUSED, |(code, _)| static_code(code));
                 Self::AddressRefused { code, message }
             }
-            ConnectErrorKind::NativeRequired { route, .. } => Self::BackendRefused {
-                code: "native-required",
-                message,
-                fix: route.recovery_line(),
-            },
-            ConnectErrorKind::BackendRefused { route, .. } => Self::BackendRefused {
-                code: BACKEND_REFUSED,
-                message,
-                fix: route.recovery_line(),
-            },
             ConnectErrorKind::EgressBlocked { .. } => Self::AddressRefused {
                 code: EGRESS_BLOCKED,
                 message,
@@ -554,7 +560,9 @@ impl From<&SendError> for CommandError {
             SendError::AddressRefused { code, message } => {
                 Self::refused(code, message.clone()).with_fix("teapot pass show")
             }
-            SendError::BackendRefused { code, message, fix } => {
+            SendError::BackendRefused {
+                code, message, fix, ..
+            } => {
                 let refused = Self::refused(code, message.clone());
                 match fix {
                     Some(fix) => refused.with_fix(fix.clone()),

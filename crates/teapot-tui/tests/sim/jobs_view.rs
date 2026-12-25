@@ -442,6 +442,7 @@ fn fuzz_report(job: u64, state: &str, rows: u64, matched: u64) -> FuzzReport {
         matched,
         different: 2,
         refused: 0,
+        backend_refused: Vec::new(),
         unknown: 0,
         skipped: 0,
         statuses: vec![
@@ -517,6 +518,8 @@ fn scan_report(job: u64) -> ScanReport {
             endpoints_done: 2,
             endpoints_blocked: 1,
             endpoints_unreachable: 0,
+            endpoints_refused: 0,
+            endpoints_partly_refused: 0,
             work_ran: 17,
             work_skipped: vec![ReasonCount {
                 reason: "silent".to_owned(),
@@ -549,6 +552,10 @@ fn scan_report(job: u64) -> ScanReport {
             count: 3,
         }],
         refused_total: 3,
+        backend_refused: Vec::new(),
+        refused_hosts: Vec::new(),
+        not_tested: Vec::new(),
+        refused_hosts_omitted: 0,
         blocked_hosts: vec!["cdn.shop.test".to_owned()],
         challenged_not_cleared: Vec::new(),
         identity_refused: Vec::new(),
@@ -700,6 +707,7 @@ fn race_reply(job: u64) -> FlowRaced {
             },
         ],
         finding: None,
+        backend_refused: Vec::new(),
         summary: "20 requests, 17 x 409, 3 x 200: 3 successes".to_owned(),
     }
 }

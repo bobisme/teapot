@@ -7,8 +7,9 @@
 //! Upstream, the transport speaks HTTP/2 or HTTP/1.1 as the server's ALPN
 //! choice says (bn-2xtfq); the synthetic exchange is HTTP/1 either way.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::io;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -484,7 +485,15 @@ impl<S> Backend<S> for ImpersonateBackend {
                 // host, a header the backend cannot rebuild), so a refusal
                 // says what it is about.
                 Err(why) => {
-                    return Err(checked.refused(cx, invalid_scope(&why)));
+                    let chars = unsendable_chars(&scope);
+                    let reason = if scope.tls_server_name.parse::<IpAddr>().is_ok() {
+                        ADDRESS_HOST.into()
+                    } else if chars.is_empty() {
+                        invalid_scope(&why)
+                    } else {
+                        RefusalReason::url(&chars)
+                    };
+                    return Err(checked.refused(cx, reason));
                 }
             };
             // bn-2xtfq: the profile's ALPN (h2 first) where the Host field
@@ -555,6 +564,43 @@ const NO_PROFILE: &str = "User-Agent or client hints name an unavailable browser
 /// What it is told when they contradict each other or cannot be read.
 const UNFIT_HEADERS: &str =
     "User-Agent and client hints do not fit together or name no usable version";
+
+/// bn-2dm1e: the characters of a refused request's path and query that the
+/// backend's own check does not take, each asked alone. Empty when the request
+/// is refused for something else (its host, a header, the target's form).
+fn unsendable_chars(scope: &RequestScope) -> BTreeSet<char> {
+    let gate = AuthorizationGate::new();
+    let refuses = |target: String| {
+        let scope = RequestScope {
+            path_and_query: target,
+            ..scope.clone()
+        };
+        gate.authorize_for(Duration::ZERO, &scope).is_err()
+    };
+    if refuses("/".to_owned()) {
+        return BTreeSet::new();
+    }
+    let (path, query) = scope
+        .path_and_query
+        .split_once('?')
+        .unwrap_or((&scope.path_and_query, ""));
+    let mut found = BTreeSet::new();
+    for (part, before) in [(path, "/"), (query, "/?")] {
+        let chars: BTreeSet<char> = part
+            .chars()
+            .filter(|c| !c.is_ascii_alphanumeric() && *c != '/')
+            .collect();
+        found.extend(
+            chars
+                .into_iter()
+                .filter(|c| refuses(format!("{before}{c}"))),
+        );
+    }
+    found
+}
+
+/// What anyone is told of a host that is an address.
+const ADDRESS_HOST: &str = "it needs a host name, and the host is an IP address";
 
 fn invalid_scope(why: &str) -> RefusalReason {
     RefusalReason::new(

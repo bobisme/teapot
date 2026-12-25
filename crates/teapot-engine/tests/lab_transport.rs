@@ -99,6 +99,8 @@ mod m7_impersonate_phases;
 mod m7_impersonate_slow_upload;
 // bn-11lrl: a CORS preflight and the request after it reach the server as
 // the client sent them.
+#[path = "lab/backend_refusals.rs"]
+mod backend_refusals;
 #[path = "lab/m7_impersonate_preflight.rs"]
 mod m7_impersonate_preflight;
 #[path = "lab/macros_run.rs"]

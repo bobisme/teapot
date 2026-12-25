@@ -479,8 +479,9 @@ pub struct SessionSent {
 
 /// bn-zpj2: the host, method and URL of a request a job sends, for the
 /// job's record of what its backend refused. The URL is recorded and cut
-/// like every refused request the job lists.
-fn refused_example(send: &Send) -> (String, crate::jobs::backend_refusals::RefusedExample) {
+/// like every refused request the job lists. A target captured in absolute
+/// form names the host itself, so only its path is taken (bn-228o).
+pub(crate) fn refused_example(send: &Send) -> Refusable {
     use crate::jobs::backend_refusals::{BACKEND_REFUSAL_URL_MAX, RefusedExample};
     let destination = &send.destination;
     let (method, target) = match &send.message {
@@ -489,17 +490,14 @@ fn refused_example(send: &Send) -> (String, crate::jobs::backend_refusals::Refus
             |line| {
                 (
                     String::from_utf8_lossy(line.method.as_bytes()).into_owned(),
-                    String::from_utf8_lossy(line.target.as_bytes()).into_owned(),
+                    crate::scan::readback::origin_form(line.target.as_bytes())
+                        .map_or_default(|path| String::from_utf8_lossy(&path).into_owned()),
                 )
             },
         ),
         Message::Raw(_) => (String::new(), String::new()),
     };
-    let scheme = registry::scheme_word(destination.scheme);
-    let url = format!(
-        "{scheme}://{}:{}{target}",
-        destination.host, destination.port
-    );
+    let url = format!("{}{target}", crate::scan::readback::base(destination));
     (
         destination.host.clone(),
         RefusedExample {
@@ -507,6 +505,24 @@ fn refused_example(send: &Send) -> (String, crate::jobs::backend_refusals::Refus
             url: teapot_core::redact::RecordedText::record_cut(&url, BACKEND_REFUSAL_URL_MAX),
         },
     )
+}
+
+/// The host and the example [`refused_example`] gives.
+pub(crate) type Refusable = (String, crate::jobs::backend_refusals::RefusedExample);
+
+/// Keeps `error` in the job's record when the selected backend refused the
+/// request that `refusable` describes.
+pub(crate) fn note_refusal(
+    job: &crate::jobs::JobRef,
+    (host, example): Refusable,
+    error: &SendError,
+) {
+    if let SendError::BackendRefused {
+        code, message, fix, ..
+    } = error
+    {
+        job.record_backend_refusal(&host, code, example, message, fix.as_ref());
+    }
 }
 
 /// `--times N` through a session: each send gets the jar as it is then.
@@ -664,6 +680,16 @@ impl SessionSendError {
         match self {
             Self::Send(error) => error.blocked(),
             Self::Paused { .. } | Self::Unknown(_) | Self::Raw => None,
+        }
+    }
+
+    /// bn-2dm1e: why the selected upstream backend refused the send, when that
+    /// is what stopped it.
+    #[must_use]
+    pub fn backend_refusal(&self) -> Option<&crate::upstream::connector::RefusedFor> {
+        match self {
+            Self::Send(SendError::BackendRefused { why, .. }) => Some(why),
+            _ => None,
         }
     }
 }
@@ -1594,12 +1620,8 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         let replayed = match Box::pin(self.replay.send_ready(cx, ready)).await {
             Ok(replayed) => replayed,
             Err(error) => {
-                if let (
-                    Some((job, (host, example))),
-                    SendError::BackendRefused { code, message, fix },
-                ) = (refusable, &error)
-                {
-                    job.record_backend_refusal(&host, code, example, message, fix.as_ref());
+                if let Some((job, refusable)) = refusable {
+                    note_refusal(&job, refusable, &error);
                 }
                 return Err(error.into());
             }

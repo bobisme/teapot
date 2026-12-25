@@ -191,6 +191,7 @@ use asupersync::sync::{Notified, Notify};
 use serde::Serialize;
 use serde_json::{Value, json};
 use teapot_api::registry::{Advice, AdviceLevel, ArgClass, CommandLine, ErrorClass, Failure};
+use teapot_core::redact::EVIDENCE_VERSION;
 use teapot_store::config::jobs::JobLimits;
 use teapot_store::jobs::{JobCharge, JobEnd, NewJob, PassRef};
 use teapot_store::send_refs::Accounting;
@@ -770,6 +771,10 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// bn-dmw5: the challenged hosts the job did not clear, and why.
 fn add_not_cleared(shared: &Shared, result: &mut serde_json::Map<String, Value>) {
+    let solve_errors = locked(&shared.challenge_solve_errors).clone();
+    if !solve_errors.is_empty() && !result.contains_key("clearance_solve_errors") {
+        result.insert("clearance_solve_errors".to_owned(), json!(solve_errors));
+    }
     let (not_cleared, omitted) = shared.not_cleared.list();
     if not_cleared.is_empty() || result.contains_key("challenged_not_cleared") {
         return;
@@ -781,6 +786,16 @@ fn add_not_cleared(shared: &Shared, result: &mut serde_json::Map<String, Value>)
     result.insert("challenged_not_cleared".to_owned(), json!(rows));
     if omitted > 0 {
         result.insert("challenged_not_cleared_omitted".to_owned(), json!(omitted));
+    }
+}
+
+/// bn-228o: what the job's backends refused, for every kind of job. The
+/// examples' URLs are evidence, so the row says of which version.
+fn add_backend_refusals(shared: &Shared, result: &mut serde_json::Map<String, Value>) {
+    let refused = locked(&shared.backend_refusals).listed();
+    if !refused.is_empty() && !result.contains_key("backend_refused") {
+        result.insert("backend_refused".to_owned(), json!(refused));
+        result.insert("evidence_version".to_owned(), json!(EVIDENCE_VERSION));
     }
 }
 
@@ -1521,6 +1536,14 @@ impl Jobs {
         u64::try_from(locked(&self.inner.active).len()).unwrap_or(u64::MAX)
     }
 
+    /// bn-228o: what the backends of job `id` refused so far; `None` once it
+    /// has ended (its row has it then).
+    #[must_use]
+    pub fn backend_refusals(&self, id: u64) -> Option<backend_refusals::BackendRefusalLog> {
+        let active = locked(&self.inner.active).get(&id).cloned()?;
+        Some(locked(&active.backend_refusals).clone())
+    }
+
     /// Automatic backend notices emitted by job `id`, active or ended in
     /// this engine life. Each host contributes at most one.
     #[must_use]
@@ -1624,11 +1647,8 @@ impl Jobs {
         if skipped > 0 && !result.contains_key("skipped_host_blocked") {
             result.insert("skipped_host_blocked".to_owned(), json!(skipped));
         }
-        let solve_errors = locked(&shared.challenge_solve_errors).clone();
-        if !solve_errors.is_empty() && !result.contains_key("clearance_solve_errors") {
-            result.insert("clearance_solve_errors".to_owned(), json!(solve_errors));
-        }
         add_not_cleared(shared, &mut result);
+        add_backend_refusals(shared, &mut result);
         let challenge_notices = add_challenge_notices(shared, &mut result);
         let result = Value::Object(result);
         let reason = (end.state != JobState::Completed).then(|| end.reason.clone());

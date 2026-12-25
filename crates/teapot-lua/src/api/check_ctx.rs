@@ -806,8 +806,10 @@ impl CheckResponse {
 /// The function an active call's coroutine runs: `run(ctx)`.
 ///
 /// Findings go through `ctx:report`; a plain return value (a
-/// table, string, number or boolean) is the job's result, which the scan
-/// ignores, and anything else is dropped.
+/// table, string, number or boolean) is the job's result, and anything else is
+/// dropped. The scan ignores it but for `left_out = true` in a table: the
+/// check left payloads out because the point's probe was cut short
+/// (`ctx.point.probe.interrupted`), so it did not test the point in full.
 ///
 /// # Errors
 ///

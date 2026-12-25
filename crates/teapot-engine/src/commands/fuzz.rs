@@ -69,7 +69,9 @@ use super::Offline;
 use super::flows::{open_reader, written};
 use super::flows_minimise::request_body;
 use super::flows_replay::{destination, resolve};
-use super::jobs::{JobsCtx, challenge_advice, challenge_error, challenge_result, counters_shown};
+use super::jobs::{
+    JobsCtx, backend_refused, challenge_advice, challenge_error, challenge_result, counters_shown,
+};
 use super::projects::existing;
 use super::session_flag::choose;
 use crate::authz::is_safe_method;
@@ -82,6 +84,7 @@ use crate::fuzz::{
     run, run_macro,
 };
 use crate::jobs::JobCounters;
+use crate::jobs::backend_refusals::is_backend_refusal;
 use crate::jobs::{JobSpec, StartError};
 use crate::macros::run::StoreSecrets;
 use crate::replay::{body_note, replay_head, replay_source};
@@ -195,6 +198,7 @@ fn base(stored: &Stored) -> FuzzReport {
         matched: 0,
         different: 0,
         refused: 0,
+        backend_refused: Vec::new(),
         unknown: 0,
         skipped: 0,
         statuses: Vec::new(),
@@ -1546,6 +1550,10 @@ fn failure(report: &FuzzReport) -> Option<CommandError> {
         (_, "host-blocked") => (ErrorClass::Refused, reasons::HOST_BLOCKED),
         ("pass-stop" | "refused-limit", _) => (ErrorClass::Refused, reasons::SEND_REFUSED),
         ("failed", w) if is_refusal(w) => (ErrorClass::Refused, reasons::SEND_REFUSED),
+        // bn-228o: nothing was sent, so the run is a refusal, not a failure.
+        ("failed", w) if is_backend_refusal(w) && report.sent == 0 => {
+            (ErrorClass::Refused, reasons::SEND_REFUSED)
+        }
         ("stopped", _) => (ErrorClass::System, "job-stopped"),
         _ => (ErrorClass::System, "job-failed"),
     };
@@ -1712,7 +1720,10 @@ fn shown(
 fn shown_by(ctx: &impl JobsCtx, row: &JobRow, totals: &Totals) -> FuzzReport {
     let live = ctx.live();
     let counters = counters_shown(row, live.as_ref());
-    shown(row, totals, live.is_some(), counters, left_of(ctx))
+    let mut report = shown(row, totals, live.is_some(), counters, left_of(ctx));
+    // bn-228o: what the run's backends refused, as of now.
+    report.backend_refused = backend_refused(ctx, row.id, row.result.as_ref());
+    report
 }
 
 fn left_of(ctx: &impl JobsCtx) -> Option<u64> {

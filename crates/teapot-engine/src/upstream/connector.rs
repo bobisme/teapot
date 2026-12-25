@@ -59,6 +59,7 @@
 //! Owner: bn-3as.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
@@ -367,6 +368,9 @@ impl ConnectRecord {
 pub struct RefusalReason {
     client: &'static str,
     operator: Option<Cow<'static, str>>,
+    /// bn-2dm1e: the characters of the request's URL that the backend cannot
+    /// send, when they are why.
+    url_chars: Box<str>,
 }
 
 impl RefusalReason {
@@ -376,6 +380,17 @@ impl RefusalReason {
         Self {
             client,
             operator: Some(operator.into()),
+            url_chars: Box::default(),
+        }
+    }
+
+    /// bn-2dm1e: the URL has these characters, which the backend cannot send.
+    #[must_use]
+    pub fn url(chars: &BTreeSet<char>) -> Self {
+        Self {
+            client: "the request's URL has a character this backend cannot send unchanged",
+            operator: Some(format!("it cannot send {} in a URL", char_words(chars)).into()),
+            url_chars: chars.iter().collect(),
         }
     }
 
@@ -392,6 +407,7 @@ impl From<&'static str> for RefusalReason {
         Self {
             client,
             operator: None,
+            url_chars: Box::default(),
         }
     }
 }
@@ -400,6 +416,103 @@ impl From<&'static str> for RefusalReason {
 impl std::fmt::Display for RefusalReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.operator.as_deref().unwrap_or(self.client))
+    }
+}
+
+/// The most characters [`char_words`] names.
+const CHARS_NAMED: usize = 8;
+
+/// `` `<`, `>` or a backslash ``: characters as a message names them.
+fn char_words(chars: &BTreeSet<char>) -> String {
+    let mut words: Vec<String> = chars
+        .iter()
+        .take(CHARS_NAMED)
+        .map(|c| match c {
+            '\\' => "a backslash".to_owned(),
+            '`' => "a backquote".to_owned(),
+            ' ' => "a space".to_owned(),
+            c if c.is_ascii_graphic() => format!("`{c}`"),
+            c => format!("U+{:04X}", u32::from(*c)),
+        })
+        .collect();
+    if chars.len() > CHARS_NAMED {
+        words.push("some others".to_owned());
+    }
+    match words.split_last() {
+        Some((last, [])) => last.clone(),
+        Some((last, before)) => format!("{} or {last}", before.join(", ")),
+        None => String::new(),
+    }
+}
+
+/// bn-2dm1e: why a backend refused a request, as a report groups it.
+///
+/// It holds the backend and a fixed text, never request data but for the
+/// characters of a URL. Those are apart: refusals of different ones are one
+/// reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedFor {
+    backend: String,
+    why: &'static str,
+    chars: BTreeSet<char>,
+}
+
+/// What a client is told of a backend that this teapot does not have.
+pub(crate) const NOT_PART: &str = "the selected upstream backend is not part of this teapot";
+
+impl RefusedFor {
+    /// Some backend, for a caller that kept only the refusal's code.
+    pub(crate) fn unnamed() -> Self {
+        Self {
+            backend: "selected upstream".to_owned(),
+            why: "see `backend_refused`",
+            chars: BTreeSet::new(),
+        }
+    }
+
+    pub(crate) fn new(backend: UpstreamBackend, why: &'static str) -> Self {
+        Self {
+            backend: backend.to_string(),
+            why,
+            chars: BTreeSet::new(),
+        }
+    }
+
+    pub(crate) fn of(backend: UpstreamBackend, reason: &RefusalReason) -> Self {
+        Self {
+            chars: reason.url_chars.chars().collect(),
+            ..Self::new(backend, reason.client)
+        }
+    }
+
+    /// Whether `other` is the same reason, perhaps for other characters.
+    #[must_use]
+    pub fn same(&self, other: &Self) -> bool {
+        (&self.backend, self.why) == (&other.backend, other.why)
+    }
+
+    /// Takes the characters of `other`, the [same](Self::same) reason.
+    pub fn join(&mut self, other: &Self) {
+        self.chars.extend(&other.chars);
+    }
+}
+
+/// The reason in a sentence: what the backend cannot do.
+impl std::fmt::Display for RefusedFor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            backend,
+            why,
+            chars,
+        } = self;
+        if *why == NOT_PART {
+            write!(f, "this teapot does not have the {backend} backend")
+        } else if chars.is_empty() {
+            write!(f, "the {backend} backend refused requests ({why})")
+        } else {
+            let chars = char_words(chars);
+            write!(f, "the {backend} backend cannot send {chars} in a URL")
+        }
     }
 }
 
@@ -480,9 +593,10 @@ pub enum ConnectErrorKind {
     /// The negotiated HTTP/2 connection owner could not start.
     #[error("cannot start HTTP/2 upstream driver: {0}")]
     H2Driver(String),
-    /// The selected transport is absent in this build or mode. bn-2zg9: the
+    /// The selected transport is absent in this build or mode: a refusal, not
+    /// a failed connect, which would blame the target (bn-228o). bn-2zg9: the
     /// route says how to return the host to native.
-    #[error("{}{}", backend_unavailable_message(*.0), .1.hint())]
+    #[error("{}{}", backend_unavailable_message(*.0, &.1.host), .1.hint())]
     BackendUnavailable(UpstreamBackend, Route),
     /// This send must stay on the native wire.
     #[error(
@@ -534,14 +648,14 @@ pub enum ConnectErrorKind {
     },
 }
 
-fn backend_unavailable_message(backend: UpstreamBackend) -> String {
-    if backend != UpstreamBackend::Impersonate {
-        return format!("upstream backend '{backend}' is unavailable");
-    }
-    match teapot_impersonate::availability() {
-        Ok(()) => "upstream backend 'impersonate' is unavailable in this engine mode".to_owned(),
-        Err(reason) => format!("upstream backend 'impersonate' is unavailable: {reason}"),
-    }
+fn backend_unavailable_message(backend: UpstreamBackend, host: &str) -> String {
+    let why = match teapot_impersonate::availability() {
+        Err(reason) if backend == UpstreamBackend::Impersonate => reason,
+        _ => "this engine runs without it",
+    };
+    format!(
+        "this teapot does not have the {backend} backend that {host} is set to ({why}); the target is not at fault, and nothing was sent to it"
+    )
 }
 
 fn list_refusals(refusals: &[(SocketAddr, String)]) -> String {

@@ -1113,6 +1113,7 @@ fn fill(report: &mut CrawlReport, shared: &Shared, job: &JobRef, env: &BrowserEn
     report.blocked = counters.blocked;
     report.units = counters.units;
     report.refused_total = counters.refused;
+    report.backend_refused = job.backend_refusals().listed();
     report.refused_by_reason = by_reason
         .into_iter()
         .take(LISTED)

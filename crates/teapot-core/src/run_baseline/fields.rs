@@ -68,6 +68,7 @@ pub const STATES: &[&str] = &[
 /// did not complete is incomplete by its end state.
 pub const INCOMPLETE: &[&str] = &[
     "target-unreachable",
+    "backend-refused",
     "stopped",
     "blocked-endpoints",
     "passive-unavailable",

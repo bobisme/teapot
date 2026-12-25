@@ -90,8 +90,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use asupersync::Cx;
 use teapot_api::commands::crawl::{
-    Avoided, BackendRefused, BackendRefusedRequest, CrawlCut, CrawlReport, CrawlRetries,
-    CrawlSettings, LISTED, LoggedOutSeen, LoginRedirect, ModeGuess, ReasonCount,
+    Avoided, CrawlCut, CrawlReport, CrawlRetries, CrawlSettings, LISTED, LoggedOutSeen,
+    LoginRedirect, ModeGuess, ReasonCount,
 };
 use teapot_api::commands::sessions::{SessionUsed, WithheldHeaders};
 use teapot_api::registry::CommandError;
@@ -524,10 +524,6 @@ pub(crate) fn summary_fields(report: &mut CrawlReport, summary: &Summary) {
     report.cut.routes_dropped = summary.routes_dropped;
 }
 
-/// bn-zpj2: the refusal codes the job's backend record counts (the
-/// upstream backend refused the request before sending it).
-const BACKEND_CODES: [&str; 2] = ["backend-refused", "native-required"];
-
 fn tally_fields(report: &mut CrawlReport, tally: &Tally, job: &JobRef) {
     let counters = job.counters();
     report.pages = tally.pages;
@@ -541,7 +537,7 @@ fn tally_fields(report: &mut CrawlReport, tally: &Tally, job: &JobRef) {
     // so the count and the list below cannot differ.
     let backend = job.backend_refusals();
     let mut refused = tally.refused.clone();
-    for code in BACKEND_CODES {
+    for code in crate::jobs::backend_refusals::CODES {
         refused.remove(code);
         let total = backend.total(code);
         if total > 0 {
@@ -556,25 +552,7 @@ fn tally_fields(report: &mut CrawlReport, tally: &Tally, job: &JobRef) {
             count: *count,
         })
         .collect();
-    report.backend_refused = backend
-        .groups()
-        .iter()
-        .map(|group| BackendRefused {
-            host: group.host.clone(),
-            reason: group.code.clone(),
-            count: group.count,
-            requests: group
-                .examples
-                .iter()
-                .map(|e| BackendRefusedRequest {
-                    method: e.method.clone(),
-                    url: e.url.clone(),
-                })
-                .collect(),
-            message: group.message.clone(),
-            fix: group.fix.clone(),
-        })
-        .collect();
+    report.backend_refused = backend.listed();
     report.redirects = tally.redirects;
     report.login_redirects.clone_from(&tally.login_redirects);
     report.blocked_hosts.clone_from(&tally.blocked_hosts);

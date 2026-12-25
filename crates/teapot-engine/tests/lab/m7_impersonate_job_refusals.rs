@@ -160,7 +160,12 @@ fn refused_through(
             assert!(answer.starts_with(b"HTTP/1.1 200"), "{answer:?}");
         }
         let log = job.backend_refusals();
-        let counters = handle.finish(json!({})).counters;
+        let ended = handle.finish(json!({}));
+        // bn-228o: the row of any job has what its listener's clients were
+        // refused (a browser crawl's browser is one).
+        assert_eq!(ended.result["backend_refused"], json!(log.listed()));
+        assert!(!log.groups().is_empty(), "a refusal was recorded");
+        let counters = ended.counters;
         jobs.shutdown("job refusal lab complete");
         peers.stop(&cx).await;
         Refused {
@@ -371,7 +376,7 @@ fn a_failed_scope_check_is_explained_to_the_operator_only() {
     assert!(!reply.contains("backslash"), "{reply}");
     let message = &refused.log.groups()[0].message;
     assert!(
-        message.contains("scope is invalid: path and query must not contain a backslash"),
+        message.contains("it cannot send a backslash in a URL"),
         "{message}"
     );
     assert_eq!(refused.seen, 0);

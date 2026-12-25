@@ -103,7 +103,10 @@ impl Command for UpstreamBackendSet {
          impersonate backend sends GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS, request \
          bodies up to the proxy buffer limit, up to `[jobs] concurrency` requests at once to one \
          host with the rest queued. It cannot send through an upstream proxy, so setting \
-         it is refused while the engine or `proxy.mode` uses one.",
+         it is refused while the engine or `proxy.mode` uses one. It needs a host name, so \
+         setting it for an IP address is refused too; a config.toml that already has such an \
+         entry still loads, and every request to the address is refused until the entry is \
+         removed (`upstream backend unset`) and the engine restarted.",
     )
     .mutating()
     .offline()

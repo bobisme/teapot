@@ -72,6 +72,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::crawl::BackendRefused;
 use super::sessions::SessionUsed;
 use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example, Redaction};
 
@@ -262,6 +263,11 @@ pub struct FlowRaced {
     pub groups: Vec<RaceGroup>,
     /// The finding `--once` recorded; null otherwise.
     pub finding: Option<RaceFinding>,
+    /// The requests the selected upstream backend refused before sending, by
+    /// host: which, why, and the command that returns the host to native.
+    /// Nothing of them reached the target. Omitted when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backend_refused: Vec<BackendRefused>,
     /// One line: `20 requests, 20 x 200: 20 successes`.
     pub summary: String,
 }

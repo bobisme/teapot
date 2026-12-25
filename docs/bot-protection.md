@@ -139,6 +139,8 @@ and OPTIONS, so a browser's CORS preflight works. It refuses:
   default)
 - a `User-Agent` or client hint that names a browser version with no profile
   (see [Browser versions](#browser-versions))
+- a path or query with a character that a URL may not hold, such as `"`, `<`,
+  `>`, a backslash or a backquote
 - a host that is an IP address
 - every request while teapot itself uses an upstream proxy (see
   [Behind an upstream proxy](#behind-an-upstream-proxy))
@@ -305,6 +307,19 @@ The impersonate backend cannot send through an upstream proxy
   native, `teapot upstream backend unset HOST`; restart the engine after it.
   `teapot upstream backend list` warns about such hosts.
 
+### An IP address
+
+The impersonate backend needs a host name, because a browser's TLS greeting
+names the host. `teapot upstream backend set 192.0.2.7 impersonate`, and the
+same change through `teapot config set upstream.backend`, is refused
+(`impersonate-address-host`). Leave the address on native, or reach the host by
+its name.
+
+A `config.toml` that already has such an entry still loads. Every request to
+the address is then refused (`backend-refused`), and
+`teapot upstream backend list` warns about it. Remove the entry with
+`teapot upstream backend unset 192.0.2.7` and restart the engine.
+
 ### Recover a host that a challenge switched
 
 A switched host goes through the impersonate backend, so a later request it
@@ -325,13 +340,38 @@ refused request is not sent again: send it again after the clear. It then goes
 through scope, the pass, the allocator and the audit as usual, and the JSON
 result of `requests send` and `flows replay` names the backend in each hop.
 
-A crawl that meets this says so in its result. `refused_by_reason` counts the
-requests the backend refused (`backend-refused`), counted once whichever send
-they came from (a page, a form, the one retry after a switch). `backend_refused`
-lists them by host: how many, the first few (method and URL), the refusal's own
-message and the command that returns the host to native, and the crawl's advice
-(type `backend-refused`) repeats that message and command, the same ones
-`requests send` prints for the same refusal. For example, after a switch a
+A crawl, a scan, a fuzz run or a race that meets this says so in its result.
+`backend_refused` lists the refused requests by host: how many, the first few
+(method and URL), the refusal's own message and the command that returns the
+host to native now. The job's advice (type `backend-refused`) repeats that
+message and command, the same ones `requests send` prints for the same refusal.
+A race that could not start has them in its error's advice. Each request is
+counted once, whichever send it came from (a page, a form, the one retry after
+a switch).
+
+Such a job never reads as "nothing found":
+
+- A scan with an endpoint that got nothing but refusals is
+  `incomplete: backend-refused`, also when other endpoints were scanned. The
+  endpoint's state is `refused`: nothing of it was sent. The message names the
+  hosts of these endpoints, and `refused_hosts` lists them.
+- The message says once for each reason what was not tested, for example:
+  "the impersonate backend cannot send `"`, `<` or `>` in a URL, so on 3
+  point(s) of 2 endpoint(s) these checks did not run, or not in full:
+  xss.reflected".
+  `not_tested` has the same in the JSON result.
+- An endpoint where the backend sent some requests and refused others, a probe
+  of one point or a request of a check, is `partial`: not all of it was tested.
+  The scan is incomplete for the same reason. Expect this on most hosts set to
+  impersonate: the scan probes each point with `<` and `>`, and the backend
+  refuses them in a path or a query. Scan such a host with native where you can.
+- A fuzz run that could send nothing at all ends with exit 4 (`send-refused`).
+
+A teapot built without the impersonate backend refuses a host that is set to
+it in the same way. The message says that this teapot lacks the backend and
+that the target is not at fault.
+
+For example, after a switch a
 `--forms all` crawl refuses its POST form, never sends it, and advises
 `teapot upstream override clear app.example.test`; clear the host and crawl
 again to submit the form natively.
@@ -339,7 +379,7 @@ again to submit the form natively.
 A runtime override lasts only as long as the engine that set it. A job's
 stored result keeps the switch as evidence: read later, after the override
 was cleared, after a restart or with no engine running, the job's advice and
-a crawl's `backend_refused` message say the override has ended and offer no
+its `backend_refused` message say the override has ended and offer no
 `upstream override clear`, which would fail. The advice offers
 `teapot upstream backend set HOST impersonate` instead, the persistent way to
 present the fingerprint again.

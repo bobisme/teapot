@@ -363,6 +363,66 @@ fn hosts_are_written_the_way_the_engine_looks_them_up() {
     assert_eq!(s.listed().len(), 3);
 }
 
+/// bn-228o: the impersonate backend carries names only, so storing it for an
+/// address is refused, by both commands that can; native stays possible.
+#[test]
+fn impersonate_for_an_address_is_refused_and_one_already_stored_still_loads() {
+    let s = Setup::new();
+    let before = s.config();
+    let whole = "{\"app.example.test\" = \"impersonate\", \"192.0.2.7\" = \"impersonate\"}";
+    for (switch, address) in [
+        (
+            ["upstream", "backend", "set", "192.0.2.7", "impersonate"].as_slice(),
+            "192.0.2.7",
+        ),
+        (
+            &["upstream", "backend", "set", "2001:db8::7", "impersonate"],
+            "2001:db8::7",
+        ),
+        (&["config", "set", "upstream.backend", whole], "192.0.2.7"),
+    ] {
+        let err = s.fail(switch, 1);
+        assert_eq!(err["reason"], "impersonate-address-host", "{err}");
+        let message = err["message"].as_str().expect("message");
+        for said in [address, "needs a host name", "Nothing was changed"] {
+            assert!(message.contains(said), "{said:?} in {message}");
+        }
+        assert_eq!(s.config(), before);
+    }
+    s.ok(&["upstream", "backend", "set", "192.0.2.7", "native"]);
+
+    // A file that has one already loads; the list says what happens to it, and
+    // so does setting it again.
+    s.write_config("[upstream.backend]\n\"192.0.2.7\" = \"impersonate\"\n");
+    assert_eq!(s.ok(&["config", "reload"])["reload"]["valid"], true);
+    let listed = s.ok(&["upstream", "backend", "list"]);
+    let told = listed["advice"].as_array().expect("advice");
+    assert!(
+        told.iter().any(|a| a["type"] == "impersonate-address-host"
+            && a["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("every request to 192.0.2.7 is refused"))),
+        "{listed}"
+    );
+    let err = s.fail(
+        &["upstream", "backend", "set", "192.0.2.7", "impersonate"],
+        1,
+    );
+    assert!(
+        err["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("has this entry already")),
+        "{err}"
+    );
+    assert!(
+        err.to_string()
+            .contains("teapot upstream backend unset 192.0.2.7"),
+        "{err}"
+    );
+    s.ok(&["upstream", "backend", "unset", "192.0.2.7"]);
+    assert_eq!(s.listed(), pairs(&[]));
+}
+
 #[test]
 fn a_host_with_a_scheme_port_path_or_address_form_is_refused() {
     let s = Setup::new();

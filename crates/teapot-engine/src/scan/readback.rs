@@ -267,7 +267,7 @@ pub fn avoided(avoid: &Avoid, dest: &Destination, target: &[u8]) -> bool {
 }
 
 /// `scheme://host:port` of `dest`, an IPv6 address in brackets.
-fn base(dest: &Destination) -> String {
+pub(crate) fn base(dest: &Destination) -> String {
     let host = if dest.host.contains(':') && !dest.host.starts_with('[') {
         format!("[{}]", dest.host)
     } else {

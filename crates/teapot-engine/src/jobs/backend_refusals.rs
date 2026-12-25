@@ -13,13 +13,29 @@
 //!
 //! Every send of a job (a direct send, a retry, a CSRF source fetch) is
 //! recorded by `SessionSend`, so the count is the job's, not one command's.
+//!
+//! bn-228o: the end of a job writes the record into its row, whatever kind it
+//! is, and `commands::jobs::backend_refused` reads it for every command.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use teapot_api::commands::crawl::{BackendRefused, BackendRefusedRequest};
 use teapot_api::registry::CommandLine;
 use teapot_core::redact::RecordedText;
 
-/// Hosts one job keeps a group for; the rest only count in `dropped`.
+/// Whether `code`, a refused request's reason, says that the selected backend
+/// did not send it.
+#[must_use]
+pub fn is_backend_refusal(code: &str) -> bool {
+    CODES.contains(&code)
+}
+
+/// The codes: the backend cannot carry the request (or is no part of this
+/// teapot), or this kind of send stays native.
+pub const CODES: [&str; 2] = ["backend-refused", "native-required"];
+
+/// Hosts one job keeps groups for, one for each of the host's [`CODES`]; the
+/// rest only count in `dropped`.
 pub const BACKEND_REFUSAL_HOSTS: usize = 16;
 /// Example requests kept per host.
 pub const BACKEND_REFUSAL_EXAMPLES: usize = 5;
@@ -83,7 +99,9 @@ impl BackendRefusalLog {
             }
             return;
         }
-        if self.groups.len() >= BACKEND_REFUSAL_HOSTS {
+        // bn-2dm1e: a host with two codes is one host.
+        let hosts: BTreeSet<&str> = self.groups.iter().map(|g| g.host.as_str()).collect();
+        if hosts.len() >= BACKEND_REFUSAL_HOSTS && !hosts.contains(host) {
             let count = self.dropped.entry(code.to_owned()).or_insert(0);
             *count = count.saturating_add(1);
             return;
@@ -102,6 +120,26 @@ impl BackendRefusalLog {
     #[must_use]
     pub fn groups(&self) -> &[BackendRefusals] {
         &self.groups
+    }
+
+    /// The groups as every job's report lists them.
+    #[must_use]
+    pub fn listed(&self) -> Vec<BackendRefused> {
+        let request = |e: &RefusedExample| BackendRefusedRequest {
+            method: e.method.clone(),
+            url: e.url.clone(),
+        };
+        self.groups
+            .iter()
+            .map(|group| BackendRefused {
+                host: group.host.clone(),
+                reason: group.code.clone(),
+                count: group.count,
+                requests: group.examples.iter().map(request).collect(),
+                message: group.message.clone(),
+                fix: group.fix.clone(),
+            })
+            .collect()
     }
 
     /// Refused requests of hosts past [`BACKEND_REFUSAL_HOSTS`] with this
@@ -162,6 +200,25 @@ mod tests {
         assert_eq!(group.fix.as_ref(), Some(&fix));
         assert_eq!(log.total("backend-refused"), group.count);
         assert_eq!(log.total("native-required"), 0);
+    }
+
+    /// bn-2dm1e: a host refused for two reasons is one of the hosts, not two.
+    #[test]
+    fn a_host_with_two_codes_takes_one_place_of_the_bound() {
+        let mut log = BackendRefusalLog::default();
+        let mut refuse = |n: usize, code: &str| {
+            log.record(&format!("h{n}.example.test"), code, example("/"), "m", None);
+        };
+        for n in 0..BACKEND_REFUSAL_HOSTS {
+            for code in CODES {
+                refuse(n, code);
+            }
+        }
+        refuse(BACKEND_REFUSAL_HOSTS, CODES[0]);
+        let hosts: BTreeSet<&str> = log.groups().iter().map(|g| g.host.as_str()).collect();
+        assert_eq!(hosts.len(), BACKEND_REFUSAL_HOSTS);
+        assert_eq!(log.groups().len(), BACKEND_REFUSAL_HOSTS * CODES.len());
+        assert_eq!((log.dropped(CODES[0]), log.dropped(CODES[1])), (1, 0));
     }
 
     #[test]

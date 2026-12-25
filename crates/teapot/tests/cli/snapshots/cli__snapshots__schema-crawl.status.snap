@@ -441,7 +441,7 @@ expression: pretty(schema)
         "type": "object"
       },
       "BackendRefused": {
-        "description": "bn-zpj2: the requests of one host that the selected upstream backend\nrefused before sending (`refused_by_reason`: `backend-refused` or\n`native-required`). Nothing was sent and nothing fell back to native.",
+        "description": "The requests of one host that the selected upstream backend refused before\nsending. Nothing was sent and nothing fell back to native.",
         "properties": {
           "count": {
             "description": "How many requests of this host, exactly.",
@@ -458,18 +458,18 @@ expression: pretty(schema)
                 "type": "null"
               }
             ],
-            "description": "The command that returns the host to native (`teapot upstream\noverride clear HOST` for a runtime override, `teapot upstream\nbackend unset KEY` for a config entry); null when none applies, or\nwhen this result was read back from storage (the message has it)."
+            "description": "The command that returns the host to native as it is set now (`teapot\nupstream override clear HOST` for a runtime override, `teapot upstream\nbackend unset KEY` for a config entry); null when the host is on native."
           },
           "host": {
             "description": "The host the requests went to.",
             "type": "string"
           },
           "message": {
-            "description": "The first refusal's own message: the backend, the host, why, and the\nway back to native; the send path's text. Read back once the runtime\noverride it names has ended, it says so (bn-1bws5).",
+            "description": "The first refusal's own message: the backend, the host, why, and the\nway back to native; the send path's text. Read once the host is back on\nnative, or the runtime override it names has ended, it says so.",
             "type": "string"
           },
           "reason": {
-            "description": "`backend-refused` (the backend cannot carry the request) or\n`native-required` (this kind of send stays native).",
+            "description": "`backend-refused` (the backend cannot carry the request, or this\nteapot was built without it) or `native-required` (this kind of send\nstays native).",
             "type": "string"
           },
           "requests": {
@@ -490,7 +490,7 @@ expression: pretty(schema)
         "type": "object"
       },
       "BackendRefusedRequest": {
-        "description": "bn-zpj2: one request the selected upstream backend refused before\nsending.",
+        "description": "One request the selected upstream backend refused before sending.",
         "properties": {
           "method": {
             "description": "Its method.",

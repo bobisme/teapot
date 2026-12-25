@@ -39,6 +39,43 @@ x86_64 with glibc. Commands and file formats may change before 1.0.
   header, or of a field in the head. A trailer that `Connection` names is left
   out, over HTTP/2 too, and a redirect to another origin takes none along
   (bn-347dj).
+- A scan with an endpoint that got nothing but refusals of the selected
+  upstream backend is `incomplete: backend-refused`, also when other endpoints
+  were scanned. Such an endpoint has the state `refused` and counts in
+  `progress.endpoints_refused`, and `refused_hosts` names its host. Before, it
+  was `blocked` or `unreachable`, as if the target had done it (bn-228o,
+  bn-2dm1e).
+- A scan is also `incomplete: backend-refused` when the backend refused only
+  some requests of an endpoint: a probe of one point, or a request of a check.
+  The endpoint is `partial` and counts in `progress.endpoints_partly_refused`.
+  Before, such a scan was complete. This is so for most scans of a host set to
+  impersonate, because that backend refuses the `<` and `>` of the scan's own
+  probe in a path or a query; `scan start --wait` then fails its gate. The
+  message and `not_tested` say why, on how many points, and for which checks
+  (bn-2dm1e).
+- A refusal of the impersonate backend names the characters of the URL that it
+  cannot send. Before, it said "the checked request scope is invalid"
+  (bn-2dm1e).
+- Refused hosts that one `upstream.backend` entry covers get one advice with
+  its command, not one for each host (bn-2dm1e).
+- `fuzz start --wait` exits 4 (`send-refused`), not 2 (`job-failed`), when the
+  backend refused everything and nothing was sent (bn-228o).
+- JSON: scan, fuzz and race results have `backend_refused`, as a crawl has:
+  the refused requests by host, the reason, and the command back to native.
+  All of these jobs give the same advice from it (bn-228o).
+- A host set to impersonate on a teapot built without that backend is refused
+  (exit 4, `backend-refused`; the proxy answers 403). Before, it read as a
+  failed connect to the target (exit 2, 502) (bn-228o).
+- `upstream backend set` and `config set upstream.backend` refuse impersonate
+  for an IP address (`impersonate-address-host`). A config.toml that has one
+  still loads (bn-228o).
+
+### Fixed
+
+- `backend_refused[].fix` of a crawl is the command that works now; it was
+  always null when read from a stored job (bn-228o).
+- A refused request that was captured through the proxy is listed with its URL;
+  the scheme and host were there twice (bn-228o).
 
 ## 0.2.1
 

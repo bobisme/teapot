@@ -215,6 +215,8 @@ struct Outcome {
     attempts: Vec<String>,
     /// The ops that reached the runner, in order.
     seen: Vec<CheckOp>,
+    /// What `run` returned.
+    returned: Json,
 }
 
 fn run(page: Page, probe: Option<Json>, ceiling: usize) -> Outcome {
@@ -254,7 +256,7 @@ fn run(page: Page, probe: Option<Json>, ceiling: usize) -> Outcome {
     })
     .expect("queued");
     let result = rx.recv_timeout(HANG).expect("done");
-    assert!(result.is_ok(), "the run returned: {result:?}");
+    let returned = result.unwrap_or_else(|e| panic!("the run ended: {e:?}"));
     let seen = std::mem::take(&mut *fake.seen.lock().expect("lock"));
     let reports = seen
         .iter()
@@ -268,6 +270,7 @@ fn run(page: Page, probe: Option<Json>, ceiling: usize) -> Outcome {
         reports,
         attempts,
         seen,
+        returned,
     }
 }
 
@@ -885,6 +888,21 @@ fn a_payload_is_never_sent_where_the_probe_saw_its_characters_encoded() {
         usize::MAX,
     );
     assert!(out.attempts.is_empty(), "{:?}", out.attempts);
+}
+
+/// bn-2dm1e: a probe cut short did not show which characters come back raw, so
+/// the payloads left out for one were not ruled out, and the check says so.
+#[test]
+fn a_payload_left_out_because_the_probe_was_cut_short_is_told() {
+    let page = || page_of(|v| shell(&format!("<p>{v}</p>")));
+    let whole = run(page(), Some(probe(&["html-text"], "")), 15);
+    assert_nothing_sent(&whole);
+    assert_eq!(whole.returned["left_out"], Json::Null);
+    let mut cut = probe(&["html-text"], "");
+    cut["interrupted"] = json!({"kind": "refused", "reason": "backend-refused"});
+    let cut = run(page(), Some(cut), 15);
+    assert_nothing_sent(&cut);
+    assert_eq!(cut.returned["left_out"], Json::Bool(true));
 }
 
 #[test]

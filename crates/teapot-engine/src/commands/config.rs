@@ -695,8 +695,9 @@ pub(crate) fn set(
             |e| set_error(&e, key, &parts, args.value.expose(), asked),
         ));
     };
-    // bn-f05w8: the same refusal as `upstream backend set`.
-    if let Some(host) = super::upstream::newly_impersonated(&before, &config) {
+    // bn-f05w8, bn-228o: the same refusals as `upstream backend set`.
+    for host in super::upstream::newly_impersonated(&before, &config) {
+        super::upstream::refuse_address(&host, false)?;
         super::upstream::refuse_behind_proxy(ctx, &config, &host)?;
     }
     let value = lookup(&config, &parts).map(to_json);

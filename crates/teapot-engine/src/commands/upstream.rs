@@ -23,14 +23,19 @@ use teapot_api::registry::{
 };
 use teapot_core::flow::connection::UpstreamBackend;
 use teapot_core::mode::Mode;
+use teapot_core::names::canonical::canonicalize_server_name;
 use teapot_store::config::proxy::Proxy;
-use teapot_store::config::upstream::{Upstream, backend_key, remove_backend, set_backend};
+use teapot_store::config::upstream::{
+    Upstream, backend_key, is_address, remove_backend, set_backend,
+};
 use teapot_store::config::{Config, ConfigError, ConfigLock, SECTIONS};
 
 use super::Offline;
+use super::jobs::JobsCtx;
 use super::projects::{ProjectCtx, existing, located};
 use crate::engine::EngineCtx;
 use crate::text::display_safe;
+use crate::upstream::backend::{BackendChoice, Route};
 
 fn config_error(error: &ConfigError) -> CommandError {
     match error {
@@ -81,6 +86,17 @@ pub(crate) fn behind_upstream_proxy(ctx: &impl ProjectCtx) -> bool {
     )
 }
 
+/// bn-228o: how `host` is sent now: as the running engine has it, or as
+/// `config.toml` sets it for the next one. `None` when that cannot be read.
+pub(crate) fn route_now(ctx: &impl JobsCtx, host: &str) -> Option<Route> {
+    let host = canonicalize_server_name(host.as_bytes()).ok()?;
+    if let Some(live) = ctx.live() {
+        return Some(live.backends.route(&host));
+    }
+    let upstream = load(ctx, false).ok()?.section::<Upstream>().ok()?;
+    Some(BackendChoice::new(upstream.rules().ok()?).route(&host))
+}
+
 /// bn-f05w8: refuses to store impersonate for `host` while teapot uses an
 /// upstream proxy: every request to the host would then be refused. Called
 /// with the `edited` config before it is saved.
@@ -113,9 +129,42 @@ pub(crate) fn refuse_behind_proxy(
     )))
 }
 
-/// The first host key that `edited` sends with impersonate and `before` does
-/// not (`config set upstream.backend` can change several).
-pub(crate) fn newly_impersonated(before: &Config, edited: &Config) -> Option<String> {
+/// bn-228o: refuses to store impersonate for `host` when that is an IP
+/// address, `stored` when `config.toml` has the entry already: such a file
+/// still loads, and every request to the address is refused.
+///
+/// # Errors
+///
+/// `impersonate-address-host`, a usage error.
+pub(crate) fn refuse_address(host: &str, stored: bool) -> Result<(), CommandError> {
+    if !is_address(host) {
+        return Ok(());
+    }
+    let (now, fix) = if stored {
+        (
+            "config.toml has this entry already, so every request to the address is refused until it is removed and the engine restarted",
+            "teapot upstream backend unset {}",
+        )
+    } else {
+        (
+            "Nothing was changed, and native works for an address",
+            "teapot upstream backend set {} native",
+        )
+    };
+    Err(CommandError::usage(
+        "impersonate-address-host",
+        format!(
+            "{host} is an IP address, and the impersonate backend needs a host name: a browser's \
+             TLS greeting names the host, so every request to it would be refused. {now}. To use \
+             the impersonate backend, reach the host by its name"
+        ),
+    )
+    .with_fix(CommandLine::with_classed(fix, &[(ArgClass::Filter, &host)])))
+}
+
+/// The host keys that `edited` sends with impersonate and `before` does not
+/// (`config set upstream.backend` can change several).
+pub(crate) fn newly_impersonated(before: &Config, edited: &Config) -> Vec<String> {
     let impersonated = |config: &Config| -> Vec<String> {
         config.section::<Upstream>().map_or_else(
             |_| Vec::new(),
@@ -129,9 +178,9 @@ pub(crate) fn newly_impersonated(before: &Config, edited: &Config) -> Option<Str
         )
     };
     let before = impersonated(before);
-    impersonated(edited)
-        .into_iter()
-        .find(|host| !before.contains(host))
+    let mut new = impersonated(edited);
+    new.retain(|host| !before.contains(host));
+    new
 }
 
 fn is_impersonate(backend: &str) -> bool {
@@ -186,7 +235,24 @@ fn list(ctx: &impl ProjectCtx) -> Result<Reply<Vec<BackendRule>>, CommandError> 
             ),
         )
     });
-    let reply = Reply::new(rules);
+    // bn-228o: an entry an older teapot or an editor wrote.
+    let addresses: Vec<String> = refused
+        .iter()
+        .filter(|host| is_address(host))
+        .map(|host| (*host).to_owned())
+        .collect();
+    let mut reply = Reply::new(rules);
+    if !addresses.is_empty() {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            "impersonate-address-host",
+            format!(
+                "the impersonate backend needs a host name: every request to {} is refused until \
+                 its entry is removed and the engine restarted",
+                addresses.join(", ")
+            ),
+        ));
+    }
     let reply = match stuck {
         Some(advice) => reply.advise(advice),
         None => reply,
@@ -223,6 +289,7 @@ fn set(
     let previous = set_backend(&mut config, &key, backend).map_err(|e| config_error(&e))?;
     config.validate().map_err(|e| config_error(&e))?;
     if is_impersonate(backend) {
+        refuse_address(&key, previous.as_deref() == Some(backend))?;
         refuse_behind_proxy(ctx, &config, &key)?;
     }
     let saved = previous.as_deref() != Some(backend) && !args.dry_run;

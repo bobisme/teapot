@@ -202,6 +202,8 @@ fn summary_fields(command: &str) -> Option<&'static [&'static str]> {
             "errors",
             "progress.endpoints_done",
             "progress.endpoints_unreachable",
+            "progress.endpoints_refused",
+            "progress.endpoints_partly_refused",
             "plan.endpoints",
             "plan.requests.at_most",
             "plan.units",
@@ -223,6 +225,17 @@ fn summary_fields(command: &str) -> Option<&'static [&'static str]> {
         ],
         _ => return None,
     })
+}
+
+/// bn-2dm1e: what the selected backend kept the scan from testing, and why.
+fn not_tested(env: &Envelope, value: &mut serde_json::Map<String, Value>) {
+    use teapot_api::commands::scan::ScanNotTested;
+    let rows = env.value.get("not_tested").cloned().unwrap_or_default();
+    let rows: Vec<ScanNotTested> = serde_json::from_value(rows).unwrap_or_default();
+    if !rows.is_empty() {
+        let lines: Vec<String> = rows.iter().map(ScanNotTested::describe).collect();
+        value.insert("not_tested".to_owned(), Value::String(lines.join("\n")));
+    }
 }
 
 /// The rest of [`status_summary`]: the check errors, the notes and the
@@ -276,6 +289,7 @@ fn summary_rest(
             .join("\n");
         value.insert("unreachable".to_owned(), Value::String(lines));
     }
+    not_tested(env, value);
     // bn-dmw5: a host that challenged the scan and was not cleared, and why.
     if let Some(list) = env.value.get("challenged_not_cleared")
         && let Ok(hosts) =
@@ -529,6 +543,34 @@ mod tests {
         assert!(summary.value.get("plan").is_none());
         assert!(summary.advice[0].message.contains("as endpoints finish"));
         assert!(env.value["plan"].is_object());
+    }
+
+    /// bn-2dm1e: the text summary says what the backend kept from the scan, a
+    /// line for each reason.
+    #[test]
+    fn status_summary_says_what_was_not_tested_and_why() {
+        let env = Envelope {
+            key: Cow::Borrowed("scan"),
+            value: json!({
+                "job": 4, "state": "completed", "incomplete": "backend-refused",
+                "progress": {"endpoints_refused": 1, "endpoints_partly_refused": 2},
+                "not_tested": [
+                    {"reason": "the lab backend cannot send `<` in a URL",
+                     "endpoints": 2, "points": 3, "checks": ["xss.reflected"]},
+                    {"reason": "the lab backend refused requests (no name)",
+                     "endpoints_untested": 1},
+                ],
+            }),
+            advice: Vec::new(),
+            exit: Exit::Success,
+        };
+        let summary = status_summary("scan.status", &env).expect("summary");
+        assert_eq!(summary.value["progress.endpoints_partly_refused"], 2);
+        assert_eq!(
+            summary.value["not_tested"],
+            "the lab backend cannot send `<` in a URL, so on 3 point(s) of 2 endpoint(s) these checks did not run, or not in full: xss.reflected\n\
+             the lab backend refused requests (no name), so 1 endpoint(s) were not tested"
+        );
     }
 
     /// bn-dmw5: the text summary says which hosts challenged the scan and

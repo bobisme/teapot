@@ -45,7 +45,7 @@ use std::time::Duration;
 use teapot_api::registry::redacted_note;
 use teapot_api::registry::{ArgClass, CommandLine, Known};
 
-use crate::text::stamp;
+use crate::text::{display_safe, stamp};
 use asupersync::Cx;
 use asupersync::channel::oneshot;
 use asupersync::time::sleep;
@@ -53,9 +53,9 @@ use serde_json::json;
 use teapot_api::commands::crawl::ReasonCount;
 use teapot_api::commands::scan::{
     LISTED, MethodSkips, OOB_WAIT_MAX, OOB_WINDOW_DEFAULT, OOB_WINDOW_MAX, STALL_AFTER_SECS,
-    ScanFindings, ScanOob, ScanPlanned, ScanProbe, ScanProgress, ScanReadback, ScanReport,
-    ScanSelection, ScanSettings, ScanStart, ScanStartArgs, ScanStatus, ScanStatusArgs, ScanStop,
-    ScanStopArgs, ScanWaiting, ScanWall, reasons,
+    ScanFindings, ScanNotTested, ScanOob, ScanPlanned, ScanProbe, ScanProgress, ScanReadback,
+    ScanReport, ScanSelection, ScanSettings, ScanStart, ScanStartArgs, ScanStatus, ScanStatusArgs,
+    ScanStop, ScanStopArgs, ScanWaiting, ScanWall, reasons,
 };
 use teapot_api::commands::sessions::{SessionSource, SessionUsed};
 use teapot_api::registry::{
@@ -87,7 +87,8 @@ use super::Offline;
 use super::flows::{filter_error, open_reader, query_error, written};
 use super::flows_replay::resolve;
 use super::jobs::{
-    JobsCtx, Live as LiveJobs, challenge_advice, challenge_error, challenge_result, counters_shown,
+    JobsCtx, Live as LiveJobs, backend_refused, challenge_advice, challenge_error,
+    challenge_result, counters_shown,
 };
 use super::projects::existing;
 use super::sessions::SessionHost;
@@ -1456,6 +1457,10 @@ fn finish(
         blocked: 0,
         refused_by_reason: Vec::new(),
         refused_total: 0,
+        backend_refused: Vec::new(),
+        refused_hosts: Vec::new(),
+        not_tested: Vec::new(),
+        refused_hosts_omitted: 0,
         blocked_hosts: Vec::new(),
         challenged_not_cleared: Vec::new(),
         identity_refused: Vec::new(),
@@ -2069,6 +2074,35 @@ struct Judged {
     allowed: u64,
 }
 
+/// Hosts the gate's message names; the report's `refused_hosts` has more.
+const REFUSED_HOSTS_NAMED: usize = 10;
+
+/// What the selected backends kept the scan from, for the gate's message
+/// (bn-228o): neither the target's doing nor a clean result.
+///
+/// One clause for each reason, then the hosts of the endpoints whose state is
+/// `refused`. The job's record of refusals cannot name those: it is bounded,
+/// and has the refused requests of tested endpoints too (bn-2dm1e).
+fn refused_text(report: &ScanReport) -> String {
+    // Each clause follows one before it.
+    let mut clauses = vec![String::new()];
+    clauses.extend(report.not_tested.iter().map(ScanNotTested::describe));
+    let hosts = &report.refused_hosts;
+    if !hosts.is_empty() {
+        let list: Vec<_> = hosts
+            .iter()
+            .take(REFUSED_HOSTS_NAMED)
+            .map(|host| display_safe(host))
+            .collect();
+        let more = match (hosts.len() - list.len()) as u64 + report.refused_hosts_omitted {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        clauses.push(format!("not tested at all: {}{more}", list.join(", ")));
+    }
+    clauses.join("; ")
+}
+
 /// `--wait`'s gates on the ended scan: `findings` first, then
 /// `incomplete`. With `--fail-on new` (bn-3ba1), the run judged against
 /// the baseline instead: one gate for each cause, in the verdict's order
@@ -2114,6 +2148,7 @@ fn gated(
             lost.push_str("; ");
             lost.push_str(&u.describe());
         }
+        lost.push_str(&refused_text(report));
         if report.unreachable_overflow {
             // bn-3rvui: the job could not track every target it met.
             lost.push_str("; the list of unreachable targets may be partial");
@@ -2380,6 +2415,10 @@ fn empty(row: &JobRow) -> ScanReport {
         blocked: row.counters.blocked,
         refused_by_reason: Vec::new(),
         refused_total: row.counters.refused,
+        backend_refused: Vec::new(),
+        refused_hosts: Vec::new(),
+        not_tested: Vec::new(),
+        refused_hosts_omitted: 0,
         blocked_hosts: Vec::new(),
         challenged_not_cleared: Vec::new(),
         identity_refused: Vec::new(),
@@ -2447,9 +2486,15 @@ fn row_of(ctx: &impl JobsCtx, id: Option<u64>, running: bool) -> Result<JobRow, 
     })
 }
 
+/// [`shown`] with what the scan's backends refused, as of now (bn-228o).
+fn shown_by(ctx: &impl JobsCtx, row: &JobRow) -> ScanReport {
+    let mut report = shown(row, ctx.live().as_ref(), &ctx.known_names());
+    report.backend_refused = backend_refused(ctx, row.id, row.result.as_ref());
+    report
+}
+
 fn report_of(ctx: &impl JobsCtx, id: u64) -> Result<ScanReport, CommandError> {
-    let row = row_of(ctx, Some(id), false)?;
-    Ok(shown(&row, ctx.live().as_ref(), &ctx.known_names()))
+    Ok(shown_by(ctx, &row_of(ctx, Some(id), false)?))
 }
 
 fn status(
@@ -2457,7 +2502,7 @@ fn status(
     args: &ScanStatusArgs,
 ) -> Result<Reply<ScanReport>, CommandError> {
     let row = row_of(ctx, args.job, false)?;
-    let report = shown(&row, ctx.live().as_ref(), &ctx.known_names());
+    let report = shown_by(ctx, &row);
     let id = row.id;
     let mut reply = Reply::new(report.clone());
     if report.state == "interrupted" {
@@ -2511,7 +2556,7 @@ async fn stop(ctx: &EngineCtx, args: ScanStopArgs) -> Result<Reply<ScanReport>, 
     };
     let id = row.id;
     if row.state != JobState::Running.as_str() {
-        let report = shown(&row, ctx.live().as_ref(), &ctx.known_names());
+        let report = shown_by(ctx, &row);
         let reply = Reply::new(report.clone()).advise(Advice::new(
             AdviceLevel::Info,
             "already-ended",
@@ -2843,6 +2888,34 @@ mod tests {
         );
     }
 
+    /// The row of a completed scan that stored no result.
+    fn completed_row() -> JobRow {
+        use serde_json::Value;
+        JobRow {
+            id: 1,
+            kind: "scan".to_owned(),
+            state: "completed".to_owned(),
+            instance: "test".to_owned(),
+            started_at_ns: 0,
+            ended_at_ns: Some(1),
+            session: None,
+            scope: Value::Null,
+            settings: Value::Null,
+            pass: None,
+            max_requests: None,
+            max_time_ns: None,
+            counters: teapot_store::jobs::JobCounters::default(),
+            end_reason: None,
+            result: None,
+            reference: None,
+            run: None,
+            accounting: None,
+            pass_path: None,
+            charges: Vec::new(),
+            charge_next: 0,
+        }
+    }
+
     #[test]
     fn hostile_text_is_clipped_and_has_no_controls() {
         let text = format!("\u{1b}[31m{}", "a".repeat(500));
@@ -2862,7 +2935,6 @@ mod tests {
     fn an_answer_in_flight_at_the_stop_does_not_make_the_scan_complete() {
         use crate::jobs::unreachable::{DownVerdict, HostDowns, target_key};
         use crate::scan::probe::{EndpointProbes, Interrupted};
-        use serde_json::Value;
         use teapot_api::commands::scan::ScanUnreachable;
 
         let key = target_key("app.test", 3000);
@@ -2895,29 +2967,7 @@ mod tests {
         assert!(crate::scan::run::target_lost(&probes));
         let (failures, last_error) = downs.state(&key).expect("the stop");
         assert_eq!(failures, 2, "the count that reached the limit");
-        let row = JobRow {
-            id: 1,
-            kind: "scan".to_owned(),
-            state: "completed".to_owned(),
-            instance: "test".to_owned(),
-            started_at_ns: 0,
-            ended_at_ns: Some(1),
-            session: None,
-            scope: Value::Null,
-            settings: Value::Null,
-            pass: None,
-            max_requests: None,
-            max_time_ns: None,
-            counters: teapot_store::jobs::JobCounters::default(),
-            end_reason: None,
-            result: None,
-            reference: None,
-            run: None,
-            accounting: None,
-            pass_path: None,
-            charges: Vec::new(),
-            charge_next: 0,
-        };
+        let row = completed_row();
         let mut report = empty(&row);
         report.plan.endpoints = 3;
         report.progress.endpoints_done = 2;
@@ -2941,6 +2991,43 @@ mod tests {
         assert_eq!(shown.incomplete.as_deref(), Some("target-unreachable"));
         assert_eq!(shown.unreachable.len(), 1);
         assert_eq!(shown.unreachable[0].failures, 2);
+    }
+
+    /// bn-2dm1e: why and what in a person's words, a reason once; the hosts are
+    /// those of the refused endpoints, never the job's bounded record.
+    #[test]
+    fn the_gate_says_what_was_not_tested_and_why_and_names_the_hosts() {
+        let mut report = empty(&completed_row());
+        assert_eq!(refused_text(&report), "");
+        let reason = "the impersonate backend cannot send `<` or `>` in a URL";
+        report.not_tested = vec![ScanNotTested {
+            reason: reason.to_owned(),
+            endpoints: 2,
+            points: 3,
+            checks: vec!["ssti.eval".to_owned(), "xss.reflected".to_owned()],
+            ..ScanNotTested::default()
+        }];
+        assert_eq!(
+            refused_text(&report),
+            format!(
+                "; {reason}, so on 3 point(s) of 2 endpoint(s) these checks did not run, or not in full: ssti.eval, xss.reflected"
+            )
+        );
+
+        let row = &mut report.not_tested[0];
+        row.endpoints_untested = 1;
+        row.checks = (0..50).map(|n| format!("lab.c{n:02}")).collect();
+        row.checks_omitted = 3;
+        report.refused_hosts = (0..50).map(|n| format!("h{n:02}.example.test")).collect();
+        report.refused_hosts_omitted = 3;
+        let many = refused_text(&report);
+        for said in [
+            "so 1 endpoint(s) were not tested, and on 3 point(s)",
+            "lab.c09 and 43 more; not tested at all: h00.example.test, ",
+            "h09.example.test and 43 more",
+        ] {
+            assert!(many.contains(said), "{said:?} in {many}");
+        }
     }
 
     #[test]

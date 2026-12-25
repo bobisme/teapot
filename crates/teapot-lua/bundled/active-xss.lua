@@ -394,6 +394,9 @@ t.check.active{
     if type(probe) ~= "table" or probe.blocked then return end
     local raw = {}
     for _, c in ipairs(probe.unescaped or {}) do raw[c] = true end
+    -- The probe stopped before it showed which characters come back raw: a
+    -- payload left out for one of them was not ruled out, and the scan is told.
+    local cut, left_out = probe.interrupted ~= nil, false
 
     for ci, context in ipairs(probe.reflects or {}) do
       if ci > MAX_CONTEXTS then break end
@@ -439,8 +442,11 @@ t.check.active{
             }
             return
           end
+        elseif cut then
+          left_out = true
         end
       end
     end
+    if left_out then return { left_out = true } end
   end,
 }

@@ -131,6 +131,14 @@ pub fn backend_key(raw: &str) -> Result<String, String> {
     Ok(key)
 }
 
+/// Whether `key`, an entry's key, is one IP address and no name (bn-228o): the
+/// impersonate backend carries names only. Such an entry still loads.
+#[must_use]
+pub fn is_address(key: &str) -> bool {
+    ScopeEntry::parse(key)
+        .is_ok_and(|entry| matches!(entry.host(), HostPattern::Exact(WireHost::Address(_))))
+}
+
 /// The exact host of a runtime override (`upstream override clear`).
 ///
 /// It is normalised like every other upstream host, through

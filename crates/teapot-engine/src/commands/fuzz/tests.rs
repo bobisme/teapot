@@ -231,6 +231,18 @@ fn a_wait_fails_with_the_class_of_how_the_run_ended() {
         fail("failed", Some("outcome-unknown")),
         Some((ErrorClass::System, "job-failed".to_owned()))
     );
+    // bn-228o: a refusing backend is a refusal only when nothing was sent.
+    assert_eq!(
+        fail("failed", Some("backend-refused")),
+        Some((ErrorClass::System, "job-failed".to_owned()))
+    );
+    let mut unsent = row("failed", Some("backend-refused"));
+    unsent.counters.sent = 0;
+    let error = failure(&shown_row(&unsent, &totals, true, None)).expect("a failure");
+    assert_eq!(
+        (error.class(), error.reason()),
+        (ErrorClass::Refused, "send-refused")
+    );
 }
 
 #[test]

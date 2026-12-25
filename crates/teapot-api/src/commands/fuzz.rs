@@ -71,6 +71,7 @@ use serde::{Deserialize, Serialize};
 use teapot_core::fuzz::rules::Mode;
 
 pub use super::authz_compare::Methods;
+use super::crawl::BackendRefused;
 use super::sessions::SessionUsed;
 use crate::registry::{
     ArgHint, Command, CommandSpec, Destructive, Example, PathForm, Redaction, ValueHint,
@@ -439,6 +440,11 @@ pub struct FuzzReport {
     pub different: u64,
     /// Requests refused before a byte was written (no unit).
     pub refused: u64,
+    /// The requests the selected upstream backend refused before sending, by
+    /// host: which, why, and the command that returns the host to native.
+    /// Nothing of them reached the target. Omitted when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backend_refused: Vec<BackendRefused>,
     /// Requests written with no whole answer (never sent again).
     pub unknown: u64,
     /// Payloads that could not be written at their position.

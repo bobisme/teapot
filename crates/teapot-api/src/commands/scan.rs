@@ -112,7 +112,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use teapot_core::scan::{Bound, Stages};
 
-use super::crawl::ReasonCount;
+use super::crawl::{BackendRefused, ReasonCount};
 use super::findings::SeverityCounts;
 use super::sessions::SessionUsed;
 use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example, Kept, Redaction};
@@ -556,7 +556,9 @@ pub struct ScanEndpoint {
     /// Work items run.
     pub ran: u64,
     /// `planned`, `running`, `done`, `blocked` (its baseline or every probe
-    /// was challenged), `partial` (ended early) or `not-run`.
+    /// was challenged), `refused` (the selected upstream backend refused all
+    /// of it, so nothing was sent), `unreachable`, `partial` (ended early, or
+    /// the backend refused some of its requests) or `not-run`.
     pub state: String,
 }
 
@@ -585,11 +587,22 @@ pub struct ScanProgress {
     /// not (fully) tested.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub endpoints_unreachable: u64,
+    /// Endpoints of which nothing was sent, because the selected upstream
+    /// backend refused it all: not tested. Absent when none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub endpoints_refused: u64,
+    /// Endpoints where the selected upstream backend refused some of the
+    /// requests (a probe of a point, or one of a check) and sent others:
+    /// tested only in part. Absent when none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub endpoints_partly_refused: u64,
     /// Work items whose check ran.
     pub work_ran: u64,
     /// Work items not run, by reason: `silent` (the probe saw no reaction
-    /// and the check needs one), `blocked`, `unreachable` (the target stopped answering connects), `check-method` (the check does
-    /// not take the endpoint's method), `ended` (the job ended first),
+    /// and the check needs one), `blocked`, `unreachable` (the target stopped
+    /// answering connects), `refused` (the selected upstream backend refused
+    /// the probes of the endpoint or of the point), `check-method` (the check
+    /// does not take the endpoint's method), `ended` (the job ended first),
     /// `point-changed` (a macro step's latest build has no point that is
     /// the planned field, bn-1899), `endpoint-changed` (a macro step's
     /// build goes to another endpoint than the planned one, so not even the
@@ -864,6 +877,73 @@ pub struct ScanTarget {
     pub port: u16,
 }
 
+/// The most checks [`ScanNotTested::describe`] names.
+const CHECKS_NAMED: usize = 10;
+
+/// What the selected upstream backend kept the scan from testing, for one
+/// reason.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScanNotTested {
+    /// What the backend cannot do, as a sentence: `the impersonate backend
+    /// cannot send <characters> in a URL`.
+    pub reason: String,
+    /// Endpoints of which nothing was sent for this reason.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub endpoints_untested: u64,
+    /// Other endpoints that were tested only in part.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub endpoints: u64,
+    /// The points of those that were not fully tested.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub points: u64,
+    /// The checks that did not run there, or not in full (the first 50).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<String>,
+    /// Such checks beyond the ones listed. Omitted when none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub checks_omitted: u64,
+}
+
+impl ScanNotTested {
+    /// One line: why, and what was not tested.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let mut lost = Vec::new();
+        if self.endpoints_untested > 0 {
+            lost.push(format!(
+                "{} endpoint(s) were not tested",
+                self.endpoints_untested
+            ));
+        }
+        if self.endpoints > 0 {
+            let place = if self.points > 0 {
+                format!("{} point(s) of {} endpoint(s)", self.points, self.endpoints)
+            } else {
+                format!("{} endpoint(s)", self.endpoints)
+            };
+            let named: Vec<&str> = self
+                .checks
+                .iter()
+                .take(CHECKS_NAMED)
+                .map(String::as_str)
+                .collect();
+            let more = match (self.checks.len() - named.len()) as u64 + self.checks_omitted {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            lost.push(if named.is_empty() {
+                format!("{place} were not fully probed")
+            } else {
+                format!(
+                    "on {place} these checks did not run, or not in full: {}{more}",
+                    named.join(", ")
+                )
+            });
+        }
+        format!("{}, so {}", self.reason, lost.join(", and "))
+    }
+}
+
 /// bn-3m6r: a target that stopped answering connects, and what the scan
 /// could not test because of it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1053,8 +1133,11 @@ pub struct ScanReport {
     /// Why it is not complete: `stopped`, `pass-stop`, `budget`,
     /// `refused-limit`, `failed`, `interrupted`, `blocked-endpoints`,
     /// `target-unreachable` (a target stopped answering connects; see
-    /// `unreachable`), `running`, `passive-history`, `passive-unavailable`,
-    /// `passive-queue-overload`, `oob-unpolled` (the blind checks'
+    /// `unreachable`), `backend-refused` (the selected upstream backend
+    /// refused an endpoint, whole or in part; see `refused_hosts`,
+    /// `progress` and `backend_refused`), `running`,
+    /// `passive-history`, `passive-unavailable`, `passive-queue-overload`,
+    /// `oob-unpolled` (the blind checks'
     /// callbacks were not collected), `oob-pending` (a blind point was not
     /// decided yet: its window had not closed; `oob.decide_after`, then
     /// `teapot oob poll`); null when complete.
@@ -1098,6 +1181,23 @@ pub struct ScanReport {
     pub refused_by_reason: Vec<ReasonCount>,
     /// Refused requests in all.
     pub refused_total: u64,
+    /// The requests the selected upstream backend refused before sending, by
+    /// host: which, why, and the command that returns the host to native.
+    /// Nothing of them reached the target. Omitted when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backend_refused: Vec<BackendRefused>,
+    /// The hosts of the endpoints whose state is `refused`, sorted, also of
+    /// those past the listed `endpoints` (the first 50). Omitted when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_hosts: Vec<String>,
+    /// What the selected upstream backend kept the scan from testing: one row
+    /// for each reason, with the checks that did not run in full. Omitted when
+    /// none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_tested: Vec<ScanNotTested>,
+    /// Hosts beyond the ones listed in `refused_hosts`. Omitted when none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub refused_hosts_omitted: u64,
     /// Hosts the job stopped work on after blocked answers in a row.
     pub blocked_hosts: Vec<String>,
     /// bn-dmw5: hosts that answered with a challenge and were not cleared,
@@ -1308,6 +1408,9 @@ impl Command for ScanStart {
         "errors",
         "blocked",
         "refused_by_reason",
+        "not_tested",
+        "refused_hosts",
+        "refused_hosts_omitted",
         "blocked_hosts",
         "challenged_not_cleared",
         "challenged_not_cleared_omitted",
@@ -1465,6 +1568,9 @@ impl Command for ScanStatus {
         "sent",
         "blocked",
         "refused_by_reason",
+        "not_tested",
+        "refused_hosts",
+        "refused_hosts_omitted",
         "blocked_hosts",
         "challenged_not_cleared",
         "challenged_not_cleared_omitted",

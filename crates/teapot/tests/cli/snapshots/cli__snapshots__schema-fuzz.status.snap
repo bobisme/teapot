@@ -210,6 +210,73 @@ expression: pretty(schema)
           }
         ]
       },
+      "BackendRefused": {
+        "description": "The requests of one host that the selected upstream backend refused before\nsending. Nothing was sent and nothing fell back to native.",
+        "properties": {
+          "count": {
+            "description": "How many requests of this host, exactly.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "fix": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that returns the host to native as it is set now (`teapot\nupstream override clear HOST` for a runtime override, `teapot upstream\nbackend unset KEY` for a config entry); null when the host is on native."
+          },
+          "host": {
+            "description": "The host the requests went to.",
+            "type": "string"
+          },
+          "message": {
+            "description": "The first refusal's own message: the backend, the host, why, and the\nway back to native; the send path's text. Read once the host is back on\nnative, or the runtime override it names has ended, it says so.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "`backend-refused` (the backend cannot carry the request, or this\nteapot was built without it) or `native-required` (this kind of send\nstays native).",
+            "type": "string"
+          },
+          "requests": {
+            "description": "The first few.",
+            "items": {
+              "$ref": "#/$defs/BackendRefusedRequest"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "host",
+          "reason",
+          "count",
+          "requests",
+          "message"
+        ],
+        "type": "object"
+      },
+      "BackendRefusedRequest": {
+        "description": "One request the selected upstream backend refused before sending.",
+        "properties": {
+          "method": {
+            "description": "Its method.",
+            "type": "string"
+          },
+          "url": {
+            "description": "Its URL, recorded whole and then cut. Text from the target: escaped\nbefore it reaches a terminal.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "method",
+          "url"
+        ],
+        "type": "object"
+      },
       "CommandLine": {
         "description": "A command line teapot prints for a person or an agent to run.\n\nIt is built from the arguments as the audit log records them (user\ninformation removed, secret values masked). A line that recording changed\nis not offered as a command: it is shown in a message with a note instead.",
         "type": "string"
@@ -244,6 +311,13 @@ expression: pretty(schema)
       "FuzzReport": {
         "description": "A fuzz run: what `fuzz start`, `fuzz status` and `fuzz stop` answer, and\nthe job's stored result.",
         "properties": {
+          "backend_refused": {
+            "description": "The requests the selected upstream backend refused before sending, by\nhost: which, why, and the command that returns the host to native.\nNothing of them reached the target. Omitted when none.",
+            "items": {
+              "$ref": "#/$defs/BackendRefused"
+            },
+            "type": "array"
+          },
           "baseline_samples": {
             "description": "Answers to the original sent first.",
             "format": "uint64",

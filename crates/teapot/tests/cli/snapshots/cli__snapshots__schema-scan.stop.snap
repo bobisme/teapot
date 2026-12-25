@@ -210,6 +210,73 @@ expression: pretty(schema)
           }
         ]
       },
+      "BackendRefused": {
+        "description": "The requests of one host that the selected upstream backend refused before\nsending. Nothing was sent and nothing fell back to native.",
+        "properties": {
+          "count": {
+            "description": "How many requests of this host, exactly.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "fix": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CommandLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The command that returns the host to native as it is set now (`teapot\nupstream override clear HOST` for a runtime override, `teapot upstream\nbackend unset KEY` for a config entry); null when the host is on native."
+          },
+          "host": {
+            "description": "The host the requests went to.",
+            "type": "string"
+          },
+          "message": {
+            "description": "The first refusal's own message: the backend, the host, why, and the\nway back to native; the send path's text. Read once the host is back on\nnative, or the runtime override it names has ended, it says so.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "`backend-refused` (the backend cannot carry the request, or this\nteapot was built without it) or `native-required` (this kind of send\nstays native).",
+            "type": "string"
+          },
+          "requests": {
+            "description": "The first few.",
+            "items": {
+              "$ref": "#/$defs/BackendRefusedRequest"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "host",
+          "reason",
+          "count",
+          "requests",
+          "message"
+        ],
+        "type": "object"
+      },
+      "BackendRefusedRequest": {
+        "description": "One request the selected upstream backend refused before sending.",
+        "properties": {
+          "method": {
+            "description": "Its method.",
+            "type": "string"
+          },
+          "url": {
+            "description": "Its URL, recorded whole and then cut. Text from the target: escaped\nbefore it reaches a terminal.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "method",
+          "url"
+        ],
+        "type": "object"
+      },
       "Bound": {
         "description": "Requests of a stage: exact when nothing reacts, at most otherwise.",
         "properties": {
@@ -567,7 +634,7 @@ expression: pretty(schema)
             "type": "integer"
           },
           "state": {
-            "description": "`planned`, `running`, `done`, `blocked` (its baseline or every probe\nwas challenged), `partial` (ended early) or `not-run`.",
+            "description": "`planned`, `running`, `done`, `blocked` (its baseline or every probe\nwas challenged), `refused` (the selected upstream backend refused all\nof it, so nothing was sent), `unreachable`, `partial` (ended early, or\nthe backend refused some of its requests) or `not-run`.",
             "type": "string"
           },
           "template": {
@@ -743,6 +810,50 @@ expression: pretty(schema)
         },
         "required": [
           "host",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "ScanNotTested": {
+        "description": "What the selected upstream backend kept the scan from testing, for one\nreason.",
+        "properties": {
+          "checks": {
+            "description": "The checks that did not run there, or not in full (the first 50).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "checks_omitted": {
+            "description": "Such checks beyond the ones listed. Omitted when none.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "endpoints": {
+            "description": "Other endpoints that were tested only in part.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "endpoints_untested": {
+            "description": "Endpoints of which nothing was sent for this reason.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "points": {
+            "description": "The points of those that were not fully tested.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "description": "What the backend cannot do, as a sentence: `the impersonate backend\ncannot send <characters> in a URL`.",
+            "type": "string"
+          }
+        },
+        "required": [
           "reason"
         ],
         "type": "object"
@@ -1204,6 +1315,18 @@ expression: pretty(schema)
             "minimum": 0,
             "type": "integer"
           },
+          "endpoints_partly_refused": {
+            "description": "Endpoints where the selected upstream backend refused some of the\nrequests (a probe of a point, or one of a check) and sent others:\ntested only in part. Absent when none.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "endpoints_refused": {
+            "description": "Endpoints of which nothing was sent, because the selected upstream\nbackend refused it all: not tested. Absent when none.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "endpoints_unreachable": {
             "description": "Endpoints of a target that stopped answering connects (bn-3m6r):\nnot (fully) tested.",
             "format": "uint64",
@@ -1217,7 +1340,7 @@ expression: pretty(schema)
             "type": "integer"
           },
           "work_skipped": {
-            "description": "Work items not run, by reason: `silent` (the probe saw no reaction\nand the check needs one), `blocked`, `unreachable` (the target stopped answering connects), `check-method` (the check does\nnot take the endpoint's method), `ended` (the job ended first),\n`point-changed` (a macro step's latest build has no point that is\nthe planned field, bn-1899), `endpoint-changed` (a macro step's\nbuild goes to another endpoint than the planned one, so not even the\nbaseline was sent, bn-wgw2).",
+            "description": "Work items not run, by reason: `silent` (the probe saw no reaction\nand the check needs one), `blocked`, `unreachable` (the target stopped\nanswering connects), `refused` (the selected upstream backend refused\nthe probes of the endpoint or of the point), `check-method` (the check\ndoes not take the endpoint's method), `ended` (the job ended first),\n`point-changed` (a macro step's latest build has no point that is\nthe planned field, bn-1899), `endpoint-changed` (a macro step's\nbuild goes to another endpoint than the planned one, so not even the\nbaseline was sent, bn-wgw2).",
             "items": {
               "$ref": "#/$defs/ReasonCount"
             },
@@ -1279,6 +1402,13 @@ expression: pretty(schema)
       "ScanReport": {
         "description": "A scan: what `scan start`, `scan status` and `scan stop` answer, and the\njob's stored result.",
         "properties": {
+          "backend_refused": {
+            "description": "The requests the selected upstream backend refused before sending, by\nhost: which, why, and the command that returns the host to native.\nNothing of them reached the target. Omitted when none.",
+            "items": {
+              "$ref": "#/$defs/BackendRefused"
+            },
+            "type": "array"
+          },
           "blocked": {
             "description": "Answers that were challenges or egress blocks.",
             "format": "uint64",
@@ -1361,7 +1491,7 @@ expression: pretty(schema)
             "type": "array"
           },
           "incomplete": {
-            "description": "Why it is not complete: `stopped`, `pass-stop`, `budget`,\n`refused-limit`, `failed`, `interrupted`, `blocked-endpoints`,\n`target-unreachable` (a target stopped answering connects; see\n`unreachable`), `running`, `passive-history`, `passive-unavailable`,\n`passive-queue-overload`, `oob-unpolled` (the blind checks'\ncallbacks were not collected), `oob-pending` (a blind point was not\ndecided yet: its window had not closed; `oob.decide_after`, then\n`teapot oob poll`); null when complete.",
+            "description": "Why it is not complete: `stopped`, `pass-stop`, `budget`,\n`refused-limit`, `failed`, `interrupted`, `blocked-endpoints`,\n`target-unreachable` (a target stopped answering connects; see\n`unreachable`), `backend-refused` (the selected upstream backend\nrefused an endpoint, whole or in part; see `refused_hosts`,\n`progress` and `backend_refused`), `running`,\n`passive-history`, `passive-unavailable`, `passive-queue-overload`,\n`oob-unpolled` (the blind checks'\ncallbacks were not collected), `oob-pending` (a blind point was not\ndecided yet: its window had not closed; `oob.decide_after`, then\n`teapot oob poll`); null when complete.",
             "type": [
               "string",
               "null"
@@ -1390,6 +1520,13 @@ expression: pretty(schema)
           "methods": {
             "$ref": "#/$defs/MethodSkips",
             "description": "Points skipped for their method, and the command that includes them."
+          },
+          "not_tested": {
+            "description": "What the selected upstream backend kept the scan from testing: one row\nfor each reason, with the checks that did not run in full. Omitted when\nnone.",
+            "items": {
+              "$ref": "#/$defs/ScanNotTested"
+            },
+            "type": "array"
           },
           "oob": {
             "anyOf": [
@@ -1449,6 +1586,19 @@ expression: pretty(schema)
               "$ref": "#/$defs/ReasonCount"
             },
             "type": "array"
+          },
+          "refused_hosts": {
+            "description": "The hosts of the endpoints whose state is `refused`, sorted, also of\nthose past the listed `endpoints` (the first 50). Omitted when none.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "refused_hosts_omitted": {
+            "description": "Hosts beyond the ones listed in `refused_hosts`. Omitted when none.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "refused_total": {
             "description": "Refused requests in all.",

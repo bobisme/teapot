@@ -590,8 +590,9 @@ fn unavailable_backend_never_falls_back_or_receives_upstream_proxy_credentials()
     for (setup, status, why) in [
         (
             BackendSetup::NativeOnly,
-            "HTTP/1.1 502",
-            "upstream backend 'impersonate' is unavailable",
+            // bn-228o: a refusal too, never a failed connect.
+            "HTTP/1.1 403",
+            "this teapot does not have the impersonate backend that alternate.example.test is set to",
         ),
         // bn-f05w8: the refusal names the proxy.
         (

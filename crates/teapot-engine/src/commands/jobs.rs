@@ -41,6 +41,7 @@ use teapot_api::registry::{ArgClass, CommandLine};
 use crate::text::stamp;
 use asupersync::Cx;
 use asupersync::time::sleep;
+use teapot_api::commands::crawl::BackendRefused;
 use teapot_api::commands::jobs::{
     DEFAULT_LIST_LIMIT, ENDING, INTERRUPTED, JobListed, JobLookup, JobShown, JobStopped, JobsList,
     JobsListArgs, JobsLookup, JobsLookupArgs, JobsShow, JobsShowArgs, JobsStop, JobsStopArgs,
@@ -48,6 +49,8 @@ use teapot_api::commands::jobs::{
 };
 use teapot_api::commands::requests::{LookupAccounting, LookupCharge, LookupPass, LookupUnits};
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply, reason};
+use teapot_core::flow::connection::UpstreamBackend;
+use teapot_core::redact::{reading_evidence, trusted_version};
 use teapot_store::jobs::{self as store, ENGINE_CRASHED, JobFilter, JobRow, JobState};
 use teapot_store::open::{self, OpenError};
 use teapot_store::project::ProjectDir;
@@ -61,8 +64,10 @@ use crate::allocator::{HallpassSpender, dedicated};
 use crate::clock::{Clock as _, SharedClock};
 use crate::enforce::broker::{LedgerDebit, LedgerEvidence};
 use crate::engine::EngineCtx;
+use crate::jobs::backend_refusals::is_backend_refusal;
 use crate::jobs::{ActiveJob, ChallengeNotices, JobCounters, Jobs};
 use crate::stop::{JobId, ScriptStop, StopController};
+use crate::upstream::backend::Route;
 
 /// How often `jobs stop` looks whether the job ended.
 pub const POLL: Duration = Duration::from_millis(25);
@@ -125,21 +130,122 @@ impl JobsCtx for EngineCtx {
     }
 }
 
-/// Adds every automatic backend decision retained by job `id` to the same
-/// response envelope the CLI and TUI render.
+/// Adds every automatic backend decision retained by job `id`, and what its
+/// backends refused (bn-228o), to the same response envelope the CLI and TUI
+/// render.
 ///
-/// Offline readers have no live engine state; the notices also remain in the
-/// stored job result.
+/// Offline readers have no live engine state; both also remain in the stored
+/// job result.
 pub fn challenge_advice<T>(ctx: &impl JobsCtx, id: u64, mut reply: Reply<T>) -> Reply<T> {
-    for advice in challenge_advices(ctx, id) {
+    let refused = refusal_advices(ctx, id);
+    for advice in refused.into_iter().chain(challenge_advices(ctx, id)) {
         reply = reply.advise(advice);
     }
     reply
 }
 
-/// Adds retained automatic-backend decisions to an error envelope too.
+/// bn-228o: what the backends of job `id` refused, as every job's command
+/// shows it: the running job's record, else the one in its stored `result`.
+///
+/// The way back to native is the one that works now, never the stored one: a
+/// runtime override ends with its engine (bn-1bws5), and the host in a stored
+/// command is typed text, which no reader can check.
+pub fn backend_refused(
+    ctx: &impl JobsCtx,
+    id: u64,
+    result: Option<&serde_json::Value>,
+) -> Vec<BackendRefused> {
+    let live = ctx.live();
+    let mut refused = live
+        .as_ref()
+        .and_then(|live| live.jobs.backend_refusals(id))
+        .map_or_else(|| stored_refusals(result), |log| log.listed());
+    for group in &mut refused {
+        let route = super::upstream::route_now(ctx, &group.host);
+        group.fix = route.as_ref().and_then(Route::recovery_line);
+        let clear = crate::challenge::override_clear_command(&group.host);
+        let since = if group.message.contains(clear.as_str()) {
+            let backends = live.as_ref().map(|live| live.backends);
+            crate::challenge::OverrideNow::of(backends, &group.host)
+                .map(|now| format!("{}, so the host uses its configured backend", now.why()))
+        } else {
+            route
+                .filter(|route| route.backend == UpstreamBackend::Native)
+                .map(|_| "the host went back to native".to_owned())
+        };
+        if let Some(since) = since {
+            let told = group.message.trim_end_matches('.');
+            group.message = format!("{told}. Since then {since}");
+        }
+    }
+    refused
+}
+
+/// The refusals in a job's stored result. Their URLs are kept only when the
+/// result says they are evidence of this version (bn-1nc4).
+fn stored_refusals(result: Option<&serde_json::Value>) -> Vec<BackendRefused> {
+    let Some(list) = result.and_then(|r| r.get("backend_refused")) else {
+        return Vec::new();
+    };
+    let version = result
+        .and_then(|r| r.get("evidence_version"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let read = || serde_json::from_value(list.clone()).unwrap_or_default();
+    reading_evidence(version.is_some_and(trusted_version), read).0
+}
+
+/// [`backend_refused`] of a job known by its id alone, as advice.
+fn refusal_advices(ctx: &impl JobsCtx, id: u64) -> Vec<Advice> {
+    let result = open_store(ctx)
+        .ok()
+        .and_then(|conn| store::get(&conn, id).ok().flatten())
+        .and_then(|row| row.result);
+    refusals_told(&backend_refused(ctx, id, result.as_ref()))
+}
+
+/// One advice for each way out: hosts that one command returns to native (a
+/// `*.example.test` entry) are told together, by the first (bn-2dm1e).
+fn refusals_told(refused: &[BackendRefused]) -> Vec<Advice> {
+    let mut told: Vec<(&BackendRefused, Vec<&BackendRefused>)> = Vec::new();
+    for group in refused {
+        let same = |first: &BackendRefused| {
+            first.fix.is_some() && (&first.fix, &first.reason) == (&group.fix, &group.reason)
+        };
+        match told.iter_mut().find(|(first, _)| same(first)) {
+            Some((_, others)) => others.push(group),
+            None => told.push((group, Vec::new())),
+        }
+    }
+    told.into_iter()
+        .map(|(first, others)| {
+            let mut advice = crate::challenge::backend_refusal_advice(first);
+            if !others.is_empty() {
+                let count: u64 = others.iter().map(|group| group.count).sum();
+                let hosts: Vec<_> = others
+                    .iter()
+                    .map(|group| crate::text::display_safe(&group.host))
+                    .collect();
+                advice.message = format!(
+                    "{}. The same holds for {count} request(s) to {}",
+                    advice.message,
+                    hosts.join(", ")
+                );
+            }
+            advice
+        })
+        .collect()
+}
+
+/// Adds retained automatic-backend decisions to an error envelope too, and
+/// what the backends refused unless the error is that refusal itself.
 #[must_use]
 pub fn challenge_error(ctx: &impl JobsCtx, id: u64, mut error: CommandError) -> CommandError {
+    if !is_backend_refusal(error.reason()) {
+        for advice in refusal_advices(ctx, id) {
+            error = error.with_advice(advice);
+        }
+    }
     for advice in challenge_advices(ctx, id) {
         error = error.with_advice(advice);
     }
@@ -1486,6 +1592,10 @@ fn show_job(ctx: &impl JobsCtx, args: &JobsShowArgs) -> Result<Reply<JobShown>, 
         race,
         discovery,
     });
+    // bn-228o: a race has no status command of its own.
+    for advice in refusal_advices(ctx, row.id) {
+        reply = reply.advise(advice);
+    }
     reply = reply.next("teapot jobs list");
     Ok(reply)
 }

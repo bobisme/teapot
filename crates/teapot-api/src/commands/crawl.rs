@@ -323,8 +323,7 @@ pub struct ReasonCount {
     pub count: u64,
 }
 
-/// bn-zpj2: one request the selected upstream backend refused before
-/// sending.
+/// One request the selected upstream backend refused before sending.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BackendRefusedRequest {
     /// Its method.
@@ -334,28 +333,27 @@ pub struct BackendRefusedRequest {
     pub url: RecordedText,
 }
 
-/// bn-zpj2: the requests of one host that the selected upstream backend
-/// refused before sending (`refused_by_reason`: `backend-refused` or
-/// `native-required`). Nothing was sent and nothing fell back to native.
+/// The requests of one host that the selected upstream backend refused before
+/// sending. Nothing was sent and nothing fell back to native.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BackendRefused {
     /// The host the requests went to.
     pub host: String,
-    /// `backend-refused` (the backend cannot carry the request) or
-    /// `native-required` (this kind of send stays native).
+    /// `backend-refused` (the backend cannot carry the request, or this
+    /// teapot was built without it) or `native-required` (this kind of send
+    /// stays native).
     pub reason: String,
     /// How many requests of this host, exactly.
     pub count: u64,
     /// The first few.
     pub requests: Vec<BackendRefusedRequest>,
     /// The first refusal's own message: the backend, the host, why, and the
-    /// way back to native; the send path's text. Read back once the runtime
-    /// override it names has ended, it says so (bn-1bws5).
+    /// way back to native; the send path's text. Read once the host is back on
+    /// native, or the runtime override it names has ended, it says so.
     pub message: String,
-    /// The command that returns the host to native (`teapot upstream
-    /// override clear HOST` for a runtime override, `teapot upstream
-    /// backend unset KEY` for a config entry); null when none applies, or
-    /// when this result was read back from storage (the message has it).
+    /// The command that returns the host to native as it is set now (`teapot
+    /// upstream override clear HOST` for a runtime override, `teapot upstream
+    /// backend unset KEY` for a config entry); null when the host is on native.
     pub fix: Option<CommandLine>,
 }
 

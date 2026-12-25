@@ -112,6 +112,7 @@ use crate::lua::ops::check::ActiveTarget;
 use crate::replay::{Message, Outcome, Send};
 use crate::sessions::{SendOptions, SessionRequest, SessionSend, SessionSendError};
 use crate::stop::WorkKind;
+use crate::upstream::connector::RefusedFor;
 use crate::upstream::dial::Dial;
 use crate::upstream::resolve::Resolve;
 
@@ -206,6 +207,10 @@ pub enum Interrupted {
     Refused {
         /// The reason code.
         reason: String,
+        /// bn-2dm1e: why, when the selected upstream backend refused it (not
+        /// serialized).
+        #[serde(skip)]
+        backend: Option<Box<RefusedFor>>,
     },
     /// The job stopped work on the host after challenges in a row.
     HostBlocked,
@@ -599,6 +604,7 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
                 SessionSendError::Paused { .. } => Interrupted::Paused,
                 _ => Interrupted::Refused {
                     reason: e.reason().to_owned(),
+                    backend: error.backend_refusal().cloned().map(Box::new),
                 },
             });
         }
@@ -680,6 +686,7 @@ async fn send_fresh<R: Resolve + 'static, D: Dial, X>(
                 // sent, and it is refused as any send is.
                 LinkStop::Drifted(drift) => Interrupted::Refused {
                     reason: drift.reason.to_owned(),
+                    backend: None,
                 },
                 stop => Interrupted::Ended {
                     reason: stop.reason(),

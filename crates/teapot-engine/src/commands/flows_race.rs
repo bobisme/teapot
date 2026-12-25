@@ -51,6 +51,7 @@ use super::findings::FindingsHost;
 use super::flows::{open_reader, written};
 use super::flows_minimise::request_body;
 use super::flows_replay::{destination, origin_text, resolve};
+use super::jobs::{backend_refused, challenge_advice, challenge_error};
 use super::session_flag::{Chosen, choose};
 use crate::allocator::{Draw, ReservedUnits, UnitSource};
 use crate::authz::is_safe_method;
@@ -459,6 +460,7 @@ fn base(args: &FlowsRaceArgs, p: &Planned) -> FlowRaced {
         successes: 0,
         groups: Vec::new(),
         finding: None,
+        backend_refused: Vec::new(),
         summary: String::new(),
     }
 }
@@ -841,10 +843,11 @@ async fn failed(
         "race-ended",
         format!("job {} ended {}", ended.id, ended.state),
     ));
-    match row.advice(ended.id) {
+    let error = match row.advice(ended.id) {
         Some(late) => error.with_advice(late),
         None => error,
-    }
+    };
+    challenge_error(ctx, ended.id, error)
 }
 
 /// Runs the steps before step N, then builds step N and its copies.
@@ -1081,6 +1084,7 @@ async fn race_flows(
     out.successes = flags.iter().filter(|ok| **ok).count() as u64;
     out.groups = groups_of(&result, &flags);
     out.summary = summary(out.requested, &out.groups, out.successes);
+    out.backend_refused = backend_refused(ctx, job.id().0, None);
     out.units_left = ctx.allocator.left();
     out.within_ceiling = out.units_left.map(|_| true);
 
@@ -1214,6 +1218,7 @@ async fn race_flows(
     if let Some(late) = row.advice(ended.id) {
         reply = reply.advise(late);
     }
+    let reply = challenge_advice(ctx, ended.id, reply);
     Ok(match next {
         Some(line) => reply.next(line),
         None => reply,
