@@ -971,7 +971,12 @@ fn response_of(
     let body = if has_no_body(method, status) {
         None
     } else {
-        response_body(response, limits)
+        response_body(response, limits).or_else(|| {
+            // A chunked answer the file gives the size 0 ended empty.
+            let size = response.get("content").and_then(|c| size_of(c, "size"));
+            (size == Some(0) && headers.announce_body() && !headers.announce_length())
+                .then(|| Body::complete_bytes(Vec::new()))
+        })
     };
     Ok(Some(Response {
         line: Some(StatusLine {

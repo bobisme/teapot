@@ -23,7 +23,7 @@ use std::time::Duration;
 use serde::Serialize;
 use teapot_api::registry::{Advice, CommandError, CommandLine, ErrorClass};
 use teapot_core::codec::serialize::ForwardError;
-use teapot_core::flow::{Completeness, Destination, FlowId, FlowState, Request, Response};
+use teapot_core::flow::{BodyGap, Completeness, Destination, FlowId, FlowState, Request, Response};
 
 use crate::allocator::AllocError;
 use crate::challenge::Blocked;
@@ -266,21 +266,17 @@ pub struct Batch {
     pub ended_by: Option<SendError>,
 }
 
-/// Why the body of a stored request is not known (bn-16iwi).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum BodyGap {
-    /// The request is still arriving.
-    #[error("the source request had not ended: its body, or the rest of it, may still come")]
-    Open,
-    /// The head announces a body, and the flow broke off before it was kept.
-    #[error(
-        "the source request's head announces a body that is not stored (the flow broke off before it was kept)"
-    )]
-    Lost,
-    /// The head announces a body the store does not hold: an import without
-    /// it, or a request teapot sent as given, without one.
-    #[error("the source request's head announces a body that is not stored")]
-    NotStored,
+/// Why the body of a stored request is not known (bn-16iwi), for a refusal.
+const fn unknown_body(gap: BodyGap) -> &'static str {
+    match gap {
+        BodyGap::Open => {
+            "the source request had not ended: its body, or the rest of it, may still come"
+        }
+        BodyGap::Lost => {
+            "the source request's head announces a body that is not stored (the flow broke off before it was kept)"
+        }
+        BodyGap::NotStored => "the source request's head announces a body that is not stored",
+    }
 }
 
 /// Nothing (more) was written: a check refused, or the request could not be
@@ -295,7 +291,7 @@ pub enum SendError {
     BodyIncomplete(Completeness),
     /// bn-16iwi: the source flow holds no body, and its request has one or
     /// may still get one.
-    #[error("{0}, so a replay would send a different request; nothing was sent")]
+    #[error("{}, so a replay would send a different request; nothing was sent", unknown_body(*.0))]
     BodyNotKnown(BodyGap),
     /// The request cannot be written as one unambiguous HTTP/1 message.
     #[error("the request cannot be sent: {0}; nothing was sent")]

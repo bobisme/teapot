@@ -201,7 +201,7 @@ fn stored_meets(reader: &FlowReader, rule: &CompiledRule, id: FlowId) -> Meets {
     let mut whole = matches!(
         flow.response_body_presence(),
         BodyPresence::Recorded | BodyPresence::Absent
-    );
+    ) && flow.response_gap().is_none();
     let body = if response.body.is_some() && rule.needs_body() {
         let read = BodyRead {
             decode: true,

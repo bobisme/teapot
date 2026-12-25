@@ -932,8 +932,10 @@ fn summary(r: &FlowReplayed) -> String {
         } else {
             let _ = write!(
                 out,
-                " · vs #{}: status {}, body similarity {:.2}",
-                r.parent, d.status, d.body_similarity
+                " · vs #{}: status {}, body similarity {}",
+                r.parent,
+                d.status,
+                (d.body_similarity).map_or_else(|| "?".to_owned(), |s| format!("{s:.2}"))
             );
         }
     }

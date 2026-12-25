@@ -154,6 +154,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::crawl::ReasonCount;
 use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example, Redaction};
 
 /// The dotted name.
@@ -424,6 +425,14 @@ pub struct AuthzCompared {
     pub skipped_state_changing: u64,
     /// Flows skipped because they have no reference session.
     pub skipped_no_reference: u64,
+    /// Flows left out because the store does not hold the body their request
+    /// had: it had not ended, its flow broke off, or an import lacks it.
+    #[serde(default)]
+    pub skipped_body_unknown: u64,
+    /// Flows compared whose request may have had a body: their flow broke off
+    /// and does not say. They are sent without one.
+    #[serde(default)]
+    pub body_not_known: u64,
     /// State-changing requests the run sends per candidate session
     /// (`--methods all`; 0 otherwise).
     pub state_changing_per_session: u64,
@@ -443,6 +452,9 @@ pub struct AuthzCompared {
     pub sent: u64,
     /// Cells per class (with `--wait`).
     pub counts: ClassCounts,
+    /// The skipped cells by reason (with `--wait`).
+    #[serde(default)]
+    pub skipped_reasons: Vec<ReasonCount>,
     /// The counts in one line (`2 same, 1 denied, ...`).
     pub summary: String,
     /// One row per flow and session (with `--wait`; at most 2,000).

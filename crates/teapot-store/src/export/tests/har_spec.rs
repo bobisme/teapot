@@ -68,7 +68,8 @@ pub fn validate(har: &Value) {
         name_value_list(&resp["cookies"], "response.cookies");
         name_value_list(&resp["headers"], "response.headers");
         let content = &resp["content"];
-        assert!(number(&content["size"], "content.size") >= 0.0);
+        // -1 as for `bodySize`: not known.
+        assert!(number(&content["size"], "content.size") >= -1.0);
         string(&content["mimeType"], "content.mimeType");
         if let Some(text) = content.get("text") {
             string(text, "content.text");
@@ -440,5 +441,73 @@ fn rebuilt_connection_filtered_request_is_exported_as_logical_and_raw_refuses_it
             .iter()
             .filter_map(Value::as_str)
             .any(|note| note.contains("fell back to the client-received request"))
+    );
+}
+
+/// bn-92d4e: a body that is not there is not one of 0 bytes, for a reader
+/// that knows nothing of teapot either.
+#[test]
+fn a_body_that_is_not_there_has_no_size_and_says_why() {
+    use teapot_core::flow::FlowState;
+    let export = |flow: &teapot_core::flow::Flow| {
+        let bodies = Bodies::default();
+        let items = [ExportItem {
+            flow,
+            bodies: &bodies,
+        }];
+        let options = ExportOptions::for_format(Format::Har);
+        let har = render(Format::Har, &items, &options).expect("har");
+        let har: Value = serde_json::from_slice(&har.bytes).expect("json");
+        validate(&har);
+        har["log"]["entries"][0].clone()
+    };
+    let (_, whole) = cases().swap_remove(0);
+    for (state, capture, said) in [
+        (FlowState::Live, "partial", "had not ended"),
+        (FlowState::Interrupted, "interrupted", "broke off"),
+        (FlowState::Complete, "missing", "not stored"),
+    ] {
+        let mut flow = whole.clone();
+        flow.state = state;
+        flow.request.body = None;
+        flow.request.headers.push("Content-Length", "5");
+        flow.request.timing.body_done = None;
+        flow.request_sent = None;
+        flow.response_sent = None;
+        let answer = flow.response.as_mut().expect("response");
+        answer.body = None;
+        answer.headers.push("Content-Length", "5");
+        answer.timing.body_done = None;
+        let entry = export(&flow);
+        assert_eq!(entry["request"]["bodySize"], -1, "{state}");
+        let response = &entry["response"];
+        assert_eq!(response["bodySize"], -1, "{state}");
+        assert_eq!(response["content"]["size"], -1, "{state}");
+        let comment = response["content"]["comment"].as_str().expect("a comment");
+        assert!(comment.contains(said), "{comment}");
+        for field in ["requestBodyCapture", "responseBodyCapture"] {
+            assert_eq!(entry["_teapot"][field], capture, "{state}");
+        }
+        assert!(entry["_teapot"]["notes"].to_string().contains(said));
+    }
+    // A message that ended without a body has one of 0 bytes, and no field.
+    let mut flow = whole.clone();
+    flow.request.body = None;
+    flow.request_sent = None;
+    let mut none = response(204, "No Content", &[], None);
+    none.timing = whole.response.as_ref().expect("response").timing.clone();
+    flow.response = Some(none);
+    let entry = export(&flow);
+    assert_eq!(entry["response"]["bodySize"], 0);
+    assert_eq!(entry["response"]["content"]["size"], 0);
+    assert!(entry["_teapot"].get("responseBodyCapture").is_none());
+    // An answer still to come.
+    flow.state = FlowState::Live;
+    flow.response = None;
+    let entry = export(&flow);
+    assert!(
+        entry["_teapot"]["notes"]
+            .to_string()
+            .contains("its response may still come")
     );
 }

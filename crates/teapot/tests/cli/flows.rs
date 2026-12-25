@@ -154,6 +154,16 @@ fn put(tx: &Sender, flow: &Flow) {
     if let Some(body) = flow.request.body.as_ref() {
         let end = BodyEnd::from_body(id, MessageKind::Request, body, None, None).expect("body");
         send(tx, Record::Body(Box::new(end)));
+    } else if let Some(done_at) = flow.request.timing.body_done {
+        // Its end, with no body recorded.
+        send(
+            tx,
+            Record::MessageDone(teapot_store::record::MessageDone {
+                flow: id,
+                kind: MessageKind::Request,
+                done_at,
+            }),
+        );
     }
     if let Some(sent) = flow.request_sent.as_ref() {
         send(

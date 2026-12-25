@@ -496,9 +496,12 @@ expression: pretty(schema)
             "description": "The response bodies' verdict."
           },
           "body_similarity": {
-            "description": "Similarity of the response bodies, 0 to 1, defined in [`similarity`].\n1.0 only for identical decoded content. Without responses: 1.0 when\nneither flow has one, else 0.0.",
+            "description": "Similarity of the response bodies, 0 to 1, defined in [`similarity`].\n1.0 only for identical decoded content. Without responses: 1.0 when\nneither flow has one, else 0.0. Null when a body, or an answer still to\ncome, is not there to compare.",
             "format": "double",
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ]
           },
           "identical": {
             "description": "Everything compared equal and nothing is undetermined.",
@@ -535,7 +538,6 @@ expression: pretty(schema)
         "required": [
           "status",
           "status_code",
-          "body_similarity",
           "body",
           "identical",
           "request_length",
@@ -560,7 +562,7 @@ expression: pretty(schema)
           },
           {
             "const": "undetermined",
-            "description": "Not known: a side is truncated, interrupted, partly decoded or\nunavailable, and what is there does not already differ.",
+            "description": "Not known: a side is truncated, interrupted, partly decoded or\nunavailable, and what is there does not already differ; or the bodies\nare over the decode cap and their content codings differ.",
             "type": "string"
           }
         ]
@@ -889,6 +891,11 @@ expression: pretty(schema)
           {
             "const": "unavailable",
             "description": "The body's bytes are not in the store.",
+            "type": "string"
+          },
+          {
+            "const": "missing",
+            "description": "The head announces a body, and the flow holds none (an import without\nit).",
             "type": "string"
           }
         ]

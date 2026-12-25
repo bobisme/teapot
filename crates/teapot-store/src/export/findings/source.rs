@@ -384,6 +384,9 @@ impl<'a> Source<'a> {
         req.insert("url".into(), json!(address));
         self.message_json(&request, &mut req);
         object.insert("request".into(), Value::Object(req));
+        if !flow.state.is_final() {
+            object.insert("state".into(), json!(flow.state.as_str()));
+        }
         if let Some(response) = &response {
             let mut res = serde_json::Map::new();
             if let Line::Response { status, reason, .. } = &response.line {
@@ -395,6 +398,12 @@ impl<'a> Source<'a> {
             object.insert("response".into(), Value::Object(res));
         } else {
             object.insert("response".into(), Value::Null);
+        }
+        if !flow.state.is_final() {
+            tally.notes.push(format!(
+                "flow {} had not ended, so its evidence may be incomplete; export again when it has",
+                flow.id.0
+            ));
         }
         tally.evidence_flows += 1;
     }
@@ -429,6 +438,9 @@ impl<'a> Source<'a> {
         out.insert("headers".into(), Value::Array(headers));
         let size = msg.body.as_ref().map(|b| b.captured_len);
         out.insert("body_bytes".into(), json!(size));
+        if let Some(gap) = msg.gap {
+            out.insert("body_capture".into(), json!(gap.as_str()));
+        }
         if !self.options.bodies {
             return;
         }

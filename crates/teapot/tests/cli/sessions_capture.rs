@@ -1591,3 +1591,52 @@ fn a_capture_that_would_drop_listed_header_names_is_refused() {
     assert_eq!(fs::read_to_string(&config).expect("config"), listed);
     assert!(!root.join(".teapot/macros/login-kept.toml").exists());
 }
+
+/// bn-1u63l: a login of which not all is there is refused with what to do,
+/// and nothing is written.
+#[test]
+fn a_login_without_its_body_is_refused() {
+    use teapot_core::flow::FlowState;
+    let mut lost = plain_login();
+    lost.state = FlowState::Interrupted;
+    lost.request.body = None;
+    lost.request.headers.push("content-length", "5");
+    let mut unended = plain_login();
+    unended.state = FlowState::Live;
+    let answer = unended.response.as_mut().expect("response");
+    answer.body = None;
+    answer.timing.body_done = None;
+    let (_tmp, root) = crate::flows::store_flows(&[lost, unended]);
+    for (flow, said) in [("1", "log in again"), ("2", "when it has ended")] {
+        let out = Command::new(env!("CARGO_BIN_EXE_teapot"))
+            .args(["sessions", "capture", "alice", "--from", flow])
+            .arg("--project")
+            .arg(&root)
+            .args(["--format", "json"])
+            .env("HOME", &root)
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("TEAPOT_FORMAT")
+            .env("NO_COLOR", "1")
+            .current_dir(&root)
+            .stdin(Stdio::null())
+            .output()
+            .expect("teapot runs");
+        let text = format!("{}{}", stdout(&out), stderr(&out));
+        let at = text.find('{').unwrap_or_else(|| panic!("no JSON: {text}"));
+        let value: Value = serde_json::from_str(text[at..].trim()).expect("json");
+        assert_eq!(code(&out), 1, "{value:#}");
+        assert_eq!(
+            value["error"]["reason"], "login-not-capturable",
+            "{value:#}"
+        );
+        let message = value["error"]["message"].as_str().expect("message");
+        assert!(message.contains(said), "{message}");
+        assert!(message.contains("nothing was written"), "{message}");
+    }
+    assert!(
+        !root
+            .join(".teapot/macros")
+            .join("alice-login.toml")
+            .exists()
+    );
+}

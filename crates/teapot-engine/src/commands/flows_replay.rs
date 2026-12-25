@@ -57,7 +57,7 @@ use teapot_core::edit::{
 use teapot_core::flow::connection::HostEdit;
 use teapot_core::flow::{
     BodyPresence, BodyRef, Completeness, ConnectionFacts, Destination, Flow, FlowHttpVersion,
-    FlowId, HttpVersion,
+    FlowId, FlowState, HttpVersion,
 };
 use teapot_store::query::{BodyRead, FlowReader, MAX_BODY_READ};
 use teapot_store::record::MessageKind;
@@ -272,11 +272,14 @@ fn raw_stored(reader: &FlowReader, id: FlowId, flow: &Flow) -> Result<Built, Com
         .map_or((&flow.request, MessageKind::Request), |sent| {
             (sent, MessageKind::RequestSent)
         });
-    // A complete flow with its exact head is one teapot read or wrote itself,
-    // so without a recorded body none went by, whatever the head announces
-    // (`requests send --raw-file`): those bytes can be repeated. An import
-    // has no exact head and is refused below.
-    if flow.presence_in(request) != BodyPresence::Absent {
+    // A flow's end is recorded after its bodies, and a lost record is the
+    // last one kept: so a complete flow whose request ended with no body
+    // recorded had none, whatever its head announces (`requests send
+    // --raw-file`), and those bytes can be repeated. The request's own end
+    // does not show that. An import has no exact head and is refused below.
+    let none_went =
+        flow.state == FlowState::Complete && flow.presence_in(request) == BodyPresence::Absent;
+    if !none_went {
         check_body(flow, request)?;
     }
     let mut source_body = None;
@@ -693,9 +696,9 @@ fn sent_text(flows: &[ReplayedFlow], diff: Option<&ReplayDiff>) -> String {
     if let Some(d) = diff {
         let _ = writeln!(
             out,
-            "diff  status {}  body_similarity {:.2}  identical {}",
+            "diff  status {}  body_similarity {}  identical {}",
             d.status,
-            d.body_similarity,
+            (d.body_similarity).map_or_else(|| "-".to_owned(), |s| format!("{s:.2}")),
             if d.identical { "yes" } else { "no" }
         );
     }

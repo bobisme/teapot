@@ -171,8 +171,8 @@ pub struct ReplayDiff {
     /// `same` or `changed`: the response status against the parent's.
     pub status: String,
     /// Similarity of the response bodies, 0 to 1; 1 only for identical
-    /// decoded content.
-    pub body_similarity: f64,
+    /// decoded content; null when a body is not there to compare.
+    pub body_similarity: Option<f64>,
     /// Everything compared equal and nothing was undetermined.
     pub identical: bool,
 }

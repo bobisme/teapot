@@ -187,6 +187,23 @@ pub struct Headers {
 }
 
 impl Headers {
+    /// Whether they say a body follows: a `Transfer-Encoding`, or a
+    /// `Content-Length` that is not 0 in any of its fields or list members
+    /// (an imported head may disagree with itself).
+    #[must_use]
+    pub fn announce_body(&self) -> bool {
+        self.contains(b"transfer-encoding") || self.announce_length()
+    }
+
+    /// Whether they give the body a length that is not 0. A
+    /// `Transfer-Encoding` gives none: its body may end empty.
+    #[must_use]
+    pub fn announce_length(&self) -> bool {
+        (self.get_all(b"content-length"))
+            .flat_map(|field| field.split(|&b| b == b','))
+            .any(|n| n.trim_ascii() != b"0")
+    }
+
     /// An empty list.
     #[must_use]
     pub const fn new() -> Self {

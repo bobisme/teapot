@@ -1113,7 +1113,11 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             CaptureEvent::RequestHead(MessageKind::Request, Box::new(given)),
         )
         .await;
-        let given_body = prepared.given_body.as_deref();
+        // A head teapot wrote itself went without a body when none was given,
+        // whatever the caller's fields announce. Of raw bytes the head is all
+        // that is known.
+        let none = (!prepared.raw && prepared.given.announces_body()).then_some(&[][..]);
+        let given_body = prepared.given_body.as_deref().or(none);
         let given_len = given_body.map_or(0, <[u8]>::len) as u64;
         rec.body(
             cx,

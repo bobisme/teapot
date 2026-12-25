@@ -35,8 +35,7 @@ use teapot_api::commands::sessions_capture::{
     SessionsCaptureArgs, TIMED_OUT, WAIT_DEFAULT_SECS, WAIT_MAX_SECS,
 };
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply};
-use teapot_core::flow::Flow;
-use teapot_core::flow::FlowId;
+use teapot_core::flow::{BodyGap, BodyPresence, Flow, FlowId};
 use teapot_core::session::login::{Flag, bearer_token, fingerprint};
 use teapot_core::session::{
     ExtraHeader, LoggedOutRule, MacroName, OriginPattern, Secret, SecretName, Session, SessionName,
@@ -60,6 +59,7 @@ use super::sessions::{
     with_declared,
 };
 use crate::engine::EngineCtx;
+use crate::replay::SendError;
 use crate::sessions::capture::{
     self, CaptureError, Loaded, MAX_BODY, MAX_SCAN, Options, StoredSecret,
 };
@@ -321,6 +321,26 @@ fn written_holding(
 fn macro_error(error: &MacroError) -> CommandError {
     // A macro error names a path and a site, never a value.
     CommandError::system("macro-write", error.to_string()).with_fix("teapot macros list")
+}
+
+/// Refuses a login of which not all is there: one without its request body
+/// is another request, and an answer still arriving may bring the token.
+fn whole_login(flow: &Flow) -> Result<(), CommandError> {
+    let answer = flow.response_body_presence() == BodyPresence::Open;
+    let (gap, side) = match crate::replay::check_body(flow, &flow.request) {
+        Err(SendError::BodyNotKnown(gap)) => (gap, "request"),
+        _ if answer => (BodyGap::Open, "response"),
+        _ => return Ok(()),
+    };
+    let id = flow.id;
+    let then = if gap == BodyGap::Open {
+        "capture it when it has ended"
+    } else {
+        "log in again through teapot and capture that flow"
+    };
+    let why = format!("flow {id}: {}; {then}; nothing was written", gap.note(side));
+    Err(CommandError::usage("login-not-capturable", why)
+        .with_fix(CommandLine::with_ids("teapot flows show {}", &[&id])))
 }
 
 /// A flow and its bodies, decoded, at most [`MAX_BODY`] bytes each.
@@ -1040,6 +1060,7 @@ async fn capture_flow(
     let flows = open_reader(ctx)?;
     let login = load(&flows, flow)?
         .ok_or_else(|| selector_error(&SelectorError::NoSuchFlow(flow), "show"))?;
+    whole_login(&login.flow)?;
     let (before, missed) = earlier(&flows, &login)?;
     let after = later(&flows, &login)?;
     let mac_name = macro_name(name);

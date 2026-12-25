@@ -34,6 +34,7 @@ use teapot_api::commands::authz_compare::{
     AuthzCompare, AuthzCompareArgs, AuthzCompared, ClassCounts, CompareRow, JOB_KIND, MAX_ROWS,
     MAX_SESSIONS, Methods, reasons,
 };
+use teapot_api::commands::crawl::ReasonCount;
 use teapot_api::registry::{
     Advice, AdviceLevel, CommandError, Failure as _, Handler, Reply, reason,
 };
@@ -53,6 +54,7 @@ use crate::authz::{
 use crate::discovery::{SITEMAP_WAIT, behind_notice};
 use crate::engine::EngineCtx;
 use crate::jobs::{JobHandle, JobOutcome, JobSpec, StartError};
+use crate::replay::noted;
 
 /// The reason (and the exit-2 error code) of a comparison whose result
 /// rows could not be stored.
@@ -201,6 +203,8 @@ fn base(args: &AuthzCompareArgs, p: &Planned, ctx: &EngineCtx) -> AuthzCompared 
             .iter()
             .filter(|t| t.reference.is_none())
             .count() as u64,
+        skipped_body_unknown: p.selection.skipped_body_unknown,
+        body_not_known: p.selection.body_not_known,
         state_changing_per_session: changing_per_session,
         units: p.units,
         units_left: job_plan.ceiling_left,
@@ -208,6 +212,7 @@ fn base(args: &AuthzCompareArgs, p: &Planned, ctx: &EngineCtx) -> AuthzCompared 
         within_ceiling: job_plan.within_ceiling,
         sent: 0,
         counts: ClassCounts::default(),
+        skipped_reasons: Vec::new(),
         summary: summary(&ClassCounts::default()),
         rows: Vec::new(),
     }
@@ -340,6 +345,52 @@ fn counts(run: &RunOutcome) -> ClassCounts {
         }
     }
     counts
+}
+
+/// The skipped cells by reason, the commonest first.
+fn skipped_reasons(run: &RunOutcome) -> Vec<ReasonCount> {
+    let mut by: BTreeMap<&str, u64> = BTreeMap::new();
+    for cell in run.flows.iter().flat_map(|flow| &flow.cells) {
+        if cell.class == "skipped" {
+            *by.entry(cell.reason.as_deref().unwrap_or("skipped"))
+                .or_default() += 1;
+        }
+    }
+    let mut out: Vec<ReasonCount> = by
+        .into_iter()
+        .map(|(reason, count)| ReasonCount {
+            reason: reason.to_owned(),
+            count,
+        })
+        .collect();
+    out.sort_by_key(|r| std::cmp::Reverse(r.count));
+    out
+}
+
+/// What the selection says of request bodies the store does not hold.
+fn body_notes(out: &AuthzCompared) -> Vec<Advice> {
+    let mut notes = Vec::new();
+    if out.skipped_body_unknown > 0 {
+        notes.push(Advice::new(
+            AdviceLevel::Warn,
+            "body-incomplete",
+            format!(
+                "{} flow(s) were left out: the request had not ended, or its body is not stored",
+                out.skipped_body_unknown
+            ),
+        ));
+    }
+    if out.body_not_known > 0 {
+        notes.push(Advice::new(
+            AdviceLevel::Info,
+            "body-not-known",
+            format!(
+                "{} flow(s) broke off and do not say whether the request had a body; each is sent without one",
+                out.body_not_known
+            ),
+        ));
+    }
+    notes
 }
 
 /// Decorate each stored row with its target's presentation and the run's
@@ -489,6 +540,12 @@ fn finished(
     out.units = ended.counters.units;
     out.counts = counts(run);
     out.summary = summary(&out.counts);
+    out.skipped_reasons = skipped_reasons(run);
+    if !out.skipped_reasons.is_empty() {
+        let reasons = (out.skipped_reasons.iter()).map(|r| format!("{} {}", r.count, r.reason));
+        let reasons = reasons.collect::<Vec<_>>().join(", ");
+        out.summary = format!("{} (skipped: {reasons})", out.summary);
+    }
     let done = format!(
         "job {} ended {}: {} requests sent; {}; {} rows stored for authz matrix",
         ended.id,
@@ -507,6 +564,7 @@ fn finished(
     out.rows = rows;
     let mut reply =
         Reply::new(out.clone()).advise(Advice::new(AdviceLevel::Info, "compared", done));
+    reply = noted(reply, &body_notes(&out));
     for notice in notices.into_iter().flatten() {
         reply = reply.advise(notice);
     }
@@ -688,7 +746,9 @@ fn dry_run(out: AuthzCompared) -> Reply<AuthzCompared> {
     );
     let short_ceiling = out.within_ceiling == Some(false);
     let short_budget = out.units > out.max_requests;
-    let mut reply = Reply::new(out).advise(Advice::new(AdviceLevel::Info, "dry-run", words));
+    let notes = body_notes(&out);
+    let reply = Reply::new(out).advise(Advice::new(AdviceLevel::Info, "dry-run", words));
+    let mut reply = noted(reply, &notes);
     if short_ceiling {
         reply = reply.advise(Advice::new(
             AdviceLevel::Warn,
@@ -800,7 +860,7 @@ async fn compare(
     }
     out.job = Some(id);
     "running".clone_into(&mut out.state);
-    challenge_result(ctx, id, Ok(refused_notice(Reply::new(out), &kept.refused())
+    challenge_result(ctx, id, Ok(refused_notice(noted(Reply::new(out.clone()), &body_notes(&out)), &kept.refused())
         .advise(Advice::new(
             AdviceLevel::Info,
             "running",
@@ -818,7 +878,7 @@ async fn compare(
 fn preflight(ctx: &EngineCtx, planned: &Planned) -> Result<(), CommandError> {
     let mut seen = std::collections::BTreeSet::new();
     for target in &planned.selection.targets {
-        let (Some(_), Some((message, destination))) = (&target.reference, &target.request) else {
+        let (Some(_), Ok((message, destination))) = (&target.reference, &target.request) else {
             continue;
         };
         let key = format!(
@@ -1035,6 +1095,8 @@ mod tests {
             not_taken: 0,
             skipped_state_changing: 0,
             skipped_no_reference: 0,
+            skipped_body_unknown: 0,
+            body_not_known: 0,
             state_changing_per_session: 0,
             units: 0,
             units_left: None,
@@ -1042,6 +1104,7 @@ mod tests {
             within_ceiling: None,
             sent: 0,
             counts: ClassCounts::default(),
+            skipped_reasons: Vec::new(),
             summary: String::new(),
             rows: Vec::new(),
         }

@@ -2065,7 +2065,7 @@ fn target(host: &str, path: &str, extra: &[(&str, &str)], reference: &str) -> Ta
         method: "GET".to_owned(),
         path: path.to_owned(),
         reference: Some(SessionRef::parse(reference).expect("session")),
-        request: Some((
+        request: Ok((
             Message::Request {
                 request: Box::new(request("GET", path, host, extra)),
                 body: None,
@@ -2151,6 +2151,29 @@ fn three_targets() -> Vec<Target> {
         target(APP, "/slow?chunk=8&delay_ms=1000", &[], "alice"),
         target(APP, "/app/api/catalog?n=3", &[], "alice"),
     ]
+}
+
+/// bn-1u63l: a flow no replay can send has the refusal's own reason in its
+/// cells, takes no unit and reaches no peer; the next flow is compared.
+#[test]
+fn a_flow_that_cannot_be_sent_keeps_the_reason_in_its_cell() {
+    let run = world(1, ALICE, |cx, ctl| async move {
+        let mut refused = target(APP, "/app/api/catalog?n=9", &[], "alice");
+        refused.request = Err("body-too-large".to_owned());
+        let next = target(APP, "/app/api/catalog?n=1", &[], "alice");
+        assert_eq!(refused.units(&[SessionRef::Anon]), 0);
+        compare(&cx, &ctl, vec![refused, next], vec![SessionRef::Anon]).await
+    });
+    let t = &run.output;
+    let ((cells, sent, _), state) = &t.out;
+    assert_eq!(state, "completed", "{:?}", t.out);
+    let expected = [
+        vec!["anon skipped body-too-large -".to_owned()],
+        vec!["anon same - 200".to_owned()],
+    ];
+    assert_eq!(cells, &expected);
+    assert_eq!(*sent, 3);
+    assert_eq!(t.at_testbed("GET /app/api/catalog?n=9"), 0);
 }
 
 /// lead (1): `teapot stop` cuts a running compare: the job ends `stopped`

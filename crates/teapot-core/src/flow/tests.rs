@@ -265,6 +265,7 @@ fn no_recorded_body_is_not_no_body() {
     let bare = |state: FlowState, method: &str, status: u16| {
         let mut flow = sample_flow();
         flow.state = state;
+        flow.request_sent = None;
         flow.request.line.as_mut().expect("line").method = method.into();
         let response = flow.response.as_mut().expect("response");
         response.line.as_mut().expect("line").status = status;
@@ -365,4 +366,58 @@ fn a_request_has_no_body_when_http1_says_so_or_its_end_is_recorded() {
         assert_eq!(ended.request_body_presence(), Absent);
     }
     assert_eq!(with(FlowState::Complete, "POST", h2, &[]), Absent);
+}
+
+/// bn-92d4e (review cr-1dvpeu, th-ujgr83): an announced body with no record is
+/// a gap, whatever the state and whether or not the message's end is recorded.
+#[test]
+fn an_announced_body_that_is_not_stored_is_a_gap_even_when_its_end_is_recorded() {
+    for state in [FlowState::Live, FlowState::Complete, FlowState::Interrupted] {
+        for (name, value) in [("Transfer-Encoding", "chunked"), ("Content-Length", "5")] {
+            let mut flow = sample_flow();
+            flow.state = state;
+            flow.request_sent = None;
+            let done = Some(datetime!(2026-11-19 10:00:01 UTC));
+            flow.request.headers = std::iter::once((name, value.as_bytes())).collect();
+            flow.request.body = None;
+            flow.request.timing.body_done = done;
+            let response = flow.response.as_mut().expect("response");
+            response.headers = flow.request.headers.clone();
+            response.body = None;
+            response.timing.body_done = done;
+            let gap = if state == FlowState::Interrupted {
+                BodyGap::Lost
+            } else {
+                BodyGap::NotStored
+            };
+            assert_eq!(flow.request_gap(&flow.request), Some(gap), "{state} {name}");
+            assert_eq!(flow.response_gap(), Some(gap), "{state} {name}");
+            // One that ended empty has an empty body.
+            flow.request.body = Some(Body::complete_bytes(Vec::new()));
+            flow.response.as_mut().expect("response").body = flow.request.body.clone();
+            assert_eq!(flow.request_gap(&flow.request), None);
+            assert_eq!(flow.response_gap(), None);
+        }
+    }
+}
+
+/// bn-92d4e (review cr-1dvpeu, th-21jj2z): after an edit of the method each
+/// response is judged by the request it answers.
+#[test]
+fn a_response_is_bodiless_by_the_method_of_the_request_it_answers() {
+    for (client, sent) in [("HEAD", "GET"), ("GET", "HEAD")] {
+        let mut flow = sample_flow();
+        flow.state = FlowState::Complete;
+        flow.request.line.as_mut().expect("line").method = client.into();
+        let mut edited = flow.request.clone();
+        edited.line.as_mut().expect("line").method = sent.into();
+        flow.request_sent = Some(edited);
+        let response = flow.response.as_mut().expect("response");
+        response.headers = std::iter::once(("Content-Length", "5")).collect();
+        response.body = None;
+        flow.response_sent = flow.response.clone();
+        let gap = |method: &str| (method == "GET").then_some(BodyGap::NotStored);
+        assert_eq!(flow.response_gap(), gap(sent), "{client} to {sent}");
+        assert_eq!(flow.response_sent_gap(), gap(client), "{client} to {sent}");
+    }
 }

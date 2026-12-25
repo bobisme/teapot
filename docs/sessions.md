@@ -285,7 +285,10 @@ before it. The whole pair goes; every other byte stays. The capture's notes
 name each field removed, never its value. If the login needs the field, the
 macro may not replay.
 
-What refuses the capture (`login-not-capturable`, naming the field or the
+A login that had not ended, or whose request body is not stored, is refused
+(`login-not-capturable`): capture it when it has ended, or log in again.
+
+What else refuses the capture (`login-not-capturable`, naming the field or the
 part, never the value), when the step is kept:
 
 - a removed value that is not exactly its bytes percent-decoded (`+` as a

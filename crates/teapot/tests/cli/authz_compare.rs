@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use teapot_api::commands::all;
 use teapot_api::commands::guide::command_of;
 use teapot_api::registry::error_schema;
@@ -2266,5 +2266,89 @@ fn an_out_of_scope_compare_is_refused_before_a_job_with_the_zero_proof() {
     assert!(
         w.jobs().iter().all(|j| j.kind != "authz-compare"),
         "no job was started"
+    );
+}
+
+/// bn-1u63l: a flow whose request body is not stored is left out and counted,
+/// and an older one of its endpoint stands in; a cut body has its reason in
+/// the row; an old HTTP/2 request that broke off is compared and counted.
+#[test]
+fn a_request_without_its_body_is_counted_and_a_skip_keeps_its_reason() {
+    use teapot_core::flow::{Body, Completeness, FlowHttpVersion, FlowState};
+    let _reads = order_reads();
+    let w = World::new();
+    let good = w.record("bob", "/app/api/orders/1003");
+    let out = w.run(&["proxy", "stop", "--timeout", "10"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    let port = w.testbed.http_addr().port();
+    let flow = |path: &str| {
+        let mut f = crate::flows::flow(crate::flows::spec(path));
+        f.annotations.session = Some("bob".to_owned());
+        f.request.headers.remove_all(b"host");
+        f.request
+            .headers
+            .push("host", format!("127.0.0.1:{port}").as_bytes());
+        f.destination = Some(teapot_core::flow::Destination {
+            scheme: teapot_core::flow::Scheme::Http,
+            host: "127.0.0.1".to_owned(),
+            port,
+        });
+        f
+    };
+    let mut lost = flow("/app/api/orders/1003");
+    lost.state = FlowState::Interrupted;
+    lost.request.headers.push("content-length", "5");
+    // th-ujgr83: a recorded end does not make a lost body an empty one.
+    let mut chunked = flow("/app/api/orders/1003");
+    chunked.request.headers.push("transfer-encoding", "chunked");
+    chunked.request.timing.body_done = Some(chunked.request.timing.start);
+    let mut cut = flow("/app/api/cut/1");
+    let mut body = Body::complete_bytes(b"a=1".to_vec());
+    body.completeness = Completeness::Truncated;
+    cut.request.body = Some(body);
+    let mut old = flow("/app/api/old/1");
+    old.state = FlowState::Interrupted;
+    old.http_version = Some(FlowHttpVersion::Http2);
+    crate::flows::write_flows(&w.project(), &[lost, chunked, cut, old]);
+    w.start();
+
+    let (exit, dry) = w.compare(&["path:/app/api/", "--sessions", "alice", "--dry-run"]);
+    assert_eq!(exit, 0, "{dry:#}");
+    let c = &dry["comparison"];
+    assert_eq!(c["skipped_body_unknown"], 2, "{dry:#}");
+    assert_eq!(c["body_not_known"], 1, "{dry:#}");
+    assert_eq!(c["flows"], 3, "{dry:#}");
+    let advice = dry["advice"].to_string();
+    assert!(
+        advice.contains("had not ended, or its body is not stored"),
+        "{advice}"
+    );
+    assert!(advice.contains("each is sent without one"), "{advice}");
+
+    let (exit, ran) = w.compare(&["path:/app/api/", "--sessions", "alice", "--wait"]);
+    assert_eq!(exit, 0, "{ran:#}");
+    let got = rows(&ran);
+    assert!(got.iter().any(|r| r["flow"] == good), "{ran:#}");
+    let row = got
+        .iter()
+        .find(|r| r["path"] == "/app/api/cut/1")
+        .expect("the cut one's row");
+    // Its send is refused before anything goes out.
+    assert_eq!(row["class"], "blocked", "{ran:#}");
+    assert_eq!(row["reason"], "body-incomplete", "{ran:#}");
+    let c = &ran["comparison"];
+    // `/app/api/old/1` is no page of the testbed.
+    let reasons = c["skipped_reasons"].as_array().expect("reasons");
+    assert_eq!(
+        reasons,
+        &[json!({"reason": "reference-not-ok", "count": 1})],
+        "{ran:#}"
+    );
+    let counted: u64 = reasons.iter().filter_map(|r| r["count"].as_u64()).sum();
+    assert_eq!(c["counts"]["skipped"], counted, "{ran:#}");
+    let summary = c["summary"].as_str().expect("summary");
+    assert!(
+        summary.contains("(skipped: 1 reference-not-ok)"),
+        "{summary}"
     );
 }

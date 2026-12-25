@@ -25,7 +25,11 @@
 //! `evidence_omitted`. Times are RFC 3339. An evidence entry: `flow`, `role`,
 //! `job`, `at`, `note`, and for an embedded flow `request` (`method`, `url`,
 //! `headers`, `body_bytes`, and with `--bodies` `body`) and `response`
-//! (`status`, `reason`, the same) or `unavailable` saying why not.
+//! (`status`, `reason`, the same) or `unavailable` saying why not. A body
+//! that is not in the store though there was one, or may be, has
+//! `body_capture`: `partial` (the message had not ended), `interrupted` (the
+//! flow broke off) or `missing` (the head announces it); a flow that had not
+//! ended has its `state`.
 //!
 //! The version is raised by a change a reader of version 1 would trip on;
 //! a member added to an object is not one.

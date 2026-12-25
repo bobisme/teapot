@@ -99,14 +99,14 @@ use teapot_api::registry::{Advice, AdviceLevel, Reply};
 use teapot_core::codec::limits::Limits;
 use teapot_core::codec::serialize::{Message as WireMessage, NextHop, Persistence, write_buffered};
 use teapot_core::flow::{
-    BodyPresence, Completeness, ConnectionFacts, Destination, FlowId, FlowState, Origin, Request,
+    BodyGap, BodyPresence, Completeness, ConnectionFacts, Destination, FlowId, Origin, Request,
     RequestLine,
 };
 use teapot_store::budget::CaptureHandle;
 
 pub use outcome::{
-    Answered, Batch, BodyGap, Hop, OUTCOME_UNKNOWN_TAG, Outcome, Replayed, SendError,
-    WIRE_UNKNOWN_TAG, physical_emission_description, physical_sent_description,
+    Answered, Batch, Hop, OUTCOME_UNKNOWN_TAG, Outcome, Replayed, SendError, WIRE_UNKNOWN_TAG,
+    physical_emission_description, physical_sent_description,
 };
 pub use raw::HOST_NONCANONICAL_TAG;
 
@@ -167,16 +167,13 @@ pub fn replay_source(flow: &teapot_core::flow::Flow) -> Result<Request, SendErro
 /// [`SendError::BodyNotKnown`]: the request has not ended, or no body is
 /// recorded and its head announces one.
 pub fn check_body(flow: &teapot_core::flow::Flow, request: &Request) -> Result<(), SendError> {
-    let gap = if flow.presence_in(request) == BodyPresence::Open {
-        BodyGap::Open
-    } else if request.body.is_some() || !request.announces_body() {
-        return Ok(());
-    } else if flow.state == FlowState::Interrupted {
-        BodyGap::Lost
-    } else {
-        BodyGap::NotStored
-    };
-    Err(SendError::BodyNotKnown(gap))
+    if flow.presence_in(request) == BodyPresence::Open {
+        return Err(SendError::BodyNotKnown(BodyGap::Open));
+    }
+    match flow.request_gap(request) {
+        Some(gap) if request.announces_body() => Err(SendError::BodyNotKnown(gap)),
+        _ => Ok(()),
+    }
 }
 
 /// What to say of a send from `flow` when it broke off, no body was kept and

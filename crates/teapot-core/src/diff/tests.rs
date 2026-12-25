@@ -148,8 +148,10 @@ fn the_73_example_summary() {
     let d = diff(&a, &b);
     assert_eq!(d.summary.status, Change::Same);
     assert!(
-        (0.9..1.0).contains(&d.summary.body_similarity),
-        "{}",
+        d.summary
+            .body_similarity
+            .is_some_and(|s| (0.9..1.0).contains(&s)),
+        "{:?}",
         d.summary.body_similarity
     );
     assert_eq!(d.summary.body, Equality::Different);
@@ -419,7 +421,7 @@ proptest! {
     fn self_diff_is_empty_with_similarity_one(flow in arb_flow()) {
         let d = diff(&flow, &flow.clone());
         prop_assert!(d.is_empty(), "{d:?}");
-        prop_assert_eq!(d.summary.body_similarity, 1.0);
+        prop_assert_eq!(d.summary.body_similarity, Some(1.0));
         prop_assert_eq!(d.summary.status, Change::Same);
         prop_assert!(d.request.body.similarity == 1.0);
         prop_assert!(d.request.start_line.is_empty());
@@ -435,7 +437,7 @@ proptest! {
         let d = diff(&flow, &flow.clone());
         prop_assert!(d.is_empty());
         prop_assert!(d.summary.identical);
-        prop_assert_eq!(d.summary.body_similarity, 1.0);
+        prop_assert_eq!(d.summary.body_similarity, Some(1.0));
         prop_assert!(d.summary.incomplete.is_empty());
     }
 
@@ -461,14 +463,16 @@ proptest! {
         prop_assert_eq!(ab.summary.body, ba.summary.body);
         prop_assert_eq!(ab.request.body.equality, ba.request.body.equality);
         for d in [&ab, &ba] {
-            prop_assert!((0.0..=1.0).contains(&d.summary.body_similarity));
+            let similarity = d.summary.body_similarity.expect("both bodies are there");
+            prop_assert!((0.0..=1.0).contains(&similarity));
             if d.summary.body == Equality::Different {
-                prop_assert!(d.summary.body_similarity <= similarity::MAX_WHEN_DIFFERENT
+                prop_assert!(similarity <= similarity::MAX_WHEN_DIFFERENT
                     || response_body_diff(d).similarity_basis == SimilarityBasis::Identical,
                     "{d:?}");
             }
         }
-        prop_assert!((ab.summary.body_similarity - ba.summary.body_similarity).abs() < 1e-9);
+        let of = |d: &FlowDiff| d.summary.body_similarity.expect("both bodies are there");
+        prop_assert!((of(&ab) - of(&ba)).abs() < 1e-9);
     }
 
     /// No panic, and the work stays inside the documented bound, on arbitrary
@@ -670,7 +674,7 @@ fn a_missing_response_is_reported() {
     let d = diff(&a, &b);
     assert_eq!(d.response.presence, Presence::OnlyA);
     assert_eq!(d.summary.status, Change::Changed);
-    assert_eq!(d.summary.body_similarity, 0.0);
+    assert_eq!(d.summary.body_similarity, Some(0.0));
     assert!(!d.is_empty());
     let mut c = a;
     c.response = None;
@@ -839,6 +843,44 @@ fn oversize_bodies_compare_by_length_and_hash_only() {
     cut.delivery = Delivery::Buffered;
     let d = diff_bodies((&h, Some(&hashed)), (&h, Some(&cut)), &panicking, &limits);
     assert_eq!(d.equality, Equality::Undetermined);
+}
+
+/// bn-92d4e (review cr-1dvpeu, th-17ge38): over the decode cap the stored
+/// bytes say nothing of the content of two bodies whose codings differ, the
+/// same bytes or not, held or by hash.
+#[test]
+fn oversize_bodies_of_different_codings_are_undetermined() {
+    let mut limits = DiffLimits::default();
+    limits.decode.max_input = 100;
+    let coded = |values: &[&str]| -> Headers {
+        (values.iter())
+            .map(|v| ("Content-Encoding", v.as_bytes()))
+            .collect()
+    };
+    let held = Body::complete_bytes(vec![b'x'; 101]);
+    let longer = Body::complete_bytes(vec![b'x'; 102]);
+    let mut hashed = Body::complete_bytes(Vec::new());
+    hashed.content = crate::flow::BodyRef::Hash(BodyHash([1; 32]));
+    hashed.captured_len = 5000;
+    let gzip = coded(&["gzip"]);
+    for (a, b) in [(&held, &held), (&hashed, &hashed), (&held, &longer)] {
+        for other in [coded(&[]), coded(&["br"]), coded(&["gzip", "gzip"])] {
+            let d = diff_bodies((&gzip, Some(a)), (&other, Some(b)), &NoStore, &limits);
+            assert_eq!(d.equality, Equality::Undetermined, "{other:?}");
+            assert_eq!(d.similarity_basis, SimilarityBasis::NotComputed);
+        }
+    }
+    let d = diff_bodies(
+        (&gzip, Some(&hashed)),
+        (&gzip, Some(&hashed)),
+        &NoStore,
+        &limits,
+    );
+    assert_eq!(d.equality, Equality::Equal);
+    // Nothing is not a large body, whatever the codings.
+    let none = Headers::new();
+    let d = diff_bodies((&gzip, Some(&hashed)), (&none, None), &NoStore, &limits);
+    assert_eq!(d.equality, Equality::Different);
 }
 
 /// Two texts with no line in common: the worst case for the line search. The
@@ -1055,4 +1097,111 @@ fn many_headers_and_changes_stay_reasonable() {
     assert_eq!(d.changed.len(), 19_999);
     assert_eq!((d.added.len(), d.removed.len()), (1, 1));
     assert_eq!(d.order_changed, Some(true));
+}
+
+/// bn-92d4e: a body that is not there though there was one, or may be, is
+/// not an empty one: nothing is said of how alike the two are, on either
+/// side, and `incomplete` names it.
+#[test]
+fn a_body_that_is_not_there_is_not_compared_as_an_empty_one() {
+    let whole = json_flow("{\"a\":1}");
+    let without = |state: FlowState, headers: &[(&str, &str)]| {
+        let mut f = whole.clone();
+        f.state = state;
+        let response = f.response.as_mut().expect("response");
+        response.body = None;
+        response.headers = headers.iter().copied().collect();
+        if state != FlowState::Complete {
+            response.timing.body_done = None;
+        }
+        f
+    };
+    let length = [("Content-Length", "7")];
+    for (gone, reason) in [
+        (without(FlowState::Live, &[]), IncompleteReason::Partial),
+        (
+            without(FlowState::Interrupted, &[]),
+            IncompleteReason::Interrupted,
+        ),
+        (
+            without(FlowState::Complete, &length),
+            IncompleteReason::Missing,
+        ),
+    ] {
+        for (d, side) in [
+            (diff(&whole, &gone), Side::B),
+            (diff(&gone, &whole), Side::A),
+        ] {
+            assert_eq!(d.summary.body_similarity, None, "{reason:?}");
+            assert_eq!(d.summary.body, Equality::Undetermined, "{reason:?}");
+            assert!(!d.summary.identical);
+            let named = IncompleteBody {
+                message: MessageKind::Response,
+                side,
+                reason,
+            };
+            assert_eq!(d.summary.incomplete, [named]);
+        }
+        // Two of them are not called equal either.
+        let both = diff(&gone, &gone);
+        assert_eq!(both.summary.body, Equality::Undetermined);
+        assert_eq!(both.summary.incomplete.len(), 2);
+    }
+    // A complete answer without a body has none.
+    let empty = without(FlowState::Complete, &[]);
+    assert_eq!(diff(&whole, &empty).summary.body, Equality::Different);
+    assert!(diff(&empty, &empty).summary.identical);
+
+    // An answer still to come, and a request without its body.
+    let mut waits = whole.clone();
+    waits.state = FlowState::Live;
+    waits.response = None;
+    let d = diff(&whole, &waits);
+    assert_eq!(
+        (d.summary.body_similarity, d.summary.body),
+        (None, Equality::Undetermined)
+    );
+    assert_eq!(d.summary.incomplete[0].reason, IncompleteReason::Partial);
+    let mut asked = whole.clone();
+    asked.request.body = None;
+    asked.request.headers = length.iter().copied().collect();
+    let d = diff(&whole, &asked);
+    assert_eq!(d.request.body.equality, Equality::Undetermined);
+    assert_eq!(d.summary.incomplete[0].message, MessageKind::Request);
+    assert_eq!(d.summary.body_similarity, Some(1.0));
+}
+
+/// bn-92d4e: two bodies of one hash are the same bytes, whether or not the
+/// store still has them; under two codings they are not the same content.
+#[test]
+fn two_bodies_of_one_hash_are_equal_when_their_bytes_are_gone() {
+    let stored = |hash: u8, completeness| {
+        let mut body = Body::complete_bytes(b"hello world".to_vec());
+        body.content = crate::flow::BodyRef::Hash(BodyHash([hash; 32]));
+        body.completeness = completeness;
+        body
+    };
+    let flow = |body: Body, headers: &[(&str, &str)]| {
+        let mut f = json_flow("{}");
+        let response = f.response.as_mut().expect("response");
+        response.body = Some(body);
+        response.headers = headers.iter().copied().collect();
+        f
+    };
+    let whole = Completeness::Complete;
+    let one = flow(stored(7, whole), &[]);
+    let same = diff(&one, &one);
+    assert_eq!(same.summary.body, Equality::Equal);
+    assert_eq!(same.summary.body_similarity, Some(1.0));
+    assert!(same.summary.identical && same.summary.incomplete.is_empty());
+    for other in [
+        flow(stored(8, whole), &[]),
+        flow(stored(7, whole), &[("Content-Encoding", "gzip")]),
+        flow(stored(7, Completeness::Interrupted), &[]),
+    ] {
+        let d = diff(&one, &other);
+        assert_eq!(d.summary.body, Equality::Undetermined);
+        assert_eq!(d.summary.body_similarity, None);
+        assert_ne!(d.summary.incomplete, []);
+    }
 }

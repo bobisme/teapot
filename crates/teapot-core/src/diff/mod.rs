@@ -337,8 +337,9 @@ pub struct DiffSummary {
     pub status_code: Pair<Option<u16>>,
     /// Similarity of the response bodies, 0 to 1, defined in [`similarity`].
     /// 1.0 only for identical decoded content. Without responses: 1.0 when
-    /// neither flow has one, else 0.0.
-    pub body_similarity: f64,
+    /// neither flow has one, else 0.0. Null when a body, or an answer still to
+    /// come, is not there to compare.
+    pub body_similarity: Option<f64>,
     /// The response bodies' verdict.
     pub body: Equality,
     /// Everything compared equal and nothing is undetermined.
@@ -387,8 +388,9 @@ pub fn diff_flows(
     resolver: &dyn BodyResolver,
     options: &DiffOptions,
 ) -> FlowDiff {
-    let request = diff_request(&a.request, &b.request, resolver, options);
-    let (presence, response) = match (&a.response, &b.response) {
+    let mut request = diff_request(&a.request, &b.request, resolver, options);
+    request.body = body::with_gaps(request.body, [a, b].map(|f| f.request_gap(&f.request)));
+    let (presence, mut response) = match (&a.response, &b.response) {
         (Some(ra), Some(rb)) => (
             Presence::Both,
             Some(diff_response(ra, rb, resolver, options)),
@@ -401,12 +403,26 @@ pub fn diff_flows(
         a: a.response.as_ref().and_then(Response::status),
         b: b.response.as_ref().and_then(Response::status),
     };
+    if let Some(diff) = &mut response {
+        let gaps = [a, b].map(Flow::response_gap);
+        diff.body = body::with_gaps(diff.body.clone(), gaps);
+    }
+    // An answer still to come is no answer that is empty.
+    let mut incomplete: Vec<IncompleteBody> = [(Side::A, a), (Side::B, b)]
+        .into_iter()
+        .filter(|(_, f)| f.response.is_none() && !f.state.is_final())
+        .map(|(side, _)| IncompleteBody {
+            message: MessageKind::Response,
+            side,
+            reason: IncompleteReason::Partial,
+        })
+        .collect();
     let (body_similarity, body) = match (&response, presence) {
-        (Some(diff), _) => (diff.body.similarity, diff.body.equality),
-        (None, Presence::Neither) => (1.0, Equality::Equal),
-        (None, _) => (0.0, Equality::Different),
+        (Some(diff), _) => (diff.body.known_similarity(), diff.body.equality),
+        (None, _) if !incomplete.is_empty() => (None, Equality::Undetermined),
+        (None, Presence::Neither) => (Some(1.0), Equality::Equal),
+        (None, _) => (Some(0.0), Equality::Different),
     };
-    let mut incomplete = Vec::new();
     for (message, diff) in [
         (MessageKind::Request, Some(&request)),
         (MessageKind::Response, response.as_ref()),

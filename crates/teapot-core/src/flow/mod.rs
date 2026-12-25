@@ -323,12 +323,72 @@ impl Flow {
                 BodyPresence::Open
             };
         };
-        let method = self.request.method().unwrap_or_default();
-        let bodiless = response.status().is_some_and(|status| {
+        let bodiless = Self::bodiless(self.asked_upstream(), response);
+        self.presence(response.body.as_ref(), &response.timing, bodiless)
+    }
+
+    /// The request the upstream response answers: the one written upstream,
+    /// which an edit may have given another method.
+    #[must_use]
+    pub fn asked_upstream(&self) -> &Request {
+        self.request_sent.as_ref().unwrap_or(&self.request)
+    }
+
+    /// Whether `response`, the answer to `request`, has no body whatever its
+    /// fields say.
+    fn bodiless(request: &Request, response: &Response) -> bool {
+        let method = request.method().unwrap_or_default();
+        response.status().is_some_and(|status| {
             matches!(status, 100..=199 | 204 | 304)
                 || (method == b"CONNECT" && (200..300).contains(&status))
-        }) || method == b"HEAD";
-        self.presence(response.body.as_ref(), &response.timing, bodiless)
+        }) || method == b"HEAD"
+    }
+
+    /// Why `request`, this flow's as received or as sent, has no body
+    /// recorded though it had one or may have; `None` when there is one, or
+    /// there was none.
+    #[must_use]
+    pub fn request_gap(&self, request: &Request) -> Option<BodyGap> {
+        if request.body.is_some() {
+            return None;
+        }
+        // A recorded end does not say that there was no body: the end may be
+        // stored and the body's own record lost. A message that ended empty
+        // has an empty body.
+        self.gap(self.presence_in(request), request.announces_body())
+    }
+
+    /// [`Self::request_gap`] for the flow's upstream response.
+    #[must_use]
+    pub fn response_gap(&self) -> Option<BodyGap> {
+        self.gap_of_answer(self.asked_upstream(), self.response.as_ref()?)
+    }
+
+    /// [`Self::request_gap`] for the response sent on to the client.
+    #[must_use]
+    pub fn response_sent_gap(&self) -> Option<BodyGap> {
+        self.gap_of_answer(&self.request, self.response_sent.as_ref()?)
+    }
+
+    fn gap_of_answer(&self, request: &Request, response: &Response) -> Option<BodyGap> {
+        if response.body.is_some() {
+            return None;
+        }
+        let bodiless = Self::bodiless(request, response);
+        self.gap(
+            self.presence(None, &response.timing, bodiless),
+            !bodiless && response.headers.announce_body(),
+        )
+    }
+
+    fn gap(&self, presence: BodyPresence, announced: bool) -> Option<BodyGap> {
+        match presence {
+            BodyPresence::Open => Some(BodyGap::Open),
+            _ if announced && self.state != FlowState::Interrupted => Some(BodyGap::NotStored),
+            _ if announced => Some(BodyGap::Lost),
+            BodyPresence::Lost => Some(BodyGap::Lost),
+            BodyPresence::Absent | BodyPresence::Recorded => None,
+        }
     }
 
     const fn presence(&self, body: Option<&Body>, timing: &Timing, bodiless: bool) -> BodyPresence {
@@ -347,6 +407,44 @@ impl Flow {
                 FlowState::Complete => BodyPresence::Absent,
                 _ => BodyPresence::Lost,
             },
+        }
+    }
+}
+
+/// Why a message's body is not in its flow's record, though it had one or may
+/// have ([`Flow::request_gap`], [`Flow::response_gap`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyGap {
+    /// The message had not ended.
+    Open,
+    /// The flow broke off before a body was kept.
+    Lost,
+    /// The head announces a body, and the flow holds none: an import without
+    /// it, or a message sent as given, without one.
+    NotStored,
+}
+
+impl BodyGap {
+    /// The word `flows show` has for it (`request_body_info.capture`), and
+    /// the exports.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "partial",
+            Self::Lost => "interrupted",
+            Self::NotStored => "missing",
+        }
+    }
+
+    /// What to say of the body of a `side` (`request`, `response`).
+    #[must_use]
+    pub fn note(self, side: &str) -> String {
+        match self {
+            Self::Open => format!("the {side} had not ended: its body may still come"),
+            Self::Lost => format!("the flow broke off, and no {side} body was kept"),
+            Self::NotStored => {
+                format!("the {side}'s head announces a body that is not stored")
+            }
         }
     }
 }

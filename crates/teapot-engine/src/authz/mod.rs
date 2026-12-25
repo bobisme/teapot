@@ -87,7 +87,7 @@ use teapot_core::authz::{Class, Context, MAX_COMPARE_BODY, OwnerCheck, Reply, cl
 use teapot_core::challenge::Matcher;
 use teapot_core::decode::{Limits as DecodeLimits, decode_body};
 use teapot_core::filter::Filter;
-use teapot_core::flow::{Destination, FlowId, Headers, Origin};
+use teapot_core::flow::{Destination, Flow, FlowId, Headers, Origin};
 use teapot_core::session::{SessionRef, SessionState};
 use teapot_core::shape::{self, Input};
 use teapot_store::authz::{InsertError, NewResult};
@@ -131,8 +131,9 @@ pub struct Target {
     /// The session the references go as; `None`: skipped
     /// (`no-reference-session`).
     pub reference: Option<SessionRef>,
-    /// The request to send and where; `None`: skipped (`unsendable`).
-    pub request: Option<(Message, Destination)>,
+    /// The request to send and where, or why it is skipped (`unsendable`, or
+    /// the refusal's own reason: `body-incomplete`).
+    pub request: Result<(Message, Destination), String>,
 }
 
 impl Target {
@@ -142,7 +143,7 @@ impl Target {
     #[must_use]
     pub fn units(&self, candidates: &[SessionRef]) -> u64 {
         match (&self.reference, &self.request) {
-            (Some(reference), Some(_)) => {
+            (Some(reference), Ok(_)) => {
                 2 + candidates.iter().filter(|c| *c != reference).count() as u64
             }
             _ => 0,
@@ -161,6 +162,12 @@ pub struct Selection {
     pub not_taken: u64,
     /// Flows (one per shape) skipped for a state-changing method.
     pub skipped_state_changing: u64,
+    /// Flows left out because the store does not hold the body their request
+    /// had, or may still get: neither the request nor its shape is known.
+    pub skipped_body_unknown: u64,
+    /// Targets that broke off and do not say whether their request had a
+    /// body ([`crate::replay::body_note`]): sent without one.
+    pub body_not_known: u64,
     /// State-changing representatives taken (`--methods all`).
     pub state_changing: u64,
 }
@@ -220,6 +227,7 @@ pub fn select(
     // the newest flow of the shape (it is reported skipped).
     let mut by_shape: BTreeMap<String, usize> = BTreeMap::new();
     let mut changing_shapes: BTreeSet<String> = BTreeSet::new();
+    let mut unsure: BTreeSet<FlowId> = BTreeSet::new();
     let mut after = None;
     let mut scanned = 0_usize;
     while scanned < MAX_SCANNED {
@@ -252,6 +260,7 @@ pub fn select(
                 &mut out,
                 &mut by_shape,
                 &mut changing_shapes,
+                &mut unsure,
             )?;
         }
         match page.next {
@@ -260,6 +269,8 @@ pub fn select(
         }
     }
     out.skipped_state_changing = changing_shapes.len() as u64;
+    let sent = |t: &&Target| t.request.is_ok() && unsure.contains(&t.flow);
+    out.body_not_known = out.targets.iter().filter(sent).count() as u64;
     Ok(out)
 }
 
@@ -281,6 +292,24 @@ fn reference_of(
     }
 }
 
+/// The request a replay of `flow` sends and where, or the reason it cannot.
+fn built(reader: &FlowReader, flow: &Flow) -> Result<(Message, Destination), String> {
+    crate::commands::flows_replay::build(
+        reader,
+        flow.id,
+        flow,
+        &FlowsReplayArgs {
+            flow: Some(flow.id.0.to_string()),
+            ..FlowsReplayArgs::default()
+        },
+    )
+    .map_err(|e| e.reason().to_owned())
+    .and_then(|b| match b.message {
+        Message::Request { .. } => Ok((b.message, b.destination)),
+        Message::Raw(_) => Err(reasons::UNSENDABLE.to_owned()),
+    })
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "the selection's running state, passed down from one loop"
@@ -293,6 +322,7 @@ fn consider(
     out: &mut Selection,
     by_shape: &mut BTreeMap<String, usize>,
     changing_shapes: &mut BTreeSet<String>,
+    unsure: &mut BTreeSet<FlowId>,
 ) -> Result<(), String> {
     let Some(flow) = reader.get(id).map_err(|e| e.to_string())? else {
         return Ok(());
@@ -310,6 +340,10 @@ fn consider(
     else {
         return Ok(());
     };
+    if crate::replay::check_body(&flow, &flow.request).is_err() {
+        out.skipped_body_unknown += 1;
+        return Ok(());
+    }
     let method = String::from_utf8_lossy(line.method.as_bytes()).into_owned();
     let body = if flow.request.body.is_some() {
         reader
@@ -346,28 +380,22 @@ fn consider(
     };
     if let Some(at) = existing {
         // A newer flow of the shape is taken; it is replaced only when it
-        // has no reference and this one does.
-        if out.targets[at].reference.is_some() || reference.is_none() {
+        // has no reference, or cannot be sent, and this one does.
+        let taken = &out.targets[at];
+        if (taken.reference.is_some() && taken.request.is_ok()) || reference.is_none() {
             return Ok(());
         }
     } else if out.targets.len() >= MAX_FLOWS {
         out.not_taken += 1;
         return Ok(());
     }
-    let built = crate::commands::flows_replay::build(
-        reader,
-        id,
-        &flow,
-        &FlowsReplayArgs {
-            flow: Some(id.0.to_string()),
-            ..FlowsReplayArgs::default()
-        },
-    )
-    .ok()
-    .and_then(|b| match b.message {
-        Message::Request { .. } => Some((b.message, b.destination)),
-        Message::Raw(_) => None,
-    });
+    let built = built(reader, &flow);
+    if existing.is_some_and(|at| out.targets[at].reference.is_some()) && built.is_err() {
+        return Ok(());
+    }
+    if crate::replay::body_note(&flow).is_some() {
+        unsure.insert(id);
+    }
     let target = Target {
         flow: id,
         shape_key: key.clone(),
@@ -655,7 +683,7 @@ async fn send_one<R: Resolve + 'static, D: Dial>(
     session: &SessionRef,
     role: &str,
 ) -> Sent {
-    let Some((message, destination)) = &target.request else {
+    let Ok((message, destination)) = &target.request else {
         return Sent::Refused(reasons::UNSENDABLE.to_owned());
     };
     let request_target = RequestTarget::new(
@@ -1039,8 +1067,8 @@ pub async fn compare_flow_with<R: Resolve + 'static, D: Dial>(
             .map(|c| Cell::not_judged(c.as_str().to_owned(), class, reason))
             .collect();
     };
-    if target.request.is_none() {
-        all(&mut out, "skipped", reasons::UNSENDABLE);
+    if let Err(why) = &target.request {
+        all(&mut out, "skipped", why);
         return out;
     }
     if let Some(why) = before_send(env.sender.sessions(), reference, None) {
@@ -1088,7 +1116,7 @@ pub async fn compare_flow_with<R: Resolve + 'static, D: Dial>(
             out.cells.push(Cell::skipped(name, reasons::JOB_ENDED));
             continue;
         }
-        let destination = target.request.as_ref().map(|(_, d)| d);
+        let destination = target.request.as_ref().ok().map(|(_, d)| d);
         if let Some(why) = before_send(env.sender.sessions(), candidate, destination) {
             out.cells.push(Cell::skipped(name, why));
             continue;
@@ -1484,7 +1512,7 @@ mod tests {
             method: "GET".to_owned(),
             path: "/".to_owned(),
             reference: Some(bob.clone()),
-            request: Some((
+            request: Ok((
                 Message::Raw(Vec::new()),
                 Destination {
                     scheme: teapot_core::flow::Scheme::Http,

@@ -38,7 +38,7 @@ use super::similarity::{self, token_similarity};
 use super::text::{TextDiff, diff_text};
 use super::{BodyResolver, Budget, DiffLimits, Side};
 use crate::decode::{ChainError, Status, decode_body};
-use crate::flow::{Body, BodyHash, BodyRef, Completeness, Headers};
+use crate::flow::{Body, BodyGap, BodyHash, BodyRef, Completeness, Headers};
 use crate::sniff::{Kind, Sniff, sniff_message};
 
 /// What can be said about two bodies being the same.
@@ -51,7 +51,8 @@ pub enum Equality {
     /// Known to differ.
     Different,
     /// Not known: a side is truncated, interrupted, partly decoded or
-    /// unavailable, and what is there does not already differ.
+    /// unavailable, and what is there does not already differ; or the bodies
+    /// are over the decode cap and their content codings differ.
     Undetermined,
 }
 
@@ -106,6 +107,53 @@ pub enum IncompleteReason {
     DecodeMalformed,
     /// The body's bytes are not in the store.
     Unavailable,
+    /// The head announces a body, and the flow holds none (an import without
+    /// it).
+    Missing,
+}
+
+/// `diff` where a side holds no body though it had one or may have
+/// (`gaps`, of `a` and `b`): nothing can be said of the two bodies, so what
+/// comparing it as an empty one gave is dropped.
+pub(super) fn with_gaps(diff: BodyDiff, gaps: [Option<BodyGap>; 2]) -> BodyDiff {
+    if gaps == [None, None] {
+        return diff;
+    }
+    let mut incomplete = diff.incomplete;
+    for (side, gap) in [Side::A, Side::B].into_iter().zip(gaps) {
+        incomplete.extend(gap.map(|gap| Incomplete {
+            side,
+            reason: gap.into(),
+        }));
+    }
+    BodyDiff {
+        equality: Equality::Undetermined,
+        mode: CompareMode::Unavailable,
+        similarity: 0.0,
+        similarity_basis: SimilarityBasis::NotComputed,
+        incomplete,
+        detail: BodyDetail::None,
+        ..diff
+    }
+}
+
+impl BodyDiff {
+    /// The similarity; `None` when nothing is known of it.
+    pub(super) fn known_similarity(&self) -> Option<f64> {
+        let unknown = self.equality == Equality::Undetermined
+            && self.similarity_basis == SimilarityBasis::NotComputed;
+        (!unknown).then_some(self.similarity)
+    }
+}
+
+impl From<BodyGap> for IncompleteReason {
+    fn from(gap: BodyGap) -> Self {
+        match gap {
+            BodyGap::Open => Self::Partial,
+            BodyGap::Lost => Self::Interrupted,
+            BodyGap::NotStored => Self::Missing,
+        }
+    }
 }
 
 /// A side of the pair that could not be judged whole.
@@ -344,9 +392,21 @@ pub fn diff_bodies(
             out.incomplete.push(Incomplete { side, reason });
         }
     }
+    // The same stored bytes under the same codings decode the same.
+    let same_coding =
+        a.0.get_all(b"content-encoding")
+            .eq(b.0.get_all(b"content-encoding"));
     let cap = limits.decode.max_input as u64;
     if stored_len(a.1) > cap || stored_len(b.1) > cap {
-        return diff_hashed(out, a.1, b.1, resolver);
+        // No coding changes what an empty body holds.
+        let comparable = same_coding || stored_len(a.1) == 0 || stored_len(b.1) == 0;
+        return diff_hashed(out, a.1, b.1, comparable, resolver);
+    }
+    // They are the same by their hash too, whether or not the store still has
+    // them.
+    let same_hash = store_hash(a.1).is_some() && store_hash(a.1) == store_hash(b.1);
+    if same_hash && same_coding && out.incomplete.is_empty() {
+        return identical(out);
     }
     let (Some(raw_a), Some(raw_b)) = (fetch(a.1, resolver), fetch(b.1, resolver)) else {
         for (side, body) in [(Side::A, a.1), (Side::B, b.1)] {
@@ -359,18 +419,21 @@ pub fn diff_bodies(
         }
         return out;
     };
-    // The same stored bytes under the same codings decode the same.
-    let same_coding =
-        a.0.get_all(b"content-encoding")
-            .eq(b.0.get_all(b"content-encoding"));
     if raw_a == raw_b && same_coding && out.incomplete.is_empty() {
-        out.equality = Equality::Equal;
-        out.mode = CompareMode::Identical;
-        out.similarity = 1.0;
-        out.similarity_basis = SimilarityBasis::Identical;
-        return out;
+        return identical(out);
     }
     compare_decoded(out, (a.0, &raw_a), (b.0, &raw_b), limits)
+}
+
+/// `out` for two whole bodies of the same bytes.
+fn identical(out: BodyDiff) -> BodyDiff {
+    BodyDiff {
+        equality: Equality::Equal,
+        mode: CompareMode::Identical,
+        similarity: 1.0,
+        similarity_basis: SimilarityBasis::Identical,
+        ..out
+    }
 }
 
 fn compare_decoded(
@@ -484,14 +547,21 @@ fn raw_whole(out: &BodyDiff, side: Side) -> bool {
     })
 }
 
-/// Over the decode cap: stored length and hash only.
+/// Over the decode cap: stored length and hash only. They say nothing of the
+/// content of two bodies whose codings differ (not `comparable`).
 fn diff_hashed(
     mut out: BodyDiff,
     a: Option<&Body>,
     b: Option<&Body>,
+    comparable: bool,
     resolver: &dyn BodyResolver,
 ) -> BodyDiff {
     out.mode = CompareMode::Hashed;
+    if !comparable {
+        out.a.hash = store_hash(a).map(|h| format!("blake3:{h}"));
+        out.b.hash = store_hash(b).map(|h| format!("blake3:{h}"));
+        return out;
+    }
     let whole_a = a.is_none_or(Body::is_complete);
     let whole_b = b.is_none_or(Body::is_complete);
     let (la, lb) = (stored_len(a), stored_len(b));

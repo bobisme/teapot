@@ -180,15 +180,10 @@ pub struct Response {
 }
 
 impl Request {
-    /// Whether the head says a body follows: a `Transfer-Encoding`, or a
-    /// `Content-Length` that is not 0 in any of its fields or list members
-    /// (an imported head may disagree with itself).
+    /// Whether the head says a body follows ([`Headers::announce_body`]).
     #[must_use]
     pub fn announces_body(&self) -> bool {
-        self.headers.contains(b"transfer-encoding")
-            || (self.headers.get_all(b"content-length"))
-                .flat_map(|field| field.split(|&b| b == b','))
-                .any(|n| n.trim_ascii() != b"0")
+        self.headers.announce_body()
     }
 
     /// The method bytes, when the request line parsed.

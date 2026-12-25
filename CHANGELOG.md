@@ -3,6 +3,26 @@
 Release notes for each published version of teapot. Releases target Linux
 x86_64 with glibc. Commands and file formats may change before 1.0.
 
+## Unreleased
+
+### Changed
+
+- JSON: `body_similarity` of `flows diff` (`summary`) and of `flows replay`
+  (`diff`) is a number or null. It is null when a body is not there to
+  compare: the flow had not ended, it broke off, or an import lacks the
+  body; or when nothing is known of two bodies over the 20 MiB decode limit,
+  as with different content codings. Before, it was `0.0`, which said the
+  bodies had nothing in common (bn-92d4e).
+- `flows diff` names such a body in `summary.incomplete`, with the new reason
+  `missing` where the head announces a body that is not stored. The HAR gives
+  it the size `-1` and says why in `_teapot.requestBodyCapture` or
+  `responseBodyCapture`; `findings export` in `body_capture` (bn-92d4e).
+- `authz compare` leaves out flows whose request body is not stored
+  (`skipped_body_unknown`), keeps the real reason of a skipped cell, and
+  counts the reasons in `skipped_reasons` (bn-1u63l).
+- `flows replay --as-sent` no longer repeats a raw send that timed out and
+  whose announced body is not stored (bn-92d4e).
+
 ## 0.2.1
 
 A patch release. No schema or protocol change: projects and peers of 0.2.0

@@ -1204,11 +1204,7 @@ fn absent_body(flow: &Flow, id: FlowId, kind: MessageKind) -> BodyView {
         _ => &flow.request,
     };
     let capture = match crate::replay::check_body(flow, request) {
-        Err(crate::replay::SendError::BodyNotKnown(gap)) if !response => match gap {
-            crate::replay::BodyGap::Open => "partial",
-            crate::replay::BodyGap::Lost => "interrupted",
-            crate::replay::BodyGap::NotStored => "missing",
-        },
+        Err(crate::replay::SendError::BodyNotKnown(gap)) if !response => gap.as_str(),
         _ => "none",
     };
     let why = if flow.state == FlowState::Passthrough {
@@ -1231,11 +1227,12 @@ fn absent_body(flow: &Flow, id: FlowId, kind: MessageKind) -> BodyView {
     {
         format!("state {state}: a {status} response has no body")
     } else if response
-        && flow
-            .request
-            .line
-            .as_ref()
-            .is_some_and(|l| l.method.as_bytes().eq_ignore_ascii_case(b"HEAD"))
+        && match kind {
+            MessageKind::ResponseSent => &flow.request,
+            _ => flow.asked_upstream(),
+        }
+        .method()
+        .is_some_and(|method| method.eq_ignore_ascii_case(b"HEAD"))
     {
         format!("state {state}: the response to a HEAD request has no body")
     } else if capture == "missing" {

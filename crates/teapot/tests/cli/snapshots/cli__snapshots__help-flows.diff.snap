@@ -35,22 +35,23 @@ by path (key order and whitespace do not matter), text by line, anything else by
 length and hash.
 
 A body that was cut, interrupted or not stored is never called equal: the
-summary says which side and why. `--json` is the whole structured diff; text is
-the changes only, `-` for flow A and `+` for flow B. Text lines of a body diff
-come with `--context` unchanged lines around them.
+summary says which side and why, and a body that is not there has no similarity
+(null in `--json`). `--json` is the whole structured diff; text is the changes
+only, `-` for flow A and `+` for flow B.
 
-A body pair too different to line up is shown as one replaced block, and a long
+Text lines of a body diff come with `--context` unchanged lines around them. A
+body pair too different to line up is shown as one replaced block, and a long
 report ends with a line that says changes were left out. Captured data is
-escaped in text output unless the global --raw is given. Read-only; works with
-no engine running.
+escaped in text output unless the global --raw is given.
 
-For a flow whose request was edited (an intercept edit or a rule) the captured
-sent form is compared by default: physical upstream bytes when available,
-otherwise the logical checked request. The output and representation fields say
-which; `--original` compares the client-received requests.
+Read-only; works with no engine running. For a flow whose request was edited (an
+intercept edit or a rule) the captured sent form is compared by default:
+physical upstream bytes when available, otherwise the logical checked request.
 
-Response representation fields and the response note distinguish physical origin
-evidence from parsed/rebuilt alternate-transport responses.
+The output and representation fields say which; `--original` compares the
+client-received requests. Response representation fields and the response note
+distinguish physical origin evidence from parsed/rebuilt alternate-transport
+responses.
 
 Examples:
   # A flow and its replay

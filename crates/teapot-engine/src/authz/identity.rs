@@ -625,7 +625,11 @@ fn stored_answer(reader: &FlowReader, id: FlowId) -> Stored {
             whole: !body.cut && body.completeness == teapot_core::flow::Completeness::Complete,
             bytes: body.bytes,
         },
-        Ok(None) => Stored::Nothing,
+        // Of one that had not ended, or was lost, it is not known what it names.
+        Ok(None) => match reader.get(id) {
+            Ok(Some(flow)) if flow.response_gap().is_none() => Stored::Nothing,
+            _ => Stored::Unreadable,
+        },
         Err(_) => Stored::Unreadable,
     }
 }
@@ -1820,5 +1824,25 @@ mod tests {
         for k in ["role", "password", "token", "status"] {
             assert!(!is_identity_key(k), "{k}");
         }
+    }
+
+    /// bn-1u63l: a "who am I" answer that had not ended, or was lost, may
+    /// name anyone; one that ended without a body names no one.
+    #[test]
+    fn an_answer_without_its_body_is_not_one_that_names_no_one() {
+        use crate::commands::flows::open_reader;
+        use crate::commands::flows::tests::{Project, open_answer};
+        use teapot_core::flow::FlowState;
+
+        let p = Project::new();
+        let id = p.store(&open_answer("/me", "application/json"));
+        let stored = || stored_answer(&open_reader(&p.offline()).expect("reader"), id);
+        assert!(matches!(stored(), Stored::Unreadable), "open");
+        p.end_answer(id, None, FlowState::Complete);
+        assert!(matches!(stored(), Stored::Nothing), "ended");
+        let lost = p.store(&open_answer("/me", "application/json"));
+        p.end_answer(lost, None, FlowState::Interrupted);
+        let reader = open_reader(&p.offline()).expect("reader");
+        assert!(matches!(stored_answer(&reader, lost), Stored::Unreadable));
     }
 }

@@ -14,7 +14,9 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use teapot_core::flow::{Flow, FlowHttpVersion, FlowState, Provenance};
+use teapot_core::flow::{BodyGap, Flow, FlowHttpVersion, FlowId, FlowState, Provenance};
+use teapot_store::project::ProjectDir;
+use teapot_store::query::FlowReader;
 
 use teapot_test_support::sock::bounded;
 
@@ -526,4 +528,221 @@ fn exact_bytes_without_the_announced_body_can_be_repeated_as_sent() {
         let (exit, value) = world.json(&["flows", "replay", &flow, "--as-sent", "--dry-run"]);
         assert_eq!(exit, 0, "{name}: {value:#}");
     }
+}
+
+/// bn-92d4e (review cr-1dvpeu, th-ujgr83): a chunked request whose end is
+/// recorded and whose body's record was lost: the end says that the message
+/// ended, not that it was empty. No replay sends it, and `--as-sent` only one
+/// of a complete flow.
+#[test]
+fn a_recorded_end_does_not_make_a_lost_chunked_body_an_empty_one() {
+    let world = world();
+    let flows: Vec<Flow> = [FlowState::Interrupted, FlowState::Complete]
+        .into_iter()
+        .map(|state| {
+            let mut f = captured(&world, state.as_str());
+            f.state = state;
+            f.provenance = Provenance::Originated;
+            let host = world.testbed().http_addr().to_string();
+            let line = f.request.line.as_mut().expect("line");
+            line.method = "POST".into();
+            let target = String::from_utf8_lossy(line.target.as_bytes()).into_owned();
+            f.request.headers = [("host", host.as_str()), ("transfer-encoding", "chunked")]
+                .iter()
+                .map(|(n, v)| (*n, v.as_bytes()))
+                .collect();
+            f.request.raw_head = format!(
+                "POST {target} HTTP/1.1\r\nhost: {host}\r\ntransfer-encoding: chunked\r\n\r\n"
+            )
+            .into_bytes()
+            .into();
+            f.request.body = None;
+            f.request.timing.body_done = Some(f.request.timing.start);
+            f.request_sent = None;
+            f
+        })
+        .collect();
+    restart(&world, &flows);
+    let from = world.testbed().recorder().connection_count();
+    for state in [FlowState::Interrupted, FlowState::Complete] {
+        let flow = flow_of(&world, state.as_str());
+        let stored = stored(&world, flow.parse().expect("id"));
+        assert!(stored.request.timing.body_done.is_some(), "its end is kept");
+        assert_eq!(stored.request.body, None);
+        let (exit, value) = world.json(&["flows", "replay", &flow, "--dry-run"]);
+        assert_eq!(exit, 4, "{state}: {value:#}");
+        assert_eq!(value["error"]["reason"], "body-incomplete", "{state}");
+    }
+    let flow = flow_of(&world, FlowState::Interrupted.as_str());
+    let (exit, value) = world.json(&["flows", "replay", &flow, "--as-sent", "--dry-run"]);
+    assert_eq!(exit, 4, "{value:#}");
+    assert_eq!(value["error"]["reason"], "body-incomplete", "{value:#}");
+    assert_eq!(heads_since(&world, from), Vec::<String>::new());
+}
+
+/// bn-92d4e: a request teapot built went without a body when none was given,
+/// also where the person's own field says `chunked`: that is recorded, so it
+/// is not `missing` and can be sent again.
+#[test]
+fn a_built_request_with_a_chunked_field_and_no_body_is_empty() {
+    let world = world();
+    let url = format!("{}/hello", world.tb_origin());
+    let field = "Transfer-Encoding: chunked";
+    let (exit, sent) = world.json(&["requests", "send", "POST", &url, "--header", field]);
+    assert_eq!(exit, 0, "{sent:#}");
+    let id = sent["sent"]["flow"].as_u64().expect("a flow");
+    let gaps = gaps(&world, id);
+    assert!(gaps.iter().all(|(_, gap)| gap.is_none()), "{gaps:?}");
+    let (exit, value) = world.json(&["flows", "replay", &id.to_string(), "--dry-run"]);
+    assert_eq!(exit, 0, "{value:#}");
+}
+
+fn stored(world: &World, id: u64) -> Flow {
+    FlowReader::open(&ProjectDir::new(world.project()))
+        .expect("reader")
+        .get(FlowId(id))
+        .expect("read")
+        .expect("flow")
+}
+
+/// The gaps of every message of flow `id`, received and sent.
+fn gaps(world: &World, id: u64) -> Vec<(&'static str, Option<BodyGap>)> {
+    let flow = stored(world, id);
+    let mut out = vec![("request", flow.request_gap(&flow.request))];
+    out.extend(
+        flow.request_sent
+            .iter()
+            .map(|r| ("request sent", flow.request_gap(r))),
+    );
+    out.extend(
+        flow.response
+            .iter()
+            .map(|_| ("response", flow.response_gap())),
+    );
+    out.extend(
+        flow.response_sent
+            .iter()
+            .map(|_| ("response sent", flow.response_sent_gap())),
+    );
+    out
+}
+
+/// bn-92d4e: a chunked message that ended empty has an empty body, on both
+/// sides of the relay, whole and streamed: it is not `missing`, and its
+/// request is sent again.
+#[test]
+fn an_empty_chunked_message_is_empty_and_not_missing() {
+    let world = world();
+    let (_, status) = world.json(&["proxy", "status"]);
+    let proxy = proxy_of(&status);
+    let addr = world.authority_a();
+    for (n, (kind, line)) in [("text/plain", "302 Found"), ("text/event-stream", "200 OK")]
+        .into_iter()
+        .enumerate()
+    {
+        let mut client = TcpStream::connect(&proxy).expect("the proxy");
+        write!(
+            client,
+            "POST http://{addr}/empty{n} HTTP/1.1\r\nHost: {addr}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        )
+        .expect("request");
+        let (origin, _) = world.a.accept().expect("the proxy's connection");
+        let mut origin = bounded(origin);
+        read_until(&mut origin, b"0\r\n\r\n");
+        write!(
+            origin,
+            "HTTP/1.1 {line}\r\nLocation: /next\r\nContent-Type: {kind}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n"
+        )
+        .expect("answer");
+        drop(origin);
+        read_until(&mut bounded(client), b"\r\n\r\n");
+        let filter = format!("path:/empty{n} not state:live");
+        // A hang guard, not a performance bound.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let id = loop {
+            let (_, value) = world.json(&["flows", "list", &filter]);
+            if let Some(id) = value["flows"][0]["id"].as_u64() {
+                break id;
+            }
+            assert!(Instant::now() < deadline, "{value:#}");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let gaps = gaps(&world, id);
+        assert!(gaps.len() >= 3, "{kind}: {gaps:?}");
+        assert!(
+            gaps.iter().all(|(_, gap)| gap.is_none()),
+            "{kind}: {gaps:?}"
+        );
+        let id = id.to_string();
+        let (exit, har) = world.json(&["flows", "export", &id, "--as", "har"]);
+        assert_eq!(exit, 0, "{har:#}");
+        assert!(!har.to_string().contains("BodyCapture"), "{har:#}");
+        let (exit, value) = world.json(&["flows", "replay", &id, "--dry-run"]);
+        assert_eq!(exit, 0, "{kind}: {value:#}");
+    }
+}
+
+fn read_until(from: &mut impl std::io::Read, end: &[u8]) {
+    let mut got = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !got.ends_with(end) {
+        from.read_exact(&mut byte).expect("a message");
+        got.push(byte[0]);
+    }
+}
+
+/// bn-92d4e: an import's end is the importer's own. An answer the file gives
+/// the size 0 ended empty; one with a length, or no size, is `missing`. A raw
+/// request with an empty chunked body is stored as it was sent.
+#[test]
+fn an_imported_or_raw_chunked_message_is_missing_only_when_nothing_says_it_was_empty() {
+    let world = world();
+    let origin = world.tb_origin();
+    let chunked = json!([{"name": "Transfer-Encoding", "value": "chunked"}]);
+    let length = json!([{"name": "Content-Length", "value": "5"}]);
+    let entries: Vec<Value> = [
+        ("a", &chunked, json!({"size": 0, "mimeType": ""})),
+        ("b", &chunked, json!({"mimeType": ""})),
+        ("c", &length, json!({"size": 0, "mimeType": ""})),
+    ]
+    .into_iter()
+    .map(|(name, headers, content)| {
+        let mut e = entry(&origin, name, "GET", &[], &json!({}));
+        e["response"]["status"] = json!(302);
+        e["response"]["headers"] = headers.clone();
+        e["response"]["bodySize"] = json!(-1);
+        e["response"]["content"] = content;
+        e
+    })
+    .collect();
+    let file = world.root().join("chunked.har");
+    let har = json!({"log": {"version": "1.2", "creator": {"name": "t", "version": "1"},
+                             "entries": entries}});
+    std::fs::write(&file, har.to_string()).expect("har");
+    let (exit, value) = world.json(&["flows", "import", &file.to_string_lossy()]);
+    assert_eq!(exit, 0, "{value:#}");
+    let missing = Some(BodyGap::NotStored);
+    for (name, expected) in [("a", None), ("b", missing), ("c", missing)] {
+        let flows = listed(&world);
+        let id = (flows.iter())
+            .find(|f| f.to_string().contains(&format!("har={name}&")))
+            .and_then(|f| f["id"].as_u64())
+            .expect("imported");
+        let response = gaps(&world, id).into_iter().find(|(m, _)| *m == "response");
+        assert_eq!(response, Some(("response", expected)), "{name}");
+    }
+
+    let raw = world.root().join("raw.http");
+    let host = world.testbed().http_addr();
+    let text = format!(
+        "GET /hello HTTP/1.1\r\nHost: {host}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+    );
+    std::fs::write(&raw, text).expect("raw");
+    let url = format!("{origin}/hello");
+    let path = raw.to_string_lossy();
+    let (exit, sent) = world.json(&["requests", "send", &url, "--raw-file", &path]);
+    assert_eq!(exit, 0, "{sent:#}");
+    let id = sent["sent"]["flow"].as_u64().expect("a flow");
+    let gaps = gaps(&world, id);
+    assert!(gaps.iter().all(|(_, gap)| gap.is_none()), "{gaps:?}");
 }

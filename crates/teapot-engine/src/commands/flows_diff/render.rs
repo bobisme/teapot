@@ -99,6 +99,7 @@ const fn why(reason: IncompleteReason) -> &'static str {
         IncompleteReason::DecodeTruncated => "decoding stopped at a limit",
         IncompleteReason::DecodeMalformed => "content coding is corrupt",
         IncompleteReason::Unavailable => "not in the store",
+        IncompleteReason::Missing => "missing: its head announces a body that is not stored",
     }
 }
 
@@ -166,11 +167,9 @@ fn summary(t: &mut Text, diff: &FlowDiff, a: u64, b: u64) {
         format!("{} -> {}", code(s.status_code.a), code(s.status_code.b))
     };
     t.line(&format!("status  {status}"));
-    t.line(&format!(
-        "body  {}, similarity {:.2}",
-        verdict(s.body),
-        s.body_similarity
-    ));
+    let similarity =
+        (s.body_similarity).map_or_else(String::new, |x| format!(", similarity {x:.2}"));
+    t.line(&format!("body  {}{similarity}", verdict(s.body)));
     if s.request_length.a != s.request_length.b {
         t.line(&format!(
             "request-length  {}",

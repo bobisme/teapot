@@ -25,6 +25,10 @@
 //!   `blocked`, `dns`, `connect` and `ssl` are `-1`: not measured.
 //! - A flow with no response has `status: 0`, as browsers record a failed
 //!   request, and `_teapot.error` carries the reason.
+//! - A body that is not in the store though there was one, or may be, has
+//!   the sizes `-1`, a note, and `_teapot.requestBodyCapture` or
+//!   `responseBodyCapture`: `partial` (the message had not ended),
+//!   `interrupted` (the flow broke off) or `missing` (the head announces it).
 //! - Fields the spec does not have are prefixed `_`; they are `_teapot` on an
 //!   entry. WebSocket messages and tunnels are not exported.
 //!
@@ -181,10 +185,11 @@ fn sizes(msg: &Msg) -> Sizes {
         } else {
             size_of(msg.raw_head.len())
         },
-        body: msg
-            .body
-            .as_ref()
-            .map_or(0, |b| i64::try_from(b.captured_len).unwrap_or(i64::MAX)),
+        body: match (&msg.body, msg.gap) {
+            (Some(body), _) => i64::try_from(body.captured_len).unwrap_or(i64::MAX),
+            (None, Some(_)) => -1,
+            (None, None) => 0,
+        },
     }
 }
 
@@ -345,7 +350,11 @@ fn response_json(
     content.insert("mimeType".into(), mime_type.into());
     match &resp.body {
         None => {
-            content.insert("size".into(), 0.into());
+            let size = if resp.gap.is_some() { -1 } else { 0 };
+            content.insert("size".into(), size.into());
+            if let Some(gap) = resp.gap {
+                content.insert("comment".into(), gap.note("response").into());
+            }
         }
         Some(body) => {
             let stored = size_of(usize::try_from(body.captured_len).unwrap_or(usize::MAX));
@@ -419,6 +428,24 @@ fn add_representations(teapot: &mut Map<String, Value>, flow: &Flow, view: View)
     );
 }
 
+/// The note of a flow whose response is not there yet.
+fn still_to_come(flow: &Flow, resp: Option<&Msg>) -> Option<String> {
+    (resp.is_none() && !flow.state.is_final())
+        .then(|| "the flow had not ended: its response may still come".to_owned())
+}
+
+/// Why a body is not there, for a reader that knows teapot's own fields.
+fn add_captures(teapot: &mut Map<String, Value>, req: &Msg, resp: Option<&Msg>) {
+    for (field, gap) in [
+        ("requestBodyCapture", req.gap),
+        ("responseBodyCapture", resp.and_then(|r| r.gap)),
+    ] {
+        if let Some(gap) = gap {
+            teapot.insert(field.into(), gap.as_str().into());
+        }
+    }
+}
+
 fn entry(item: &ExportItem<'_>, options: &ExportOptions) -> Result<Value, ExportError> {
     let flow = item.flow;
     let (mut req, mut resp) = exchange(flow, item.bodies, options.view);
@@ -438,14 +465,12 @@ fn entry(item: &ExportItem<'_>, options: &ExportOptions) -> Result<Value, Export
     for msg in std::iter::once(&req).chain(resp.as_ref()) {
         notes.extend(msg.notes.iter().cloned());
     }
+    notes.extend(still_to_come(flow, resp.as_ref()));
     let mut lossy_seen = false;
     // The flow metadata belongs to the recorded request. An upstream
     // message may have crossed a protocol translation, so use its own line.
-    let recorded_version = match options.view {
-        View::Client => flow.http_version,
-        View::Upstream if flow.request_sent.is_none() => flow.http_version,
-        View::Upstream => None,
-    };
+    let own_line = options.view == View::Upstream && flow.request_sent.is_some();
+    let recorded_version = flow.http_version.filter(|_| !own_line);
     let request = request_json(
         &req,
         flow,
@@ -491,6 +516,7 @@ fn entry(item: &ExportItem<'_>, options: &ExportOptions) -> Result<Value, Export
     teapot.insert("origin".into(), flow.origin.as_str().into());
     teapot.insert("redacted".into(), options.redacts(flow).into());
     add_representations(&mut teapot, flow, options.view);
+    add_captures(&mut teapot, &req, resp.as_ref());
     teapot.insert("error".into(), error.into());
     teapot.insert(
         "anomalies".into(),

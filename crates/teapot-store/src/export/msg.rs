@@ -5,7 +5,7 @@
 
 use teapot_core::decode::{Limits, decode_body};
 use teapot_core::flow::{
-    AnomalyKind, Body, BodyRef, Completeness, Flow, Headers, Request, Response, Timing,
+    AnomalyKind, Body, BodyGap, BodyRef, Completeness, Flow, Headers, Request, Response, Timing,
 };
 
 use super::{Bodies, ExportBody};
@@ -114,6 +114,8 @@ pub struct Msg {
     pub raw_head: Vec<u8>,
     /// The body, when the message has one.
     pub body: Option<BodyData>,
+    /// Why there is none though there was one, or may be (bn-92d4e).
+    pub gap: Option<BodyGap>,
     /// Timestamps.
     pub timing: Timing,
     /// The anomalies the codec recorded on this message.
@@ -156,6 +158,7 @@ impl Msg {
             trailers: request.trailers.clone(),
             raw_head: request.raw_head.as_bytes().to_vec(),
             body: body_data(request.body.as_ref(), supplied),
+            gap: None,
             timing: request.timing.clone(),
             anomalies: request.anomalies.iter().map(|a| a.kind).collect(),
             notes: Vec::new(),
@@ -178,6 +181,7 @@ impl Msg {
             trailers: response.trailers.clone(),
             raw_head: response.raw_head.as_bytes().to_vec(),
             body: body_data(response.body.as_ref(), supplied),
+            gap: None,
             timing: response.timing.clone(),
             anomalies: response.anomalies.iter().map(|a| a.kind).collect(),
             notes: Vec::new(),
@@ -264,15 +268,38 @@ fn qualify_response(response: &mut Option<Msg>, representation: ResponseRepresen
     }
 }
 
+impl Msg {
+    /// With the reason its body is not there, and a note of it.
+    fn with_gap(mut self, gap: Option<BodyGap>, side: &str) -> Self {
+        self.notes.extend(gap.map(|gap| gap.note(side)));
+        self.gap = gap;
+        self
+    }
+}
+
 /// The request and response of `flow` as working copies, for `view`.
 #[must_use]
 pub fn exchange(flow: &Flow, bodies: &Bodies, view: View) -> (Msg, Option<Msg>) {
+    let received = || {
+        Msg::of_request(&flow.request, bodies.request.as_ref())
+            .with_gap(flow.request_gap(&flow.request), "request")
+    };
+    let captured = || {
+        let body = bodies.response.as_ref();
+        (flow.response.as_ref())
+            .map(|r| Msg::of_response(r, body).with_gap(flow.response_gap(), "response"))
+    };
+    let sent_on = || {
+        let body = bodies.response_sent.as_ref();
+        (flow.response_sent.as_ref())
+            .map(|r| Msg::of_response(r, body).with_gap(flow.response_sent_gap(), "response"))
+    };
     match view {
         View::Upstream => {
-            let mut request = flow.request_sent.as_ref().map_or_else(
-                || Msg::of_request(&flow.request, bodies.request.as_ref()),
-                |r| Msg::of_request(r, bodies.request_sent.as_ref()),
-            );
+            let mut request = flow.request_sent.as_ref().map_or_else(&received, |r| {
+                Msg::of_request(r, bodies.request_sent.as_ref())
+                    .with_gap(flow.request_gap(r), "request")
+            });
             if flow.connection.upstream_request_rebuilt {
                 request.notes.push(if flow.request_sent.is_some() {
                     "this is the logical checked request; the alternate transport's physical upstream representation is unavailable"
@@ -282,27 +309,13 @@ pub fn exchange(flow: &Flow, bodies: &Bodies, view: View) -> (Msg, Option<Msg>) 
                         .to_owned()
                 });
             }
-            let mut response = flow.response.as_ref().map_or_else(
-                || {
-                    flow.response_sent
-                        .as_ref()
-                        .map(|r| Msg::of_response(r, bodies.response_sent.as_ref()))
-                },
-                |r| Some(Msg::of_response(r, bodies.response.as_ref())),
-            );
+            let mut response = captured().or_else(sent_on);
             qualify_response(&mut response, response_representation(flow, View::Upstream));
             (request, response)
         }
         View::Client => {
-            let request = Msg::of_request(&flow.request, bodies.request.as_ref());
-            let mut response = flow.response_sent.as_ref().map_or_else(
-                || {
-                    flow.response
-                        .as_ref()
-                        .map(|r| Msg::of_response(r, bodies.response.as_ref()))
-                },
-                |r| Some(Msg::of_response(r, bodies.response_sent.as_ref())),
-            );
+            let request = received();
+            let mut response = sent_on().or_else(captured);
             qualify_response(&mut response, response_representation(flow, View::Client));
             (request, response)
         }

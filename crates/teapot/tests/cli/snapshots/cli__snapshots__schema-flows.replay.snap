@@ -826,9 +826,12 @@ expression: pretty(schema)
         "description": "The diff summary of a replay against its parent (plan 7.3): the\n`summary` of `flows diff`, cut to what decides whether to look closer.",
         "properties": {
           "body_similarity": {
-            "description": "Similarity of the response bodies, 0 to 1; 1 only for identical\ndecoded content.",
+            "description": "Similarity of the response bodies, 0 to 1; 1 only for identical\ndecoded content; null when a body is not there to compare.",
             "format": "double",
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ]
           },
           "identical": {
             "description": "Everything compared equal and nothing was undetermined.",
@@ -841,7 +844,6 @@ expression: pretty(schema)
         },
         "required": [
           "status",
-          "body_similarity",
           "identical"
         ],
         "type": "object"

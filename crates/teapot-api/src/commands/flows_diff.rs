@@ -121,7 +121,8 @@ impl Command for FlowsDiff {
              decoded: JSON by path (key order and whitespace do not matter), text by \
              line, anything else by length and hash. A body that was cut, interrupted \
              or not stored is never called equal: the summary says which side and \
-             why. `--json` is the whole structured diff; text is the changes only, \
+             why, and a body that is not there has no similarity (null in `--json`). \
+             `--json` is the whole structured diff; text is the changes only, \
              `-` for flow A and `+` for flow B. Text lines of a body diff come with \
              `--context` unchanged lines around them. A body pair too different to \
              line up is shown as one replaced block, and a long report ends with a \

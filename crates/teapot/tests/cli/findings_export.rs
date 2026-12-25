@@ -1796,3 +1796,64 @@ fn raw_payload_evidence_is_masked_whole_and_named_in_every_format() {
         stdout(&shown)
     );
 }
+
+/// bn-92d4e: evidence whose body is not there says why, and a flow that had
+/// not ended is named: its evidence may still come.
+#[test]
+fn evidence_that_had_not_ended_or_lost_its_body_says_so() {
+    let w = World::new();
+    let bare = |state: FlowState, headers: Vec<(&'static str, &'static [u8])>| {
+        let mut f = flow(&Spec {
+            method: "GET",
+            target: b"/late",
+            request_headers: vec![("host", b"shop.example.test")],
+            request_body: None,
+            status: 200,
+            response_headers: headers,
+            response_body: None,
+        });
+        f.state = state;
+        f
+    };
+    let flows = [
+        bare(FlowState::Live, vec![]),
+        bare(FlowState::Interrupted, vec![]),
+        bare(FlowState::Complete, vec![("content-length", b"5")]),
+        bare(FlowState::Complete, vec![]),
+    ];
+    w.fill(&flows, |conn| {
+        let rows: Vec<_> = (1..=4).map(|f| (f, EvidenceRole::Evidence)).collect();
+        let shape = endpoint(SHAPE_A, "shop.example.test", "GET", "/late");
+        let f = finding(
+            "headers.csp",
+            Severity::Low,
+            "Late",
+            "d",
+            shape,
+            None,
+            &rows,
+        );
+        record(conn, &f, None, 1);
+    });
+    let doc = w.export_json(&["--bodies"]);
+    let evidence = doc["findings"][0]["evidence"].as_array().expect("evidence");
+    let capture: Vec<&Value> = evidence
+        .iter()
+        .map(|e| &e["response"]["body_capture"])
+        .collect();
+    assert_eq!(
+        capture,
+        [
+            &json!("partial"),
+            &json!("interrupted"),
+            &json!("missing"),
+            &Value::Null
+        ],
+        "{evidence:#?}"
+    );
+    assert_eq!(evidence[0]["state"], "live");
+    assert!(evidence[1].get("state").is_none());
+    let (_, v, _) = w.envelope(&[]);
+    let advice = v["advice"].to_string();
+    assert!(advice.contains("flow 1 had not ended"), "{v:#}");
+}

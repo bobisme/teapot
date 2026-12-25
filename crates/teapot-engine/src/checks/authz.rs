@@ -496,7 +496,7 @@ pub async fn run(
         method: endpoint.method.clone(),
         path: endpoint.template.clone(),
         reference: Some(owner.clone()),
-        request: Some((
+        request: Ok((
             Message::Request {
                 request: Box::new(active.request.clone()),
                 body,
