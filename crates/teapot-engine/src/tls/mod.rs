@@ -6,4 +6,5 @@
 pub mod client_config;
 pub mod client_failures;
 pub mod intercept;
+pub mod kx_hints;
 pub mod verify;

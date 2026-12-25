@@ -187,10 +187,19 @@ See [Bot protection](bot-protection.md) for challenge diagnostics and clearance.
 To the site and to your client, teapot speaks TLS 1.2 and 1.3. With a TLS 1.3
 peer that supports it, the key exchange is X25519MLKEM768, which combines
 X25519 with the post-quantum ML-KEM-768; otherwise it is P-384, X25519 or
-P-256. A site whose TLS 1.3 has only X25519 or P-256 costs one more round trip
-each time a connection opens. A site on the `impersonate` backend sees the key
-exchange of the browser that is presented instead (see
-[Bot protection](bot-protection.md)).
+P-256. A site on the `impersonate` backend sees the key exchange of the browser
+that is presented instead (see [Bot protection](bot-protection.md)).
+
+teapot's first TLS hello to a site has key shares for X25519MLKEM768 and P-384. A
+site whose TLS 1.3 has neither, only X25519 or P-256, costs one more round trip.
+teapot remembers which one the site took, and from then on its hello to that name
+has a key share for it in place of the one for P-384. Nothing else in the hello
+changes, and X25519MLKEM768 is still offered. The site can tell from it that this
+teapot has connected to that name before.
+
+teapot remembers this for the last 256 such names, in memory, until the engine
+stops. It never resumes a TLS session with a site: the certificate is checked in
+full on every connection.
 
 A site's certificate may be signed with ECDSA (P-256, P-384 or P-521), RSA of
 2048 to 8192 bits, Ed25519 or ML-DSA; SHA-1 signatures and shorter RSA keys are

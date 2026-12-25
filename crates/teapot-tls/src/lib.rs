@@ -24,6 +24,8 @@
 //!   TLS 1.3 server that has neither asks for another with a
 //!   `HelloRetryRequest`, one more round trip. That is a server with only
 //!   X25519 or only P-256. P-384 is the classical share since rustls 0.23.49.
+//!   The engine remembers what such a site took and puts it in the place of P-384
+//!   in the next `ClientHello` (bn-ex1qn, `tls::kx_hints` in teapot-engine).
 //! - As a server, rustls takes the strongest group the client supports, even
 //!   when the client sent no key share for it: a client with P-384 and no
 //!   post-quantum group gets P-384, after a `HelloRetryRequest` if needed.

@@ -20,6 +20,8 @@
 //! - session resumption off. A resumed session skips certificate
 //!   verification, so nothing would be recorded, and a ticket from one
 //!   checked address must not carry over to another;
+//! - only the key exchange group a site took is remembered ([`super::kx_hints`]),
+//!   apart for connections that let a failed verification through;
 //! - SNI on: the connector passes the canonical name, or the IP literal, for
 //!   which rustls sends no SNI and verifies an IP subject alternative name.
 //!
@@ -41,6 +43,7 @@ use rustls::crypto::CryptoProvider;
 use rustls::pki_types::CertificateDer;
 use rustls::{ClientConfig, RootCertStore};
 
+use super::kx_hints::KxHints;
 use super::verify::{RecordingVerifier, VerifySlot};
 use crate::clock::{ClockTimeProvider, SharedClock};
 
@@ -120,6 +123,9 @@ pub struct UpstreamTls {
     trust_anchors: Arc<[Vec<u8>]>,
     roots: RootsReport,
     id: u64,
+    hints: Arc<KxHints>,
+    /// Of connections that let a failed verification through.
+    insecure_hints: Arc<KxHints>,
 }
 
 impl UpstreamTls {
@@ -177,6 +183,8 @@ impl UpstreamTls {
             WebPkiServerVerifier::builder_with_provider(Arc::new(store), Arc::clone(&provider))
                 .build()
                 .map_err(|e| ClientConfigError::Build(e.to_string()))?;
+        let hints = || Arc::new(KxHints::new(&provider.kx_groups));
+        let (hints, insecure_hints) = (hints(), hints());
         let time = ClockTimeProvider::new(clock).into_provider();
         let mut base = ClientConfig::builder_with_details(provider, time)
             .with_safe_default_protocol_versions()
@@ -195,6 +203,8 @@ impl UpstreamTls {
             trust_anchors: trust_anchors.into(),
             roots,
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            hints,
+            insecure_hints,
         })
     }
 
@@ -243,6 +253,12 @@ impl UpstreamTls {
         if http2 {
             config.alpn_protocols = vec![ALPN_HTTP2.to_vec(), ALPN_HTTP1.to_vec()];
         }
+        let hints = if insecure {
+            &self.insecure_hints
+        } else {
+            &self.hints
+        };
+        hints.install(&mut config);
         config
             .dangerous()
             .set_certificate_verifier(Arc::new(RecordingVerifier::new(
@@ -260,7 +276,14 @@ mod tests {
         BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
         KeyUsagePurpose,
     };
-    use rustls::pki_types::{ServerName, UnixTime};
+    use rustls::client::{ClientHelloShape, KeyShareSelection, KeyShareSelector, Tls12Resumption};
+    use rustls::crypto::SupportedKxGroup;
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+    use rustls::{
+        ClientConnection, HandshakeKind, NamedGroup, ServerConfig, ServerConnection,
+        SupportedProtocolVersion,
+    };
+    use teapot_core::flow::connection::Verification;
 
     use super::*;
     use crate::clock::SystemClock;
@@ -279,6 +302,7 @@ mod tests {
     struct TestChain {
         root: Vec<u8>,
         leaf: CertificateDer<'static>,
+        key: Vec<u8>,
     }
 
     fn test_chain(name: &str) -> TestChain {
@@ -300,6 +324,7 @@ mod tests {
         TestChain {
             root: root.der().to_vec(),
             leaf: leaf.der().clone(),
+            key: leaf_key.serialize_der(),
         }
     }
 
@@ -338,10 +363,12 @@ mod tests {
     /// The hello that `tls` sends, one line for each part. Left out is what differs
     /// each time: the random, the session id, the keys and the order of extensions.
     fn hello(tls: &UpstreamTls, http2: bool) -> Vec<String> {
-        let (config, _) = tls.for_connection_with_http2(false, http2);
+        hello_of(tls.for_connection_with_http2(false, http2).0)
+    }
+
+    fn hello_of(config: ClientConfig) -> Vec<String> {
         let name = ServerName::try_from("leaf.test").expect("server name");
-        let mut connection =
-            rustls::ClientConnection::new(Arc::new(config), name).expect("connection");
+        let mut connection = ClientConnection::new(Arc::new(config), name).expect("connection");
         let mut sent = Vec::new();
         while connection.wants_write() {
             connection.write_tls(&mut sent).expect("write");
@@ -418,6 +445,268 @@ mod tests {
                 "key share 0018 of 97",
             ];
             assert_eq!(hello(&tls, http2), expected);
+        }
+    }
+
+    const HYBRID: NamedGroup = NamedGroup::X25519MLKEM768;
+    const P384: NamedGroup = NamedGroup::secp384r1;
+    const P256: NamedGroup = NamedGroup::secp256r1;
+    const X25519: NamedGroup = NamedGroup::X25519;
+    const TLS12: &[&SupportedProtocolVersion] = &[&rustls::version::TLS12];
+
+    use HandshakeKind::{Full, FullWithHelloRetryRequest as Retried, Resumed};
+
+    impl TestChain {
+        fn upstream(&self) -> UpstreamTls {
+            let trust = TrustSettings::only(vec![self.root.clone()]);
+            UpstreamTls::new(SystemClock::shared(), &trust).expect("config")
+        }
+
+        /// A site with only `groups`. As rustls has it by default, it gives TLS 1.3
+        /// tickets and TLS 1.2 session ids and resumes both.
+        fn site(
+            &self,
+            groups: &[NamedGroup],
+            versions: &[&'static SupportedProtocolVersion],
+        ) -> Arc<ServerConfig> {
+            let mut provider = (*teapot_tls::provider()).clone();
+            provider
+                .kx_groups
+                .retain(|group| groups.contains(&group.name()));
+            assert_eq!(provider.kx_groups.len(), groups.len(), "every group exists");
+            let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key.clone()));
+            let config = ServerConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(versions)
+                .expect("versions")
+                .with_no_client_auth()
+                .with_single_cert(vec![self.leaf.clone()], key)
+                .expect("certificate");
+            Arc::new(config)
+        }
+    }
+
+    /// A whole connection to `site`, with what it sends after the handshake: how the
+    /// handshake went for both, and the group. An error is the client's.
+    fn connect(
+        config: ClientConfig,
+        site: &Arc<ServerConfig>,
+    ) -> Result<(HandshakeKind, NamedGroup), rustls::Error> {
+        let name = ServerName::try_from("leaf.test").expect("server name");
+        let mut client = ClientConnection::new(Arc::new(config), name).expect("client");
+        let mut server = ServerConnection::new(Arc::clone(site)).expect("server");
+        while client.wants_write() || server.wants_write() {
+            let mut wire = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut wire).expect("client writes");
+            }
+            let mut wire = &wire[..];
+            while !wire.is_empty() {
+                server.read_tls(&mut wire).expect("server reads");
+                server.process_new_packets().expect("server accepts");
+            }
+            let mut wire = Vec::new();
+            while server.wants_write() {
+                server.write_tls(&mut wire).expect("server writes");
+            }
+            let mut wire = &wire[..];
+            while !wire.is_empty() {
+                client.read_tls(&mut wire).expect("client reads");
+                client.process_new_packets()?;
+            }
+        }
+        assert!(!client.is_handshaking() && !server.is_handshaking());
+        let kind = client.handshake_kind().expect("a handshake");
+        assert_eq!(server.handshake_kind(), Some(kind));
+        let group = client.negotiated_key_exchange_group();
+        Ok((
+            kind,
+            group.map_or(NamedGroup::Unknown(0), SupportedKxGroup::name),
+        ))
+    }
+
+    /// A connection as the connector makes it. The certificate is always checked.
+    fn visit(tls: &UpstreamTls, site: &Arc<ServerConfig>) -> (HandshakeKind, NamedGroup) {
+        let (config, slot) = tls.for_connection(false);
+        let seen = connect(config, site).expect("a handshake");
+        let record = slot.take().expect("a checked certificate");
+        assert_eq!(record.verification, Verification::Verified);
+        seen
+    }
+
+    #[test]
+    fn a_site_with_one_classical_group_costs_the_second_round_trip_once() {
+        let chain = test_chain("leaf.test");
+        for (group, first) in [
+            (X25519, Retried),
+            (P256, Retried),
+            (P384, Full),
+            (HYBRID, Full),
+        ] {
+            let (tls, site) = (
+                chain.upstream(),
+                chain.site(&[group], rustls::DEFAULT_VERSIONS),
+            );
+            let kinds = [first, Full, Full];
+            assert_eq!(
+                kinds.map(|_| visit(&tls, &site)),
+                kinds.map(|kind| (kind, group))
+            );
+        }
+    }
+
+    /// The only change is another classical share. The post-quantum one stays, so a
+    /// site that has it, on another server or later, still gets it.
+    #[test]
+    fn a_hint_changes_one_key_share_and_nothing_else() {
+        let chain = test_chain("leaf.test");
+        for (group, share) in [
+            (X25519, "key share 001d of 32"),
+            (P256, "key share 0017 of 65"),
+        ] {
+            let tls = chain.upstream();
+            let before = [false, true].map(|http2| hello(&tls, http2));
+            visit(&tls, &chain.site(&[group], rustls::DEFAULT_VERSIONS));
+            for (http2, before) in [false, true].into_iter().zip(before) {
+                let mut expected = before;
+                let last = expected.pop();
+                assert_eq!(last.as_deref(), Some("key share 0018 of 97"));
+                expected.push(share.to_owned());
+                assert_eq!(hello(&tls, http2), expected);
+            }
+
+            let all = chain.site(&[HYBRID, P384, X25519, P256], rustls::DEFAULT_VERSIONS);
+            assert_eq!(visit(&tls, &all), (Full, HYBRID));
+        }
+    }
+
+    #[test]
+    fn a_wrong_hint_costs_one_round_trip_and_is_replaced() {
+        let chain = test_chain("leaf.test");
+        let tls = chain.upstream();
+        let first = hello(&tls, false);
+        for (group, kind) in [
+            (X25519, Retried),
+            (P256, Retried),
+            (X25519, Retried),
+            (P384, Retried),
+        ] {
+            let site = chain.site(&[group], rustls::DEFAULT_VERSIONS);
+            assert_eq!(visit(&tls, &site), (kind, group));
+            assert_eq!(visit(&tls, &site), (Full, group));
+        }
+        assert_eq!(hello(&tls, false), first, "P-384 is in the first hello");
+    }
+
+    /// The site offers TLS 1.3 tickets and TLS 1.2 session ids. A client that keeps
+    /// them resumes, with a configuration that differs in nothing else. It is one for
+    /// all connections: rustls does not resume with another verifier, and
+    /// [`UpstreamTls::for_connection`] makes one each time.
+    #[test]
+    fn no_session_is_ever_resumed() {
+        let chain = test_chain("leaf.test");
+        for versions in [rustls::DEFAULT_VERSIONS, TLS12] {
+            let site = chain.site(&[X25519], versions);
+            let first = if versions == TLS12 { Full } else { Retried };
+            let (ours, slot) = chain.upstream().for_connection(false);
+            let mut keeps = ours.clone();
+            keeps.resumption = Resumption::in_memory_sessions(8);
+
+            for (config, then) in [(keeps, Resumed), (ours, Full)] {
+                for kind in [first, then, then] {
+                    let seen = connect(config.clone(), &site).expect("a handshake").0;
+                    assert_eq!(seen, kind, "{versions:?}");
+                    let checked = slot.take().map(|record| record.verification);
+                    let full = (kind != Resumed).then_some(Verification::Verified);
+                    assert_eq!(checked, full, "{versions:?}");
+                    let hello = hello_of(config.clone());
+                    let resumes = ["extension 35 ", "extension 41 "]
+                        .iter()
+                        .any(|asks| hello.iter().any(|line| line.starts_with(asks)));
+                    assert_eq!(resumes, then == Resumed, "{hello:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hints_are_kept_apart_where_the_settings_differ() {
+        let chain = test_chain("leaf.test");
+        let site = chain.site(&[X25519], rustls::DEFAULT_VERSIONS);
+        let (tls, other) = (chain.upstream(), chain.upstream());
+        let insecure = || connect(tls.for_connection(true).0, &site).expect("a handshake");
+
+        assert_eq!(insecure(), (Retried, X25519));
+        assert_eq!(insecure(), (Full, X25519));
+        assert_eq!(visit(&tls, &site), (Retried, X25519));
+        assert_eq!(visit(&tls, &site), (Full, X25519));
+        assert_eq!(visit(&tls.clone(), &site), (Full, X25519));
+        assert_eq!(visit(&other, &site), (Retried, X25519));
+    }
+
+    #[test]
+    fn a_site_whose_certificate_is_refused_leaves_no_hint() {
+        let (chain, stranger) = (test_chain("leaf.test"), test_chain("leaf.test"));
+        let tls = chain.upstream();
+        let first = hello(&tls, false);
+        let site = stranger.site(&[X25519], rustls::DEFAULT_VERSIONS);
+        connect(tls.for_connection(false).0, &site).expect_err("another root");
+        assert_eq!(hello(&tls, false), first);
+    }
+
+    /// The shares of X25519MLKEM768 and X25519, as Chrome sends them, whatever the hint.
+    #[derive(Debug)]
+    struct AsChrome;
+
+    impl KeyShareSelector for AsChrome {
+        fn select_key_shares(
+            &self,
+            _hint: Option<usize>,
+            supported: &[&'static dyn SupportedKxGroup],
+        ) -> KeyShareSelection {
+            (0..supported.len())
+                .filter(|at| [HYBRID, X25519].contains(&supported[*at].name()))
+                .fold(KeyShareSelection::new(), KeyShareSelection::with)
+        }
+    }
+
+    /// A shape leaves the key shares to the configuration's selector, so what sends a
+    /// browser's hello has to bring its own. Then no hint shows in it.
+    #[test]
+    fn a_hello_of_a_given_shape_does_not_depend_on_the_hint() {
+        let shaped = |tls: &UpstreamTls| {
+            let (mut config, _) = tls.for_connection(false);
+            // A shape may ask for tickets, as browsers do.
+            config.resumption = config
+                .resumption
+                .tls12_resumption(Tls12Resumption::SessionIdOrTickets);
+            config.client_hello_shape = Some(Arc::new(ClientHelloShape {
+                cipher_suites: vec![0x1301, 0x1302, 0xc02b],
+                extensions: [0, 10, 11, 13, 16, 23, 35, 43, 45, 51, 41]
+                    .map(|kind| (kind, None))
+                    .to_vec(),
+                ..ClientHelloShape::default()
+            }));
+            config
+        };
+        let chosen = |tls: &UpstreamTls| {
+            let mut config = shaped(tls);
+            config.kx_selector = &AsChrome;
+            config
+        };
+
+        let chain = test_chain("leaf.test");
+        let tls = chain.upstream();
+        let (left, first) = (hello_of(shaped(&tls)), hello_of(chosen(&tls)));
+        assert!(first.contains(&"extension 35 ".to_owned()), "{first:?}");
+        let site = chain.site(&[P256], rustls::DEFAULT_VERSIONS);
+        visit(&tls, &site);
+
+        assert_eq!(hello_of(chosen(&tls)), first);
+        assert_ne!(hello_of(shaped(&tls)), left, "there is a hint");
+        for _ in 0..2 {
+            let seen = connect(chosen(&tls), &site).expect("a handshake");
+            assert_eq!(seen, (Retried, P256), "no ticket and no hint is used");
+            assert_eq!(hello_of(chosen(&tls)), first);
         }
     }
 
