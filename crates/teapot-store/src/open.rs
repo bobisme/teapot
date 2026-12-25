@@ -252,6 +252,15 @@ fn checked_db(dir: &ProjectDir) -> Result<PathBuf, OpenError> {
     Ok(db)
 }
 
+/// The schema version the project's database has now, whatever it is, for
+/// one that another process may be upgrading. `None` when it cannot be read.
+#[must_use]
+pub fn stored_version(dir: &ProjectDir) -> Option<u32> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(dir.db_path(), flags).ok()?;
+    crate::schema::version(&conn).ok()
+}
+
 /// Settings every connection gets.
 fn harden(conn: &mut Connection, busy_timeout: Duration) -> Result<(), rusqlite::Error> {
     conn.busy_timeout(busy_timeout)?;

@@ -52,6 +52,7 @@ use teapot_api::commands::flows_race::{
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply};
 use teapot_core::filter::error::nearest;
 use teapot_core::findings::{FindingSource, FindingState, Fingerprint, Severity, UnknownName};
+use teapot_core::flow::FlowId;
 use teapot_store::annotate::Connection;
 use teapot_store::budget::GcError;
 use teapot_store::export::redact::{MASK, Redactor};
@@ -93,18 +94,31 @@ pub(crate) trait FindingsHost: ProjectCtx {
     fn write<R: Send + 'static>(
         &self,
         job: impl FnOnce(&mut Connection) -> Result<(R, bool), CommandError> + Send + 'static,
+    ) -> impl Future<Output = Result<R, CommandError>> + Send {
+        self.write_marking(move |conn| job(conn).map(|(out, changed)| (out, changed, Vec::new())))
+    }
+
+    /// [`Self::write`] of a job that also gives the flows whose lead mark it
+    /// changed.
+    fn write_marking<R: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut Connection) -> Result<(R, bool, Vec<FlowId>), CommandError>
+        + Send
+        + 'static,
     ) -> impl Future<Output = Result<R, CommandError>> + Send;
 }
 
 impl FindingsHost for Offline {
-    fn write<R: Send + 'static>(
+    fn write_marking<R: Send + 'static>(
         &self,
-        job: impl FnOnce(&mut Connection) -> Result<(R, bool), CommandError> + Send + 'static,
+        job: impl FnOnce(&mut Connection) -> Result<(R, bool, Vec<FlowId>), CommandError>
+        + Send
+        + 'static,
     ) -> impl Future<Output = Result<R, CommandError>> + Send {
         ready(existing(self).and_then(|dir| {
             let lock = dir.lock_offline("findings").map_err(|e| lock_error(&e))?;
             let mut conn = open::open_write(&dir, &lock).map_err(|e| open_error(&e))?;
-            job(&mut conn).map(|(out, _)| out)
+            job(&mut conn).map(|(out, _, _)| out)
         }))
     }
 }
@@ -114,20 +128,26 @@ impl FindingsHost for EngineCtx {
         self.clock.clone()
     }
 
-    async fn write<R: Send + 'static>(
+    async fn write_marking<R: Send + 'static>(
         &self,
-        job: impl FnOnce(&mut Connection) -> Result<(R, bool), CommandError> + Send + 'static,
+        job: impl FnOnce(&mut Connection) -> Result<(R, bool, Vec<FlowId>), CommandError>
+        + Send
+        + 'static,
     ) -> Result<R, CommandError> {
         let cx = super::writer::current_cx()?;
         let findings = self.findings.clone();
+        let bus = self.bus.clone();
         crate::capture::writer_wait(&cx, self.capture.run_on_writer_async(move |conn, _, _, _| {
-            let result = job(conn).map(|(out, changed)| {
+            let mut marks = Vec::new();
+            let result = job(conn).map(|(out, changed, marked)| {
                 if changed && let Err(e) = findings.refresh_counts_from(conn) {
                     tracing::warn!(error = %e, "findings: the open counts were not refreshed after a change");
                 }
+                marks = marked;
                 out
             });
-            teapot_store::writer::WriterJobOutcome::no_flow_change(result)
+            crate::leads::Leads::publish_lead_flows(&bus, marks.clone());
+            teapot_store::writer::WriterJobOutcome::changed(result, marks)
         }))
             .await
             .map_err(|e| match e {

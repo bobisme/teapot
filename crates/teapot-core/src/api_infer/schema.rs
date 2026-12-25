@@ -21,6 +21,8 @@ use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor
 
 use super::budget::Budget;
 use super::wire::Wire;
+use crate::flow::FlowId;
+
 use super::{InferError, MAX_EXAMPLE, MAX_JSON_DEPTH, Seen, Sensitive};
 use crate::api_doc::ParamType;
 use crate::shape::{self, Location};
@@ -286,6 +288,8 @@ fn child<'n>(
 
 /// What a fold needs besides the node.
 pub(super) struct Ctx<'a> {
+    /// The flow the document is a request body of, for [`Seen`].
+    pub(super) flow: Option<FlowId>,
     pub(super) budget: &'a mut Budget,
     pub(super) sensitive: Sensitive,
     /// The judge of the keys (`wire`).
@@ -308,6 +312,7 @@ impl<'a> Ctx<'a> {
         top: Option<(&'a mut usize, usize)>,
     ) -> Self {
         Self {
+            flow: None,
             budget,
             sensitive,
             wire,
@@ -496,7 +501,7 @@ impl<'de> Visitor<'de> for At<'_, '_, '_> {
                     }
                 }
                 let prop = node.props.entry(key).or_default();
-                prop.seen.add(named, false);
+                prop.seen.add(named, false, ctx.flow);
                 if prop.stamp != serial {
                     prop.stamp = serial;
                     prop.present += 1;

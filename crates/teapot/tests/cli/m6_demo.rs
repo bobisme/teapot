@@ -326,6 +326,48 @@ fn detach_prints_one_response_returns_and_stops_with_proxy_stop() {
     }
 }
 
+/// cr-26tw9r, th-28wnm7: a background demo runs on when its starter gave up
+/// waiting for its one line, and `proxy status` finds it. (Its line goes
+/// through the relay that masks its output, which alone meets the closed
+/// pipe.)
+#[test]
+fn a_background_demo_runs_on_without_its_starter() {
+    use teapot_test_support::HANG_GUARD;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path();
+    let project = home.join("data/teapot/demo-1").display().to_string();
+    let mut demo = command(home);
+    let env = teapot_core::dirs::Env::new().with("XDG_STATE_HOME", home.join("state"));
+    let log = teapot_engine::commands::proxy::detach_log(&env).expect("log");
+    log.apply(&mut demo).expect("apply");
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    drop(reader);
+    let demo = demo
+        .args(["demo", "--print-url", "--json"])
+        .stdout(writer)
+        .spawn()
+        .expect("the background demo");
+    let mut demo = DemoProcess(demo);
+    let deadline = Instant::now() + 4 * HANG_GUARD;
+    // `proxy status` only reads: a stop asked too early takes the project from
+    // the demo that is about to open it.
+    loop {
+        let out = run(home, &["proxy", "status", "--project", &project, "--json"]);
+        let answer: Value = serde_json::from_str(stdout(&out).trim()).unwrap_or(Value::Null);
+        if answer["proxy"]["running"] == true {
+            break;
+        }
+        let ended = demo.0.try_wait().expect("status");
+        assert!(ended.is_none(), "it ended: {ended:?}: {}", log.tail());
+        assert!(Instant::now() < deadline, "{}", stderr(&out));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let stopped = run(home, &["proxy", "stop", "--project", &project, "--json"]);
+    assert_eq!(code(&stopped), 0, "{}", stderr(&stopped));
+    let status = demo.0.wait().expect("the demo ends");
+    assert!(status.success(), "{status}: {}", log.tail());
+}
+
 /// Starts `demo --detach --json` with `extra` arguments and returns the exit
 /// code, the parsed envelope (stdout, or stderr when it failed) and, when it
 /// started, a guard that stops that project.

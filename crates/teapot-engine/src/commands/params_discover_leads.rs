@@ -16,6 +16,14 @@
 //!   flow into the same node, and `params list` finds the discovery on the
 //!   row that traffic makes. A header or a cookie is not in the key: it is
 //!   the reference's.
+//!
+//!   bn-gcg6: a name discovered on this endpoint before (the same host, port,
+//!   method and path template) that the reference carries is left out of the
+//!   key ([`without_known`]). So a run from a request that carries `trace`,
+//!   found by an earlier run, gives `debug` the key that the run from the
+//!   request without it gave, and `debug` stays one lead. This knows only what
+//!   was discovered first: when `trace` is discovered after `debug` was found
+//!   beside it, a run from a request without it makes a second lead.
 //! - **Point.** `core::points::PointId` of the location and the name (a
 //!   header's lower case, a JSON member as `$.name`): the id the edit
 //!   language and the scanner use for the same place.
@@ -51,12 +59,14 @@
 //! the class and the outcome (`found`). Never a body, a header value, the
 //! marker or any text of an answer.
 
+use std::borrow::Cow;
+
 use asupersync::Cx;
 use serde_json::json;
 use teapot_api::commands::params_discover::{LEAD_RULE, MAX_LEADS_RAISED, not_raised};
 use teapot_api::registry::CommandLine;
 use teapot_core::decode::decode_body;
-use teapot_core::edit::{ApplyOptions, JsonPath, Segment};
+use teapot_core::edit::{ApplyOptions, Edit, EditList, JsonPath, Segment};
 use teapot_core::findings::{LeadSource, PointRef};
 use teapot_core::flow::FlowId;
 use teapot_core::leads::params as kinds;
@@ -64,6 +74,7 @@ use teapot_core::points::{Address, PointId};
 use teapot_core::shape::{self, INTERESTING_HEADERS, Input, Location};
 use teapot_store::findings::{MAX_ENDPOINT_TEXT, MAX_JSON, MAX_TITLE};
 use teapot_store::leads::NewLead;
+use teapot_store::param_discoveries::names_at;
 use time::OffsetDateTime;
 
 use crate::engine::EngineCtx;
@@ -149,7 +160,83 @@ struct Identity {
 /// The identity of `name` in `slot` on `target` (module doc). `None` when
 /// the request with the name cannot be built, or `shape::analyze` did not
 /// read all of it, or the name is not in its expected slot of the analysis.
-fn identity(target: &Target, slot: Slot, name: &str, marker: &str) -> Option<Identity> {
+///
+/// `known` are the names discovered on the endpoint (module doc, "The
+/// identity"). The request with all its names is read whole first, so leaving
+/// some out never makes a cut analysis a whole one.
+fn identity(
+    target: &Target,
+    slot: Slot,
+    name: &str,
+    marker: &str,
+    known: &[(String, String)],
+) -> Option<Identity> {
+    let whole = identity_as_sent(target, slot, name, marker)?;
+    match without_known(target, (location_of(slot), name), known)? {
+        Cow::Owned(fewer) => identity_as_sent(&fewer, slot, name, marker),
+        Cow::Borrowed(_) => Some(whole),
+    }
+}
+
+/// `target` without the names of `known` it carries, but for `found`: itself
+/// when it carries none. `None` when it cannot be read or edited.
+fn without_known<'a>(
+    target: &'a Target,
+    found: (Location, &str),
+    known: &[(String, String)],
+) -> Option<Cow<'a, Target>> {
+    let body = target.body.clone().unwrap_or_default();
+    let decoded = decode_body(
+        &target.request.headers,
+        &body,
+        &ApplyOptions::default().decode,
+    )
+    .ok()?;
+    let input = Input::from_request(&target.destination, &target.request, &decoded.data)?;
+    let analysis = shape::analyze(&input);
+    let mut edits = EditList::new();
+    for (location, name) in known {
+        let Some(p) = analysis.params.iter().find(|p| {
+            p.location.as_str() == location
+                && if p.location == Location::Json {
+                    p.json_path.as_ref() == Some(&JsonPath::new(vec![Segment::Key(name.clone())]))
+                } else {
+                    p.name == *name
+                }
+        }) else {
+            continue;
+        };
+        if (p.location, name.as_str()) == found {
+            continue;
+        }
+        let name = name.clone();
+        // Only these are in a key.
+        let edit = match p.location {
+            Location::Query => Edit::QueryRemove { name },
+            Location::Form => Edit::FormRemove { name },
+            Location::Json => Edit::JsonRemove {
+                path: JsonPath::new(vec![Segment::Key(name)]),
+            },
+            _ => continue,
+        };
+        edits.push(edit).ok()?;
+    }
+    if edits.is_empty() {
+        return Some(Cow::Borrowed(target));
+    }
+    let Message::Request { request, body } = build(target, &edits).ok()? else {
+        return None;
+    };
+    Some(Cow::Owned(Target {
+        flow: target.flow,
+        request: *request,
+        body,
+        destination: target.destination.clone(),
+        listed: target.listed.clone(),
+    }))
+}
+
+fn identity_as_sent(target: &Target, slot: Slot, name: &str, marker: &str) -> Option<Identity> {
     let edits = probe::edits(slot, [name], marker)?;
     let Message::Request { request, body } = build(target, &edits).ok()? else {
         return None;
@@ -215,6 +302,8 @@ struct Source<'a> {
     found: &'a FoundName,
     /// `bundled`, `observed`, `script`.
     sources: Vec<String>,
+    /// The names discovered on the endpoint before.
+    known: &'a [(String, String)],
 }
 
 /// The lead of one found name, or the `not_raised` word of why it cannot be
@@ -229,8 +318,8 @@ fn new_lead(cleaner: &Cleaner, s: &Source<'_>) -> Result<NewLead, &'static str> 
     if clean_name != *name {
         return Err(not_raised::TEXT_CHANGED);
     }
-    let id =
-        identity(s.target, s.class.slot, name, s.marker).ok_or(not_raised::SHAPE_INCOMPLETE)?;
+    let id = identity(s.target, s.class.slot, name, s.marker, s.known)
+        .ok_or(not_raised::SHAPE_INCOMPLETE)?;
     let (host, host_cut) = cleaner.text(&id.host, MAX_ENDPOINT_TEXT);
     let (template, template_cut) = cleaner.text(&id.template, MAX_ENDPOINT_TEXT);
     let (inventory_name, _) = cleaner.text(&id.inventory_name, MAX_POINT_NAME);
@@ -304,6 +393,25 @@ pub(super) struct Run<'a> {
     pub done: &'a RunOutcome,
 }
 
+/// The names discovered before on the endpoint of `target`. None when they
+/// cannot be read: then a name gets the key of the request as it was sent.
+fn known_names(ctx: &EngineCtx, target: &Target) -> Vec<(String, String)> {
+    let Some(input) = Input::from_request(&target.destination, &target.request, &[]) else {
+        return Vec::new();
+    };
+    let shape = shape::analyze(&input).shape;
+    let read = teapot_store::open::open_read(&ctx.project)
+        .map_err(|e| e.to_string())
+        .and_then(|conn| {
+            let (host, port) = (shape.host(), shape.port());
+            names_at(&conn, host, port, shape.method(), shape.template()).map_err(|e| e.to_string())
+        });
+    read.unwrap_or_else(|error| {
+        tracing::warn!(error, "the names discovered before were not read");
+        Vec::new()
+    })
+}
+
 /// Raises the leads of `run.done` (module doc): one for each name found, at
 /// most [`MAX_LEADS_RAISED`], through the shared writer. `sources` gives the
 /// `bundled`/`observed`/`script` words of a found name.
@@ -322,6 +430,7 @@ pub(super) async fn raise(
     } = *run;
     let cleaner = Cleaner::standard();
     let at = ctx.clock.now_utc();
+    let known = known_names(ctx, target);
     let mut news: Vec<NewLead> = Vec::new();
     // For each name found: its place in `news`, or why it has none.
     let mut slot_of: Vec<Result<usize, &'static str>> = Vec::with_capacity(done.found.len());
@@ -338,6 +447,7 @@ pub(super) async fn raise(
                     controls: &done.control_flows,
                     found: f,
                     sources: sources(f),
+                    known: &known,
                 },
             )
         } else {

@@ -131,6 +131,22 @@ x86_64 with glibc. Commands and file formats may change before 1.0.
   Leads, Jobs and the session matrix, the order of fuzz results) no longer
   starts a read beside the one that runs. When that one ends, one more asks
   with the last choice (bn-qf6gq).
+- `proxy start --detach`, the TUI and every command that starts an engine wait
+  while the engine upgrades the project store, and say on standard error what
+  it does. Before, they gave up after 60 s and stopped it, which undid the
+  upgrade: a large project from 0.1 could only be upgraded in the foreground.
+  When nothing moves for 60 s the engine is left running and named, and other
+  commands say that an upgrade runs. `teapot demo --detach` does the same for
+  an old demo project (bn-38jzk).
+- The leads of `api diff` link the flows that show them, so `leads show` and
+  the mark in the flow list lead to the evidence. A comparison that finds the
+  same flows again no longer counts as a new sighting (bn-13a6o).
+- `params discover` from a request that already carries a name found before
+  finds the other names as the leads they are, and makes no second lead for
+  them (bn-gcg6).
+- A reload of an OAuth callback that carries a token and no `state` raises no
+  second `oauth.no-state` lead, unless it may answer a later authorization
+  (bn-15xzj).
 
 ## 0.2.1
 

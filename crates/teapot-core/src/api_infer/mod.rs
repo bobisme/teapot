@@ -89,6 +89,7 @@ use wire::{Named, Wire};
 pub use wire::{REDACTED_MEDIA, SECRET_SEGMENT};
 
 use crate::api_doc::{self, ExampleSource, Location as DocLocation, Operation, Origin, ParamType};
+use crate::flow::FlowId;
 use crate::shape::{self, Location};
 
 /// The rule that says a value must not be shown: `(location, name, value)`
@@ -243,6 +244,8 @@ pub struct Exchange<'a> {
     pub request_body_whole: bool,
     /// The session the flow is attributed to (module docs, "Sessions").
     pub session: Option<&'a str>,
+    /// The flow, for the evidence of what it shows ([`Observed::flows`]).
+    pub flow: Option<FlowId>,
     /// The response, when one came.
     pub response: Option<Answer<'a>>,
 }
@@ -334,6 +337,44 @@ pub struct Observed {
     pub names: Vec<(DocLocation, Name)>,
     /// Whether its request bodies were read.
     pub body: RequestBody,
+    /// The first [`MAX_EVIDENCE`] flows of it (bn-13a6o).
+    pub flows: Vec<FlowId>,
+    /// The first [`MAX_EVIDENCE`] flows that carried each literal name.
+    pub name_flows: BTreeMap<(DocLocation, String), Vec<FlowId>>,
+}
+
+/// Most flows kept to show an operation, or one name of it.
+pub const MAX_EVIDENCE: usize = 8;
+
+/// The flows with the smallest ids of those added, so in any order the same.
+#[derive(Debug, Default, Clone, Copy)]
+struct Evidence {
+    ids: [u64; MAX_EVIDENCE],
+    len: usize,
+}
+
+impl Evidence {
+    fn add(&mut self, flow: Option<FlowId>) {
+        let Some(FlowId(id)) = flow else { return };
+        let held = &self.ids[..self.len];
+        let Err(at) = held.binary_search(&id) else {
+            return;
+        };
+        if at == MAX_EVIDENCE {
+            return;
+        }
+        self.len = (self.len + 1).min(MAX_EVIDENCE);
+        self.ids[at..self.len].rotate_right(1);
+        self.ids[at] = id;
+    }
+
+    fn flows(&self) -> Vec<FlowId> {
+        self.ids
+            .iter()
+            .take(self.len)
+            .map(|id| FlowId(*id))
+            .collect()
+    }
 }
 
 /// The kinds of name folded under one written name (bn-3907).
@@ -342,17 +383,21 @@ struct Seen {
     literal: bool,
     variable: bool,
     withheld: bool,
+    /// Flows that carried the literal name.
+    flows: Evidence,
 }
 
 impl Seen {
-    /// A name the wire judged, `variable` when `shape::pair_name` says so.
-    const fn add(&mut self, named: Named<'_>, variable: bool) {
+    /// A name of `flow` the wire judged, `variable` when `shape::pair_name`
+    /// says so.
+    fn add(&mut self, named: Named<'_>, variable: bool, flow: Option<FlowId>) {
         if variable {
             self.variable = true;
         } else if matches!(named, Named::Withheld) {
             self.withheld = true;
         } else {
             self.literal = true;
+            self.flows.add(flow);
         }
     }
 
@@ -441,6 +486,7 @@ impl Place {
 #[derive(Debug, Default)]
 struct Op {
     flows: u64,
+    evidence: Evidence,
     origins: BTreeSet<Origin>,
     sessions: BTreeSet<String>,
     path: BTreeMap<usize, PathParam>,
@@ -639,9 +685,11 @@ impl Inferrer {
             host_hidden: self.host_hidden,
             skipped: &mut self.skipped,
             serial: self.serial,
+            flow: exchange.flow,
             max_parameters: limits.max_parameters,
         };
         cx.op.flows += 1;
+        cx.op.evidence.add(exchange.flow);
         cx.origin(shape)?;
         cx.session(exchange.session);
         cx.path_names(&names)?;
@@ -716,6 +764,7 @@ struct OpCx<'c> {
     host_hidden: bool,
     skipped: &'c mut Skipped,
     serial: u64,
+    flow: Option<FlowId>,
     max_parameters: usize,
 }
 
@@ -827,7 +876,7 @@ impl OpCx<'_> {
                         self.op.multipart.get_or_insert_with(Fields::default)
                     };
                     let field = fields.fields.entry(name.to_owned()).or_default();
-                    field.seen.add(named, variable(p));
+                    field.seen.add(named, variable(p), self.flow);
                     field.observe(serial, &p.value, judge);
                     continue;
                 }
@@ -841,7 +890,7 @@ impl OpCx<'_> {
                 self.new_field(slot.1.len())?;
             }
             let field = self.op.params.entry(slot).or_default();
-            field.seen.add(named, variable(p));
+            field.seen.add(named, variable(p), self.flow);
             field.observe(serial, &p.value, judge);
         }
         Ok(read)
@@ -889,6 +938,7 @@ impl OpCx<'_> {
                 self.wire,
                 Some((&mut self.op.made, self.max_parameters)),
             );
+            ctx.flow = self.flow;
             return schema::fold_json(node, body, &mut ctx);
         }
         if read.form || read.multipart {
@@ -1245,10 +1295,15 @@ fn param(
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one operation, field by field")]
 fn operation(item: &PathItem<'_>, method: &str, op: &Op) -> Observed {
     let mut params: BTreeMap<(DocLocation, String), api_doc::Param> = BTreeMap::new();
     let mut names: BTreeSet<(DocLocation, Name)> = BTreeSet::new();
+    let mut name_flows = BTreeMap::new();
     let mut put = |p: api_doc::Param, seen: Seen| {
+        if seen.literal {
+            name_flows.insert((p.location, p.name.clone()), seen.flows.flows());
+        }
         names.extend(seen.names(&p.name).map(|n| (p.location, n)));
         params.insert((p.location, p.name.clone()), p);
     };
@@ -1326,11 +1381,6 @@ fn operation(item: &PathItem<'_>, method: &str, op: &Op) -> Observed {
         }
         _ => {}
     }
-    let body = match op.unread {
-        Some(why) => RequestBody::NotRead(why),
-        None if op.bodies == 0 => RequestBody::Absent,
-        None => RequestBody::Read,
-    };
     Observed {
         operation: Operation {
             method: method.to_ascii_uppercase(),
@@ -1344,6 +1394,12 @@ fn operation(item: &PathItem<'_>, method: &str, op: &Op) -> Observed {
             params: params.into_values().collect(),
         },
         names: names.into_iter().collect(),
-        body,
+        body: match op.unread {
+            Some(why) => RequestBody::NotRead(why),
+            None if op.bodies == 0 => RequestBody::Absent,
+            None => RequestBody::Read,
+        },
+        flows: op.evidence.flows(),
+        name_flows,
     }
 }

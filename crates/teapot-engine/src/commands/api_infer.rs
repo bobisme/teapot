@@ -369,6 +369,7 @@ fn fold(
         request,
         request_body_whole: req_whole,
         session,
+        flow: Some(id),
         response,
     })?;
     Ok(Some(body_bytes))

@@ -112,6 +112,42 @@ fn time_of(nanos: i64) -> OffsetDateTime {
         .unwrap_or(OffsetDateTime::UNIX_EPOCH)
 }
 
+/// Most names [`names_at`] gives.
+pub const MAX_NAMES_AT: usize = 1000;
+
+/// bn-gcg6: the names discovered on an endpoint, as `(location, name)`, the
+/// first ones first, whatever became of their leads.
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn names_at(
+    conn: &Connection,
+    host: &str,
+    port: u16,
+    method: &str,
+    template: &str,
+) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT json_extract(point, '$.location'), json_extract(point, '$.name') FROM leads \
+         WHERE rule = ?1 AND host = ?2 AND port = ?3 AND method = ?4 AND template = ?5 \
+         AND json_type(point, '$.location') = 'text' AND json_type(point, '$.name') = 'text' \
+         ORDER BY id LIMIT ?6",
+    )?;
+    let rows = stmt.query_map(
+        params![
+            DISCOVERED,
+            host,
+            port,
+            method,
+            template,
+            limit_of(MAX_NAMES_AT)
+        ],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    rows.collect()
+}
+
 /// The leads of the rule as `(location, inventory name)` rows.
 const GROUPED: &str = "WITH d AS (SELECT l.*, json_extract(l.point, '$.location') AS loc, \
      json_extract(l.point, '$.inventory_name') AS nm FROM leads AS l \

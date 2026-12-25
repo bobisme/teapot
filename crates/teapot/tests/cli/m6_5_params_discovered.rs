@@ -191,6 +191,49 @@ fn a_repeated_run_and_later_traffic_never_make_a_second_lead() {
     assert_eq!(rows[0]["seen"], 3);
 }
 
+/// Stores `name` as discovered on the endpoint of lead `like`, as a run that
+/// found it would have.
+fn plant_discovery(w: &World, like: u64, name: &str) {
+    let db = rusqlite::Connection::open(w.project().join(".teapot/project.db")).expect("database");
+    db.busy_timeout(std::time::Duration::from_secs(30))
+        .expect("timeout");
+    let (shape, point) = (
+        "s1-0000000000000000000000000000000a",
+        format!("p1:query:{name}"),
+    );
+    let key = teapot_core::findings::lead_key(RULE, shape, Some(&point));
+    let planted = db
+        .execute(
+            "INSERT INTO leads (rule, merge_key, shape_key, host, port, method, template, \
+             point_id, point, title, detail, weight, source, first_at, last_at) \
+             SELECT rule, ?3, ?4, host, port, method, template, ?5, json_set(point, '$.name', ?2, '$.inventory_name', ?2), \
+             title, detail, weight, source, first_at, last_at FROM leads WHERE id = ?1",
+            rusqlite::params![like.cast_signed(), name, key.as_str(), shape, point],
+        )
+        .expect("plant");
+    assert_eq!(planted, 1);
+}
+
+/// bn-gcg6: a run from a request that already carries a discovered name finds
+/// the others again as the leads they are.
+#[test]
+fn a_run_from_a_request_with_a_discovered_name_makes_no_second_lead() {
+    let w = World::new(&[]);
+    let from = |target: &str, seed: &str| {
+        let flow = record(&w, "GET", target, &[]);
+        let (exit, run) = discover(&w, flow, "query", &["--seed", seed]);
+        assert_eq!(exit, 0, "{run:#}");
+        ids(&run["discovered"]["leads"])
+    };
+    // A name that an earlier run found, as its lead is stored.
+    let debug = from("/app/hidden/report?period=weekly", "1");
+    assert_eq!(debug.len(), 1);
+    plant_discovery(&w, debug[0], "trace");
+    let again = from("/app/hidden/report?period=weekly&trace=1", "2");
+    assert_eq!(again, debug, "{:#?}", leads(&w));
+    assert_eq!(lead(&w, debug[0])["seen"], 2);
+}
+
 /// Each class has its own point: the same name in another place is another
 /// lead; a header and a cookie keep the endpoint's key.
 #[test]

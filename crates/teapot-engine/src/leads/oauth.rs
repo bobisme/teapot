@@ -48,7 +48,16 @@
 //! encoding where absent, empty and NUL stay apart). It joins that
 //! `Location`'s authorization, adds its flow and is counted in
 //! `Outcome::repeats`; each `Location` is followed at most once. With no
-//! such `Location` it is judged on its own. Nothing else is a repeat.
+//! such `Location` it is judged on its own, but for one case: a redirect back
+//! with no evidence whose whole URL is that of a `Location` already followed
+//! is the browser asking for it again (a reload, Back), when it can be nothing
+//! else (bn-15xzj). It is a repeat too, and adds nothing to the authorization,
+//! whose few flows are for its pieces. It can be something else, and is
+//! judged on its own, when an authorization waits for its redirect back at
+//! that URL (link 2 below), or a later one than the `Location`'s waits and did
+//! not say where, or may have been dropped from memory or not read: a lead
+//! too many is noise, one that is missing hides a flaw. Nothing else is a
+//! repeat.
 //!
 //! A redirect back seen as a `Location` belongs to the authorization of the
 //! flow whose response carries it: a flow is an authorization's when one of
@@ -319,6 +328,8 @@ struct State {
     unended: Unended,
     auths: VecDeque<Authz>,
     next_auth: u64,
+    /// The newest authorization when a URL was last too long to read.
+    unread_after: u64,
     dropped_auths: u64,
     /// Leads the leads engine refused (busy, gone): raised first next run.
     retry: Vec<Pending>,
@@ -379,6 +390,28 @@ impl State {
             .rposition(|l| !l.followed && l.print == print && want.is_none_or(|w| w == l.auth))?;
         self.locations[k].followed = true;
         self.index_of(self.locations[k].auth)
+    }
+
+    /// Whether a redirect back with this whole URL that answers no known
+    /// authorization can only be the browser asking again for a `Location` it
+    /// followed. While that one's authorization is in memory every later one
+    /// is too: the oldest goes first.
+    fn asked_again(&self, print: u64) -> bool {
+        let mut newest = self.locations.iter().rev();
+        let Some(of) = newest.find(|l| l.followed && l.print == print) else {
+            return false;
+        };
+        let waits_somewhere = |a: &Authz| {
+            a.id > of.auth && a.request.is_some() && a.callback.is_none() && a.redirect.is_none()
+        };
+        of.auth > self.unread_after
+            && self.index_of(of.auth).is_some()
+            && !self.auths.iter().any(waits_somewhere)
+    }
+
+    /// A URL was too long to read: it may have been an authorization.
+    const fn unread(&mut self) {
+        self.unread_after = self.next_auth;
     }
 }
 
@@ -1087,7 +1120,10 @@ fn look(
     // 1. The request's own query.
     if let (Some(url), Some(q)) = (url.as_ref(), row.query.as_deref()) {
         match params(q, MAX_URL) {
-            None => out.too_long += 1,
+            None => {
+                out.too_long += 1;
+                state.unread();
+            }
             Some(p) => {
                 if get(&p, "response_type").is_some() && get(&p, "client_id").is_some() {
                     out.requests += 1;
@@ -1113,6 +1149,7 @@ fn look(
         if let Some(loc) = headers.get(b"location") {
             if loc.len() > MAX_URL {
                 out.too_long += 1;
+                state.unread();
             } else {
                 let loc = String::from_utf8_lossy(loc).into_owned();
                 let target = url
@@ -1274,7 +1311,9 @@ fn request(
 /// (module docs), and one with evidence that matches such a `Location` of
 /// its authorization is too. Otherwise, with no `state`, it links to the
 /// newest authorization whose `redirect_uri` it goes to and that has no
-/// redirect back yet. A redirect back whose `state` differs is never joined
+/// redirect back yet; when there is none, a request can be the browser asking
+/// again for a `Location` it followed ([`State::asked_again`]). A redirect
+/// back whose `state` differs is never joined
 /// by its code or its redirect URI. One with no `state` is a no-state lead
 /// on its flow, whatever the request or an earlier redirect back with the
 /// same code sent, unless its authorization already has a no-state lead.
@@ -1337,6 +1376,11 @@ fn callback(
     let i = if let Some(i) = linked {
         i
     } else {
+        // It answers nothing that waits: the browser may ask for it again.
+        if seen == Seen::Request && st.is_none() && state.asked_again(print) {
+            out.repeats += 1;
+            return None;
+        }
         // Nothing to link to: a callback of its own only on a callback
         // path, or with a state (so `?code=` on a page is not one).
         if !(is_callback_path(url.path()) || st.is_some()) {

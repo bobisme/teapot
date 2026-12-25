@@ -136,6 +136,7 @@ fn feed(inferrer: &mut Inferrer, flows: &[X]) -> Result<(), InferError> {
             request,
             request_body_whole: f.whole,
             session: f.session,
+            flow: None,
             response: Some(Answer {
                 status: f.status,
                 media_type: f.media,
@@ -1003,4 +1004,25 @@ fn whether_a_request_body_was_read_is_kept_for_each_operation() {
         names_at(&inferred, "/mixed", DocLocation::Body),
         [Name::Literal("a".to_owned())]
     );
+}
+
+/// bn-13a6o: the flows kept to show something are the first ones, whatever
+/// the order they come in.
+#[test]
+fn evidence_is_the_first_flows_in_any_order() {
+    let kept = |ids: &[u64]| {
+        let mut evidence = Evidence::default();
+        for id in ids {
+            evidence.add(Some(FlowId(*id)));
+        }
+        evidence.add(None);
+        evidence.flows().iter().map(|f| f.0).collect::<Vec<_>>()
+    };
+    assert_eq!(kept(&[]), Vec::<u64>::new());
+    assert_eq!(kept(&[3, 1, 3, 2]), [1, 2, 3]);
+    let first: Vec<u64> = (1..=MAX_EVIDENCE as u64).collect();
+    let up: Vec<u64> = (1..=20).collect();
+    let down: Vec<u64> = (1..=20).rev().collect();
+    assert_eq!(kept(&up), first);
+    assert_eq!(kept(&down), first);
 }

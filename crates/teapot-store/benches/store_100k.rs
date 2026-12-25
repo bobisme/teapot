@@ -1712,6 +1712,14 @@ fn migrate_from_v23(
 END;",
         )
         .expect("version 23 body table");
+        // What the versions after 24 made.
+        tx.execute_batch(
+            "ALTER TABLE sitemap_nodes DROP COLUMN graphql_fields;
+             ALTER TABLE ws_messages DROP COLUMN compression;
+             ALTER TABLE ws_messages DROP COLUMN wire_len;
+             DROP TABLE passive_waiting;",
+        )
+        .expect("version 24");
         tx.pragma_update(None, "user_version", 23).expect("version");
         tx.commit().expect("commit");
         conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {

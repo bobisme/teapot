@@ -21,6 +21,8 @@ use teapot_store::project::{Acquired, ProjectDir, ProjectId};
 use super::Offline;
 use crate::engine::EngineCtx;
 
+use crate::start_watch::StartWatch;
+
 const DEMO_MARKER: &str = ".teapot-demo-v1";
 const DEMO_MARKER_PREFIX: &str = "teapot-demo-v1\n";
 const MAX_MARKER_BYTES: u64 = 128;
@@ -84,6 +86,9 @@ pub fn prepare(
         .map_err(|e| {
             CommandError::system("demo-project", format!("create demo data directory: {e}"))
         })?;
+    // A reset of an old project upgrades it first.
+    let watch = StartWatch::start();
+    watch.doing("preparing the demo project");
     for n in 1..=10_000 {
         let path = data_dir.join(format!("demo-{n}"));
         if reset && n == 1 && path.symlink_metadata().is_ok() {
@@ -137,6 +142,27 @@ pub fn resolve_named(data_dir: &Path, project: &Path) -> std::path::PathBuf {
         data_dir.join(project)
     } else {
         project.to_owned()
+    }
+}
+
+/// The project in `data_dir` that a launcher with these arguments opens:
+/// `demo-1` to reset it, else the one named, else the most recent. `None`
+/// when it makes a new one.
+#[must_use]
+pub fn existing(
+    data_dir: &Path,
+    named: Option<&Path>,
+    new: bool,
+    reset: bool,
+) -> Option<std::path::PathBuf> {
+    if reset {
+        Some(data_dir.join("demo-1"))
+    } else if new {
+        None
+    } else if let Some(named) = named {
+        Some(resolve_named(data_dir, named))
+    } else {
+        most_recent(data_dir)
     }
 }
 
@@ -214,8 +240,13 @@ pub fn resume(path: &Path, origin: SocketAddr) -> Result<ProjectDir, CommandErro
         )
         .with_fix("teapot demo --new"));
     }
+    // An old project is upgraded here, before there is an engine: whoever
+    // waits is told as by one (cr-26tw9r, th-28wnm7).
+    let watch = StartWatch::start();
     let acquired = dir
-        .acquire(&format!("demo-resume-{}", std::process::id()))
+        .acquire_reporting(&format!("demo-resume-{}", std::process::id()), &|p| {
+            watch.doing(p);
+        })
         .map_err(|e| match e {
             teapot_store::project::ProjectError::Lock(_) => CommandError::refused(
                 "demo-running",

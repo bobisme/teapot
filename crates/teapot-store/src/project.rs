@@ -262,9 +262,9 @@ impl ProjectDir {
         self.acquire_reporting(instance, &|_| {})
     }
 
-    /// [`ProjectDir::acquire`], telling `progress` how far a long migration
-    /// has got (schema version 24 rebuilds the body text index from the
-    /// blobs): at its start, every few seconds and at its end.
+    /// [`ProjectDir::acquire`], telling `progress` what an upgrade of the
+    /// store is doing: each migration as it begins, and how far the rebuild
+    /// of the body text index (version 24) has got.
     ///
     /// # Errors
     ///
@@ -553,8 +553,15 @@ impl ProjectDir {
     ) -> Result<Migrated, ProjectError> {
         const REBUILDS_FROM_BLOBS: u32 = 24;
         let found = schema::version(conn)?;
-        if found == 0 || found >= REBUILDS_FROM_BLOBS {
+        if found == 0 {
             return Ok(schema::migrate(conn)?);
+        }
+        if found >= REBUILDS_FROM_BLOBS {
+            let context = schema::Context {
+                progress: Some(progress),
+                ..schema::Context::default()
+            };
+            return Ok(schema::migrate_with(conn, &context)?);
         }
         let blobs = BlobStore::open(self, BlobConfig::default())
             .map_err(|e| io_error(&self.blobs_dir(), io::Error::other(e.to_string())))?;
@@ -585,6 +592,7 @@ impl ProjectDir {
             progress: Some(progress),
         };
         let migrated = schema::migrate_with(conn, &context)?;
+        progress(schema::Progress::Checkpoint);
         if migrated.to >= REBUILDS_FROM_BLOBS
             && let Err(err) = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
                 r.get::<_, i64>(0)

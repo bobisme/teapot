@@ -582,10 +582,30 @@ fn leads_are_raised_once_and_a_repeat_gives_the_same_leads_and_bytes() {
         titles.contains(&"Undocumented query parameter debug on GET /v1/orders/{orderId}"),
         "{titles:?}"
     );
-    // Each repeat merged into the same rows.
+    // Each repeat merged into the same rows, and showed nothing new.
     for lead in second_leads["leads"]["rows"].as_array().expect("leads") {
-        assert_eq!(lead["seen"], 4, "{lead:#}");
+        assert_eq!(lead["seen"], 1, "{lead:#}");
     }
+    // bn-13a6o: each lead links the flows that show it, and no other.
+    let flows_of = |title: &str| {
+        let (_, shown) = lab.json(&["leads", "show", &lab.lead_id(title)]);
+        shown["lead"]["flows"].clone()
+    };
+    assert_eq!(
+        flows_of("Undocumented endpoint: GET /v1/admin/users"),
+        json!([2])
+    );
+    assert_eq!(
+        flows_of("Undocumented query parameter debug on GET /v1/orders/{orderId}"),
+        json!([1])
+    );
+    let (_, listed) = lab.json(&["flows", "list"]);
+    let mut marked: Vec<u64> = (listed["flows"].as_array().expect("flows").iter())
+        .filter(|f| f["has_lead"] == true)
+        .filter_map(|f| f["id"].as_u64())
+        .collect();
+    marked.sort_unstable();
+    assert_eq!(marked, [1, 2, 7], "{listed:#}");
     let shown = serde_json::to_string(&second_leads).expect("json");
     assert_no_secret(&shown);
 }

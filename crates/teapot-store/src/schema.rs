@@ -139,8 +139,8 @@ pub struct Context<'a> {
     pub blobs: Option<&'a BlobStore>,
     /// The disk as measured before migrating, with the budget's limits.
     pub space: Option<Space>,
-    /// Told how far a long step has got: at its start, every few seconds
-    /// and at its end.
+    /// Told what is being done: at the start of each migration, and how far
+    /// a rebuild has got every few seconds and at its end.
     pub progress: Option<&'a dyn Fn(Progress)>,
 }
 
@@ -154,15 +154,41 @@ impl std::fmt::Debug for Context<'_> {
     }
 }
 
-/// How far a migration's Rust step has got.
+/// What an upgrade of the project store is doing (bn-38jzk).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Progress {
-    /// The version being made.
-    pub version: u32,
-    /// Units done (version 24: bodies).
-    pub done: u64,
-    /// Units in all.
-    pub total: u64,
+pub enum Progress {
+    /// The migration to `version` began. Its SQL can read a whole table.
+    Migration {
+        /// The version being made.
+        version: u32,
+        /// The version the upgrade ends at.
+        last: u32,
+    },
+    /// Version 24 fills the body text index.
+    Bodies {
+        /// Bodies done.
+        done: u64,
+        /// Bodies in all.
+        total: u64,
+    },
+    /// The upgrade is committed and moves from the WAL to the database file.
+    Checkpoint,
+}
+
+impl std::fmt::Display for Progress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("upgrading the project store: ")?;
+        match self {
+            Self::Migration { version, last } => write!(f, "schema {version} of {last}"),
+            Self::Bodies { done, total } => {
+                write!(
+                    f,
+                    "rebuilding the body text index, {done} of {total} bodies"
+                )
+            }
+            Self::Checkpoint => f.write_str("writing it to the database file"),
+        }
+    }
 }
 
 /// The disk before a migration, and the budget ([`crate::config::budget`])
@@ -526,6 +552,12 @@ pub fn apply_with(
         let now = version(&tx)?;
         if now >= migration.version {
             continue;
+        }
+        if let Some(progress) = context.progress {
+            progress(Progress::Migration {
+                version: migration.version,
+                last: latest,
+            });
         }
         if let Some(rebuild) = migration.rebuild {
             rebuild(&tx, context, migration.sql)?;

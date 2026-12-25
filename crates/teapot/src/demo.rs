@@ -24,6 +24,29 @@ use crate::format::Style;
 use crate::globals::Env;
 
 const START_GUARD: Duration = Duration::from_secs(60);
+
+/// Waits [`START_GUARD`] for `rx`, and `stall` each time `got_on` says that
+/// the engine did (bn-38jzk: an old demo project is upgraded first).
+fn wait_for<T>(
+    rx: &mpsc::Receiver<T>,
+    stall: Duration,
+    mut got_on: impl FnMut() -> bool,
+) -> Result<T, mpsc::RecvTimeoutError> {
+    let mut since = std::time::Instant::now();
+    let mut guard = START_GUARD;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            other => return other,
+        }
+        if got_on() {
+            since = std::time::Instant::now();
+            guard = stall;
+        } else if since.elapsed() >= guard {
+            return Err(mpsc::RecvTimeoutError::Timeout);
+        }
+    }
+}
 const WAIT_TICK: Duration = Duration::from_millis(50);
 
 struct RunningEngine {
@@ -38,6 +61,7 @@ impl RunningEngine {
         env: &teapot_core::dirs::Env,
         pass: Option<std::path::PathBuf>,
     ) -> Result<Self, CommandError> {
+        let dir = project.clone();
         let mut options = EngineOptions::new(project, env.clone()).with_demo_containment();
         // The demo's egress stays loopback-only whatever the pass allows; the
         // pass only adds the gate's checks, as for `proxy start`.
@@ -67,7 +91,28 @@ impl RunningEngine {
             .map_err(|e| {
                 CommandError::system("demo-engine", format!("start engine thread: {e}"))
             })?;
-        let Ok(started) = started_rx.recv_timeout(START_GUARD) else {
+        // The engine runs here: its lines are on standard error already.
+        let mut lines = 0;
+        let mut got_on = || {
+            let now = teapot_engine::start_watch::lines();
+            std::mem::replace(&mut lines, now) != now
+        };
+        let started = loop {
+            let started = wait_for(&started_rx, START_GUARD, &mut got_on);
+            // It ends with this process, and that would undo the upgrade: the
+            // person decides.
+            if matches!(started, Err(mpsc::RecvTimeoutError::Timeout))
+                && teapot_engine::commands::proxy::upgrading(&dir).is_some()
+            {
+                eprintln!(
+                    "teapot: the upgrade of the project store has not got on for {} s; still waiting, since a stop would undo it",
+                    START_GUARD.as_secs()
+                );
+                continue;
+            }
+            break started;
+        };
+        let Ok(started) = started else {
             let error = done
                 .recv_timeout(Duration::from_secs(1))
                 .ok()
@@ -192,12 +237,80 @@ fn forward_refusal(
     }
 }
 
+/// The background demo's one line, waited for while it gets on.
+fn first_line<T>(
+    line: &mpsc::Receiver<T>,
+    log: &teapot_engine::commands::proxy::DetachLog,
+    progress: &teapot_engine::commands::proxy::StartProgress,
+    stall: Duration,
+) -> Result<T, mpsc::RecvTimeoutError> {
+    let capture = log.reader().ok();
+    wait_for(line, stall, || {
+        (capture.as_ref()).is_some_and(|c| progress.look(c, &|line| eprintln!("{line}")))
+    })
+}
+
+/// The background demo ended, or is stopped here when it `timed_out`, before
+/// it gave its line: says why.
+fn not_started(
+    mut child: std::process::Child,
+    reader: JoinHandle<()>,
+    detach_log: teapot_engine::commands::proxy::DetachLog,
+    timed_out: bool,
+    stderr: &mut dyn Write,
+    style: &Style,
+) -> Exit {
+    let log_path = detach_log.log_path.clone();
+    if timed_out {
+        let _ = child.kill();
+    }
+    let status = child.wait();
+    let _ = reader.join();
+    // The child's verdict is its exit status, and its refusal is
+    // read whole under a bound of its own, never the display tail
+    // (bn-3mc2, review cr-35e7m7).
+    let refusal = detach_log.refusal();
+    let log_text = detach_log.tail();
+    // It has exited (or was killed and waited for): nothing runs.
+    detach_log.finish(true);
+    // The child refused on its own (demo-running, not-a-demo-project,
+    // pass-not-found, ...): its error is the answer, in the format it
+    // printed it, with its exit code.
+    let child_exit = status
+        .ok()
+        .and_then(|s| s.code())
+        .and_then(|c| u8::try_from(c).ok())
+        .and_then(Exit::from_code)
+        .filter(|exit| !timed_out && *exit != Exit::Success);
+    if let Some(exit) = child_exit
+        && let Some(done) = forward_refusal(refusal.as_deref(), exit, stderr, style)
+    {
+        return done;
+    }
+    let detail = if timed_out {
+        "timed out"
+    } else {
+        log_text.lines().last().unwrap_or("it exited")
+    };
+    let message = format!(
+        "the background demo did not start: {detail}{}",
+        teapot_engine::commands::proxy::log_hint(&log_path)
+    );
+    fail(
+        stderr,
+        style,
+        &CommandError::system("detach-failed", message),
+    )
+}
+
 /// `--detach`: runs this command line again in the background (its own
 /// process group, as `proxy start --detach` does), forwards the one JSON
 /// response it prints and returns. The background demo is stopped with
-/// `teapot proxy stop --project PROJECT`, like any engine.
+/// `teapot proxy stop --project PROJECT`, like any engine. `project` is the
+/// one it opens, when it is there already.
 fn detach(
     env: &Env,
+    project: Option<&teapot_store::project::ProjectDir>,
     stdout: &mut (dyn Write + Send),
     stderr: &mut dyn Write,
     style: &Style,
@@ -226,7 +339,6 @@ fn detach(
         Ok(log) => log,
         Err(e) => return fail(stderr, style, &e),
     };
-    let log_path = detach_log.log_path.clone();
     // engine-child: this starts the background demo engine itself:
     // `detach_log.apply` gives it the marker and the lock on purpose
     // (bn-3mc2).
@@ -264,47 +376,25 @@ fn detach(
         let read = BufReader::new(pipe).read_line(&mut line);
         let _ = line_tx.send(read.map(|_| line));
     });
-    let line = match line_rx.recv_timeout(START_GUARD) {
+    let progress = teapot_engine::commands::proxy::StartProgress::default();
+    let line = match first_line(&line_rx, &detach_log, &progress, START_GUARD) {
         Ok(Ok(line)) if !line.trim().is_empty() => line,
         other => {
             let timed_out = other.is_err();
-            if timed_out {
-                let _ = child.kill();
+            let left = timed_out.then_some(project).flatten().and_then(|dir| {
+                teapot_engine::commands::proxy::demo_left_upgrading(
+                    &mut child,
+                    dir,
+                    &progress,
+                    &detach_log,
+                    START_GUARD,
+                )
+            });
+            if let Some(left) = left {
+                detach_log.finish(false);
+                return fail(stderr, style, &left);
             }
-            let status = child.wait();
-            let _ = reader.join();
-            // The child's verdict is its exit status, and its refusal is
-            // read whole under a bound of its own, never the display tail
-            // (bn-3mc2, review cr-35e7m7).
-            let refusal = detach_log.refusal();
-            let log_text = detach_log.tail();
-            // It has exited (or was killed and waited for): nothing runs.
-            detach_log.finish(true);
-            // The child refused on its own (demo-running, not-a-demo-project,
-            // pass-not-found, ...): its error is the answer, in the format it
-            // printed it, with its exit code.
-            let child_exit = status
-                .ok()
-                .and_then(|s| s.code())
-                .and_then(|c| u8::try_from(c).ok())
-                .and_then(Exit::from_code)
-                .filter(|exit| !timed_out && *exit != Exit::Success);
-            if let Some(exit) = child_exit
-                && let Some(done) = forward_refusal(refusal.as_deref(), exit, stderr, style)
-            {
-                return done;
-            }
-            let detail = match other {
-                Err(_) => "timed out".to_owned(),
-                _ => log_text.lines().last().unwrap_or("it exited").to_owned(),
-            };
-            return fail_start(
-                stderr,
-                format!(
-                    "the background demo did not start: {detail}{}",
-                    teapot_engine::commands::proxy::log_hint(&log_path)
-                ),
-            );
+            return not_started(child, reader, detach_log, timed_out, stderr, style);
         }
     };
     // The demo prints nothing more; closing our end cannot disturb it. The
@@ -359,9 +449,6 @@ pub fn run(
             .with_fix("teapot demo --no-enforce"),
         );
     }
-    if args.detach {
-        return detach(env, stdout, stderr, style);
-    }
     let data = match teapot_core::dirs::data_dir(&env.vars) {
         Ok(path) => path,
         Err(e) => {
@@ -372,6 +459,12 @@ pub fn run(
             );
         }
     };
+    let existing =
+        teapot_engine::commands::demo::existing(&data, project_flag, args.new, args.reset);
+    if args.detach {
+        let project = existing.map(teapot_store::project::ProjectDir::new);
+        return detach(env, project.as_ref(), stdout, stderr, style);
+    }
     let pass = args.pass.as_deref().map(|pass| {
         let pass = std::path::PathBuf::from(pass);
         match &env.cwd {
@@ -396,13 +489,7 @@ pub fn run(
     // reset project was asked for. A resumed project keeps the practice
     // app's port when it is free, so its captured URLs and any pass naming
     // that port still fit.
-    let resume_path = if args.reset || args.new {
-        None
-    } else if let Some(named) = project_flag {
-        Some(teapot_engine::commands::demo::resolve_named(&data, named))
-    } else {
-        teapot_engine::commands::demo::most_recent(&data)
-    };
+    let resume_path = existing.filter(|_| !args.reset);
     let wanted_port = resume_path
         .as_deref()
         .and_then(|path| {
@@ -635,5 +722,75 @@ mod tests {
         assert_eq!(code, Some(Exit::Refused));
         assert!(said.contains("startup-refusal-withheld"), "{said}");
         assert!(!said.contains("xxxx"), "the text is not shown");
+    }
+
+    /// Not a test: the background demo of the test below. It says that it
+    /// upgrades, once, and hangs.
+    #[test]
+    #[ignore = "the background process of the test below"]
+    fn hanging_demo_process() {
+        use teapot_engine::start_watch::PREFIX;
+        let tmp = std::path::PathBuf::from(std::env::args_os().next_back().expect("a directory"));
+        eprintln!("{PREFIX}upgrading the project store: schema 27 of 27 (2 s)");
+        while tmp.exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// cr-26tw9r, th-28wnm7: a background demo that shows nothing more while
+    /// it upgrades its project is left and named; any other is stopped.
+    #[test]
+    fn a_background_demo_that_upgrades_is_left_running() {
+        use teapot_engine::commands::proxy::{StartProgress, demo_left_upgrading, detach_log};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = teapot_store::project::ProjectDir::new(tmp.path().join("demo-1"));
+        std::fs::create_dir(dir.root()).expect("project");
+        drop(dir.acquire("make").expect("project"));
+        let set = |version: u32| {
+            let db = rusqlite::Connection::open(dir.db_path()).expect("database");
+            db.execute_batch(&format!("PRAGMA user_version = {version};"))
+                .expect("version");
+        };
+        let env = teapot_core::dirs::Env::new().with("XDG_STATE_HOME", tmp.path().join("state"));
+        let log = detach_log(&env).expect("log");
+        let (_, module) = module_path!().split_once("::").expect("a module");
+        let mut command = std::process::Command::new(std::env::current_exe().expect("this test"));
+        command
+            .arg(format!("{module}::hanging_demo_process"))
+            .args(["--exact", "--ignored", "--nocapture"])
+            .arg(tmp.path())
+            .stdout(std::process::Stdio::null());
+        log.apply(&mut command).expect("apply");
+        let mut child = command.spawn().expect("the background process");
+
+        let (_line, rx) = mpsc::channel::<()>();
+        let progress = StartProgress::default();
+        first_line(&rx, &log, &progress, Duration::ZERO).expect_err("it hangs");
+        let mut left = |progress: &StartProgress| {
+            demo_left_upgrading(&mut child, &dir, progress, &log, START_GUARD)
+        };
+        assert!(left(&progress).is_none(), "the store is up to date");
+        set(teapot_store::schema::LATEST - 1);
+        assert!(left(&StartProgress::default()).is_none(), "it said nothing");
+        let error = left(&progress).expect("left running");
+        let text = error.message();
+        for part in [
+            "has not got on for 60 s",
+            "schema 27 of 27",
+            "was left running",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(text.contains(&format!("(pid {})", child.id())), "{text}");
+        assert!(matches!(child.try_wait(), Ok(None)), "it runs");
+        let fix = error.fix().expect("a fix");
+        assert!(fix.starts_with("teapot proxy status --project "), "{fix}");
+        child.kill().expect("kill");
+        child.wait().expect("wait");
+        assert!(
+            demo_left_upgrading(&mut child, &dir, &progress, &log, START_GUARD).is_none(),
+            "it is gone"
+        );
     }
 }

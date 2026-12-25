@@ -74,6 +74,7 @@ pub mod sessions;
 pub mod setup_listener;
 pub mod setup_page;
 mod spawn_retry;
+pub mod start_watch;
 pub mod stop;
 pub mod stream;
 pub mod test_owner;

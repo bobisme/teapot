@@ -362,6 +362,8 @@ pub(crate) fn raise_rows(
             .is_some_and(|lead| lead.state == teapot_core::findings::LeadState::Open);
         if !was_open && raised.state == teapot_core::findings::LeadState::Open {
             open += 1;
+            // Those of a lead that opens again get their mark back.
+            marked.extend(linked_before.iter().copied());
         }
         if existing
             .as_ref()
@@ -594,7 +596,7 @@ impl Leads {
     /// tail turns it into `lead` items). At most [`MAX_MARK_FLOWS`] go, the
     /// newest flows first; the rest are counted in a debug line and left to
     /// the next read of the rows. Call it after the write committed.
-    fn publish_lead_flows(bus: &EventBus, mut flows: Vec<FlowId>) {
+    pub(crate) fn publish_lead_flows(bus: &EventBus, mut flows: Vec<FlowId>) {
         flows.sort_unstable_by(|a, b| b.cmp(a));
         flows.dedup();
         if flows.len() > MAX_MARK_FLOWS {

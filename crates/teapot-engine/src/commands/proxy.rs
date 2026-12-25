@@ -114,8 +114,11 @@ use crate::policy_lock::{StartPolicy, pass_in_force};
 pub use teapot_core::child::DETACHED_ENV;
 pub use teapot_core::child::TUI_STARTED_ENV;
 
-/// How long `--detach` waits for the background engine to answer. A hang
-/// guard: start-up takes well under a second.
+/// How long `--detach` waits for the background engine to answer, or to get on.
+///
+/// A hang guard: start-up takes well under a second, but for the upgrade of a
+/// large project store. While the engine says that it gets on
+/// ([`crate::start_watch`]), the time starts again (bn-38jzk).
 pub const DETACH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How often the capture state is looked at for `CaptureChanged`.
@@ -123,6 +126,8 @@ pub const CAPTURE_WATCH_PERIOD: Duration = Duration::from_millis(250);
 
 /// How often a waiting CLI looks again (engine gone, engine up).
 const POLL: Duration = Duration::from_millis(25);
+
+use crate::start_watch::PREFIX as START_LINE;
 
 /// Most bytes of a failed background start's standard error read, and most
 /// bytes of it shown ([`startup_tail`]).
@@ -984,14 +989,19 @@ fn find_engine_inner(
         }
         let remaining = remaining_until(retry_until);
         if remaining.is_zero() {
-            return Err(CommandError::system(
-                "engine-unreachable",
-                format!(
-                    "an engine (pid {}, instance {}) holds this project, but its project ID cannot be read yet",
-                    holder.pid, holder.instance
+            let pid = holder.pid;
+            let message = match upgrading(dir) {
+                Some((from, to)) => format!(
+                    "an engine (pid {pid}) is starting: it upgrades the project store from schema {from} to {to}, which can take minutes for a large project, and answers when it is done"
                 ),
-            )
-            .with_fix("teapot proxy status"));
+                None => format!(
+                    "an engine (pid {pid}, instance {}) holds this project, but its project ID cannot be read yet",
+                    holder.instance
+                ),
+            };
+            return Err(
+                CommandError::system("engine-unreachable", message).with_fix("teapot proxy status")
+            );
         }
         std::thread::sleep(config.retry.min(remaining));
     };
@@ -1238,6 +1248,8 @@ fn envelope(reply: Reply<ProxyStarted>) -> Result<Envelope, CommandError> {
 }
 
 /// Starts a background engine for the TUI and returns its reaper if owned.
+/// It has until `deadline` to answer, and `stall` from each sign that it gets
+/// on. `say` gets what it does while its start takes long.
 ///
 /// # Errors
 /// As [`start`].
@@ -1246,9 +1258,11 @@ pub fn start_for_tui(
     argv: &[OsString],
     env: &Env,
     deadline: Instant,
+    stall: Duration,
     cancelled: impl Fn() -> bool,
+    say: &dyn Fn(&str),
 ) -> Result<(ProxyStarted, Option<DetachedEngine>), CommandError> {
-    let (reply, reaper) = detach(dir, argv, env, deadline, &cancelled)?;
+    let (reply, reaper) = detach(dir, argv, env, (deadline, stall), &cancelled, say)?;
     Ok((reply.value, reaper))
 }
 
@@ -1297,7 +1311,17 @@ pub fn start(
     if args.detach && !detached_child {
         refuse_unenforceable(&dir, &here, request)?;
         let deadline = deadline_after(DETACH_TIMEOUT);
-        let (reply, _) = detach(&dir, argv, env, deadline, &|| false)?;
+        let hinted = std::cell::Cell::new(false);
+        let say = |line: &str| {
+            stderr_line(line);
+            if !hinted.replace(true) {
+                stderr_line(
+                    "teapot: this waits until the engine answers; Ctrl-C ends only the wait, \
+                     and the engine goes on (teapot proxy status)",
+                );
+            }
+        };
+        let (reply, _) = detach(&dir, argv, env, (deadline, DETACH_TIMEOUT), &|| false, &say)?;
         return envelope(reply);
     }
     // Under playpen: the launcher prints the one final envelope. Opened now:
@@ -2043,7 +2067,8 @@ pub fn startup_tail(file: &File) -> String {
     let budget = usize::try_from(STDERR_TAIL).unwrap_or(usize::MAX);
     let mut kept: Vec<String> = Vec::new();
     let mut used = 0_usize;
-    for line in text.lines().rev() {
+    // What a start does is said while it runs, not when it failed (bn-38jzk).
+    for line in (text.lines().rev()).filter(|l| !l.starts_with(START_LINE)) {
         let line =
             String::from_utf8_lossy(&crate::obs::mask::sanitize_line(line.as_bytes())).into_owned();
         // The newline the join adds.
@@ -2296,8 +2321,9 @@ fn detach(
     dir: &ProjectDir,
     argv: &[OsString],
     env: &Env,
-    deadline: Instant,
+    (deadline, stall): (Instant, Duration),
     cancelled: &dyn Fn() -> bool,
+    say: &dyn Fn(&str),
 ) -> Result<(Reply<ProxyStarted>, Option<DetachedEngine>), CommandError> {
     let command = own_command(argv)?;
     let instance = engine::instance_id().map_err(engine_error)?;
@@ -2360,6 +2386,9 @@ fn detach(
             stderr: &diagnostics,
             tui,
             deadline,
+            stall,
+            progress: &StartProgress::default(),
+            say,
             cancelled,
         },
     );
@@ -2410,9 +2439,18 @@ fn detach(
 /// error says so (bn-2dth0). A start that failed leaves no engine of its own
 /// behind, whatever the reason. An engine that still holds the project then
 /// is another start's, as a rule: it is named, not stopped.
+///
+/// bn-38jzk: but an engine that was upgrading the project store is left
+/// running, and named: a stop would undo what it has done, and the next start
+/// would begin again.
 fn wait_up_or_stop(child: &mut Child, watch: LaunchWatch<'_>) -> Result<Ready, CommandError> {
     wait_up(child, watch).map_err(|error| {
         let pid = child.id();
+        if error.reason() == START_TIMEOUT
+            && let Some(note) = left_upgrading(child, watch.dir, watch.progress)
+        {
+            return error.with_note(&note).with_fix("teapot proxy status");
+        }
         if !stop_child(child) {
             // It had exited: the error is about that.
             return error;
@@ -2430,6 +2468,43 @@ fn wait_up_or_stop(child: &mut Child, watch: LaunchWatch<'_>) -> Result<Ready, C
             Ok(None) | Err(_) => error,
         }
     })
+}
+
+/// What to say of `child`, which the start waited for in vain, when it is to
+/// be left running: it said that it works, and the store of `dir` is being
+/// upgraded, which a stop would undo. `None`: stop it.
+fn left_upgrading(child: &mut Child, dir: &ProjectDir, progress: &StartProgress) -> Option<String> {
+    let leave = progress.last().is_some()
+        && upgrading(dir).is_some()
+        && matches!(child.try_wait(), Ok(None));
+    leave.then(|| {
+        format!(
+            "the background engine (pid {}) was left running, since a stop would undo the upgrade; it answers when it is done",
+            child.id()
+        )
+    })
+}
+
+/// [`left_upgrading`] for `teapot demo --detach`, which showed nothing for
+/// `stall`: the whole error (cr-26tw9r, th-28wnm7).
+pub fn demo_left_upgrading(
+    child: &mut Child,
+    dir: &ProjectDir,
+    progress: &StartProgress,
+    log: &DetachLog,
+    stall: Duration,
+) -> Option<CommandError> {
+    let note = left_upgrading(child, dir, progress)?;
+    let last = progress.last()?;
+    let status = CommandLine::with_classed(
+        "teapot proxy status --project {}",
+        &[(ArgClass::Filter, &dir.root().display())],
+    );
+    Some(
+        start_timeout(&log.log_path, Some((&last, stall)), None)
+            .with_note(&note)
+            .with_fix(status),
+    )
 }
 
 /// Stops and reaps the background process, and says whether it still ran.
@@ -2483,7 +2558,71 @@ struct LaunchWatch<'a> {
     stderr: &'a File,
     tui: bool,
     deadline: Instant,
+    /// The time the engine has from each sign that it gets on.
+    stall: Duration,
+    progress: &'a StartProgress,
+    say: &'a dyn Fn(&str),
     cancelled: &'a dyn Fn() -> bool,
+}
+
+/// Time between two lines of an engine's start shown to the person.
+const SAY_EVERY: Duration = Duration::from_secs(10);
+
+/// What a background engine says it does while it starts, read from the
+/// capture of its standard error (bn-38jzk, [`crate::start_watch`]).
+#[derive(Debug, Default)]
+pub struct StartProgress {
+    last: std::cell::RefCell<Option<String>>,
+    /// When the person gets the next line.
+    next: std::cell::Cell<Option<Instant>>,
+}
+
+impl StartProgress {
+    /// Looks at the capture: true when the engine got on since the last look.
+    /// `say` gets the first line, and one every [`SAY_EVERY`].
+    pub fn look(&self, stderr: &File, say: &dyn Fn(&str)) -> bool {
+        const WINDOW: u64 = 4096;
+        let len = stderr.metadata().map_or(0, |m| m.len());
+        let count = len.min(WINDOW);
+        let mut bytes = vec![0; usize::try_from(count).unwrap_or_default()];
+        if stderr.read_exact_at(&mut bytes, len - count).is_err() {
+            return false;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        // A whole line only: the last may still be written.
+        let whole = text.rsplit_once('\n').map_or("", |(whole, _)| whole);
+        let Some(line) = (whole.lines().rev()).find(|l| l.starts_with(START_LINE)) else {
+            return false;
+        };
+        if self.last.borrow().as_deref() == Some(line) {
+            return false;
+        }
+        *self.last.borrow_mut() = Some(line.to_owned());
+        if (self.next.get()).is_none_or(|next| remaining_until(next).is_zero()) {
+            self.next.set(Some(deadline_after(SAY_EVERY)));
+            let line = crate::obs::mask::sanitize_line(line.as_bytes());
+            say(&String::from_utf8_lossy(&line));
+        }
+        true
+    }
+
+    /// The last thing the engine said it does.
+    #[must_use]
+    pub fn last(&self) -> Option<String> {
+        let last = self.last.borrow();
+        let line = crate::obs::mask::sanitize_line(last.as_ref()?.as_bytes());
+        let line = String::from_utf8_lossy(&line);
+        Some(line.trim_start_matches(START_LINE).to_owned())
+    }
+}
+
+/// The schema versions of the project store and of this build, when the store
+/// is older: an engine that holds it is upgrading it.
+#[must_use]
+pub fn upgrading(dir: &ProjectDir) -> Option<(u32, u32)> {
+    let latest = teapot_store::schema::LATEST;
+    let stored = open::stored_version(dir)?;
+    (stored > 0 && stored < latest).then_some((stored, latest))
 }
 
 struct Ready {
@@ -2491,15 +2630,28 @@ struct Ready {
     log_path: Option<String>,
 }
 
+const START_TIMEOUT: &str = "engine-start-timeout";
+
 /// The start's deadline passed. bn-20lyp: `failed` is why the last lookup of
 /// the engine failed, if it did: escaped as [`startup_tail`] is, and bounded.
-fn start_timeout(log_path: &Path, failed: Option<&CommandError>) -> CommandError {
+/// `stuck`: what the engine did last, and for how long nothing moved.
+fn start_timeout(
+    log_path: &Path,
+    stuck: Option<(&str, Duration)>,
+    failed: Option<&CommandError>,
+) -> CommandError {
+    let what = stuck.map_or_else(
+        || "did not answer before its startup deadline".to_owned(),
+        |(last, stall)| {
+            format!(
+                "has not got on for {} s, and does not answer yet; it was {last}",
+                stall.as_secs()
+            )
+        },
+    );
     let error = CommandError::system(
-        "engine-start-timeout",
-        format!(
-            "the background engine did not answer before its startup deadline{}",
-            log_hint(log_path)
-        ),
+        START_TIMEOUT,
+        format!("the background engine {what}{}", log_hint(log_path)),
     )
     .with_fix("teapot proxy start (in the foreground, to see why)");
     let Some(failed) = failed else { return error };
@@ -2516,7 +2668,10 @@ fn wait_up(child: &mut Child, watch: LaunchWatch<'_>) -> Result<Ready, CommandEr
         log_path,
         stderr,
         tui,
-        deadline,
+        mut deadline,
+        stall,
+        progress,
+        say,
         cancelled,
     } = watch;
     let config = DiscoveryConfig {
@@ -2532,8 +2687,13 @@ fn wait_up(child: &mut Child, watch: LaunchWatch<'_>) -> Result<Ready, CommandEr
                 "engine startup was interrupted",
             ));
         }
+        if progress.look(stderr, say) {
+            deadline = deadline_after(stall);
+        }
         if remaining_until(deadline).is_zero() {
-            return Err(start_timeout(log_path, failed.as_ref()));
+            let last = progress.last();
+            let stuck = last.as_deref().map(|last| (last, stall));
+            return Err(start_timeout(log_path, stuck, failed.as_ref()));
         }
         let exited = exit_status(child)?;
         // Short attempts also let a terminating TUI cancel an unresponsive launch.
@@ -2804,6 +2964,7 @@ mod tests {
     /// every client at once, and is slow only with `proxy.status`. The
     /// "background process" of the start is a separate `sleep`.
     struct Slow {
+        progress: StartProgress,
         tmp: tempfile::TempDir,
         dir: ProjectDir,
         env: Env,
@@ -2914,6 +3075,7 @@ mod tests {
                 child,
                 capture,
                 instance,
+                progress: StartProgress::default(),
             }
         }
 
@@ -2937,6 +3099,9 @@ mod tests {
                     stderr: &self.capture,
                     tui,
                     deadline: deadline_after(bound),
+                    stall: bound,
+                    progress: &self.progress,
+                    say: &|_| {},
                     cancelled,
                 },
             )
@@ -3082,11 +3247,37 @@ mod tests {
         assert!(error.message().contains("Too many open files"), "{error}");
     }
 
+    /// bn-38jzk: each new line of the engine's start is seen once, a line still
+    /// being written is not, and the person gets the first at once.
+    #[test]
+    fn the_lines_of_a_start_are_read_whole_and_once() {
+        let mut capture = tempfile::tempfile().expect("capture");
+        let progress = StartProgress::default();
+        let said = std::cell::RefCell::new(Vec::new());
+        let say = |line: &str| said.borrow_mut().push(line.to_owned());
+        let mut look = |text: &str| {
+            capture.write_all(text.as_bytes()).expect("write");
+            progress.look(&capture, &say)
+        };
+        assert!(!look("a warning\n"));
+        assert!(!look(&format!("{START_LINE}schema 26")));
+        assert!(look(" of 27 (2 s)\n"));
+        assert!(!look("another warning\n"));
+        assert!(look(&format!("{START_LINE}schema 26 of 27 (4 s)\n")));
+        assert!(!look(""));
+        assert_eq!(progress.last().as_deref(), Some("schema 26 of 27 (4 s)"));
+        assert_eq!(
+            *said.borrow(),
+            [format!("{START_LINE}schema 26 of 27 (2 s)")]
+        );
+        assert_eq!(startup_tail(&capture), "a warning\nanother warning");
+    }
+
     /// bn-20lyp: a lookup error can hold a path or an engine's own words.
     #[test]
     fn a_lookup_error_in_the_timeout_is_escaped_and_bounded() {
         let failed = CommandError::system("x", format!("\u{1b}[2J{}", "long ".repeat(2000)));
-        let error = start_timeout(Path::new("no.log"), Some(&failed));
+        let error = start_timeout(Path::new("no.log"), None, Some(&failed));
         assert!(
             error.message().contains("lookup failed: \\u001b[2Jlong"),
             "{error}"
@@ -3498,6 +3689,9 @@ mod tests {
                 stderr: capture,
                 tui: false,
                 deadline: deadline_after(Duration::from_secs(20)),
+                stall: Duration::from_secs(20),
+                progress: &StartProgress::default(),
+                say: &|_| {},
                 cancelled: &|| false,
             },
         )

@@ -611,6 +611,19 @@ fn a_v23_project_migrates_once_to_exact_body_phrases() {
     );
     // How far the rebuild got: from none to every body with text.
     let reported = reported.into_inner();
+    // Every migration says that it began, and the last word is the WAL's way
+    // into the database file.
+    let begun: Vec<u32> = (reported.iter())
+        .filter_map(|p| match p {
+            Progress::Migration { version, last } if *last == LATEST => Some(*version),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(begun, (24..=LATEST).collect::<Vec<_>>());
+    assert_eq!(reported.last(), Some(&Progress::Checkpoint));
+    let reported: Vec<Progress> = (reported.into_iter())
+        .filter(|p| matches!(p, Progress::Bodies { .. }))
+        .collect();
     let total = u64::try_from(count(
         &raw(&f.dir),
         "SELECT count(*) FROM body_index WHERE chunks > 0",
@@ -619,16 +632,8 @@ fn a_v23_project_migrates_once_to_exact_body_phrases() {
     assert_eq!(
         (reported.first().copied(), reported.last().copied()),
         (
-            Some(Progress {
-                version: 24,
-                done: 0,
-                total
-            }),
-            Some(Progress {
-                version: 24,
-                done: total,
-                total
-            })
+            Some(Progress::Bodies { done: 0, total }),
+            Some(Progress::Bodies { done: total, total })
         )
     );
     {

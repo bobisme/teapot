@@ -1283,6 +1283,135 @@ fn each_browser_request_follows_one_location() {
     assert_masked(&oauth_leads(&w));
 }
 
+/// bn-15xzj: the browser asks again for a stateless redirect back (a reload,
+/// Back). It is the same answer, so there is no lead on `/callback`; a request
+/// for a `Location` not yet followed, or with another token, is as before.
+#[test]
+fn a_reload_of_a_redirect_back_is_no_second_lead() {
+    let back = |token: &str| format!("https://app.example/callback?access_token={token}");
+    let ask = |token: &str| get(APP, format!("/callback?access_token={token}"));
+    let (one, two) = ("TOKEN-MARK-4c6a", "TOKEN-MARK-9e1b");
+    let w = world();
+    plant(
+        &w,
+        vec![answered("a", &back(one)), ask(one), ask(one), ask(one)],
+    );
+    let out = run(&w);
+    assert_eq!(out.repeats, 3, "{out:?}");
+    assert_eq!(
+        no_state_by_endpoint(&w),
+        [("/a/authorize".to_owned(), "7, 8".to_owned())]
+    );
+
+    // A second authorization with the identical URL: its `Location` is
+    // followed first, and only then is one asked for again.
+    let w = world();
+    plant(
+        &w,
+        vec![
+            answered("a", &back(one)),
+            ask(one),
+            ask(one),
+            answered("b", &back(one)),
+            ask(one),
+            ask(one),
+        ],
+    );
+    let out = run(&w);
+    assert_eq!(out.repeats, 4, "{out:?}");
+    let leads = no_state_by_endpoint(&w);
+    let endpoints: Vec<&str> = leads.iter().map(|l| l.0.as_str()).collect();
+    assert_eq!(endpoints, ["/a/authorize", "/b/authorize"], "{leads:?}");
+
+    // Another token is another answer: judged on its own.
+    let w = world();
+    plant(&w, vec![answered("a", &back(one)), ask(one), ask(two)]);
+    run(&w);
+    let leads = no_state_by_endpoint(&w);
+    let endpoints: Vec<&str> = leads.iter().map(|l| l.0.as_str()).collect();
+    assert_eq!(endpoints, ["/a/authorize", "/callback"], "{leads:?}");
+}
+
+/// The endpoints of the no-state leads.
+fn no_state_endpoints(w: &World) -> Vec<String> {
+    let leads = no_state_by_endpoint(w);
+    leads.into_iter().map(|l| l.0).collect()
+}
+
+/// cr-26tw9r, th-1mm1yt: the URL of an earlier authorization's redirect back
+/// answers a later one, whose own redirect was not seen. It is that one's
+/// answer, not a reload, whatever token it holds and wherever the later one
+/// said it waits.
+#[test]
+fn a_followed_url_that_can_answer_a_later_authorization_is_no_reload() {
+    let later = |redirect: &str| {
+        let query = format!("response_type=token&client_id=spa{redirect}&state=STATE-b");
+        get(IDP, format!("/b/authorize?{query}"))
+    };
+    for name in ["access_token", "id_token", "refresh_token"] {
+        let target = format!("/callback?{name}=TOKEN-MARK-4c6a");
+        let ask = || get(APP, target.clone());
+        let first = || answered("a", &format!("https://{APP}{target}"));
+        let w = world();
+        let to = format!("&redirect_uri={CB}");
+        plant(&w, vec![first(), ask(), ask(), later(&to), ask(), ask()]);
+        let out = run(&w);
+        assert_eq!(out.repeats, 3, "{name}: a's, its reload, b's reload");
+        // On the flow of the answer, in b's authorization.
+        assert_eq!(
+            no_state_by_endpoint(&w),
+            [
+                ("/a/authorize".to_owned(), "7, 8".to_owned()),
+                ("/callback".to_owned(), "10, 11".to_owned()),
+            ],
+            "{name}"
+        );
+
+        // It does not say where it waits: the answer may be its.
+        let w = world();
+        plant(&w, vec![first(), ask(), later(""), ask()]);
+        let out = run(&w);
+        assert_eq!(out.repeats, 1, "{name}: {out:?}");
+        assert_eq!(no_state_endpoints(&w), ["/a/authorize", "/callback"]);
+    }
+}
+
+/// cr-26tw9r, th-1mm1yt: a later authorization that is no longer in memory,
+/// or whose URL was too long to read, may be the one that is answered.
+#[test]
+fn a_followed_url_is_no_reload_when_a_later_authorization_may_be_unknown() {
+    let ask = || get(APP, "/callback?access_token=TOKEN-MARK-4c6a");
+    let back = format!("https://{APP}/callback?access_token=TOKEN-MARK-4c6a");
+    // As many as fit in memory beside the first: it is a reload.
+    for (others, want) in [
+        (MAX_AUTHS - 1, vec!["/a/authorize"]),
+        (MAX_AUTHS, vec!["/a/authorize", "/callback"]),
+    ] {
+        let w = world();
+        let mut flows = vec![answered("a", &back), ask()];
+        let elsewhere = "https%3A%2F%2Fother.example%2Fcallback";
+        flows.extend((0..others).map(|i| {
+            let query = format!("client_id=x&redirect_uri={elsewhere}&state=s{i}");
+            get(IDP, format!("/x/authorize?response_type=token&{query}"))
+        }));
+        flows.push(ask());
+        let ids = plant(&w, flows);
+        run_all(&w, &rules_for(&w), *ids.last().expect("planted"));
+        assert_eq!(no_state_endpoints(&w), want, "{others} others");
+    }
+    let long = format!("/b/authorize?response_type=token&pad={}", "x".repeat(9000));
+    for unread in [
+        get(IDP, long.clone()),
+        get(APP, "/login").redirect(format!("https://{IDP}{long}")),
+    ] {
+        let w = world();
+        plant(&w, vec![answered("a", &back), ask(), unread, ask()]);
+        let out = run(&w);
+        assert!(out.too_long > 0, "{out:?}");
+        assert_eq!(no_state_endpoints(&w), ["/a/authorize", "/callback"]);
+    }
+}
+
 // ---- Review cr-35rlx8 round 6 ---------------------------------------------------------------
 
 /// Runs `rules` until it has read every planted flow (a run reads at most

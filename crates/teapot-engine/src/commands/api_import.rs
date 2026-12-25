@@ -53,6 +53,7 @@ use teapot_api::registry::{
     Advice, AdviceLevel, ArgClass, CommandError, CommandLine, Handler, Reply, clipped_for_record,
 };
 use teapot_core::api_doc::{self, ApiDoc, DocError, Limits, Options};
+use teapot_core::flow::FlowId;
 use teapot_store::annotate::Connection;
 use teapot_store::api_docs::{self, Import, SourceKind};
 use teapot_store::budget::GcError;
@@ -409,8 +410,13 @@ impl Parsed {
         Ok(result)
     }
 
-    /// Stores the document on a write connection.
-    fn store(&self, conn: &mut Connection, at_ns: i64) -> Result<ApiImported, CommandError> {
+    /// Stores the document on a write connection: the result, and the flows
+    /// whose lead mark changed.
+    fn store(
+        &self,
+        conn: &mut Connection,
+        at_ns: i64,
+    ) -> Result<(ApiImported, Vec<FlowId>), CommandError> {
         let (stored, closed) = api_docs::store_then(
             conn,
             &self.doc,
@@ -421,8 +427,9 @@ impl Parsed {
         let mut result = self.result(stored.outcome.as_str());
         result.document = u64::try_from(stored.document).ok();
         result.masked_examples = stored.masked;
-        result.leads_closed = closed.unwrap_or(0);
-        Ok(result)
+        let (closed, marked) = closed.unwrap_or_default();
+        result.leads_closed = closed;
+        Ok((result, marked))
     }
 }
 
@@ -556,7 +563,8 @@ fn offline(ctx: &Offline, args: ApiImportArgs) -> Result<Reply<ApiImported>, Com
         let lock = dir.lock_offline("api-import").map_err(|e| lock_error(&e))?;
         let mut conn =
             open::open_write(&dir, &lock).map_err(|e| super::findings::open_error(&e))?;
-        parsed.store(&mut conn, nanos(SystemClock::shared().now_utc()))?
+        let at_ns = nanos(SystemClock::shared().now_utc());
+        parsed.store(&mut conn, at_ns)?.0
     };
     Ok(reply(result, host))
 }
@@ -585,6 +593,7 @@ impl Handler<EngineCtx> for ApiImport {
             Ok((path, existing(ctx)?))
         });
         let capture = ctx.capture.clone();
+        let bus = ctx.bus.clone();
         let replay = ctx.replay.clone();
         let at_ns = nanos(ctx.clock.now_utc());
         async move {
@@ -624,9 +633,10 @@ impl Handler<EngineCtx> for ApiImport {
             let result = crate::capture::writer_wait(
                 &cx,
                 capture.run_on_writer_async(move |conn, _, _, _| {
-                    teapot_store::writer::WriterJobOutcome::no_flow_change(
-                        parsed.store(conn, at_ns),
-                    )
+                    let stored = parsed.store(conn, at_ns);
+                    let marked = stored.as_ref().map_or_else(|_| Vec::new(), |s| s.1.clone());
+                    crate::leads::Leads::publish_lead_flows(&bus, marked.clone());
+                    teapot_store::writer::WriterJobOutcome::changed(stored.map(|s| s.0), marked)
                 }),
             )
             .await

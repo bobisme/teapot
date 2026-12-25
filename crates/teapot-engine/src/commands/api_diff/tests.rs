@@ -338,3 +338,54 @@ fn a_closed_lead_opens_again_only_below_the_cap_on_open_leads() {
     assert_eq!((outcome.capped, open(&conn)), (1, MAX_LEADS));
     assert_eq!(outcome.raised[0].state, LeadState::Open);
 }
+
+/// bn-13a6o: the flows of a lead lose their mark when it is closed and get it
+/// back when it opens again, and both are told.
+#[test]
+fn a_lead_that_closes_and_opens_again_tells_the_marks_of_its_flows() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = ProjectDir::new(tmp.path());
+    let acquired = dir.acquire("test").expect("acquire");
+    let mut conn = teapot_store::open::open_write(&dir, &acquired.lock).expect("open");
+    conn.execute_batch(
+        "INSERT INTO flows (id, state, origin, provenance, started_at, scheme, host, host_rev,
+                            port, method, path, status, noise)
+         VALUES (7, 'complete', 'proxy', 'relayed', 7, 'https', 'a.test', 'tset.a', 443, 'GET',
+                 '/x', 200, 'none');",
+    )
+    .expect("a flow");
+    let lead = NewLead {
+        rule: kinds::UNDOCUMENTED_ENDPOINT.to_owned(),
+        shape_key: "api1-x".to_owned(),
+        host: "a.test".to_owned(),
+        port: 443,
+        method: "GET".to_owned(),
+        template: "/x".to_owned(),
+        point: None,
+        title: "x".to_owned(),
+        detail: serde_json::json!({"origin": "https://a.test"}),
+        weight: 5,
+        follow_up: None,
+        source: LeadSource::Cross,
+        flows: vec![FlowId(7)],
+        at: time::macros::datetime!(2030-01-01 00:00 UTC),
+    };
+    let raise = |conn: &mut Connection| {
+        let mut marked = Vec::new();
+        crate::leads::raise_rows(
+            conn,
+            std::slice::from_ref(&lead),
+            &kinds::KINDS,
+            &mut marked,
+        )
+        .expect("raise");
+        marked
+    };
+    assert_eq!(raise(&mut conn), [FlowId(7)], "raised");
+    assert_eq!(raise(&mut conn), [], "nothing new");
+    // No description names the origin any more.
+    let closed = close_untrue(&conn).expect("close");
+    assert_eq!(closed, (1, vec![FlowId(7)]));
+    assert_eq!(close_untrue(&conn).expect("close"), (0, Vec::new()));
+    assert_eq!(raise(&mut conn), [FlowId(7)], "open again");
+}

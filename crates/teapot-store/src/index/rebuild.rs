@@ -172,11 +172,7 @@ pub fn rebuild(
     let total = u64::try_from(rows).unwrap_or(0);
     let report = |done: u64| {
         if let Some(progress) = context.progress {
-            progress(Progress {
-                version: VERSION,
-                done,
-                total,
-            });
+            progress(Progress::Bodies { done, total });
         }
     };
     tracing::info!(

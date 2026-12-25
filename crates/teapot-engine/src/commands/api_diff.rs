@@ -78,7 +78,10 @@
 //! description names says nothing about the descriptions). At most
 //! [`MAX_LEADS_RAISED`] a run, in the order of the rows; the leads merge
 //! by rule, endpoint key and point, so a repeated comparison merges into the
-//! same rows. They link no flow. Nothing is raised when a limit is passed.
+//! same rows. Each links the first flows that show it, at most
+//! [`teapot_core::api_infer::MAX_EVIDENCE`]: those of the operation, or those that carried the
+//! parameter. A comparison that finds the same ones is no new sighting.
+//! Nothing is raised when a limit is passed.
 //!
 //! An `api import` that changes a description's server judges the open ones
 //! again ([`close_untrue`], bn-20fd8): one this comparison could not raise
@@ -117,6 +120,7 @@ use teapot_core::api_infer::{
     InferError, Inferrer, Limits, MASK, Name, Observed, RequestBody, SECRET_SEGMENT,
 };
 use teapot_core::findings::{LeadSource, LeadState, PointRef};
+use teapot_core::flow::FlowId;
 use teapot_core::leads::api as kinds;
 use teapot_core::shape::canonical_host;
 use teapot_store::annotate::Connection;
@@ -349,6 +353,9 @@ struct Row {
     /// Observed names not compared: withheld, variable (by location).
     withheld: u64,
     variable: u64,
+    /// The flows that show an observed operation, and each name of it.
+    flows: Vec<FlowId>,
+    name_flows: BTreeMap<(DocLocation, String), Vec<FlowId>>,
 }
 
 const BOTH: (&str, u8) = ("both", 0);
@@ -376,7 +383,16 @@ impl Row {
             documented_only: Vec::new(),
             withheld: 0,
             variable: 0,
+            flows: Vec::new(),
+            name_flows: BTreeMap::new(),
         }
+    }
+
+    /// The flows that carried the parameter `name` at `location`.
+    fn flows_of(&self, location: &str, name: &str) -> Vec<FlowId> {
+        (self.name_flows.iter())
+            .find(|((l, n), _)| l.as_str() == location && n == name)
+            .map_or_else(Vec::new, |(_, flows)| flows.clone())
     }
 
     fn unjoined(
@@ -634,7 +650,14 @@ pub enum DiffFailure {
 
 /// The row of one observed operation on `origin`: joined with (and taken
 /// out of) `docs`, or observed-only, or unjoined.
-fn join_observed(origin: &Origin, observed: &Observed, docs: &mut HashMap<Key, Documented>) -> Row {
+fn join_observed(origin: &Origin, observed: Observed, docs: &mut HashMap<Key, Documented>) -> Row {
+    let mut row = joined_row(origin, &observed, docs);
+    row.flows = observed.flows;
+    row.name_flows = observed.name_flows;
+    row
+}
+
+fn joined_row(origin: &Origin, observed: &Observed, docs: &mut HashMap<Key, Documented>) -> Row {
     let op = &observed.operation;
     let path = match join_path(&op.pattern) {
         Ok(path) => path,
@@ -737,7 +760,7 @@ pub fn compare(
     let flows = sink.flows;
     for (origin, inferrer) in std::mem::take(&mut sink.inferrers) {
         for observed in inferrer.finish().observed() {
-            rows.push(join_observed(&origin, &observed, &mut docs));
+            rows.push(join_observed(&origin, observed, &mut docs));
         }
     }
     for ((origin, method, path), doc) in docs {
@@ -797,7 +820,8 @@ fn leads(compared: &Compared, at: OffsetDateTime) -> (Vec<NewLead>, u64) {
                     title: String,
                     point: Option<PointRef>,
                     detail: serde_json::Value,
-                    weight: u8| {
+                    weight: u8,
+                    flows: Vec<FlowId>| {
             let (title, _) = cleaner.text(&title, sfindings::MAX_TITLE);
             let (detail, _) = cleaner.object(&detail, sfindings::MAX_JSON);
             NewLead {
@@ -813,7 +837,7 @@ fn leads(compared: &Compared, at: OffsetDateTime) -> (Vec<NewLead>, u64) {
                 weight,
                 follow_up: follow_up.clone(),
                 source: LeadSource::Cross,
-                flows: Vec::new(),
+                flows,
                 at,
             }
         };
@@ -829,11 +853,12 @@ fn leads(compared: &Compared, at: OffsetDateTime) -> (Vec<NewLead>, u64) {
                 None,
                 where_,
                 kinds::ENDPOINT_WEIGHT,
+                row.flows.clone(),
             ));
         } else if row.status == BOTH.0 {
-            for (location, name) in &row.observed_only {
-                let id = point_id(&cleaner, location, name);
-                let (name, _) = cleaner.text(&shown_name(name), MAX_SHOWN);
+            for (location, written) in &row.observed_only {
+                let id = point_id(&cleaner, location, written);
+                let (name, _) = cleaner.text(&shown_name(written), MAX_SHOWN);
                 let mut detail = where_.clone();
                 detail["parameter"] = serde_json::json!(format!("{location} {name}"));
                 push(base(
@@ -848,6 +873,7 @@ fn leads(compared: &Compared, at: OffsetDateTime) -> (Vec<NewLead>, u64) {
                     }),
                     detail,
                     kinds::PARAMETER_WEIGHT,
+                    row.flows_of(location, written),
                 ));
             }
         }
@@ -862,17 +888,18 @@ fn point_id(cleaner: &Cleaner, location: &str, name: &str) -> String {
 }
 
 /// Closes the open leads of [`leads`] that the stored descriptions no longer
-/// raise (module docs, "Leads"): how many. Past a read limit it closes none,
+/// raise (module docs, "Leads"): how many, and the flows whose lead mark
+/// changed. Past a read limit it closes none,
 /// as the comparison then raises none.
 ///
 /// # Errors
 ///
 /// SQLite errors.
-pub(super) fn close_untrue(conn: &Connection) -> Result<u64, ApiDocsError> {
+pub(super) fn close_untrue(conn: &Connection) -> Result<(u64, Vec<FlowId>), ApiDocsError> {
     let ops = match api_docs::crawl_operations(conn, None, READ_LIMITS) {
         Ok(ops) => ops,
         Err(CrawlReadError::Sqlite(e)) => return Err(e.into()),
-        Err(_) => return Ok(0),
+        Err(_) => return Ok((0, Vec::new())),
     };
     let cleaner = Cleaner::standard();
     let origins: HashSet<String> = documented_origins(&ops).iter().map(shown_origin).collect();
@@ -904,6 +931,7 @@ pub(super) fn close_untrue(conn: &Connection) -> Result<u64, ApiDocsError> {
             .then_some("an imported description does not say what this body holds now")
     };
     let mut closed = 0;
+    let mut marked = Vec::new();
     for rule in kinds::KINDS {
         let mut after = None;
         loop {
@@ -920,13 +948,16 @@ pub(super) fn close_untrue(conn: &Connection) -> Result<u64, ApiDocsError> {
                 id: last.id,
             });
             for lead in &page {
-                if let Some(why) = untrue(lead) {
-                    closed += u64::from(store_leads::close(conn, lead.id, why)?);
+                if let Some(why) = untrue(lead)
+                    && store_leads::close(conn, lead.id, why)?
+                {
+                    closed += 1;
+                    marked.extend(store_leads::flows_of(conn, lead.id)?);
                 }
             }
         }
     }
-    Ok(closed)
+    Ok((closed, marked))
 }
 
 // ---- Errors -----------------------------------------------------------------------
@@ -1143,7 +1174,7 @@ async fn finish(
     let (raised, capped) = if news.is_empty() {
         (0, 0)
     } else {
-        ctx.write(move |conn| {
+        ctx.write_marking(move |conn| {
             let mut marked = Vec::new();
             let outcome = crate::leads::raise_rows(conn, &news, &kinds::KINDS, &mut marked)
                 .map_err(|e| {
@@ -1152,7 +1183,8 @@ async fn finish(
                         format!("the leads were not raised: {e}"),
                     )
                 })?;
-            Ok(((outcome.raised.len() as u64, outcome.capped as u64), false))
+            let counts = (outcome.raised.len() as u64, outcome.capped as u64);
+            Ok((counts, false, marked))
         })
         .await?
     };

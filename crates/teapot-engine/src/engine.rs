@@ -119,6 +119,7 @@ use crate::relay::http1::RelayParts;
 use crate::relay::streaming::StreamSettings;
 use crate::relay::timeouts::RelayTimeouts;
 use crate::runtime::{self, RuntimeError, RuntimeReport, RuntimeSettings};
+use crate::start_watch::StartWatch;
 use crate::tls::client_config::{TrustSettings, UpstreamTls};
 use crate::tls::intercept::Interception;
 use crate::upstream::connector::ConnectorSettings;
@@ -158,6 +159,10 @@ pub struct EngineOptions {
     /// down. For tests of the second-signal path only.
     #[doc(hidden)]
     pub linger_before_teardown: Option<Duration>,
+    /// Called with each step of an upgrade of the project store, in the
+    /// upgrade. For tests that hold one (bn-38jzk).
+    #[doc(hidden)]
+    pub on_upgrade: Option<OnUpgrade>,
     /// Measures the disk instead of the system's probes. For tests of a file
     /// system that does not answer (bn-1bpsq).
     #[doc(hidden)]
@@ -211,6 +216,7 @@ impl EngineOptions {
             }),
             log_installer: None,
             linger_before_teardown: None,
+            on_upgrade: None,
             probes: None,
             #[cfg(feature = "test-watchdog")]
             lua_watchdog_clock: None,
@@ -239,6 +245,17 @@ impl EngineOptions {
     pub const fn with_demo_containment(mut self) -> Self {
         self.demo_egress = DemoEgressPolicy::loopback_only();
         self
+    }
+}
+
+/// What a test does in an upgrade ([`EngineOptions::on_upgrade`]).
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct OnUpgrade(pub Arc<dyn Fn(teapot_store::schema::Progress) + Send + Sync>);
+
+impl std::fmt::Debug for OnUpgrade {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnUpgrade")
     }
 }
 
@@ -1064,6 +1081,7 @@ pub fn run(
         log,
         log_installer,
         linger_before_teardown,
+        on_upgrade,
         probes,
         #[cfg(feature = "test-watchdog")]
         lua_watchdog_clock,
@@ -1160,17 +1178,15 @@ pub fn run(
 
     // 4. The project, under the engine lock.
     let instance = chosen_instance(&env).map_or_else(instance_id, Ok)?;
-    // bn-3mos: a schema upgrade that rebuilds an index can take a while, and
-    // the log starts only once the project is open (step 5), so say how far
-    // it has got here.
+    // bn-3mos, bn-38jzk: an upgrade of the store can take a while, and the log
+    // starts only once the project is open (step 5), so it is said here how
+    // far it has got.
+    let start_watch = StartWatch::start();
     let acquired = project.acquire_reporting(&instance, &|p| {
-        let _ = io::Write::write_fmt(
-            &mut io::stderr(),
-            format_args!(
-                "teapot: upgrading the project store to schema {}: rebuilding the body text index, {} of {} bodies\n",
-                p.version, p.done, p.total
-            ),
-        );
+        start_watch.doing(p);
+        if let Some(hold) = &on_upgrade {
+            (hold.0)(p);
+        }
     })?;
     let project_id = acquired.id;
     // bn-3n727: clients tell this project from a copy of it by this. Not
@@ -1212,6 +1228,7 @@ pub fn run(
     tracing::info!(engine = %instance, project = %project_id, "engine starting");
 
     // 6. Recovery, before any writer.
+    start_watch.doing("checking what the last run left in the project store");
     let recovery = recovery::recover(&project, control.lock())?;
     // bn-272e: flows written before schema version 4 get their noise class
     // once, before any writer; new flows are classified by the writer with
@@ -1219,6 +1236,7 @@ pub fn run(
     let noise_rules = config
         .section::<teapot_store::config::noise::Noise>()?
         .resolve()?;
+    start_watch.doing("classifying flows captured before noise classes");
     {
         let at_start = crate::noise::EngineNoise::new(
             noise_rules.clone(),
@@ -1235,6 +1253,8 @@ pub fn run(
             );
         }
     }
+
+    drop(start_watch);
 
     // 7. Capture: the supervisor owns the store writer. Dropped on any later
     // failure, which stops its threads before the lock goes.

@@ -132,7 +132,17 @@ pub(super) fn reach(
 ) -> Result<Reached, CommandError> {
     let deadline = deadline_after(proxy::DETACH_TIMEOUT);
     reach_by(dir, env, enforce, pass, deadline, |argv, env| {
-        proxy::start_for_tui(dir, argv, env, deadline, cancelled)
+        // The terminal is not open yet: what a long start does goes to it.
+        let say = |line: &str| eprintln!("{line}");
+        proxy::start_for_tui(
+            dir,
+            argv,
+            env,
+            deadline,
+            proxy::DETACH_TIMEOUT,
+            cancelled,
+            &say,
+        )
     })
 }
 
@@ -259,6 +269,200 @@ mod tests {
         engine.join().expect("a clean stop");
     }
 
+    const HELD: &str = "held";
+    const GO: &str = "go";
+    const DIE: &str = "die";
+
+    /// Not a test: as [`own_engine_process`], for an engine that upgrades its
+    /// project store and stops in the middle of it, with [`HELD`] made in the
+    /// directory, until there is a [`GO`], or a [`DIE`] (bn-38jzk).
+    #[test]
+    #[ignore = "the engine process of the tests below"]
+    fn upgrading_engine_process() {
+        use teapot_engine::engine::{self, EngineOptions, OnUpgrade};
+
+        let tmp = PathBuf::from(std::env::args_os().next_back().expect("a directory"));
+        let (dir, mut env) = project(&tmp);
+        for name in [DETACHED_ENV, INSTANCE_ENV] {
+            env = env.with(name, std::env::var_os(name).expect("started detached"));
+        }
+        let mut options = EngineOptions::new(dir, env);
+        options.log = None;
+        options.on_upgrade = Some(OnUpgrade(std::sync::Arc::new(move |_| {
+            std::fs::write(tmp.join(HELD), "").expect("held");
+            while !tmp.join(GO).exists() {
+                if tmp.join(DIE).exists() || !tmp.exists() {
+                    std::process::abort();
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })));
+        engine::run(options, |_| {}).expect("a clean stop");
+    }
+
+    /// A project whose store the last migration has not reached.
+    fn old_project(tmp: &Path) -> (ProjectDir, Env) {
+        let (dir, env) = project(tmp);
+        drop(dir.acquire("make").expect("project"));
+        let db = rusqlite::Connection::open(dir.db_path()).expect("database");
+        db.execute_batch("DROP TABLE passive_waiting; PRAGMA user_version = 26;")
+            .expect("schema 26");
+        (dir, env)
+    }
+
+    /// [`proxy::start_for_tui`] of the engine that [`upgrading_engine_process`]
+    /// is, with `stall` from its first word on.
+    fn start_upgrading(
+        tmp: &Path,
+        env: &Env,
+        stall: Duration,
+        cancelled: impl Fn() -> bool,
+        say: &dyn Fn(&str),
+    ) -> Result<(ProxyStarted, Option<DetachedEngine>), CommandError> {
+        let (_, module) = module_path!().split_once("::").expect("a module");
+        let argv = [
+            "teapot".into(),
+            format!("{module}::upgrading_engine_process").into(),
+            "--exact".into(),
+            "--ignored".into(),
+            "--nocapture".into(),
+            tmp.into(),
+        ];
+        let env = env.clone().with(proxy::TUI_STARTED_ENV, "1");
+        let (dir, _) = project(tmp);
+        let deadline = deadline_after(proxy::DETACH_TIMEOUT);
+        proxy::start_for_tui(&dir, &argv, &env, deadline, stall, cancelled, say)
+    }
+
+    fn version(dir: &ProjectDir) -> Option<u32> {
+        teapot_store::open::stored_version(dir)
+    }
+
+    /// bn-38jzk: the start says what its engine upgrades, and has the engine
+    /// when it is done. Until then every other command says why it waits.
+    #[test]
+    fn a_start_waits_for_an_engine_that_upgrades_and_says_so() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (dir, env) = old_project(tmp.path());
+        let said = std::cell::RefCell::new(Vec::new());
+        let say = |line: &str| {
+            // The engine is in the migration: another command, then on.
+            let other = find_engine(&dir, &env, &DiscoveryConfig::default())
+                .map(|_| ())
+                .expect_err("it does not answer yet");
+            said.borrow_mut().push((line.to_owned(), other));
+            assert_eq!(version(&dir), Some(26));
+            std::fs::write(tmp.path().join(GO), "").expect("go");
+        };
+        let (started, engine) =
+            start_upgrading(tmp.path(), &env, proxy::DETACH_TIMEOUT, || false, &say)
+                .expect("the engine is up");
+        assert_eq!(version(&dir), Some(teapot_store::schema::LATEST));
+        let said = said.into_inner();
+        let latest = teapot_store::schema::LATEST;
+        let (line, other) = &said[0];
+        assert!(
+            line.starts_with(&format!(
+                "teapot: starting: upgrading the project store: schema 27 of {latest} ("
+            )),
+            "{line}"
+        );
+        assert_eq!(other.reason(), "engine-unreachable");
+        assert!(
+            (other.message()).contains(&format!("from schema 26 to {latest}")),
+            "{other}"
+        );
+        let mut reached = Reached {
+            endpoint: Endpoint {
+                socket: started
+                    .engine
+                    .as_ref()
+                    .expect("engine")
+                    .control_socket
+                    .clone()
+                    .into(),
+                project: super::super::key_of(&started.engine.as_ref().expect("engine").project_id)
+                    .expect("key"),
+                instance: started.engine.expect("engine").instance,
+                via: None,
+            },
+            dir,
+            env,
+            reaper: engine,
+            owned: true,
+            cleanup: true,
+        };
+        reached.stop(StopPolicy::AbortPaused).expect("stopped");
+    }
+
+    /// bn-38jzk: an upgrade that hangs ends the wait, not the engine: a stop
+    /// would undo its work. A start that is cancelled stops it, and one whose
+    /// engine dies says so at once. The store is whole each time.
+    #[test]
+    fn an_upgrade_that_hangs_is_left_and_one_that_ends_leaves_the_store_whole() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (dir, env) = old_project(tmp.path());
+        let held = || tmp.path().join(HELD).exists();
+        let holder = || {
+            let holder = EngineLock::holder(&dir.lock_path()).expect("the lock");
+            holder.expect("an engine").pid
+        };
+
+        // Cancelled, in the migration.
+        let start = |cancelled: &dyn Fn() -> bool, stall| {
+            start_upgrading(tmp.path(), &env, stall, cancelled, &|_| {})
+                .map(|_| ())
+                .expect_err("no engine")
+        };
+        let error = start(&held, proxy::DETACH_TIMEOUT);
+        assert_eq!(error.reason(), "engine-start-cancelled", "{error}");
+        assert_eq!(version(&dir), Some(26));
+        std::fs::remove_file(tmp.path().join(HELD)).expect("held");
+
+        // It dies in the migration: the wait ends with it.
+        let kill = || {
+            if held() {
+                std::fs::write(tmp.path().join(DIE), "").expect("die");
+            }
+            false
+        };
+        let error = start(&kill, proxy::DETACH_TIMEOUT);
+        assert_eq!(error.reason(), "engine-start-failed", "{error}");
+        assert_eq!(version(&dir), Some(26));
+        std::fs::remove_file(tmp.path().join(HELD)).expect("held");
+        std::fs::remove_file(tmp.path().join(DIE)).expect("die");
+
+        // It hangs: no word but the first.
+        let error = start(&|| false, Duration::ZERO);
+        assert_eq!(error.reason(), "engine-start-timeout", "{error}");
+        let pid = holder();
+        let text = error.message();
+        for part in [
+            "has not got on for",
+            "upgrading the project store: schema 27",
+            &format!("(pid {pid}) was left running"),
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert_eq!(error.fix(), Some("teapot proxy status"));
+        std::fs::write(tmp.path().join(GO), "").expect("go");
+        let config = DiscoveryConfig {
+            start_grace: proxy::DETACH_TIMEOUT,
+            ..DiscoveryConfig::default()
+        };
+        let mut found = find_engine(&dir, &env, &config)
+            .expect("it answers when it is done")
+            .expect("an engine");
+        assert_eq!(found.holder.pid, pid);
+        assert_eq!(version(&dir), Some(teapot_store::schema::LATEST));
+        let args = serde_json::json!({});
+        let stop = teapot_api::commands::proxy::STOP;
+        (found.connection)
+            .call(stop, &args, Confirmation::None, &mut NoItems)
+            .expect("stopped");
+        teapot_test_support::procs::wait_gone(pid, proxy::DETACH_TIMEOUT).expect("gone");
+    }
+
     /// `reach` where the real start succeeds at the very end of its time.
     fn start_own(tmp: &Path) -> Result<Reached, CommandError> {
         let (dir, env) = project(tmp);
@@ -273,7 +477,15 @@ mod tests {
         let over = deadline_after(std::time::Duration::ZERO);
         reach_by(&dir, &env, None, None, over, |_, env| {
             let deadline = deadline_after(proxy::DETACH_TIMEOUT);
-            proxy::start_for_tui(&dir, &argv, env, deadline, || false)
+            proxy::start_for_tui(
+                &dir,
+                &argv,
+                env,
+                deadline,
+                proxy::DETACH_TIMEOUT,
+                || false,
+                &|_| {},
+            )
         })
     }
 
