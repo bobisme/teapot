@@ -9,7 +9,8 @@ use std::task::{Context, Waker};
 
 use asupersync::http::h2::Frame;
 use asupersync::http::h2::frame::{
-    DataFrame, PingFrame, RstStreamFrame, SettingsFrame, WindowUpdateFrame,
+    ContinuationFrame, DataFrame, HeadersFrame, PingFrame, RstStreamFrame, SettingsFrame,
+    WindowUpdateFrame,
 };
 use asupersync::io::ReadBuf;
 use asupersync::runtime::TaskHandle;
@@ -67,6 +68,8 @@ struct Peer {
     greedy: bool,
     /// When it answers a PING and gives credit for request DATA.
     control: Control,
+    /// Answers no request.
+    silent: bool,
     /// Never answers a PING.
     ignores_ping: bool,
     /// Those answers, until then.
@@ -139,6 +142,7 @@ impl Peer {
                 let data = payload.as_slice().try_into().expect("eight bytes");
                 self.later.push(Frame::Ping(PingFrame::ack(data)));
             }
+            1 if self.silent => {}
             // HEADERS: answered with `:status: 200`.
             1 => {
                 let stream = id.to_be_bytes();
@@ -901,4 +905,240 @@ fn the_largest_race_with_the_default_window_does_not_fill_the_bound() {
         let (result, _) = race(&cx, &rig, 3).await;
         released(&cx, result, 3, 6 * MIB).await;
     });
+}
+
+/// Text whose Huffman code is as long as valid text can have: `n` times U+028D.
+/// The frames of it are three times as large as the text.
+fn long_code(n: u32) -> Vec<u8> {
+    let (code, bits) = ((0x07ff_ffde_u64 << 24) | 0x00ff_ffeb, 51);
+    let mut out = vec![0xff];
+    let mut rest = (n * bits).div_ceil(8) - 0x7f;
+    while rest >= 0x80 {
+        out.push(rest.to_le_bytes()[0] | 0x80);
+        rest >>= 7;
+    }
+    out.push(rest.to_le_bytes()[0]);
+    let (mut waiting, mut count) = (0_u64, 0);
+    for _ in 0..n {
+        waiting = waiting << bits | code;
+        count += bits;
+        while count >= 8 {
+            count -= 8;
+            out.push((waiting >> count).to_le_bytes()[0]);
+            waiting &= (1 << count) - 1;
+        }
+    }
+    if count > 0 {
+        out.push((waiting << (8 - count)).to_le_bytes()[0] | 0xff >> count);
+    }
+    out
+}
+
+/// A header block near the limit of 64 KiB, of large fields or of tiny ones. Either
+/// takes far more memory than its text or its frames.
+fn large_section(status: [u8; 3], tiny: bool) -> Vec<u8> {
+    let mut block = vec![0x08, 3];
+    block.extend(status);
+    if tiny {
+        block.extend([0x00, 1, b'x', 0].repeat(1980));
+    } else {
+        for n in [10_259, 7040, 4825, 3300, 2260, 1545, 1053] {
+            block.extend([0x00, 1, b'x']);
+            block.extend(long_code(n));
+        }
+    }
+    block
+}
+
+/// The server sends a header block.
+fn send_section(wire: &Wire, id: u32, block: &[u8], end: bool) {
+    let mut parts = block.chunks(16_000).peekable();
+    let first = Bytes::copy_from_slice(parts.next().expect("a part"));
+    let mut peer = locked(&wire.0);
+    let head = HeadersFrame::new(id, first, end, parts.peek().is_none());
+    peer.queue(&Frame::Headers(head));
+    while let Some(part) = parts.next() {
+        peer.queue(&Frame::Continuation(ContinuationFrame {
+            stream_id: id,
+            header_block: Bytes::copy_from_slice(part),
+            end_headers: parts.peek().is_none(),
+        }));
+    }
+    let reader = peer.reader.take();
+    drop(peer);
+    if let Some(reader) = reader {
+        reader.wake();
+    }
+}
+
+impl Rig {
+    /// Streams that the server has not answered and that nobody reads.
+    async fn unanswered(&self, cx: &Cx, count: usize) -> Vec<ResponseStream> {
+        locked(&self.wire.0).silent = true;
+        let mut streams = Vec::new();
+        for _ in 0..count {
+            let (request, auth) = self.admissions.request(cx, "/x").await;
+            let limit = Duration::from_secs(5);
+            let stream = self.conn.open(cx, request, auth, limit, None).await;
+            streams.push(stream.expect("open"));
+        }
+        streams
+    }
+
+    fn sections(&self) -> usize {
+        self.conn.retired.memory.sections.load(Ordering::Acquire)
+    }
+}
+
+/// bn-2fg17: a hostile server held 400 MiB here, 16 of these for each stream.
+#[test]
+fn informational_responses_that_nobody_reads_are_bounded() {
+    for tiny in [false, true] {
+        run(65_535, 0, false, move |cx, rig| async move {
+            let mut streams = rig.unanswered(&cx, 100).await;
+            let block = large_section(*b"103", tiny);
+            for stream in &streams {
+                for _ in 0..3 {
+                    send_section(&rig.wire, stream.id(), &block, false);
+                }
+                settle(&cx).await;
+                assert!(rig.sections() <= INTERIM_BOUND, "{}", rig.sections());
+            }
+            assert!(rig.sections() > INTERIM_BOUND / 2, "some are kept");
+            assert!(!streams[0].take_interim_dropped());
+            assert!(streams[99].take_interim_dropped());
+
+            // The responses themselves come, the last one's too.
+            for at in [0, 99] {
+                let id = streams[at].id();
+                send_section(&rig.wire, id, &[0x88], true);
+                let mut interims = 0;
+                loop {
+                    match within(&cx, &mut streams[at], 1).await.expect("an event") {
+                        ResponseEvent::Interim(_) => interims += 1,
+                        ResponseEvent::Head(..) => {}
+                        ResponseEvent::End(end) => break assert!(end.is_ok()),
+                        ResponseEvent::Data(_) => panic!("DATA"),
+                    }
+                }
+                assert_eq!(interims > 0, at == 0, "{at}: {interims}");
+            }
+            drop(streams);
+            settle(&cx).await;
+            assert_eq!(rig.sections(), 0, "nothing is counted for ever");
+        });
+    }
+}
+
+/// Small ones are bounded by their number, which once ended the response.
+#[test]
+fn many_small_informational_responses_do_not_end_a_response() {
+    run(65_535, 0, false, move |cx, rig| async move {
+        let mut streams = rig.unanswered(&cx, 1).await;
+        let id = streams[0].id();
+        for _ in 0..100 {
+            send_section(&rig.wire, id, b"\x08\x03103", false);
+        }
+        send_section(&rig.wire, id, &[0x88], true);
+        settle(&cx).await;
+        for _ in 0..MAX_QUEUED_EVENTS {
+            let event = streams[0].next(&cx).await;
+            assert!(matches!(event, ResponseEvent::Interim(_)), "{event:?}");
+        }
+        let event = streams[0].next(&cx).await;
+        assert!(matches!(event, ResponseEvent::Head(..)), "{event:?}");
+        assert!(streams[0].take_interim_dropped());
+    });
+}
+
+/// A client that waits gets each one, however large and whatever others hold.
+#[test]
+fn a_consumer_that_waits_gets_every_informational_response() {
+    run(65_535, 0, false, move |cx, rig| async move {
+        let mut streams = rig.unanswered(&cx, 21).await;
+        let block = large_section(*b"103", false);
+        for stream in &streams[1..] {
+            send_section(&rig.wire, stream.id(), &block, false);
+        }
+        settle(&cx).await;
+        assert!(streams[20].take_interim_dropped(), "the room is used up");
+        let mut reader = streams.swap_remove(0);
+        let id = reader.id();
+        let mut task = cx
+            .spawn(move |cx: Cx| async move {
+                for _ in 0..30 {
+                    let event = reader.next(&cx).await;
+                    assert!(matches!(event, ResponseEvent::Interim(_)), "{event:?}");
+                }
+                reader.take_interim_dropped()
+            })
+            .expect("spawn");
+        for _ in 0..30 {
+            settle(&cx).await;
+            send_section(&rig.wire, id, &block, false);
+        }
+        assert!(!task.join(&cx).await.expect("reader"));
+    });
+}
+
+/// Final heads and trailers cannot be dropped, so past their bound responses end,
+/// and the reason is the client.
+#[test]
+fn heads_and_trailers_that_nobody_reads_are_bounded() {
+    run(65_535, 0, false, move |cx, rig| async move {
+        let mut streams = rig.unanswered(&cx, 100).await;
+        let ids: Vec<u32> = streams.iter().map(ResponseStream::id).collect();
+        let head = large_section(*b"200", true);
+        for id in &ids {
+            // The trailers are the same without the status.
+            for (block, end) in [(&head[..], false), (&head[5..], true)] {
+                send_section(&rig.wire, *id, block, end);
+                settle(&cx).await;
+                assert!(rig.sections() <= SECTION_BOUND);
+            }
+        }
+        assert!(rig.sections() > SECTION_BOUND / 2);
+        let (mut whole, mut slow) = (0, 0);
+        for stream in &mut streams {
+            loop {
+                match within(&cx, stream, 1).await.expect("an event") {
+                    ResponseEvent::Head(..) => {}
+                    ResponseEvent::End(Ok(end)) => {
+                        assert!(end.trailers.is_some());
+                        break whole += 1;
+                    }
+                    ResponseEvent::End(Err(Failure::SlowClient)) => break slow += 1,
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        assert!(
+            whole > 0 && slow > 0 && whole + slow == 100,
+            "{whole} {slow}"
+        );
+        assert_eq!(rig.sections(), 0);
+        assert!(rig.conn.accepts_streams(), "the connection goes on");
+    });
+}
+
+/// cr-27xxrr: a read that was begun and given up is not a consumer that waits.
+#[test]
+fn a_read_that_was_given_up_lets_nothing_past_the_bounds() {
+    for (status, bound) in [(*b"103", INTERIM_BOUND), (*b"200", SECTION_BOUND)] {
+        run(65_535, 0, false, move |cx, rig| async move {
+            let mut streams = rig.unanswered(&cx, 100).await;
+            for stream in &mut streams {
+                let limit = Duration::from_millis(1);
+                let read = asupersync::time::timeout(cx.now(), limit, stream.next(&cx)).await;
+                assert!(read.is_err(), "nothing came");
+            }
+            for stream in &streams {
+                let block = large_section(status, false);
+                send_section(&rig.wire, stream.id(), &block, false);
+                settle(&cx).await;
+                assert!(rig.sections() <= bound, "{}", rig.sections());
+            }
+            assert!(rig.sections() > bound / 2, "the room is used");
+        });
+    }
 }

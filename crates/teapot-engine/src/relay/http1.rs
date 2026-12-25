@@ -580,6 +580,9 @@ enum Cause {
 /// bn-2f35r: tag of a flow whose response teapot ended because its client read
 /// too slowly while others waited for the same connection to the server.
 const SLOW_CLIENT_TAG: &str = "h2-slow-client";
+/// Tag of a flow whose client did not get every informational response (1xx) of the
+/// server, because it read too slowly (bn-2fg17).
+const INTERIM_DROPPED_TAG: &str = "h2-1xx-dropped";
 
 /// After an exchange.
 enum Next {
@@ -3583,6 +3586,17 @@ where
         mut event: CaptureEvent,
     ) {
         let end = matches!(event, CaptureEvent::End(_));
+        let leg = fl.h2_leg.as_ref().filter(|_| end);
+        if leg.is_some_and(|leg| leg.stream.take_interim_dropped()) {
+            let tag = INTERIM_DROPPED_TAG.to_owned();
+            if fl.finalize.is_some() {
+                fl.final_tags.push(tag);
+            } else {
+                let wait = streaming::capture_give_up(cx, give_up, None);
+                let tag = CaptureEvent::Tag(tag);
+                let _ = fl.bodies.record(&mut fl.recorder, tag, wait).await;
+            }
+        }
         if end && fl.finalize.is_none() {
             let cut = !crate::browser::gate::write_allowed() || {
                 let wait = streaming::cut_give_up(cx, give_up);

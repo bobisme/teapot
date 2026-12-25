@@ -3,15 +3,17 @@
 //! one paused download gives way, and its flow says why.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use asupersync::Cx;
-use asupersync::http::h2::Header;
+use asupersync::http::h2::{ErrorCode, Header};
 use asupersync::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use asupersync::time::sleep;
 use asupersync::tls::TlsAcceptor;
 use teapot_core::flow::{ConnectionFacts, Flow, FlowState};
+use teapot_engine::clock::SharedClock;
 use teapot_engine::dispatch::{ConnContext, ConnSettings};
 use teapot_engine::engine::NoResolver;
 use teapot_engine::h2::driver::{AllowAll, Driver, Event, Limits, NoopRecorder};
@@ -24,8 +26,9 @@ use teapot_lab::driver::Lab;
 use teapot_lab::peer::Peer;
 use teapot_lab::pki::{LabPki, Variant};
 use teapot_lab::vnet::VirtualNet;
+use teapot_store::budget::CaptureHandle;
 
-use super::h2_client::{HOST, capture_store, stored};
+use super::h2_client::{Client, HOST, capture_store, stored};
 
 const BODY: usize = 10 * 1024 * 1024;
 const MINUTE: Duration = Duration::from_secs(60);
@@ -37,6 +40,34 @@ async fn read_all(client: &mut DuplexStream) -> bool {
     // The rest is the head and the chunk sizes.
     let whole = (BODY..BODY + BODY / 100).contains(&reply.len());
     ended && whole && reply.ends_with(b"\r\n0\r\n\r\n")
+}
+
+/// The relay's context, with a browser's stream window for the server.
+fn context(
+    net: &VirtualNet,
+    clock: &SharedClock,
+    pki: &LabPki,
+    capture: CaptureHandle,
+    upstream_idle: Duration,
+) -> Arc<ConnContext<NoResolver, VirtualNet>> {
+    let mut ctx = ConnContext {
+        capture: Some(capture),
+        interception: Arc::new(Interception::default().with_http2(Some(Limits::default()))),
+        ..ConnContext::new(
+            clock.clone(),
+            Arc::new(NoResolver),
+            Arc::new(net.clone()),
+            ConnSettings::new(MINUTE, MINUTE),
+        )
+    };
+    let mut parts = RelayParts::new(Arc::clone(&ctx.gate), Vec::new());
+    let trust = TrustSettings::only(vec![pki.root().cert_der().to_vec()]);
+    parts.tls = Some(UpstreamTls::new(clock.clone(), &trust).expect("trust"));
+    // Chrome's stream window.
+    parts.connector.h2.initial_window_bytes = 6 * 1024 * 1024;
+    ctx = ctx.with_relay(parts);
+    ctx.relay.upstream_idle = upstream_idle;
+    Arc::new(ctx)
 }
 
 /// One client pauses three downloads of 10 MiB, another then wants a fourth.
@@ -87,24 +118,7 @@ fn two_clients(upstream_idle: Duration, fourth_is_whole: bool) -> Vec<Flow> {
         );
         let peers = net.start(&cx).expect("peers");
 
-        let mut ctx = ConnContext {
-            capture: Some(capture),
-            interception: Arc::new(Interception::default().with_http2(Some(Limits::default()))),
-            ..ConnContext::new(
-                clock.clone(),
-                Arc::new(NoResolver),
-                Arc::new(net.clone()),
-                ConnSettings::new(MINUTE, MINUTE),
-            )
-        };
-        let mut parts = RelayParts::new(Arc::clone(&ctx.gate), Vec::new());
-        let trust = TrustSettings::only(vec![pki.root().cert_der().to_vec()]);
-        parts.tls = Some(UpstreamTls::new(clock, &trust).expect("trust"));
-        // Chrome's stream window.
-        parts.connector.h2.initial_window_bytes = 6 * 1024 * 1024;
-        ctx = ctx.with_relay(parts);
-        ctx.relay.upstream_idle = upstream_idle;
-        let ctx = Arc::new(ctx);
+        let ctx = context(&net, &clock, &pki, capture, upstream_idle);
 
         let mut clients = Vec::new();
         for n in 0..4 {
@@ -186,4 +200,203 @@ fn a_starved_response_that_gives_up_first_does_not_blame_the_server() {
     assert!(error.contains("read too slowly"), "{error}");
     assert!(!error.contains("the server sent nothing"), "{error}");
     assert_eq!(flows[3].state, FlowState::Interrupted);
+}
+
+type Serve = fn(Client, SharedClock) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// One request after the other through the relay to a server that `serve` plays; each
+/// client reads only after `pause`. Gives what the clients got, and the flows.
+fn one_by_one(
+    alpn: &'static [u8],
+    requests: Vec<(String, Duration)>,
+    response: Duration,
+    serve: Serve,
+) -> (Vec<String>, Vec<Flow>) {
+    let (_dir, _acquired, project, store) = capture_store();
+    let capture = store.handle();
+    let count = requests.len();
+    let replies = Arc::new(Mutex::new(Vec::new()));
+    let of_run = replies.clone();
+    let lab = Lab::new("h2-interims").workers(2).max_steps(20_000_000);
+    lab.run(5, move |cx| async move {
+        let net = VirtualNet::new();
+        let clock = LabClock::default().shared();
+        let origin: SocketAddr = format!("{HOST}:443").parse().expect("address");
+        let pki = LabPki::new(8, clock.clone()).expect("PKI");
+        let mut tls = pki.server_config(HOST, Variant::Valid).expect("TLS");
+        tls.alpn_protocols = vec![alpn.to_vec()];
+        let accept = TlsAcceptor::new(tls);
+        let peer_clock = clock.clone();
+        net.peer(
+            origin,
+            Peer::handler(move |_, conn| {
+                let (accept, clock) = (accept.clone(), peer_clock.clone());
+                async move {
+                    let tls = accept.accept(conn.stream).await.expect("TLS");
+                    serve(tls, clock).await;
+                }
+            }),
+        );
+        let peers = net.start(&cx).expect("peers");
+        let ctx = context(&net, &clock, &pki, capture, MINUTE);
+        let mut ctx = Arc::into_inner(ctx).expect("not shared yet");
+        ctx.relay.upstream_response = response;
+        let ctx = Arc::new(ctx);
+        for (request, pause) in requests {
+            let (mut client, server) = duplex(4096);
+            let ctx = Arc::clone(&ctx);
+            let mut task = cx
+                .spawn(move |cx: Cx| async move {
+                    let info = ConnInfo {
+                        facts: ConnectionFacts::default(),
+                        role: ListenerRole::Main,
+                        first: Vec::new(),
+                        inside_tunnel: false,
+                    };
+                    Box::pin(serve_http1(&cx, &ctx, server, info)).await
+                })
+                .expect("relay task");
+            client.write_all(request.as_bytes()).await.expect("request");
+            sleep(cx.now(), pause).await;
+            let mut reply = Vec::new();
+            let _ = client.read_to_end(&mut reply).await;
+            let reply = String::from_utf8(reply).expect("text");
+            of_run.lock().expect("replies").push(reply);
+            let _ = task.join(&cx).await;
+        }
+        drop(ctx);
+        peers.stop(&cx).await;
+    });
+    store.shutdown().expect("commit capture");
+    let flows = stored(&project, false);
+    assert_eq!(flows.len(), count);
+    let replies = std::mem::take(&mut *replies.lock().expect("replies"));
+    (replies, flows)
+}
+
+fn get(path: &str) -> String {
+    format!("GET https://{HOST}{path} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n")
+}
+
+fn dropped(flow: &Flow) -> bool {
+    let mut tags = flow.annotations.tags.iter();
+    tags.any(|tag| tag == "h2-1xx-dropped")
+}
+
+/// bn-2fg17: a client that reads slowly does not get every `103`, gets its response
+/// all the same, and the flow says so. So it does if the server then gives no response.
+#[test]
+fn a_flow_shows_that_informational_responses_were_dropped() {
+    let slow = Duration::from_secs(5);
+    let requests = vec![
+        (get("/slow"), slow),
+        (get("/fast"), Duration::ZERO),
+        (get("/reset"), slow),
+    ];
+    let (replies, flows) = one_by_one(b"h2", requests, MINUTE, |tls, clock| {
+        Box::pin(async move {
+            let limits = Limits::default();
+            let mut driver = Driver::server(tls, limits, clock, NoopRecorder, AllowAll);
+            while let Ok(Some(event)) = driver.next_event().await {
+                let Event::Head {
+                    stream_id: id,
+                    headers,
+                    ..
+                } = event
+                else {
+                    continue;
+                };
+                for _ in 0..100 {
+                    let hint = vec![
+                        Header::new(":status", "103"),
+                        Header::new("link", "l".repeat(40_000)),
+                    ];
+                    driver.send_headers(id, hint, false).await.expect("103");
+                }
+                if headers.iter().any(|field| field.value == "/reset") {
+                    let code = ErrorCode::InternalError;
+                    driver.reset_stream(id, code).await.expect("reset");
+                    continue;
+                }
+                let head = vec![Header::new(":status", "200")];
+                driver.send_headers(id, head, false).await.expect("head");
+                let end = "the end".into();
+                driver.send_data(id, end, true).await.expect("DATA");
+            }
+        })
+    });
+    for (reply, slow) in replies.iter().zip([true, false]) {
+        let hints = reply.matches("HTTP/1.1 103").count();
+        assert!(hints > 0 && (hints < 100 || !slow), "{slow}: {hints}");
+        assert!(reply.contains("HTTP/1.1 200") && reply.contains("the end"));
+    }
+    assert!(dropped(&flows[0]) && dropped(&flows[2]));
+    for flow in &flows[..2] {
+        assert_eq!(flow.state, FlowState::Complete, "{:?}", flow.error);
+    }
+    assert_ne!(flows[2].state, FlowState::Complete);
+    let twice = flows[2].annotations.tags.iter();
+    assert_eq!(twice.filter(|tag| *tag == "h2-1xx-dropped").count(), 1);
+}
+
+/// A server that sends `103` and nothing else is given up when the time for a response
+/// is over, also if the client takes each of them, and during and after an upload.
+#[test]
+fn endless_informational_responses_are_no_response() {
+    let body = "b".repeat(200_000);
+    let post = format!(
+        "POST https://{HOST}/ HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let limit = Duration::from_secs(3);
+    let requests = || vec![(get("/"), Duration::ZERO), (post.clone(), Duration::ZERO)];
+    let over_h2 = one_by_one(b"h2", requests(), limit, |tls, clock| {
+        Box::pin(async move {
+            let limits = Limits::default();
+            let mut driver = Driver::server(tls, limits, clock, NoopRecorder, AllowAll);
+            let mut open = Vec::new();
+            loop {
+                let cx = Cx::current().expect("context");
+                let wait = Duration::from_millis(10);
+                match asupersync::time::timeout(cx.now(), wait, driver.next_event()).await {
+                    Ok(Ok(Some(Event::Head { stream_id, .. }))) => open.push(stream_id),
+                    Ok(Ok(Some(_))) => continue,
+                    Ok(_) => return,
+                    Err(_) => {}
+                }
+                for id in &open {
+                    let hint = vec![Header::new(":status", "103")];
+                    // Refused once the client has reset it.
+                    let _ = driver.send_headers(*id, hint, false).await;
+                }
+            }
+        })
+    });
+    let over_http1 = one_by_one(b"http/1.1", requests(), limit, |mut tls, _| {
+        Box::pin(async move {
+            loop {
+                let cx = Cx::current().expect("context");
+                let mut taken = [0; 16_384];
+                let wait = Duration::from_millis(10);
+                let read = tls.read(&mut taken);
+                let read = asupersync::time::timeout(cx.now(), wait, read).await;
+                if matches!(read, Ok(Ok(0) | Err(_))) {
+                    return;
+                }
+                let hint = b"HTTP/1.1 103 Early Hints\r\n\r\n";
+                if tls.write_all(hint).await.is_err() {
+                    return;
+                }
+            }
+        })
+    });
+    for (replies, flows) in [over_h2, over_http1] {
+        for (reply, flow) in replies.iter().zip(&flows) {
+            assert!(reply.matches("HTTP/1.1 103").count() > 16, "{reply}");
+            assert!(reply.contains("HTTP/1.1 504"), "{reply}");
+            let error = flow.error.as_deref().expect("a reason");
+            assert!(error.contains("no response head within 3 s"), "{error}");
+        }
+    }
 }

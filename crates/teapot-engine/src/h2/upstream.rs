@@ -368,6 +368,18 @@ pub(crate) enum ResponseEvent {
 }
 
 impl ResponseEvent {
+    /// The memory that its header section takes.
+    fn section(&self) -> usize {
+        match self {
+            Self::Interim(head) | Self::Head(head, _) => head_size(head),
+            Self::End(Ok(end)) => {
+                let trailers = end.trailers.as_ref();
+                trailers.map_or(0, |trailers| fields_size(&trailers.headers))
+            }
+            Self::Data(_) | Self::End(Err(_)) => 0,
+        }
+    }
+
     pub fn enqueue(self, events: &mut VecDeque<CodecEvent>) -> Result<(), Failure> {
         match self {
             Self::Interim(head) => events.extend([
@@ -383,6 +395,29 @@ impl ResponseEvent {
         }
         Ok(())
     }
+}
+
+/// Most memory for the informational responses of one connection that wait for
+/// their consumers (bn-2fg17). They have no flow control, so past it a new one
+/// is dropped, as a proxy may (RFC 9110 section 15.2).
+const INTERIM_BOUND: usize = 1024 * 1024;
+/// Most memory for all header sections of one connection that wait, final heads
+/// and trailers with them. Those cannot be dropped: past it the response ends.
+const SECTION_BOUND: usize = 16 * 1024 * 1024;
+/// What a header field takes beside its bytes: two vectors, with what the
+/// allocator adds, in a list that grows by doubling.
+const FIELD: usize = 128;
+
+fn fields_size(fields: &Headers) -> usize {
+    fields
+        .into_iter()
+        .map(|field| field.name().len() + field.value().len() + FIELD)
+        .sum()
+}
+
+/// The memory that a response head takes: its fields, and its frames as they came.
+pub(crate) fn head_size(head: &Head) -> usize {
+    head.raw.len() + fields_size(&head.headers)
 }
 
 /// One response on its way from the owner to its consumer.
@@ -401,8 +436,11 @@ struct Inbox {
     /// The DATA of the last event, which the consumer still works on.
     taken: AtomicUsize,
     memory: Memory,
-    /// The consumer asked for an event and there was none.
+    /// The consumer asked for an event and there was none; true only while it
+    /// waits for one ([`Waits`]).
     waiting: AtomicBool,
+    /// An informational response was dropped.
+    interim_dropped: AtomicBool,
     /// Whether the bound keeps, or kept, DATA from the waiting consumer; until
     /// DATA comes. [`NOT_STARVED`], [`STARVED_NOW`], or when it ended. Only the
     /// owner writes it.
@@ -418,12 +456,25 @@ struct Inbox {
 const NOT_STARVED: u64 = 0;
 const STARVED_NOW: u64 = u64::MAX;
 
+/// A consumer that waits. If its read is given up it no longer does: nothing is let
+/// past the bounds for it, and it is not starved.
+struct Waits<'a>(&'a AtomicBool);
+
+impl Drop for Waits<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// The memory state that one connection's streams share (bn-2f35r).
 #[derive(Clone, Default)]
 struct Memory {
     /// Received bytes that the consumers have not finished with: the sum of
     /// `held` over the inboxes. The driver's bound reads it.
     stored: Arc<AtomicUsize>,
+    /// The header sections in `events` of the inboxes ([`ResponseEvent::section`]).
+    /// Changed only with those locked.
+    sections: Arc<AtomicUsize>,
     /// The bound holds back credit that the peer needs. A consumer that begins
     /// to wait then wakes the owner, which times the wait.
     short: Arc<AtomicBool>,
@@ -457,7 +508,7 @@ impl Inbox {
     fn cut(&self, failure: Failure) {
         let mut events = self.lock();
         let unread = Self::unread_in(&events);
-        events.clear();
+        self.drop_all(&mut events);
         events.push_back(ResponseEvent::End(Err(failure)));
         self.held.fetch_sub(unread, Ordering::AcqRel);
         self.memory.stored.fetch_sub(unread, Ordering::AcqRel);
@@ -466,11 +517,45 @@ impl Inbox {
         self.cut_signal.notify_waiters();
     }
 
+    fn drop_all(&self, events: &mut VecDeque<ResponseEvent>) {
+        let sections = events.iter().map(ResponseEvent::section).sum();
+        self.memory.sections.fetch_sub(sections, Ordering::AcqRel);
+        events.clear();
+    }
+
+    fn pop(&self) -> Option<ResponseEvent> {
+        let mut events = self.lock();
+        let event = events.pop_front()?;
+        let section = event.section();
+        self.memory.sections.fetch_sub(section, Ordering::AcqRel);
+        drop(events);
+        Some(event)
+    }
+
+    /// Whether there is room for a header section, and what comes with it. One
+    /// that the consumer waits for takes none: it is gone at once.
+    fn has_room(&self, event: &ResponseEvent, queued: usize) -> bool {
+        let interim = matches!(event, ResponseEvent::Interim(_));
+        let section = event.section();
+        // It waits for this one; for the next when it asks again.
+        if section > 0 && queued == 0 && self.waiting.swap(false, Ordering::SeqCst) {
+            return true;
+        }
+        let bound = if interim {
+            INTERIM_BOUND
+        } else {
+            SECTION_BOUND
+        };
+        section == 0
+            || self.memory.sections.load(Ordering::Acquire) + section <= bound
+                && (!interim || queued < MAX_QUEUED_EVENTS)
+    }
+
     /// The consumer is gone: nothing is kept for it any more.
     fn close(&self) {
         let mut events = self.lock();
         self.closed.store(true, Ordering::Release);
-        events.clear();
+        self.drop_all(&mut events);
         let held = self.held.swap(0, Ordering::AcqRel);
         self.memory.stored.fetch_sub(held, Ordering::AcqRel);
         drop(events);
@@ -497,13 +582,14 @@ impl Inbox {
         locked(&self.events)
     }
 
-    fn push(&self, event: ResponseEvent) -> bool {
+    /// False if there is no room for a final head: the response has to end.
+    fn push(&self, mut event: ResponseEvent) -> bool {
         let mut events = self.lock();
+        if self.closed.load(Ordering::Acquire) {
+            return true;
+        }
         if let ResponseEvent::Data(data) = &event {
             // Bounded by the stream's window and the connection's budget.
-            if self.closed.load(Ordering::Acquire) {
-                return true;
-            }
             self.held.fetch_add(data.len(), Ordering::AcqRel);
             self.memory.stored.fetch_add(data.len(), Ordering::AcqRel);
             if !data.is_empty() {
@@ -516,10 +602,21 @@ impl Inbox {
                 last.extend_from_slice(data);
                 return true;
             }
-        } else if events.len() >= MAX_QUEUED_EVENTS && !matches!(event, ResponseEvent::End(_)) {
-            return false;
+        } else if !self.has_room(&event, events.len()) {
+            match event {
+                ResponseEvent::Interim(_) => {
+                    self.interim_dropped.store(true, Ordering::Release);
+                    return true;
+                }
+                // Its trailers are too much.
+                ResponseEvent::End(_) => event = ResponseEvent::End(Err(Failure::SlowClient)),
+                _ => return false,
+            }
         }
+        let section = event.section();
+        self.memory.sections.fetch_add(section, Ordering::AcqRel);
         events.push_back(event);
+        drop(events);
         true
     }
 }
@@ -1347,7 +1444,7 @@ impl ResponseStream {
             return ResponseEvent::End(Err(failure));
         }
         loop {
-            let event = self.inbox.lock().pop_front();
+            let event = self.inbox.pop();
             if let Some(event) = event {
                 if let ResponseEvent::Data(data) = &event {
                     self.inbox.taken.store(data.len(), Ordering::Release);
@@ -1358,9 +1455,9 @@ impl ResponseStream {
             }
             // Both sides write, then read the other's flag, so either the
             // owner sees this wait or this sees that it has to say so.
-            if !self.inbox.waiting.swap(true, Ordering::SeqCst)
-                && self.inbox.memory.short.load(Ordering::SeqCst)
-            {
+            let new = !self.inbox.waiting.swap(true, Ordering::SeqCst);
+            let _waits = Waits(&self.inbox.waiting);
+            if new && self.inbox.memory.short.load(Ordering::SeqCst) {
                 let _ = self.conn.commands.try_send(Command::Wake);
             }
             if self.events.recv(cx).await.is_err() {
@@ -1371,6 +1468,17 @@ impl ResponseStream {
 }
 
 impl ResponseStream {
+    /// Whether an informational response was dropped because this one's consumer
+    /// did not take those before it. Says so once.
+    pub fn take_interim_dropped(&self) -> bool {
+        self.inbox.interim_dropped.swap(false, Ordering::AcqRel)
+    }
+
+    /// The consumer itself dropped one.
+    pub fn drop_interim(&self) {
+        self.inbox.interim_dropped.store(true, Ordering::Release);
+    }
+
     /// Why no DATA has come, if unread responses of the same connection held
     /// all the memory it may use since the last of it: for an error that would
     /// else say that the server sent nothing. If that is over, it says since
@@ -2614,8 +2722,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Owner<S> {
             Err(reason) => self.invalid_response(id, reason).await?,
             Ok(Some(event)) => {
                 if !self.streams[&id].push(event) {
-                    self.invalid_response(id, "response exceeded stream mailbox")
-                        .await?;
+                    tracing::info!(stream_id = id, "no room for the head of a response");
+                    self.driver.reset_stream(id, ErrorCode::Cancel).await?;
+                    if let Some(stream) = self.remove(id) {
+                        stream.push(ResponseEvent::End(Err(Failure::SlowClient)));
+                    }
                 }
             }
             Ok(None) => {}

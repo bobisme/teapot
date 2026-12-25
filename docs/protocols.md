@@ -75,6 +75,13 @@ teapot ends the response with the most unread bytes. Its flow is `interrupted`,
 has the tag `h2-slow-client`, and its error says that the client read too
 slowly. A paused download that keeps nobody waiting is not ended by this rule.
 
+Response headers have no flow control. Of the informational responses (1xx) that
+wait for clients, teapot keeps at most 1 MiB for one connection, and 64 KiB for one
+request whose body is still being sent. It drops more of them; a client that is
+waiting for its response gets every one. The flow then has the tag
+`h2-1xx-dropped`. Final headers and trailers are never dropped: when more than 16 MiB
+of them wait, the next response ends with the tag `h2-slow-client`.
+
 The requests of a race are released together, and nobody reads their responses
 before that. So the connection of a race, which nothing else uses, has room for a
 whole stream window for each request, up to 64 MiB: ten requests with windows of
