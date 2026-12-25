@@ -70,8 +70,7 @@ jobs:
 
       - name: Install native build prerequisites
         run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake clang libclang-dev jq time
+          scripts/ci-apt.sh cmake clang libclang-dev jq time
           free -h
 
       - name: Build, check notices and package

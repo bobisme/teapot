@@ -12,14 +12,13 @@
 # makes the same move). The first CI run is the check.
 set -euo pipefail
 
-sudo apt-get update
 # libnss3-tools: certutil for the trust-store tests (bn-2mxd).
 # openssh-server: the sshd binary; the real-sshd tests start their own, as
 #   this user, on a socket they hold (`sshd -i`), never the system service.
 # zsh, fish: the printed-command tests read each line in every shell.
 # python3-requests, python3-httpx, python3-h2: the interop clients.
 # unzip: the bun release below.
-sudo apt-get install -y --no-install-recommends \
+scripts/ci-apt.sh --no-install-recommends \
     libnss3-tools openssh-server zsh fish \
     python3-requests python3-httpx python3-h2 unzip
 # The package starts the system sshd on port 22; nothing here uses it.
